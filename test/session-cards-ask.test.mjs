@@ -23,14 +23,6 @@ test('both configuration guides show the success and conflict response when savi
   }
 })
 
-test('both READMEs explain which preference applies after a failed save', () => {
-  for (const [file, previous] of [['README.md', /原(有|先|来)?(的)?(偏好|设置)/u], ['README.en.md', /(previous|existing|old) (setting|preference)/iu]]) {
-    const readme = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
-    const cardDescription = readme.split(/^- \*\*/mu).find(description => description.includes('propose_session'))
-    assert.match(cardDescription, previous, file)
-  }
-})
-
 test('设置只认询问、总是新建会话、总是在当前会话处理', () => {
   for (const ownSession of ['ask', 'always-new', 'always-here']) assert.deepEqual(ownSessionPrefsOf({ ownSession, extra: 1 }), { ownSession })
   assert.throws(() => ownSessionPrefsOf({ ownSession: 'always' }), /ownSession must be one of ask, always-new, always-here/)

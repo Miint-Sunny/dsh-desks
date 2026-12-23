@@ -106,13 +106,13 @@ test('commit：护栏检查、正常执行仓库钩子、钩子失败返回最�
   const repoId = (await service.status('s1')).repos[0].id
 
   // 1. 空信息拒绝
-  const badMsg = await service.commit({ sessionId: 's1', repo: repoId, message: '   ', push: false })
+  const badMsg = await service.commit({ sessionId: 's1', repo: repoId, expected: await commitExpectation(service, { sessionId: 's1', repo: repoId }), message: '   ', push: false })
   assert.equal(badMsg.ok, false)
   assert.equal(badMsg.code, 'bad-request')
 
   // 2. 没有已暂存改动拒绝（no-staged）
   await write(join(repo, 'a.txt'), 'v2\n')
-  const noStaged = await service.commit({ sessionId: 's1', repo: repoId, message: 'update', push: false })
+  const noStaged = await service.commit({ sessionId: 's1', repo: repoId, expected: await commitExpectation(service, { sessionId: 's1', repo: repoId }), message: 'update', push: false })
   assert.equal(noStaged.ok, false)
   assert.equal(noStaged.code, 'no-staged')
 
@@ -122,7 +122,7 @@ test('commit：护栏检查、正常执行仓库钩子、钩子失败返回最�
   await write(join(repo, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\n${linesScript}\nexit 1\n`)
   await chmod(join(repo, '.git', 'hooks', 'pre-commit'), 0o755)
 
-  const hookFail = await service.commit({ sessionId: 's1', repo: repoId, message: 'feat: try', push: false })
+  const hookFail = await service.commit({ sessionId: 's1', repo: repoId, expected: await commitExpectation(service, { sessionId: 's1', repo: repoId }), message: 'feat: try', push: false })
   assert.equal(hookFail.ok, false)
   assert.equal(hookFail.code, 'hook-failed')
   assert.equal(hookFail.detail.includes('hook-line-10\n'), false)
@@ -135,7 +135,7 @@ test('commit：护栏检查、正常执行仓库钩子、钩子失败返回最�
   await write(join(repo, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\ntouch "${ranMarker}"\nexit 0\n`)
   await chmod(join(repo, '.git', 'hooks', 'pre-commit'), 0o755)
 
-  const okRes = await service.commit({ sessionId: 's1', repo: repoId, message: 'feat: pass hook', push: false })
+  const okRes = await service.commit({ sessionId: 's1', repo: repoId, expected: await commitExpectation(service, { sessionId: 's1', repo: repoId }), message: 'feat: pass hook', push: false })
   assert.equal(okRes.ok, true)
   assert.match(okRes.sha, /^[0-9a-f]{40}$/)
   assert.equal(await readFile(ranMarker, 'utf8'), '')
@@ -144,7 +144,7 @@ test('commit：护栏检查、正常执行仓库钩子、钩子失败返回最�
   await mustGit(repo, ['checkout', '--detach', 'HEAD'])
   await write(join(repo, 'a.txt'), 'v3\n')
   await mustGit(repo, ['add', 'a.txt'])
-  const detRes = await service.commit({ sessionId: 's1', repo: repoId, message: 'detached', push: false })
+  const detRes = await service.commit({ sessionId: 's1', repo: repoId, expected: await commitExpectation(service, { sessionId: 's1', repo: repoId }), message: 'detached', push: false })
   assert.equal(detRes.ok, false)
   assert.equal(detRes.code, 'detached')
 })
@@ -168,7 +168,7 @@ test('push 与 commit+push：本地裸仓库有上游、无上游（pushRemote/p
   const repoId = (await service.status('s1')).repos[0].id
 
   // 1. 没有上游，只有一个远程 origin：自动设上游并推送
-  const firstPush = await service.push({ sessionId: 's1', repo: repoId })
+  const firstPush = await pushCurrent(service, { sessionId: 's1', repo: repoId })
   assert.deepEqual(firstPush, { ok: true, remote: 'origin', branch: 'main', createdUpstream: true })
 
   // 2. 再加第二个远程 backup，新开分支通过 branch.<name>.pushRemote 推到 backup
@@ -177,13 +177,13 @@ test('push 与 commit+push：本地裸仓库有上游、无上游（pushRemote/p
   await mustGit(repo, ['config', 'branch.topic.pushRemote', 'backup'])
   await write(join(repo, 'topic.txt'), 't1\n')
   await commitAll(repo, 'topic 1')
-  const topicPush = await service.push({ sessionId: 's1', repo: repoId })
+  const topicPush = await pushCurrent(service, { sessionId: 's1', repo: repoId })
   assert.deepEqual(topicPush, { ok: true, remote: 'backup', branch: 'topic', createdUpstream: true })
 
   // 已有上游后再推：createdUpstream 为 false
   await write(join(repo, 'topic.txt'), 't2\n')
   await mustGit(repo, ['add', 'topic.txt'])
-  const commitPushOk = await service.commit({ sessionId: 's1', repo: repoId, message: 'topic 2', push: true })
+  const commitPushOk = await service.commit({ sessionId: 's1', repo: repoId, expected: await commitExpectation(service, { sessionId: 's1', repo: repoId }), message: 'topic 2', push: true })
   assert.equal(commitPushOk.ok, true)
   assert.equal(commitPushOk.pushed, true)
   assert.equal(commitPushOk.pushError, undefined)
@@ -199,12 +199,12 @@ test('push 与 commit+push：本地裸仓库有上游、无上游（pushRemote/p
   await mustGit(repo, ['checkout', 'main'])
   await write(join(repo, 'local.txt'), 'diverge\n')
   await mustGit(repo, ['add', 'local.txt'])
-  const commitPushFail = await service.commit({ sessionId: 's1', repo: repoId, message: 'diverge commit', push: true })
+  const commitPushFail = await service.commit({ sessionId: 's1', repo: repoId, expected: await commitExpectation(service, { sessionId: 's1', repo: repoId }), message: 'diverge commit', push: true })
   assert.equal(commitPushFail.ok, true) // 提交本身成功
   assert.equal(commitPushFail.pushed, false)
   assert.equal(commitPushFail.pushError, 'push-rejected')
 
-  const directPushFail = await service.push({ sessionId: 's1', repo: repoId })
+  const directPushFail = await pushCurrent(service, { sessionId: 's1', repo: repoId })
   assert.equal(directPushFail.ok, false)
   assert.equal(directPushFail.code, 'push-rejected')
   assert.match(directPushFail.detail, /远程有新|快进/)
@@ -248,7 +248,7 @@ test('create-branch：游离 HEAD 建分支、空仓库建分支、非法名字�
   const shorthand = await service.createBranch({ sessionId: 's1', repo: repoId, name: '@{-1}' })
   assert.equal(shorthand.code, 'invalid-branch-name')
 
-  const created = await service.createBranch({ sessionId: 's1', repo: repoId, name: 'feat/from-detached' })
+  const created = await service.createBranch({ sessionId: 's1', repo: repoId, name: 'feat/from-detached', expected: st.repos[0] })
   assert.deepEqual(created, { ok: true, branch: 'feat/from-detached' })
 
   const stAfter = await service.status('s1')
@@ -256,7 +256,7 @@ test('create-branch：游离 HEAD 建分支、空仓库建分支、非法名字�
   assert.equal(stAfter.repos[0].branch, 'feat/from-detached')
 
   // 空仓库也能改默认初始分支名
-  const emptyBranch = await service.createBranch({ sessionId: 's1', repo: emptyId, name: 'trunk' })
+  const emptyBranch = await service.createBranch({ sessionId: 's1', repo: emptyId, name: 'trunk', expected: st.repos[1] })
   assert.deepEqual(emptyBranch, { ok: true, branch: 'trunk' })
   const stEmpty = await service.status('s1')
   assert.equal(stEmpty.repos[1].branch, 'trunk')
@@ -454,6 +454,57 @@ async function initializedRepo(options, commitEnv) {
   return { ...env, repo, request: { sessionId: 's1', repo: id } }
 }
 
+async function pushCurrent(service, request) {
+  const { branch, headOid, pushTarget } = (await service.status(request.sessionId)).repos.find(repo => repo.id === request.repo)
+  return service.push({ ...request, expected: { branch, sha: headOid, pushTarget } })
+}
+
+async function commitExpectation(service, request) {
+  const status = (await service.status(request.sessionId)).repos.find(repo => repo.id === request.repo)
+  const { version } = await service.diff({ ...request, scope: 'staged' })
+  return { version, branch: status.branch, head: status.head, sha: status.headOid, pushTarget: status.pushTarget }
+}
+
+test('确认后暂存区、分支或推送目标改变时不提交', async () => {
+  for (const change of ['index', 'branch', 'target']) {
+    const { service, request, root, repo, spawnLog } = await initializedRepo()
+    await mustGit(repo, ['remote', 'add', 'origin', join(root, 'local.git')])
+    await write(join(repo, 'file'), 'v1')
+    await mustGit(repo, ['add', 'file'])
+    const expected = await commitExpectation(service, request)
+    if (change === 'index') {
+      await write(join(repo, 'file'), 'v2')
+      await mustGit(repo, ['add', 'file'])
+    } else if (change === 'branch') await mustGit(repo, ['branch', '-m', 'other'])
+    else {
+      await mustGit(repo, ['config', 'branch.main.remote', 'origin'])
+      await mustGit(repo, ['config', 'branch.main.merge', 'refs/heads/other'])
+    }
+    const result = await service.commit({ ...request, expected, message: 'reviewed', push: change === 'target' })
+    assert.equal(result.code, 'stale', change)
+    assert.equal(spawnLog.some(args => args.includes('commit') || args.includes('push')), false)
+  }
+})
+
+test('提交钩子改动推送目标后保留提交并停止推送', async () => {
+  const { service, request, root, repo, git, spawnLog } = await initializedRepo()
+  await mustGit(repo, ['remote', 'add', 'origin', join(root, 'local.git')])
+  await write(join(repo, 'file'), 'v1')
+  await mustGit(repo, ['add', 'file'])
+  const expected = await commitExpectation(service, request)
+  const commit = git.runCommit
+  git.runCommit = async (...args) => {
+    const result = await commit(...args)
+    await mustGit(repo, ['config', 'branch.main.remote', 'origin'])
+    await mustGit(repo, ['config', 'branch.main.merge', 'refs/heads/other'])
+    return result
+  }
+  const result = await service.commit({ ...request, expected, message: 'reviewed', push: true })
+  assert.equal(result.ok, true)
+  assert.equal(result.pushError, 'stale')
+  assert.equal(spawnLog.some(args => args.includes('push')), false)
+})
+
 async function generatedPrompt(env) {
   let prompt
   env.setCommitManager({ start(input) { prompt = input.prompt; return { requestId: 'test' } } })
@@ -636,7 +687,7 @@ test('推送使用已配置的上游，即使本地没有上游跟踪引用', as
   const sha = await commitAll(repo, 'one')
   await mustGit(repo, ['config', 'branch.main.remote', 'backup'])
   await mustGit(repo, ['config', 'branch.main.merge', 'refs/heads/review'])
-  const result = await service.push(request)
+  const result = await pushCurrent(service, request)
   assert.deepEqual(result, { ok: true, remote: 'backup', branch: 'main', createdUpstream: false })
   assert.equal((await mustGit(join(root, 'backup.git'), ['rev-parse', 'refs/heads/review'])).stdout.trim(), sha)
 })
@@ -651,7 +702,7 @@ test('显式分支推送不跟随标签或镜像其他引用', async () => {
   await mustGit(repo, ['tag', '-am', 'release', 'release'])
   await mustGit(repo, ['config', 'push.followTags', 'true'])
   await mustGit(repo, ['config', 'remote.origin.mirror', 'true'])
-  assert.equal((await service.push(request)).ok, true)
+  assert.equal((await pushCurrent(service, request)).ok, true)
   assert.equal((await mustGit(bare, ['for-each-ref', '--format=%(refname)'])).stdout.trim(), 'refs/heads/main')
 })
 
@@ -663,9 +714,9 @@ test('推送区分远端拒绝与传输失败，回复不回显传输诊断', as
   await mustGit(repo, ['remote', 'add', 'origin', target])
   await write(join(repo, 'file'), 'one')
   await commitAll(repo, 'one')
-  assert.equal((await service.push(request)).code, 'push-rejected')
+  assert.equal((await pushCurrent(service, request)).code, 'push-rejected')
   await mustGit(repo, ['remote', 'set-url', 'origin', join(root, 'transport-private-fixture')])
-  const failed = await service.push(request)
+  const failed = await pushCurrent(service, request)
   assert.equal(failed.code, 'push-failed')
   assert.doesNotMatch(JSON.stringify(failed), /transport-private-fixture/)
 })
@@ -680,7 +731,7 @@ test('提交成功后推送超时仍报告已创建的提交', async () => {
     if (args.includes('push')) throw new Error('git push timed out')
     return run(cwd, args, opts)
   }
-  const result = await service.commit({ ...request, message: 'one', push: true })
+  const result = await service.commit({ ...request, expected: await commitExpectation(service, request), message: 'one', push: true })
   assert.equal(result.ok, true)
   assert.equal(result.pushError, 'push-failed')
   assert.equal(result.sha, (await mustGit(repo, ['rev-parse', 'HEAD'])).stdout.trim())
@@ -728,7 +779,7 @@ test('暂存区已被其他操作锁定时拒绝推送', async () => {
   await write(join(repo, 'hello'), 'hello')
   await commitAll(repo, 'one')
   await write(join(repo, '.git', 'index.lock'), 'lock')
-  assert.equal((await service.push(request)).code, 'locked')
+  assert.equal((await pushCurrent(service, request)).code, 'locked')
   assert.equal((await mustGit(bare, ['for-each-ref'])).stdout, '')
 })
 
@@ -741,7 +792,7 @@ test('提交钩子的执行环境隔离仓库且保留显式 hooksPath', async (
   await mustGit(repo, ['config', 'core.hooksPath', hooks])
   await write(join(hooks, 'pre-commit'), '#!/bin/sh\ngit rev-parse --show-toplevel > hook-toplevel\n')
   await chmod(join(hooks, 'pre-commit'), 0o755)
-  assert.equal((await service.commit({ ...request, message: 'created' })).ok, true)
+  assert.equal((await service.commit({ ...request, expected: await commitExpectation(service, request), message: 'created' })).ok, true)
   assert.equal((await readFile(join(repo, 'hook-toplevel'), 'utf8')).trim(), (await mustGit(repo, ['rev-parse', '--show-toplevel'])).stdout.trim())
 })
 
@@ -762,7 +813,7 @@ for (const [name, remotes, branchRemote, defaultRemote, expected] of [
     }
     if (branchRemote) await mustGit(repo, ['config', 'branch.main.pushRemote', branchRemote])
     if (defaultRemote) await mustGit(repo, ['config', 'remote.pushDefault', defaultRemote])
-    assert.deepEqual(await service.push(request), { ok: true, remote: expected, branch: 'main', createdUpstream: true })
+    assert.deepEqual(await pushCurrent(service, request), { ok: true, remote: expected, branch: 'main', createdUpstream: true })
     assert.equal((await mustGit(join(root, expected + '.git'), ['rev-parse', 'refs/heads/main'])).stdout.trim(), sha)
   })
 }
@@ -775,3 +826,300 @@ test('Git 差异执行器统一禁用外部 diff 与 textconv', async () => {
   assert.ok(argv.includes('--no-ext-diff'))
   assert.ok(argv.includes('--no-textconv'))
 })
+
+test('审-9 提交提示词预取正文总量有界，超额仍检查并列出最后的文件', async () => {
+  const env = await initializedRepo({ maxFileBytes: 4096, maxCommitDiffBytes: 1024 })
+  for (let i = 0; i < 24; i++) {
+    await write(join(env.repo, `file-${i}.txt`), String(i).padStart(2, '0') + 'a'.repeat(4093) + '\n')
+  }
+  await write(join(env.repo, 'zz.txt'), 'ordinary text\n')
+  await mustGit(env.repo, ['add', '-A'])
+  let prefetched = 0
+  const run = env.git.run
+  env.git.run = async (cwd, args, options) => {
+    const res = await run(cwd, args, options)
+    if (args[0] === 'cat-file' && args[1] === '--batch') {
+      for (const match of res.stdout.matchAll(/^[0-9a-f]+ blob (\d+)$/gm)) prefetched += Number(match[1])
+    }
+    return res
+  }
+  const prompt = await generatedPrompt(env)
+  assert.match(prompt, /^- zz\.txt \(\+1 -0, content not sent\)$/m)
+  assert.ok(prefetched <= 8 * 4096, `预取了 ${prefetched} 字节`)
+})
+
+for (const when of ['提交前', '提交后', '独立推送', '新增推送地址', '分支前移']) {
+  test('确认目标后拒绝同名远端换址或提交变化：' + when, async () => {
+    const { root, repo, service, request, git } = await initializedRepo()
+    const a = join(root, 'private-first.git'), b = join(root, 'private-second.git')
+    for (const path of [a, b]) await mustGit(root, ['init', '--bare', path])
+    await mustGit(repo, ['remote', 'add', 'origin', a])
+    await write(join(repo, 'file'), 'base')
+    await commitAll(repo, 'base')
+    await write(join(repo, 'file'), 'update')
+    await mustGit(repo, ['add', 'file'])
+    const expected = await commitExpectation(service, request)
+    assert.doesNotMatch(JSON.stringify(expected), /private-first/)
+    const change = () => mustGit(repo, ['remote', 'set-url', '--push', 'origin', b])
+    if (when === '提交后') {
+      const commit = git.runCommit
+      git.runCommit = async (...args) => {
+        const result = await commit(...args)
+        await change()
+        return result
+      }
+    } else if (when === '新增推送地址') {
+      for (const path of [a, b]) await mustGit(repo, ['remote', 'set-url', '--add', '--push', 'origin', path])
+    } else if (when === '分支前移') await commitAll(repo, 'another')
+    else await change()
+    const result = when === '提交前' || when === '提交后'
+      ? await service.commit({ ...request, expected, message: 'reviewed', push: true })
+      : await service.push({ ...request, expected })
+    assert.equal(result.pushError ?? result.code, 'stale')
+    for (const path of [a, b]) assert.equal((await mustGit(path, ['for-each-ref'])).stdout, '')
+    assert.doesNotMatch(JSON.stringify(result), /private-(first|second)/)
+  })
+}
+
+test('确认后无关未跟踪文件和未暂存编辑不阻碍原暂存树提交', async () => {
+  const { repo, service, request } = await initializedRepo()
+  await write(join(repo, 'file'), 'base')
+  await commitAll(repo, 'base')
+  await write(join(repo, 'file'), 'staged')
+  await mustGit(repo, ['add', 'file'])
+  const expected = await commitExpectation(service, request)
+  await write(join(repo, 'other'), 'untracked')
+  await write(join(repo, 'file'), 'unstaged')
+  assert.equal((await service.commit({ ...request, expected, message: 'reviewed' })).ok, true)
+  assert.equal((await mustGit(repo, ['show', 'HEAD:file'])).stdout, 'staged')
+})
+
+for (const push of [false, true]) test('FW2-2 版本核对后其他暂存不能混入本次提交 ' + push, async () => {
+  const { service, request, root, repo, git } = await initializedRepo()
+  const remote = join(root, 'fixture.git')
+  await mustGit(root, ['init', '--bare', remote])
+  await mustGit(repo, ['remote', 'add', 'origin', remote])
+  await write(join(repo, 'file'), 'reviewed')
+  await mustGit(repo, ['add', 'file'])
+  const expected = await commitExpectation(service, request)
+  const commit = git.runCommit, run = git.run
+  let attempted = false
+  async function intervene() {
+    if (attempted) return
+    attempted = true
+    await write(join(repo, 'file'), 'later')
+    await runGit(repo, ['add', 'file'])
+  }
+  git.run = async (cwd, args, opts) => { if (args[0] === 'write-tree') await intervene(); return run(cwd, args, opts) }
+  git.runCommit = async (...args) => { await intervene(); return commit(...args) }
+  const result = await service.commit({ ...request, message: 'reviewed', expected, push })
+  assert.ok(attempted)
+  assert.equal(result.ok, true)
+  assert.equal((await mustGit(repo, ['show', 'HEAD:file'])).stdout, 'reviewed')
+  assert.equal(await readFile(join(repo, 'file'), 'utf8'), 'later')
+})
+
+test('FW2-8 交付前取消生成请求不会启动作业', async () => {
+  const { service, request, git, setCommitManager, repo } = await initializedRepo()
+  await write(join(repo, 'file'), 'a')
+  await mustGit(repo, ['add', 'file'])
+  const ctl = new AbortController(), run = git.run
+  let started = false
+  setCommitManager({ start() { started = true; return { requestId: 'id' } } })
+  git.run = async (...args) => {
+    const result = await run(...args)
+    if (args[1].includes('--batch')) ctl.abort()
+    return result
+  }
+  await assert.rejects(service.generateMessage(request, ctl.signal), { name: 'AbortError' })
+  assert.equal(started, false)
+})
+
+test('FW2-12 并发完成后只保留最后完成的结果', async () => {
+  const { createCommitMessageManager } = await import('../lib/git-review/commit-message.js')
+  const pending = []
+  const manager = createCommitMessageManager({ config: {}, maxJobs: 1, runSession: () => {
+    const gate = Promise.withResolvers()
+    pending.push(gate)
+    return gate.promise
+  } })
+  const ids = [1, 2, 3].map(() => manager.start({}).requestId)
+  for (const i of [1, 2, 0]) {
+    pending[i].resolve('text')
+    await manager.whenSettled(ids[i])
+    assert.equal(manager.status(ids[i])?.status, 'done')
+  }
+  assert.equal(ids.filter(id => manager.status(id)).length, 1)
+  await manager.dispose()
+})
+
+test('FW4-15 建分支拒绝确认后游离起点变化及同提交切分支', async () => {
+  const { repo, service, request } = await initializedRepo()
+  await write(join(repo, 'file'), 'base')
+  await commitAll(repo, 'base')
+  await mustGit(repo, ['checkout', '--detach', 'HEAD'])
+  const expected = (await service.status(request.sessionId)).repos[0]
+  const create = () => service.createBranch({ ...request, name: 'fresh', expected })
+  await mustGit(repo, ['checkout', 'main'])
+  assert.equal((await create()).code, 'stale')
+  await mustGit(repo, ['checkout', '--detach', 'HEAD'])
+  await write(join(repo, 'file'), 'changed')
+  await commitAll(repo, 'other')
+  assert.equal((await create()).code, 'stale')
+  assert.equal((await service.status(request.sessionId)).repos[0].detached, true)
+})
+
+for (const when of ['独立推送', '提交前', '提交后', 'insteadOf', '正常本地上游']) {
+  test('W263-10 再补 点号上游核对实际目的地 ' + when, async () => {
+    const { repo, root, git, request, service } = await initializedRepo()
+    const elsewhere = join(root, 'unconfirmed.git')
+    await mustGit(root, ['init', '--bare', elsewhere])
+    await write(join(repo, 'a'), 'one')
+    const initial = await commitAll(repo, 'one')
+    await mustGit(repo, ['config', 'branch.main.remote', '.'])
+    await mustGit(repo, ['config', 'branch.main.merge', 'refs/heads/backup'])
+    await write(join(repo, 'a'), 'two')
+    await mustGit(repo, ['add', 'a'])
+    const expected = await commitExpectation(service, request)
+    assert.equal(expected.pushTarget?.remote, '.')
+    const redirect = () => mustGit(repo, ['config', 'url.' + elsewhere + '.' + (when === 'insteadOf' ? 'insteadOf' : 'pushInsteadOf'), '.'])
+    if (when === '提交后') {
+      const commit = git.runCommit
+      git.runCommit = async (...args) => {
+        const result = await commit(...args)
+        await redirect()
+        return result
+      }
+    } else if (when !== '正常本地上游') await redirect()
+    const result = when.startsWith('提交')
+      ? await service.commit({ ...request, expected, message: 'two', push: true })
+      : await service.push({ ...request, expected })
+    assert.equal((await mustGit(elsewhere, ['for-each-ref'])).stdout, '', '未确认仓库不能得到分支')
+    if (when === '正常本地上游') {
+      assert.equal(result.ok, true)
+      assert.equal((await mustGit(repo, ['rev-parse', 'backup'])).stdout.trim(), initial)
+    } else {
+      assert.equal(result.pushError ?? result.code, 'stale')
+      assert.equal(result.ok, when === '提交后')
+      assert.doesNotMatch(JSON.stringify(result), /unconfirmed/)
+      assert.equal((await service.status('s1')).repos[0].pushTarget, null)
+    }
+  })
+}
+
+for (const push of [false, true]) test('W263-10 再补 被忽略的子模块指针也须重新确认 ' + push, async () => {
+  const { repo, root, request, service } = await initializedRepo()
+  const bare = join(root, 'origin.git')
+  await mustGit(root, ['init', '--bare', bare])
+  await mustGit(repo, ['remote', 'add', 'origin', bare])
+  await write(join(repo, 'a'), 'base')
+  const a = await commitAll(repo, 'base')
+  await write(join(repo, '.gitmodules'), '[submodule "item"]\n\tpath = item\n\tignore = all\n')
+  await mustGit(repo, ['config', 'submodule.item.ignore', 'all'])
+  await mustGit(repo, ['add', '.gitmodules'])
+  const setPointer = sha => mustGit(repo, ['update-index', '--add', '--cacheinfo', '160000,' + sha + ',item'])
+  await setPointer(a)
+  await mustGit(repo, [...COMMIT_IDENTITY, 'commit', '-qm', 'submodule'])
+  const b = (await mustGit(repo, ['rev-parse', 'HEAD'])).stdout.trim()
+  await write(join(repo, 'a'), 'update')
+  await mustGit(repo, ['add', 'a'])
+  const expected = await commitExpectation(service, request)
+  const firstTree = (await mustGit(repo, ['write-tree'])).stdout
+  await setPointer(b)
+  assert.notEqual((await mustGit(repo, ['write-tree'])).stdout, firstTree)
+  const actual = await service.diff({ ...request, scope: 'staged' })
+  assert.deepEqual(actual.files.map(file => file.path), ['a'])
+  const result = await service.commit({ ...request, expected, message: 'reviewed', push })
+  assert.equal((await mustGit(repo, ['rev-parse', 'HEAD:item'])).stdout.trim(), a)
+  assert.equal(result.code, 'stale')
+  assert.notEqual(actual.version, expected.version)
+  assert.equal((await mustGit(bare, ['for-each-ref'])).stdout, '')
+})
+
+test('审-9 再补 超出预取的逐个读取正文不随文件数累积', async () => {
+  const { execFileSync } = await import('node:child_process')
+  // 在独立进程里回收垃圾。用相同阶段的堆差额测仍被引用的正文，不拿峰值或 RSS 作断言。
+  async function measure() {
+    const { readCommitMessagePrompt } = await import(process.argv[1])
+    const size = 64 * 1024, count = 320
+    const oids = Array.from({ length: count }, (_, i) => (i + 1).toString(16).padStart(40, '0'))
+    const names = oids.map((_, i) => 'part-' + i + '.txt')
+    const raw = oids.map((oid, i) => ':000000 100644 ' + '0'.repeat(40) + ' ' + oid + ' A\0' + names[i] + '\0').join('')
+      + names.map(file => '1\t0\t' + file + '\0').join('')
+    const answer = stdout => ({ exitCode: 0, stdout, truncated: false })
+    let first, last, reads = 0
+    const git = {
+      runDiff: async () => answer(raw),
+      async run(_, args) {
+        if (args[0] === 'rev-parse') return answer('a'.repeat(40))
+        if (args[0] === 'log') return answer('')
+        if (args[1].startsWith('--batch-check')) return answer(oids.map(oid => oid + '\tblob\t' + size + '\n').join(''))
+        if (args[1] === '--batch') return { exitCode: 1 }
+        if (args[1] !== 'blob') throw new Error('unexpected Git operation')
+        if (reads === 32 || reads === count - 1) {
+          await new Promise(resolve => setImmediate(resolve))
+          globalThis.gc()
+          if (first === undefined) first = process.memoryUsage().heapUsed
+          else last = process.memoryUsage().heapUsed
+        }
+        const bytes = Buffer.alloc(size, 46)
+        bytes.write(args[2])
+        reads++
+        return answer(bytes.toString('utf8'))
+      },
+    }
+    const prompt = await readCommitMessagePrompt(git, '.', { maxFileBytes: size, maxCommitDiffBytes: 128 })
+    console.log(JSON.stringify({ reads, count, tail: prompt.includes('part-319.txt'), growth: last - first }))
+  }
+  const file = new URL('../lib/git-review/commit-message.js', import.meta.url).href
+  const result = JSON.parse(execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e',
+    'await (' + measure.toString() + ')()', file], { encoding: 'utf8', timeout: 30000 }))
+  assert.equal(result.reads, result.count)
+  assert.ok(result.tail)
+  // 累积两次采样之间的正文会多留近 18 MiB。给元数据和引擎差异留 6 MiB 余量。
+  assert.ok(result.growth < 6 * 1024 * 1024, '逐个读取仍多保留 ' + result.growth + ' 字节')
+})
+
+for (const commit of [false, true]) {
+  for (const change of ['address','branch']) test('FW4-14 补 最后一次核对后固定目标和对象 ' + change + '/' + commit, async () => {
+    const { repo, root, service, request, git, spawnLog } = await initializedRepo()
+    const a = join(root, 'confirmed.git'), b = join(root, 'private-fixture.git')
+    for (const name of [a, b]) await mustGit(root, ['init', '--bare', name])
+    await mustGit(repo, ['remote', 'add', 'origin', a])
+    await write(join(repo, 'a'), 'approved')
+    const sha = await commitAll(repo, 'approved')
+    if (commit) {
+      await write(join(repo, 'a'), 'approved update')
+      await mustGit(repo, ['add', 'a'])
+    }
+    const expected = await commitExpectation(service, request)
+    let injected = false, committed = false
+    const run = git.run, runCommit = git.runCommit
+    git.runCommit = async (...args) => {
+      const res = await runCommit(...args)
+      committed = true
+      return res
+    }
+    git.run = async (cwd, args, options) => {
+      if (!injected && change === 'branch' && args.includes('push')) {
+        injected = true
+        await write(join(repo, 'other'), 'not approved')
+        await commitAll(repo, 'not approved')
+      }
+      const result = await run(cwd, args, options)
+      if (!injected && change === 'address' && (!commit || committed) && args.includes('get-url')) {
+        injected = true
+        await mustGit(repo, ['remote', 'set-url', '--push', 'origin', b])
+        await mustGit(repo, ['config', 'url.' + b + '.insteadOf', a])
+      }
+      return result
+    }
+    const result = commit ? await service.commit({ ...request, expected, message: 'approved update', push: true }) : await service.push({ ...request, expected })
+    assert.ok(injected)
+    assert.equal((await mustGit(b, ['for-each-ref'])).stdout, '')
+    const approved = commit ? result.sha : sha
+    assert.equal((await mustGit(a, ['rev-parse', 'refs/heads/main'])).stdout.trim(), approved)
+    assert.doesNotMatch(JSON.stringify([result, expected, spawnLog.filter(argv => argv.includes('push'))]), /confirmed\.git|private-fixture/)
+    if (change === 'address') assert.equal((await runGit(repo, ['config', '--get', 'branch.main.remote'])).exitCode, 1)
+  })
+}

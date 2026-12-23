@@ -1,66 +1,78 @@
 /** 把 src/client/ 下的模块拼成 lib/client.js。DSH 的模块加载器把客户端入口当普通脚本拼进页面，不能有 import/export，所以这里去掉它们，全部放进同一个 factory 里。 */
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { execFileSync } from 'node:child_process'
+import { Script } from 'node:vm'
+import { randomUUID } from 'node:crypto'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const ORDER = [
   'src/client/features.js',
+  'lib/reply-text.js',
   'lib/review/copy.js',
   'src/client/style.js',
   'src/client/copy.js',
-  'src/client/dock.js',
+  'src/client/todo-list.js',
   'src/client/next-step.js',
+  'src/client/choice-model.js',
+  'src/client/choice.js',
   'src/client/wrapup.js',
   'lib/session-cards-state.js',
   'src/client/session-cards.js',
+  'src/client/session-links-model.js',
+  'src/client/session-links.js',
   'src/client/session-ask.js',
+  'lib/ask-state.js',
+  'src/client/ask-model.js',
+  'src/client/ask.js',
+  'lib/notify-defaults.js',
   'src/client/notify.js',
   'src/client/review.js',
-  'src/client/split.js',
+  'lib/rerun-defaults.js',
   'src/client/rerun.js',
   'src/client/reply.js',
   'src/client/plan.js',
+  'lib/pages-error.js',
   'lib/pages-csp.js',
   'lib/pages-scripts.js',
   'src/client/pages.js',
   'src/client/find.js',
+  'lib/organize-defaults.js',
+  'src/client/organize-unread.js',
   'src/client/organize.js',
   'src/client/checkpoints.js',
+  'lib/model-key.js',
+  'lib/model-settings/capabilities-generated.js',
+  'lib/model-settings/capabilities.js',
+  'lib/model-settings/capabilities-prices.js',
+  'lib/usage-holidays.js',
+  'lib/usage-api-cost.js',
+  'lib/usage-money.js',
   'src/client/usage-model.js',
   'src/client/usage-charts.js',
   'src/client/usage-copy.js',
   'src/client/usage-style.js',
   'src/client/usage-chart-view.js',
-  'src/client/turn-usage.js',
   'src/client/usage.js',
   'src/client/memory.js',
   'src/client/controls.js',
   'src/client/context-copy.js',
   'src/client/context-model.js',
   'src/client/context.js',
-  'src/client/local-review-copy.js',
-  'src/client/local-review.js',
   'src/client/review-panel-copy.js',
   'src/client/review-panel-model.js',
   'src/client/review-panel.js',
-  'lib/design-protocol.js',
-  'lib/design-bridge.js',
-  'src/client/design-copy.js',
-  'src/client/design-style.js',
-  'src/client/design.js',
   'src/client/mcp-copy.js',
   'src/client/mcp.js',
+  'src/client/approval-card-copy.js',
+  'src/client/approval-card-model.js',
+  'src/client/approval-card.js',
   'src/client/approval-rules-copy.js',
   'src/client/approval-rules.js',
-  'src/client/new-tab-model.js',
-  'src/client/new-tab.js',
   'src/client/command-palette-model.js',
   'src/client/command-palette.js',
   'src/client/attention-model.js',
   'src/client/attention.js',
-  'src/client/worktrees.js',
   'src/client/turn-nav-model.js',
   'src/client/turn-nav.js',
   'src/client/browser-viewport-model.js',
@@ -69,28 +81,21 @@ const ORDER = [
   'src/client/workspace-trust-model.js',
   'src/client/workspace-trust-copy.js',
   'src/client/workspace-trust.js',
-  'src/client/session-header.js',
-  'src/client/settings-icons.js',
   'src/client/workspace-move-copy.js',
   'src/client/workspace-move.js',
   'src/client/workspace-folders-copy.js',
   'src/client/workspace-folders.js',
-  'src/client/preset-switch-model.js',
-  'src/client/preset-switch-copy.js',
-  'src/client/preset-switch.js',
   'lib/model-settings/key-ref.js',
   'lib/model-settings/companion.js',
-  'lib/model-key.js',
-  'lib/model-settings/capabilities-generated.js',
-  'lib/model-settings/capabilities.js',
   'lib/base-url.js',
   'lib/minimax-m-plan.js',
   'src/client/model-settings/keys.js',
   'src/client/model-settings/protocol.js',
   'src/client/model-settings/models.js',
+  'src/client/model-settings/model-overrides.js',
   'src/client/model-settings/retry.js',
   'src/client/model-settings/discovery.js',
-  'src/client/model-settings/catalog.js',
+  'lib/provider-catalog.js',
   'src/client/model-settings/status.js',
   'src/client/model-settings/copy.js',
   'src/client/model-settings/style.js',
@@ -138,7 +143,11 @@ ${body}
 })
 `
 const target = join(root, 'lib/client.js')
-writeFileSync(target, output)
-execFileSync(process.execPath, ['--check', target])
+new Script(output, { filename: target })
+const temp = `${target}.${randomUUID()}.tmp`
+try {
+  writeFileSync(temp, output, { flag: 'wx' })
+  renameSync(temp, target)
+} finally { rmSync(temp, { force: true }) }
 // npm pack --json keeps stdout machine-readable when this runs as prepack.
 console.error(`lib/client.js：${output.split('\n').length} 行`)

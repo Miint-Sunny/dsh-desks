@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, mkdir, readFile, realpath, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { COMMIT_IDENTITY, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
@@ -252,7 +252,13 @@ test('审阅状态公布实际推送目标，包括首次提交、远程优先�
   await mkdir(repo)
   await mustGit(repo, ['init', '-qb', 'main'])
   setFolders('s-push', [repo])
-  const target = async () => (await service.status('s-push')).repos[0].pushTarget
+  const target = async () => {
+    const value = (await service.status('s-push')).repos[0].pushTarget
+    if (!value) return value
+    const { destination, ...target } = value
+    assert.match(destination, /^[a-f0-9]{64}$/)
+    return target
+  }
 
   assert.equal(await target(), null)
   await mustGit(repo, ['remote', 'add', 'backup', join(root, 'backup.git')])
@@ -737,4 +743,59 @@ test('status 给出每个仓库和非 Git 目录的根目录（规范路径）�
   setFolders('s-root', [join(repo, 'sub'), notes])
   const st = await service.status('s-root')
   assert.deepEqual(st.repos.map(info => [info.kind, info.root]), [['git', await realpath(repo)], ['not-git', await realpath(notes)]])
+})
+
+/** 同一次操作范围（有 withFilterScope 就用）；没有这个入口时每条命令本来就是独立的一次。 */
+const inOperation = (git, fn) => (typeof git.withFilterScope === 'function' ? git.withFilterScope(fn) : fn())
+
+test('审-8 同一次操作里空钩子目录被放了东西：之后的查询照样报 bad-path', async () => {
+  const { root, git } = await setupService()
+  await git.run(root, ['--version'])
+  const placeholder = join(git.hooksDir, 'placeholder')
+  await inOperation(git, async () => {
+    await git.run(root, ['--version'])
+    await write(placeholder, '')
+    await assert.rejects(git.run(root, ['--version']), { code: 'bad-path' })
+  })
+  await rm(placeholder)
+})
+
+test('审-8 同一次操作里仓库新配置了内容过滤器：之后的查询马上带上把它置空的参数', async () => {
+  const root = await tempDir('dwb-gr-filter-')
+  const home = join(root, 'git-home')
+  await mkdir(home, { recursive: true })
+  const base = createLocalSubprocess({ home })
+  const spawned = []
+  const subprocess = { resolveExecutable: base.resolveExecutable, spawn(spec) { spawned.push(spec.argv); return base.spawn(spec) } }
+  const git = createGitReviewGit({ subprocess, dataDir: join(root, 'data'), timeoutMs: 5000, maxDiffBytes: 1024 })
+  const repo = join(root, 'filters')
+  await mkdir(repo)
+  await mustGit(repo, ['init', '-b', 'main'])
+  await inOperation(git, async () => {
+    await git.runRead(repo, ['status', '--porcelain'])
+    // 两次查询之间新增的驱动没有可执行内容，只是配置项。
+    await mustGit(repo, ['config', 'filter.probe.required', 'false'])
+    spawned.length = 0
+    await git.runRead(repo, ['status', '--porcelain'])
+  })
+  assert.ok(spawned.some(argv => argv.includes('filter.probe.required=false')), '第二次查询起要带上新驱动的覆盖项')
+})
+
+test('FW2-9 同短名分支的默认基准保留远端身份', async () => {
+  const { resolveBaseRef, listBranches } = await import('../lib/git-review/repos.js')
+  const local = 'refs/heads/origin/main', remote = 'refs/remotes/origin/main'
+  const git = { run: async (_, args) => ({ exitCode: 0, stdout: args[0] === 'symbolic-ref' ? remote : local + '\n' + remote }) }
+  const base = name => resolveBaseRef(git, {}, name)
+  assert.equal((await base()).ref, remote)
+  const list = await listBranches(git, {})
+  assert.equal((await base(list.local[0])).ref, local)
+  assert.equal((await base(list.remote[0])).ref, remote)
+  assert.equal(await base('origin/main'), null)
+})
+
+test('FW2-10 超多短行的单块补丁不超调用栈', async () => {
+  const { buildSingleHunkPatch } = await import('../lib/git-review/diff.js')
+  const rawLines = Array(180000).fill('+x')
+  const patch = buildSingleHunkPatch({ path: 'f', status: 'added' }, { oldStart: 0, oldLines: 0, newStart: 1, newLines: rawLines.length, rawLines })
+  assert.equal(patch.split('+x\n').length, 180001)
 })

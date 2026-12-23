@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createCheckpointsService } from '../lib/checkpoints.js'
 import { tempDirSync } from './helpers/temp-dir.mjs'
 
 /** 有界输出收集器：超出上限丢掉多余的字节并记 lossy（照 DSH collect-mode 的语义简化）。 */
@@ -132,3 +133,60 @@ export function runGit(cwd, args, options = {}) {
 
 /** 搭场景要提交时的固定身份。 */
 export const COMMIT_IDENTITY = ['-c', 'user.email=test@dsh-workbench', '-c', 'user.name=dwb test']
+
+/** 不切目录的场景也提供和宿主一样的活动会话与工作目录服务。 */
+export function createLocalCheckpointsService(options) {
+  const sessions = new Map()
+  const service = createCheckpointsService({
+    ...options,
+    agents: { get: id => ({ session: sessions.get(id), ...options.agents.get(id) }) },
+    workingDirectory: { get: session => session.header.cwd },
+  })
+  return {
+    ...service,
+    onSessionEvent(session, event) {
+      // 同一活动会话跨轮次保持身份，宿主只更新它的投影。
+      const live = sessions.get(session.id) ?? { id: session.id }
+      live.header = session.header
+      sessions.set(session.id, live)
+      service.onSessionEvent(live, event)
+    },
+    onSessionDisposed(id) {
+      sessions.delete(id)
+      service.onSessionDisposed(id)
+    },
+  }
+}
+
+// 低层文件测试直接使用生产的计划和逐项发布器，服务层另测备份、日志、冲突与撤销。
+import { describe, gitFiles, planFilesRestore, publishFile, writeReason } from '../lib/checkpoints-files.js'
+import { planGit, snapshotTree } from '../lib/checkpoints-git.js'
+
+async function applyFiles(root, items, skipped, maxBytes) {
+  const changed = []
+  for (const item of items) {
+    try {
+      await publishFile(item, { root, maxBytes })
+      changed.push(item.path)
+    } catch (error) {
+      skipped.push({ path: item.path, reason: error.code === 'checkpoint-changed' ? 'changed-since-preview' : writeReason(error) })
+    }
+  }
+  return { changed, restored: changed.length, skipped }
+}
+
+export async function restoreFiles(root, directory, targets, maxBytes, plan) {
+  plan ??= await planFilesRestore(root, directory, targets, maxBytes)
+  const skipped = [], items = []
+  for (const { path, current, target, wanted, action, reason } of plan) {
+    if (action === 'skip') skipped.push({ path, reason })
+    else items.push({ path, before: describe(current), after: target, wanted })
+  }
+  return applyFiles(root, items, skipped, maxBytes)
+}
+
+export async function restoreTree(runner, workspace, tree) {
+  const now = await snapshotTree(runner, workspace)
+  const plan = await planGit(runner, workspace, now, tree)
+  return applyFiles(workspace.root, await gitFiles(runner, workspace, plan), plan.skipped)
+}

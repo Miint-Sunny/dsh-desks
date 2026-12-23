@@ -1,6 +1,7 @@
 {
   "name": "@miint-sunny/dsh-workbench",
-  "version": "0.3.0",
+  "version": "0.4.0",
+  "private": true,
   "description": "DSH 桌面端的工作台插件：改动审阅、任务清单和收尾框、系统通知、模型设置、会话标题等桌面端常用功能。一个组合包，每项功能一行，可单独开关；关闭某一行后，恢复被其替换的 DSH 自带界面。",
   "license": "MIT",
   "type": "module",
@@ -20,9 +21,6 @@
     },
     "./review": {
       "default": "./lib/review/index.js"
-    },
-    "./split": {
-      "default": "./lib/split.js"
     },
     "./rerun": {
       "default": "./lib/rerun.js"
@@ -56,8 +54,6 @@
     "./notify/locale/zh.json": "./locale/notify/zh.json",
     "./review/locale/en.json": "./locale/review/en.json",
     "./review/locale/zh.json": "./locale/review/zh.json",
-    "./split/locale/en.json": "./locale/split/en.json",
-    "./split/locale/zh.json": "./locale/split/zh.json",
     "./rerun/locale/en.json": "./locale/rerun/en.json",
     "./rerun/locale/zh.json": "./locale/rerun/zh.json",
     "./reply/locale/en.json": "./locale/reply/en.json",
@@ -101,16 +97,6 @@
     "./context/locale/en.json": "./locale/context/en.json",
     "./compaction/locale/zh.json": "./locale/compaction/zh.json",
     "./compaction/locale/en.json": "./locale/compaction/en.json",
-    "./local-review": {
-      "default": "./lib/local-review.js"
-    },
-    "./local-review/locale/zh.json": "./locale/local-review/zh.json",
-    "./local-review/locale/en.json": "./locale/local-review/en.json",
-    "./design": {
-      "default": "./lib/design.js"
-    },
-    "./design/locale/zh.json": "./locale/design/zh.json",
-    "./design/locale/en.json": "./locale/design/en.json",
     "./mcp": {
       "default": "./lib/mcp.js"
     },
@@ -139,26 +125,11 @@
     },
     "./lsp/locale/zh.json": "./locale/lsp/zh.json",
     "./lsp/locale/en.json": "./locale/lsp/en.json",
-    "./worktrees": {
-      "default": "./lib/worktrees.js"
-    },
-    "./worktrees/locale/zh.json": "./locale/worktrees/zh.json",
-    "./worktrees/locale/en.json": "./locale/worktrees/en.json",
-    "./new-tab": {
-      "default": "./lib/new-tab.js"
-    },
-    "./new-tab/locale/zh.json": "./locale/new-tab/zh.json",
-    "./new-tab/locale/en.json": "./locale/new-tab/en.json",
     "./turn-nav": {
       "default": "./lib/turn-nav.js"
     },
     "./turn-nav/locale/zh.json": "./locale/turn-nav/zh.json",
     "./turn-nav/locale/en.json": "./locale/turn-nav/en.json",
-    "./session-header": {
-      "default": "./lib/session-header.js"
-    },
-    "./session-header/locale/en.json": "./locale/session-header/en.json",
-    "./session-header/locale/zh.json": "./locale/session-header/zh.json",
     "./browser-viewport": {
       "default": "./lib/browser-viewport.js"
     },
@@ -167,9 +138,13 @@
     "./git-commands": {
       "default": "./lib/git-commands.js"
     },
+    "./git-commands/locale/zh.json": "./locale/git-commands/zh.json",
+    "./git-commands/locale/en.json": "./locale/git-commands/en.json",
     "./tool-discovery": {
       "default": "./lib/tool-discovery.js"
     },
+    "./tool-discovery/locale/zh.json": "./locale/tool-discovery/zh.json",
+    "./tool-discovery/locale/en.json": "./locale/tool-discovery/en.json",
     "./bundle-guard": {
       "default": "./lib/bundle-guard.js"
     },
@@ -180,19 +155,9 @@
     "./workspace-trust/locale/en.json": "./locale/workspace-trust/en.json",
     "./presets/locale/zh.json": "./locale/presets/zh.json",
     "./presets/locale/en.json": "./locale/presets/en.json",
-    "./preset-switch": {
-      "default": "./lib/preset-switch.js"
-    },
-    "./preset-switch/locale/zh.json": "./locale/preset-switch/zh.json",
-    "./preset-switch/locale/en.json": "./locale/preset-switch/en.json",
     "./preset-mcp": {
       "default": "./lib/preset-mcp.js"
     },
-    "./settings-icons": {
-      "default": "./lib/settings-icons.js"
-    },
-    "./settings-icons/locale/zh.json": "./locale/settings-icons/zh.json",
-    "./settings-icons/locale/en.json": "./locale/settings-icons/en.json",
     "./workspace-folders": {
       "default": "./lib/workspace-folders.js"
     },
@@ -237,7 +202,12 @@
       "default": "./lib/busy.js"
     },
     "./busy/locale/zh.json": "./locale/busy/zh.json",
-    "./busy/locale/en.json": "./locale/busy/en.json"
+    "./busy/locale/en.json": "./locale/busy/en.json",
+    "./ask": {
+      "default": "./lib/ask.js"
+    },
+    "./ask/locale/zh.json": "./locale/ask/zh.json",
+    "./ask/locale/en.json": "./locale/ask/en.json"
   },
   "files": [
     "lib",
@@ -247,21 +217,24 @@
     "README.en.md",
     "LICENSE",
     "NOTICE",
+    "LICENSES",
     "docs/configuration.md",
     "docs/configuration.en.md"
   ],
   "engines": {
-    "node": ">=22.19.0",
-    "dsh": ">=0.2.2-rc.2 <0.3.0-0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
     "prepack": "node scripts/build-client.mjs",
     "packs": "node scripts/build-packs.mjs",
+    "release:assets": "node scripts/release-assets.mjs",
     "test": "node scripts/build-client.mjs && node --test test/*.test.mjs",
     "export:public": "node scripts/public-release.mjs export",
     "public:check": "node scripts/public-release.mjs check",
-    "public:sync": "node scripts/public-release.mjs sync"
+    "public:sync": "node scripts/public-release.mjs sync",
+    "public:verify": "node scripts/public-release.mjs verify-packages"
   },
   "dsh": {
     "bundle": {
@@ -283,24 +256,29 @@
         "@deepseek-ai/dsh-client-ui-settings-models",
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-ui-workspace",
-        "@deepseek-ai/dsh-client-ui-context-menu"
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-api-settings-controller",
+        "@deepseek-ai/dsh-api-workspace-files",
+        "@deepseek-ai/dsh-client-ui-session-status"
       ]
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.2 <0.3.0-0",
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-lsp": "*",
     "@deepseek-ai/dsh-lsp-stdio": "*",
     "@deepseek-ai/dsh-tool-lsp": "*",
-    "@deepseek-ai/dsh-scope": ">=0.2.2-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-app-boot": ">=0.2.2-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-experimental-worktree": ">=0.2.2-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-session": ">=0.2.2-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-session-title": ">=0.2.2-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-timeout": ">=0.2.2-rc.2 <0.3.0-0",
-    "@deepseek-ai/schemastery": "^3.18.4"
+    "@deepseek-ai/dsh-scope": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-app-boot": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-experimental-worktree": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-session-data": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-session-title": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-timeout": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/schemastery": "^3.18.4",
+    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-lsp": {
@@ -321,10 +299,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Miint-Sunny/dsh-workbench.git"
+    "url": "git+https://github.com/Miint-Sunny/dsh-desks.git"
   },
   "bugs": {
-    "url": "https://github.com/Miint-Sunny/dsh-workbench/issues"
+    "url": "https://github.com/Miint-Sunny/dsh-desks/issues"
   },
-  "homepage": "https://github.com/Miint-Sunny/dsh-workbench#readme"
+  "homepage": "https://github.com/Miint-Sunny/dsh-desks#readme"
 }

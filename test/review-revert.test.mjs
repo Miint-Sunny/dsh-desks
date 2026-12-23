@@ -23,14 +23,12 @@ test('反向应用（位置有偏移）：这一轮之后上面加过行，行�
   assert.deepEqual(reverseHunk(['l0', 'l1', 'L2', 'l3'], EDIT_HUNK), { ok: true, lines: ['l0', 'l1', 'l2', 'l3'], at: 1 })
 })
 
-test('位置有偏移时两边都有一样的行：取离记录位置最近的', () => {
-  // 记录位置是第 3 行（0 起 2，那里是 rA）；[X,Y] 在第 5 行和第 8 行各出现一次，先找到第 5 行（偏移 +2）。
+test('原位置不匹配而其他位置有重复段时，不能仅凭距离选中一处', () => {
   const hunk = { oldStart: 3, oldLines: 2, newStart: 3, newLines: 2, lines: ['-a', '-b', '+X', '+Y'] }
-  const current = textToLines('p\nq\nrA\nX\nY\ns\nX\nY\n')
-  assert.deepEqual(reverseHunk(current, hunk), { ok: true, lines: ['p', 'q', 'rA', 'a', 'b', 's', 'X', 'Y'], at: 3 })
-  // 距离一样时先往下找：记录位置（0 起 2）上下各一处 [X,Y]，用的是下面那处（0 起 3）。
-  const tie = textToLines('a\nX\nY\nX\nY\nb\n')
-  assert.deepEqual(reverseHunk(tie, hunk), { ok: true, lines: ['a', 'X', 'Y', 'a', 'b', 'b'], at: 3 })
+  for (const current of [['p', 'q', 'rA', 'X', 'Y', 's', 'X', 'Y'], ['a', 'X', 'Y', 'X', 'Y', 'b']]) {
+    assert.deepEqual(reverseHunk(current, hunk), { ok: false, mismatch: true })
+  }
+  assert.equal(reverseHunk(['p', 'q', 'rA', 'X', 'Y'], hunk).at, 3)
 })
 
 test('反向应用（冲突）：那几行和这一轮结束时不一样就拒绝，不猜着合并', () => {
@@ -111,4 +109,13 @@ test('正向应用（这一轮删掉的文件被回退补了回来）：找到�
   const hunk = { oldStart: 1, oldLines: 2, newStart: 1, newLines: 0, lines: ['-x', '-y'] }
   assert.deepEqual(forwardHunk(['x', 'y'], hunk, 0), { ok: true, lines: [] })
   assert.deepEqual(forwardHunk(['x', '改过的'], hunk, 0), { ok: false, mismatch: true })
+})
+
+test('FW2-27 整文件不能用刚改出的内容匹配另一块', () => {
+  const hunk = (newStart, from, to) => ({ newStart, lines: [' a', ' b', ' c', '-' + from, '+' + to, ' d', ' e', ' f'] })
+  const hunks = [hunk(1, 'old', 'new'), hunk(9, 'new', 'third')]
+  for (const prefix of [[], ['extra']]) {
+    const current = [...prefix, 'a', 'b', 'c', 'user', 'd', 'e', 'f', 'middle', 'a', 'b', 'c', 'third', 'd', 'e', 'f']
+    assert.equal(reverseHunks(current, hunks).ok, false)
+  }
 })

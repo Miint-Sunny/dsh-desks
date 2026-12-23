@@ -156,18 +156,18 @@ test('拒绝多余字段、坏类型和非 JSON 请求体', async () => {
 
 test('服务的拒绝按状态码回：越界下标 404、会话运行中 409', async () => {
   const service = {
-    revert: async () => ({ ok: false, status: 404, reason: 'file-index', message: '文件下标超出这一轮改动的范围。' }),
-    undo: async () => ({ ok: false, status: 409, reason: 'running', message: '会话进行中，结束后才能撤销。' }),
+    revert: async () => ({ ok: false, status: 404, reason: 'file-index', code: 'file-index' }),
+    undo: async () => ({ ok: false, status: 409, reason: 'running', code: 'running-undo', params: { file: 'a.ts' } }),
     state: async () => ({ ok: true, reverts: [] }),
   }
   const { ctx, routes } = fakeCtx()
   registerReviewRoutes(ctx, service)
   const revert = await call(routes.get('/api/dsh-workbench.review.revert'), { sessionId: 's1', seq: 1, fileIndex: 99 })
   assert.equal(revert.status, 404)
-  assert.deepEqual(revert.body, { ok: false, reason: 'file-index', message: '文件下标超出这一轮改动的范围。' })
+  assert.deepEqual(revert.body, { ok: false, reason: 'file-index', code: 'file-index' })
   const undo = await call(routes.get('/api/dsh-workbench.review.undo'), { sessionId: 's1', seq: 1, fileIndex: 0 })
   assert.equal(undo.status, 409)
-  assert.equal(undo.body.reason, 'running')
+  assert.deepEqual(undo.body, { ok: false, reason: 'running', code: 'running-undo', params: { file: 'a.ts' } })
 })
 
 test('服务抛了异常：回 500，不把异常漏给调用方', async () => {
@@ -214,7 +214,7 @@ test('全链路：Request 进、真文件回退和撤销，已回退状态跟着
   assert.equal(revert.status, 200)
   assert.equal(await readFile(file, 'utf8'), 'l1\nl2\nl3\n')
   const state = await callState(routes.get('/api/dsh-workbench.review.state'), '?sessionId=sess-1&seq=3')
-  assert.deepEqual(state.body.reverts, [{ fileIndex: 0, hunkIndex: 0, display: 'a.ts', description: '第 1–3 行这一处' }])
+  assert.deepEqual(state.body.reverts, [{ fileIndex: 0, hunkIndex: 0, display: 'a.ts', description: '第 1–3 行这一处', range: { start: 1, end: 3 } }])
   const undo = await call(routes.get('/api/dsh-workbench.review.undo'), coord)
   assert.equal(undo.status, 200)
   assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')

@@ -13,12 +13,11 @@ import { existsSync, mkdtempSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCheckpointsService } from '../lib/checkpoints.js'
 import {
   createGitRunner, ignoredByTree, locateWorkspace, resolveGitExecutable, snapshotTree, treeComplete,
 } from '../lib/checkpoints-git.js'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
 
 const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid']
 
@@ -143,7 +142,7 @@ test('服务层：仓库里有嵌套仓库，检查点能预览也能恢复（�
     await addNestedRepo(repo)
     const home = join(work, 'dsh-home')
     writeCheckpointsConfig(join(home, 'dsh-workbench'), { keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 5, maxFileMB: 2 })
-    const service = createCheckpointsService({
+    const service = createLocalCheckpointsService({
       subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
       fs: { processPath: target => target.path },
       agents: { get: () => undefined },
@@ -180,7 +179,7 @@ test('清理：检查点根目录下的 .no-hooks 不当成「会话不在了」
     const home = join(work, 'dsh-home')
     const dataRoot = join(home, 'dsh-workbench', 'checkpoints')
     writeCheckpointsConfig(join(home, 'dsh-workbench'), { keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 5, maxFileMB: 2 })
-    const service = createCheckpointsService({
+    const service = createLocalCheckpointsService({
       subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
       fs: { processPath: target => target.path },
       agents: { get: () => undefined },

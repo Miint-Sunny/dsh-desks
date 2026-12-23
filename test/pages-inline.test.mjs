@@ -482,3 +482,54 @@ for (const src of ['src="pic.png"', "SRC='pic.png'", 'src=pic.png']) {
     assert.deepEqual(result.assets.images, ['pic.png'])
   })
 }
+
+test('FW1-20 最后一项资源读取期间取消不能转为警告或发布', async () => {
+  for (const fail of [true, false]) {
+    const ctl = new AbortController()
+    await assert.rejects(inlineHtml('<img src="last.png">', async () => {
+      ctl.abort()
+      if (fail) throw ctl.signal.reason
+      return { bytes: Buffer.of(1), mime: 'image/png' }
+    }, { signal: ctl.signal }), { name: 'AbortError' })
+  }
+})
+
+test('FW1-21 中文脚本和保留的 HTML 都按 UTF-8 计入整页上限', async () => {
+  const script = '<script src="local.js"></script>'
+  const reader = async () => ({ bytes: Buffer.from('//' + '中'.repeat(1300000)), mime: 'text/javascript' })
+  await assert.rejects(inlineHtml(script.repeat(9), reader), { code: 'page-too-large' })
+  await assert.rejects(inlineHtml(script.repeat(8) + '文'.repeat(800000), reader), { code: 'page-too-large' })
+})
+
+test('FW1-22 外链样式中五次引用 3 MiB 图片只按实际输出计费', async () => {
+  const css = 'div{background:url(pic.png)}'.repeat(5)
+  for (const html of ['<link rel="stylesheet" href="x.css">', '<style>' + css + '</style>']) {
+    const result = await inlineHtml(html, async path => path === 'x.css'
+      ? { mime: 'text/css', bytes: Buffer.from(css) } : { mime: 'image/png', bytes: Buffer.alloc(3 * 1024 * 1024) })
+    assert.equal(result.html.split('data:image/png').length, 6)
+    assert.ok(Buffer.byteLength(result.html) < 21 * 1024 * 1024)
+  }
+})
+
+test('FW1-24 原始文本内的模板起始标签不改变外层类型', async () => {
+  for (const [outer, inner] of [['script', 'style'], ['style', 'script']]) {
+    const html = '<' + outer + '>const t="<' + inner + '>"; const img=\'<img src="x.png">\'</' + outer + '>'
+    const out = await inlineHtml(html, async () => ({ mime: 'image/png', bytes: Buffer.of(1) }))
+    assert.equal(out.html, html)
+    assert.deepEqual(out.assets.images, [])
+  }
+})
+
+for (const [tag, fragment] of [['script','<style'], ['style','<script'], ['script','<script'], ['script','<!--']]) {
+  test('FW1-24 补 ' + tag + ' 正文中的半截 ' + fragment + ' 不遮住后续资源', async () => {
+    const code = '<' + tag + '>const example=\'<img src="fake.png">\'; const tag="' + fragment + '";</' + tag.toUpperCase() + ' >'
+    const reads = []
+    const result = await inlineHtml(code + '<img src="real.png">', async path => {
+      reads.push(path)
+      return { bytes: Buffer.of(1), mime: 'image/png' }
+    })
+    assert.deepEqual(reads, ['real.png'])
+    assert.equal(result.html, code + '<img src="data:image/png;base64,AQ==">')
+    assert.equal(result.assets.images.length, 1)
+  })
+}

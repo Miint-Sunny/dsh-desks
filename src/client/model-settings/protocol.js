@@ -1,4 +1,4 @@
-/** API 协议的规则：Gemini API 的两条（照 DSH 0.2.2-rc.2 官方 protocol-rules.ts，MIT，见 NOTICE 和 README「第三方来源」），和自动识别时按什么顺序问。 */
+/** API 协议的规则：Gemini API 的两条（照 DSH 0.2.2-rc.2 官方 protocol-rules.ts，MIT，见 NOTICE），和自动识别时按什么顺序问。 */
 
 /** Gemini 原生协议的标识符。 */
 export const GEMINI = 'google-generative-ai'

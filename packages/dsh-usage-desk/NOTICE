@@ -1,0 +1,115 @@
+用量台（dsh-usage-desk）的「模型设置」这一行含有改写自 DeepSeek Harness 的代码：
+
+lib/model-settings/key-ref.js 的凭据名派生，src/client/model-settings/keys.js、src/client/model-settings/models.js、
+src/client/model-settings/status.js 和 src/client/model-settings/store.js 中的 API 密钥格式判断、容量写法、模型目录校验、推理等级校验、路径操作、提供商目录拼接与读取顺序，移植自 DeepSeek Harness 的
+@deepseek-ai/dsh-client-ui-settings-models。
+来源：https://github.com/deepseek-ai/deepseek-harness
+版本：dsh-v0.2.1-rc.5（提交 b830ec950faba0a46dda564be3e2d854afed94f1），packages/client/ui-settings-models/src/client/
+
+src/client/model-settings/style.js 中模型目录拖动排序的插入线样式，参照同一项目 dsh-v0.2.2-rc.3（提交 38a6a5c965aa99ab525161efb7cc5cf1fe62fced）的
+packages/client/ui-settings-models/src/client/ModelsSection.module.css；src/client/model-settings/protocol.js 的 Gemini API 规则参照
+dsh-v0.2.2-rc.2（提交 ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c）的 protocol-rules.ts。
+
+src/client/model-settings/api-key-input.js、src/client/model-settings/retry.js、src/client/model-settings/retry-policy.js
+和 src/client/model-settings/account.js 照同一项目对应组件
+（ApiKeyInput、RetryPolicyEditor.tsx、dsh-client-ui-settings-account）的行为、默认值和文案编写，适用下面同一份 MIT 许可。
+
+额度查询和法定节假日表改写自 @linxin666/dsh-usage（Apache-2.0，https://www.npmjs.com/package/@linxin666/dsh-usage）：
+
+- lib/quota-adapters.js，以及 lib/quota.js 的凭据解析和配置读取，改写自 0.4.15 版的 src/core/adapters.ts 和
+  src/host/usage-service.ts。改动：只保留三家提供方；DeepSeek 读取全部币种；输出字段换成余额与额度一行的响应字段；
+  查询由轮询改为只在收到请求时进行，并加入缓存、并发去重、失败回退和余额下降累计的状态文件。
+- lib/usage-holidays.js 的法定节假日表转写自同一个包的 src/core/holidays.ts，其数据取自
+  chinese-holidays-node（MIT，https://github.com/bastengao/chinese-holidays-node），只取假日条目；来源说明保留在该文件头。
+
+Apache License 2.0 全文见 LICENSES/Apache-2.0.txt。
+
+用量台内置的模型数据（lib/model-settings/capabilities-generated.js）来自 2026-12-10 的两份快照。
+两份数据都按模型 ID 去重，统一了上下文窗口、最大输出长度、输入类型和推理等级的写法。
+
+- models.dev（https://models.dev/api.json）。按提供商筛选模型，整理原厂价格，并按 API 地址记录更小的上下文窗口和图片输入限制。
+  models.dev 代码仓库采用 MIT 许可。
+- OpenRouter（https://openrouter.ai/api/v1/models）。用模型列表补充上述数据中缺少的模型能力。
+
+Third-party sources (English)
+
+The Model settings row of Usage Desk (dsh-usage-desk) contains code adapted from DeepSeek Harness (MIT, https://github.com/deepseek-ai/deepseek-harness):
+the credential name derivation in lib/model-settings/key-ref.js; the API key format checks, capacity notation, model
+catalog and reasoning level validation, path operations, and provider directory joining and read order in
+src/client/model-settings/keys.js, src/client/model-settings/models.js, src/client/model-settings/status.js and
+src/client/model-settings/store.js, all ported from
+@deepseek-ai/dsh-client-ui-settings-models at dsh-v0.2.1-rc.5 (commit b830ec950faba0a46dda564be3e2d854afed94f1). The drag
+insertion line style in src/client/model-settings/style.js follows ModelsSection.module.css at dsh-v0.2.2-rc.3 (commit
+38a6a5c965aa99ab525161efb7cc5cf1fe62fced), and the Gemini API rule in src/client/model-settings/protocol.js follows protocol-rules.ts at
+dsh-v0.2.2-rc.2 (commit ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c). src/client/model-settings/api-key-input.js,
+src/client/model-settings/retry.js, src/client/model-settings/retry-policy.js and src/client/model-settings/account.js
+follow the behavior, defaults and copy of the corresponding official components. The first MIT license below applies to
+all of them.
+
+Balance and quota queries and the statutory holiday table are adapted from @linxin666/dsh-usage (Apache-2.0,
+https://www.npmjs.com/package/@linxin666/dsh-usage):
+
+- lib/quota-adapters.js, and the credential resolution and config reading in lib/quota.js, are adapted from
+  src/core/adapters.ts and src/host/usage-service.ts of version 0.4.15. Changes: only three providers are kept; DeepSeek
+  reads all currencies; output fields are those of the balances and quotas row; queries run only on request instead of
+  polling, with caching, de-duplication of concurrent requests, fallback on failure, and a state file for the accumulated
+  balance decrease.
+- The statutory holiday table in lib/usage-holidays.js is adapted from src/core/holidays.ts of the same package, whose
+  data comes from chinese-holidays-node (MIT, https://github.com/bastengao/chinese-holidays-node). Only the holiday
+  entries are taken; the source notes are kept in that file's header.
+
+The full text of the Apache License 2.0 is in LICENSES/Apache-2.0.txt.
+
+Usage Desk bundles model data in lib/model-settings/capabilities-generated.js from two snapshots dated 2026-12-10.
+The plugin deduplicates entries by model ID and normalizes context windows, output limits, input types and reasoning levels.
+
+- models.dev (https://models.dev/api.json). The plugin selects models by provider, extracts vendor prices and records
+  smaller context windows and image input restrictions by API address. The models.dev code repository uses the MIT license.
+- OpenRouter (https://openrouter.ai/api/v1/models). The model list supplies capabilities for models missing from the
+  selected models.dev data.
+
+MIT License
+
+Copyright (c) 2026 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+chinese-holidays-node (holiday data, https://github.com/bastengao/chinese-holidays-node)
+
+MIT License
+
+Copyright (c) 2021 Basten Gao
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

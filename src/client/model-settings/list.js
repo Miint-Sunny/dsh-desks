@@ -91,14 +91,26 @@ const STAGE_TEXT = { idle: 'accountSignedOut', starting: 'accountStarting', wait
  * 一行：图标、名字和标签、下面一行、右边。onOpen 给了时整行是一个按钮（盖在下面的透明按钮），线路按钮和登录按钮叠在它上面；
  * 这时看得见的文字不再给读屏，整行按钮的 label 写全名字、标签、说明和状态。
  */
-function ProviderRowShell({ id, index, icon, name, tags, body, side, label, onOpen, disabled, card, active }) {
+function ProviderRowShell({ id, index, icon, name, tags, body, side, label, onOpen, disabled, card, active, extras }) {
   return h('li', { className: card ? 'dms-pv dms-pv-card' : 'dms-pv', 'data-entry': id, 'data-index': index, 'data-active': active ? 'true' : undefined },
     onOpen === undefined ? null : h('button', { type: 'button', className: 'dms-pv-hit', 'aria-label': label, disabled, onClick: onOpen }),
     icon,
     h('span', { className: 'dms-main' },
       h('span', { className: 'dms-name', 'aria-hidden': onOpen === undefined ? undefined : 'true' }, name, (tags ?? []).map(tag => h('span', { key: tag, className: 'dms-tag' }, tag))),
       body),
-    h('span', { className: 'dms-pv-side' }, side))
+    h('span', { className: 'dms-pv-side' }, side),
+    extras === undefined || extras.length === 0 ? null : h('div', { className: 'dms-pv-extension' }, extras))
+}
+
+export function providerCardSlot(renderSlot, row) {
+  if (renderSlot === undefined || row?.entry.settingsNs === undefined || row.entry.settingsNs === '') return null
+  const keyConfigured = row.credential?.configured === true || row.derivedCredential?.configured === true
+    || Object.values(row.credentialChecks ?? {}).some(check => check.configured === true)
+  return renderSlot('settings.models.provider-card', {
+    provider: row.entry,
+    configured: row.configured,
+    keyConfigured,
+  }, { entryKey: row.entry.settingsNs })
 }
 
 /** 状态：正常时只有绿点（文字在整行按钮的 label 里），有问题才写字。 */
@@ -118,7 +130,7 @@ function addedMetaLine(app, snapshot, row) {
   const companions = snapshot.rows.filter(candidate => candidate.companionOf?.origin === row.entry.provider).map(candidate => candidate.entry.provider)
   const facts = catalogFactsOf(row.entry.provider, snapshot.catalog, companions)
   return [
-    metaOf(row).domain,
+    metaOf(app, row).domain,
     facts.count === undefined ? undefined : app.t('metaModels', { count: facts.count }),
     facts.defaultModel === undefined ? undefined : app.t('metaDefault', { model: facts.defaultModel }),
   ].filter(Boolean).join(' · ')
@@ -126,20 +138,21 @@ function addedMetaLine(app, snapshot, row) {
 
 /** 「已添加」一行的数据与读屏标签。 */
 function addedRowData(app, snapshot, row) {
-  const meta = metaOf(row)
-  const status = statusOf(app, snapshot, row)
+  const meta = metaOf(app, row)
+  const status = rowStatusOf(app, snapshot, row)
   const tags = [meta.tag, row.entry.declared === true ? app.t('customTag') : undefined].filter(Boolean)
   const line = addedMetaLine(app, snapshot, row)
   return { meta, status, tags, line, label: [meta.name, ...tags, line, status.text].filter(Boolean).join(' ') }
 }
 
 /** 「已添加」里的一行：一条线路，内容照原来的列表卡片。 */
-function AddedRow({ app, snapshot, row, go, index, active }) {
+function AddedRow({ app, snapshot, row, go, index, active, renderSlot }) {
   const { meta, status, tags, line, label } = addedRowData(app, snapshot, row)
   return h(ProviderRowShell, {
     id: row.entry.provider, index, icon: h(Icon, { meta }), name: meta.name, tags, active,
     body: line.length === 0 ? null : h('span', { className: 'dms-meta', 'aria-hidden': 'true' }, line),
     side: h(Fragment, null, h(RowState, { status }), h(Chevron)),
+    extras: [providerCardSlot(renderSlot, row)].filter(Boolean),
     label,
     onOpen: () => go({ page: 'detail', provider: row.entry.provider }),
   })
@@ -148,7 +161,7 @@ function AddedRow({ app, snapshot, row, go, index, active }) {
 /** 单线路条目在分类里的数据与读屏标签。 */
 function singleEntryData(app, snapshot, entry, single) {
   const row = single.added ? snapshot.rows.find(candidate => candidate.entry.provider === single.provider) : undefined
-  const status = row === undefined ? undefined : statusOf(app, snapshot, row)
+  const status = row === undefined ? undefined : rowStatusOf(app, snapshot, row)
   const tags = [single.tag, entry.kind === 'custom' ? app.t('customTag') : undefined].filter(Boolean)
   const line = row === undefined ? single.domain ?? '' : addedMetaLine(app, snapshot, row)
   return { status, tags, line, label: [entry.name, ...tags, line, status?.text].filter(Boolean).join(' ') }
@@ -158,7 +171,7 @@ function singleEntryData(app, snapshot, entry, single) {
 function multiEntryData(app, snapshot, entry) {
   const variants = entry.variants.map((variant) => {
     const row = variant.added ? snapshot.rows.find(candidate => candidate.entry.provider === variant.provider) : undefined
-    const status = row === undefined ? undefined : statusOf(app, snapshot, row)
+    const status = row === undefined ? undefined : rowStatusOf(app, snapshot, row)
     const rawLabel = variant.label ?? variant.route
     const chipText = variant.added ? app.t('variantAdded', { label: rawLabel }) : rawLabel
     const chipLabel = [entry.name, chipText, status?.text].filter(Boolean).join(' ')
@@ -174,8 +187,13 @@ function multiEntryData(app, snapshot, entry) {
 }
 
 /** 分类里的一家：一条线路时写说明和状态，几条线路时每条一个按钮。 */
-function EntryRow({ app, snapshot, entry, go, canAdd, index, active }) {
+function EntryRow({ app, snapshot, entry, go, canAdd, index, active, renderSlot }) {
   const meta = { color: entry.family.color, initials: entry.family.initials }
+  const extras = entry.variants.flatMap(variant => {
+    const row = snapshot.rows.find(candidate => candidate.entry.provider === (variant.provider ?? variant.route))
+    const slot = providerCardSlot(renderSlot, row)
+    return slot === null ? [] : [slot]
+  })
   const single = entry.variants.length === 1 ? entry.variants[0] : undefined
   const main = mainVariant(entry)
   const open = () => go(variantRoute(main))
@@ -185,6 +203,7 @@ function EntryRow({ app, snapshot, entry, go, canAdd, index, active }) {
       id: entry.family.id, index, icon: h(Icon, { meta }), name: entry.name, tags, active,
       body: line.length === 0 ? null : h('span', { className: 'dms-meta', 'aria-hidden': 'true' }, line),
       side: h(Fragment, null, status === undefined ? null : h(RowState, { status }), h(Chevron)),
+      extras,
       label,
       onOpen: open, disabled: !single.added && !canAdd,
     })
@@ -198,6 +217,7 @@ function EntryRow({ app, snapshot, entry, go, canAdd, index, active }) {
       }, chipText))),
       problems.length === 0 ? null : h('span', { className: 'dms-states', 'aria-hidden': 'true' }, problems.map(status => h(State, { key: status.text, status })))),
     side: h(Chevron),
+    extras,
     label,
     onOpen: open, disabled: !main.added && !canAdd,
   })
@@ -307,7 +327,7 @@ function itemLabel(app, snapshot, item) {
   return multiEntryData(app, snapshot, item.entry).label
 }
 
-function ListPage({ app, snapshot, go, saved, notice }) {
+function ListPage({ app, snapshot, go, saved, notice, renderSlot }) {
   const [category, setCategoryState] = useState(() => app.memory?.category ?? 'common')
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(-1)
@@ -321,7 +341,8 @@ function ListPage({ app, snapshot, go, saved, notice }) {
   }, [category, query])
   const account = useAccount(app)
   const canSignIn = account.available && account.view !== undefined
-  const entries = useMemo(() => (snapshot.status === 'ready' ? pickerEntries(catalogRows(snapshot), { account: canSignIn }) : []), [snapshot, canSignIn])
+  const lang = catalogLang(app)
+  const entries = useMemo(() => (snapshot.status === 'ready' ? pickerEntries(catalogRows(snapshot), { account: canSignIn, lang }) : []), [snapshot, canSignIn, lang])
   const setCategory = (next) => {
     if (app.memory !== undefined) app.memory.category = next
     setCategoryState(next)
@@ -337,6 +358,7 @@ function ListPage({ app, snapshot, go, saved, notice }) {
       snapshot.status === 'ready' && snapshot.writable && capableRows(snapshot).length > 0
         ? h(CapabilitiesUpdate, {
           app,
+          capabilities: snapshot.capabilities, comparisonKey: snapshot,
           targets: data => listCapabilityTargets(app, snapshot, data),
           onApply: plan => applyListCapabilityPlan(app, plan),
           onDone: result => setCapNotice(listCapabilityNotice(app, result)),
@@ -387,7 +409,7 @@ function ListPage({ app, snapshot, go, saved, notice }) {
   const anyUsable = snapshot.rows.some(providerUsable)
   const savedRow = saved === undefined ? undefined : snapshot.rows.find(row => row.entry.provider === saved)
   const rowFor = (item, index) => {
-    const shared = { key: item.row?.entry.provider ?? item.entry?.family.id ?? 'custom', app, go, index, active: focused && index === current }
+    const shared = { key: item.row?.entry.provider ?? item.entry?.family.id ?? 'custom', app, go, index, active: focused && index === current, renderSlot }
     if (item.row !== undefined) return h(AddedRow, { ...shared, snapshot, row: item.row })
     if (item.custom) return h(CustomEntryRow, { ...shared, canAdd })
     if (item.entry.family.id === 'deepseek-account') return h(AccountRow, { ...shared, entry: item.entry, account })
@@ -396,7 +418,7 @@ function ListPage({ app, snapshot, go, saved, notice }) {
   return h(Fragment, null,
     title,
     snapshot.writable ? null : h('p', { className: 'dms-note dms-warn' }, app.t('readOnly')),
-    savedRow === undefined ? null : h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, app.t('saved', { provider: metaOf(savedRow).name })),
+    savedRow === undefined ? null : h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, app.t('saved', { provider: metaOf(app, savedRow).name })),
     capNotice === undefined ? null : h('p', { className: `dms-note ${capNotice.ok ? 'dms-ok' : 'dms-err'}`, role: capNotice.ok ? 'status' : 'alert', 'aria-live': 'polite' }, capNotice.text),
     notice === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, notice),
     h('div', { className: 'dms-searchbox' },
@@ -417,5 +439,6 @@ function ListPage({ app, snapshot, go, saved, notice }) {
           ? h('div', { className: 'dms-empty' },
             h('p', { className: 'dms-intro' }, app.t('noMatch', { query: query.trim() })),
             h(ui.Button, { variant: 'outline', size: 'sm', disabled: !canAdd, onClick: () => go({ page: 'custom', name: query.trim() }) }, app.t('addWithCustom')))
-          : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))))
+          : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))),
+    renderSlot?.('settings.models.footer', {}))
 }

@@ -49,19 +49,22 @@ test('App 代码核对：同一个会话出现在两个项目目录时报不通�
 
 test('App 核对目标分组、会话位置，并保留归档、置顶与其他会话', async () => {
   const { compareAppChecks } = await import('../lib/workspace-move-check.js')
-  const session = { events: 2, digest: 'abc', inherited: 0, cwd: '/old' }
+  const session = { events: 2, digest: 'abc', inherited: 0, cwd: '/old', effectiveCwd: '/old' }
   const before = {
-    ok: true, listed: 2, sessions: { a: session, b: { ...session, cwd: '/other' } }, archived: ['b'], pinned: ['a'],
+    ok: true, listed: 2, sessions: { a: session, b: { ...session, cwd: '/other', effectiveCwd: '/other' } }, archived: ['b'], pinned: ['a'],
     workspaces: [{ id: 'w1', title: 'old', path: '/old', sessionIds: ['a'] }, { id: 'w2', title: 'other', path: '/other', sessionIds: ['b'] }],
   }
   const expected = structuredClone(before)
   expected.sessions.a.cwd = '/new'
+  expected.sessions.a.effectiveCwd = '/new'
   Object.assign(expected.workspaces[0], { path: '/new', title: 'new' })
   const plan = { source: { workspaceId: 'w1' }, result: { workspaceId: 'w1', title: 'new', path: '/new', sessionIds: ['a'] } }
   assert.equal(compareAppChecks(before, expected, ['a'], plan), undefined)
   for (const change of [
     report => { report.workspaces[0].sessionIds = [] },
     report => { report.sessions.a.cwd = '/old' },
+    report => { report.sessions.a.effectiveCwd = '/old' },
+    report => { delete report.sessions.a.effectiveCwd },
     report => { report.archived = [] },
     report => { report.pinned = [] },
     report => { delete report.sessions.b; report.listed = 1 },
@@ -71,6 +74,46 @@ test('App 核对目标分组、会话位置，并保留归档、置顶与其他�
     change(after)
     assert.equal(typeof compareAppChecks(before, after, ['a'], plan), 'string')
   }
+})
+
+test('App 核对回放后的目录，允许迁移当前目录，拒绝漏迁和历史正文变化', async () => {
+  const { compareAppChecks } = await import('../lib/workspace-move-check.js')
+  const { execFile } = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const { fileURLToPath } = await import('node:url')
+  const { join } = await import('node:path')
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const modules = await tempDir('dwb-move-effective-')
+  const context = `export class Context {
+    plugin() {}
+    get() { return { list: () => [{id:'W',title:'Demo',path:process.env.HEADER,sessionIds:['s']}], archivedSessionIds: [], pinnedSessionIds: [] } }
+    sessionPersistence = {
+      list: () => [{ header: {id:'s'} }],
+      open: () => ({ header: {cwd:process.env.HEADER}, inheritedEventCount: 1, read: () => ({events: [
+        {type:'workspace-root/change',seq:0,time:2,data:{cwd:'/C'}},
+        {type:'workspace-root/change',seq:1,time:3,data:{cwd:process.env.EFFECTIVE,host:{id:'vm',cwd:'/A'}}},
+        {type:'message',seq:2,time:4,data:{text:process.env.MESSAGE}},
+      ]}), close() {} })
+    }
+  }`
+  for (const pkg of ['cordis', 'dsh-storage', 'dsh-storage-json', 'dsh-storage-domain', 'dsh-session-persistence-jsonl', 'dsh-workspace']) {
+    const lib = join(modules, pkg, 'lib')
+    await mkdir(lib, { recursive: true })
+    await writeFile(join(lib, 'index.js'), pkg === 'cordis' ? context : 'export function apply() {}')
+  }
+  const check = async (header, effective, message = '/A') => {
+    const { stdout } = await promisify(execFile)(process.execPath, [fileURLToPath(new URL('../lib/workspace-move-appcheck.mjs', import.meta.url))],
+      { env: { ...process.env, DWB_MOVE_HOME: modules, DWB_APP_MODULES: modules, HEADER: header, EFFECTIVE: effective, MESSAGE: message } })
+    return JSON.parse(stdout)
+  }
+  const plan = { source: { workspaceId: 'W', path: '/A' }, result: { workspaceId: 'W', title: 'Demo', path: '/B', sessionIds: ['s'] } }
+  const before = await check('/A', '/A')
+  assert.equal(typeof compareAppChecks(before, await check('/B', '/A'), ['s'], plan), 'string')
+  assert.equal(compareAppChecks(before, await check('/B', '/B'), ['s'], plan), undefined)
+  assert.equal(typeof compareAppChecks(before, await check('/B', '/B', '/B'), ['s'], plan), 'string')
+  const elsewhere = await check('/A', '/C')
+  assert.equal(compareAppChecks(elsewhere, await check('/B', '/C'), ['s'], plan), undefined)
+  assert.equal(typeof compareAppChecks(elsewhere, await check('/B', '/B'), ['s'], plan), 'string')
 })
 
 test('App 核对完整输出大型报告，模块目录可包含 #', async () => {

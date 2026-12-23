@@ -6,13 +6,10 @@ import {
   fireDecision,
   officialLine,
   resumeDecision,
-  retainTokens,
   selectRegion,
-  tierOptions,
-  workLineDecision,
 } from '../lib/compaction-policy.js'
 
-const armBase = { allowed: true, root: true, status: 'idle', turnKind: 'completed', idle: 300_000, work: null, used: 350_000 }
+const armBase = { allowed: true, root: true, status: 'idle', turnKind: 'completed', idle: 300_000, used: 350_000 }
 const arm = patch => armDecision({ ...armBase, ...patch })
 
 test('一轮正常结束、超过阈值时开定时器', () => {
@@ -31,10 +28,9 @@ test('空闲压缩关闭时不开定时器，这是默认', () => {
   assert.deepEqual(arm({ idle: null }), { arm: false, reason: 'off' })
 })
 
-test('空闲阈值不低于工作线时不会触发', () => {
-  assert.deepEqual(arm({ idle: 300_000, work: 300_000 }), { arm: false, reason: 'never' })
-  assert.deepEqual(arm({ idle: 400_000, work: 300_000 }), { arm: false, reason: 'never' })
-  assert.deepEqual(arm({ idle: 200_000, work: 300_000 }), { arm: true, reason: 'armed' })
+test('闲时压缩按自己的阈值判断', () => {
+  assert.deepEqual(arm({ idle: 300_000 }), { arm: true, reason: 'armed' })
+  assert.deepEqual(arm({ idle: 400_000, used: 399_999 }), { arm: false, reason: 'below' })
 })
 
 test('运行中、等审批、等回答都是 running，不开定时器', () => {
@@ -101,51 +97,11 @@ test('App 重启后：没到点的接着等，超过的不压', () => {
   assert.deepEqual(resumeDecision({ endedAt: NOW - 36 * minute, now: NOW, idleMinutes: 30, lateMs: 5 * minute }), { action: 'stale' })
 })
 
-const workBase = { allowed: true, root: true, line: 400_000, official: 550_464, used: 410_000, failedThisTurn: false }
-const work = patch => workLineDecision({ ...workBase, ...patch })
-
-test('工作线：到线就在下一步前压', () => {
-  assert.deepEqual(work({}), { compact: true, reason: 'over' })
-  assert.deepEqual(work({ used: 400_000 }), { compact: true, reason: 'over' })
-})
-
-test('工作线：关闭、名单外、子代理、没到线都不压', () => {
-  assert.equal(work({ line: null }).reason, 'off')
-  assert.equal(work({ allowed: false }).reason, 'excluded')
-  assert.equal(work({ root: false }).reason, 'subagent')
-  assert.equal(work({ used: 399_999 }).reason, 'below')
-  assert.equal(work({ used: null }).reason, 'below')
-})
-
-test('工作线：高于官方线的交给官方', () => {
-  assert.equal(work({ line: 600_000, used: 620_000 }).reason, 'official')
-})
-
-test('工作线：这一轮失败过就不再试', () => {
-  assert.equal(work({ failedThisTurn: true }).reason, 'failed-this-turn')
-})
-
 test('官方线按官方公式算', () => {
   assert.equal(officialLine({ window: 1_000_000, output: 384_000, thresholdRatio: 0.8, headroomTokens: 65_536 }), 550_464)
   assert.equal(officialLine({ window: 1_000_000, output: 256_000, thresholdRatio: 0.8, headroomTokens: 65_536 }), 678_464)
   assert.equal(officialLine({ window: 1_000_000, output: null, thresholdRatio: 0.8, headroomTokens: 65_536 }), null)
   assert.equal(officialLine({ window: null, output: 256_000, thresholdRatio: 0.8, headroomTokens: 65_536 }), null)
-})
-
-test('保留量取官方比例和线的五分之一里小的', () => {
-  assert.equal(retainTokens({ line: 400_000, window: 1_000_000, output: 384_000, ratio: 0.16, divisor: 5 }), 80_000)
-  assert.equal(retainTokens({ line: 800_000, window: 1_000_000, output: 384_000, ratio: 0.16, divisor: 5 }), 98_560)
-  assert.equal(retainTokens({ line: 400_000, window: null, output: null, ratio: 0.16, divisor: 5 }), 80_000)
-})
-
-test('档位：100K 一档，到线以下的最后一档', () => {
-  assert.deepEqual(tierOptions({ line: 550_464, step: 100_000, min: 100_000 }), [100_000, 200_000, 300_000, 400_000, 500_000])
-  assert.deepEqual(tierOptions({ line: 678_464, step: 100_000, min: 100_000 }), [100_000, 200_000, 300_000, 400_000, 500_000, 600_000])
-  assert.deepEqual(tierOptions({ line: 500_000, step: 100_000, min: 100_000 }), [100_000, 200_000, 300_000, 400_000])
-})
-
-test('档位：没有官方线时给固定上限', () => {
-  assert.deepEqual(tierOptions({ line: null, step: 100_000, min: 100_000, max: 300_000 }), [100_000, 200_000, 300_000])
 })
 
 const nodes = [

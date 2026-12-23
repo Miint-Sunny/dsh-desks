@@ -4,9 +4,10 @@
  * 另有 crashMove：搬到一半直接结束执行搬迁的进程，留下做到一半的迁移。
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, join, sep } from 'node:path'
 import { createCheckpointsStore } from '../../lib/checkpoints-store.js'
+import { identity } from '../../lib/checkpoints-files.js'
 import { createMemoryStore } from '../../lib/memory-store.js'
 import { pendingWorkspaceMoves } from '../../lib/workspace-move.js'
 import { createTrustStore } from '../../lib/workspace-trust-store.js'
@@ -59,9 +60,10 @@ export async function setup(options) {
   const old = folders['Documents/old']
   const data = join(home, 'dsh-workbench')
   const checkpoints = createCheckpointsStore(join(data, 'checkpoints'))
+  const directoryId = identity(statSync(old, { bigint: true }))
   await checkpoints.writeMeta('session-a', { cwd: old, root: old, kind: 'files' })
-  await checkpoints.appendEntry('session-a', { turn: 1, seq: 0, time: T0, kind: 'files', root: old, captures: {} })
-  await MEMORY(data).write(old, { content: '记住：课程笔记在这个文件夹里', revision: 'empty' })
+  await checkpoints.appendEntry('session-a', { turn: 1, seq: 0, time: T0, kind: 'files', cwd: old, root: old, directoryId, rootId: directoryId, captures: {} })
+  await MEMORY(data).write(old, { content: '记住：课程笔记在这个文件夹里', revision: (await MEMORY(data).view(old)).revision })
   createTrustStore(data).trust(old)
   const registry = JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
   const idOf = path => Object.entries(registry.tables.workspaces).find(([, item]) => item.path === path)?.[0]

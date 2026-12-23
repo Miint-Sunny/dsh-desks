@@ -9,7 +9,7 @@
  * DSH 只在轮次有最终回答而且带 messageId 时渲染图标排（ui-chat 的 TurnTailNodeView），
  * 小按钮按这个条件的补集出现，所以每个已结束的轮次正好有一个入口。
  *
- * 弹窗三选一：只恢复文件、只分叉会话、恢复文件并分叉会话（默认）。分叉点和「重新生成」
+ * 只恢复文件、只分叉会话，确认两者目录一致且轮内未切换时还可一起做。分叉点和「重新生成」
  * 一样取 turn.start.seq - 1，分叉后用 rerun.js 的 clearInheritedQueue 清掉继承来的排队
  * 消息，不重发，输入框留空。两样都做时先恢复，恢复成功才分叉。弹窗的状态机是纯函数
  * reduceDialog，要显示什么由纯函数 checkpointsDialogView 算，组件只按结果渲染。
@@ -17,10 +17,10 @@
  * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：模块之间共用
  * 同一个作用域，所以本模块的顶层名字都带 Checkpoints/CHECKPOINTS 标记（test/client-bundle.test.mjs
  * 查这一条）。拼接时下面的 import 行被去掉，用的是同一个作用域里 rerun.js 的同名导出。
- * 图标和用语的规矩见 ~/code/dsh-plugins/dsh-ui-guard/README.md。
+ * 图标和用语的规矩见 dsh-ui-guard 的 README。
  */
 import { clearInheritedQueue, INBOX_WAIT_MS, rerunDepsOf } from './rerun.js'
-import { workbenchPathBelow } from './features.js'
+import { mountWindowFocusReload, workbenchPathBelow } from './features.js'
 import { mountModuleStyle } from './style.js'
 import { settingsFormLabels } from './copy.js'
 
@@ -32,24 +32,35 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.action': '回到这一轮开始前',
   'checkpoints.reason.running': '会话进行中，结束后才能回到这一轮开始前',
   'checkpoints.reason.noCheckpoint': '此轮没有检查点',
+  'checkpoints.configChanged': '此设置已在其他位置修改，请重新打开设置并核对。',
   'checkpoints.reason.expired': '此轮的检查点已失效：仓库中的对应内容已被清理',
   'checkpoints.reason.full': '当前会话的检查点已达上限，不再保存新的轮次',
-  'checkpoints.reason.gitUnavailable': '未找到 git，此目录无法使用检查点',
+  'checkpoints.reason.gitUnavailable': '未找到 Git，此目录无法使用检查点',
+  'checkpoints.reason.previewChanged': '文件已变化，请重新预览',
   'checkpoints.reason.busy': '正在处理另一个检查点，请稍后重试',
   'checkpoints.reason.undoStale': '恢复后工作区已有改动，无法撤销',
   'checkpoints.reason.disconnected': '和 DSH 的连接已断开',
   'checkpoints.reason.loading': '正在读取检查点…',
   'checkpoints.reason.noUndo': '没有可撤销的恢复',
   'checkpoints.reason.unavailable': '检查点暂不可用：{reason}',
-  'checkpoints.reason.notInRepo': '工作目录 {cwd} 已不在 git 仓库中',
+  'checkpoints.reason.rootUnverified': '无法确认保存检查点时的工作目录，不能恢复文件',
+  'checkpoints.reason.forkOnly': '缺少可靠的目录记录，不能恢复文件。可以只分叉会话，文件保持不变。',
+  'checkpoints.reason.forkDirectory': '无法在同一目录恢复文件并分叉会话，请重新预览后分别操作',
+  'checkpoints.reason.currentUnverified': '无法确认当前工作目录，请重新打开会话后重试',
+  'checkpoints.reason.directoryMismatch': '请先切回工作目录 {cwd}，再重试',
+  'checkpoints.reason.directoryMissing': '无法访问原工作目录 {cwd}，请检查目录是否已移走或被替换',
+  'checkpoints.reason.notInRepo': '工作目录 {cwd} 已不在 Git 仓库中',
   'checkpoints.reason.badRequest': '请求无效',
   'checkpoints.reason.badRequestDetail': '请求无效：{detail}',
   'checkpoints.subtitle': '第 {turn} 轮 · {question}',
   'checkpoints.subtitleTurn': '第 {turn} 轮',
   'checkpoints.option.files': '只恢复文件',
   'checkpoints.option.filesHint': '将工作区文件恢复到此轮开始前的状态；对话不变。',
+  'checkpoints.option.filesAt': '在 {cwd} 恢复文件，对话不变。',
+  'checkpoints.option.repoAt': '恢复整个仓库 {cwd} 中的文件，对话不变。',
   'checkpoints.option.fork': '只分叉会话',
-  'checkpoints.option.forkHint': '从此消息之前分叉出新会话；文件不变。',
+  'checkpoints.option.forkHint': '从此消息之前分叉，文件不变。新会话的工作目录尚未确认。',
+  'checkpoints.option.forkAt': '从此消息之前分叉，新会话的工作目录为 {cwd}。文件不变。',
   'checkpoints.option.both': '恢复文件并分叉会话',
   'checkpoints.option.bothHint': '恢复文件，并在新会话中从此轮之前继续。',
   'checkpoints.option.noFork': '当前会话不支持分叉',
@@ -72,12 +83,25 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.tag.binary': '二进制',
   'checkpoints.tag.submodule': '子模块，不恢复',
   'checkpoints.tag.ignoredInside': '目录里有被忽略的文件',
-  'checkpoints.tag.ignoredNow': '已被 git 忽略，不覆盖',
+  'checkpoints.tag.ignoredNow': '已被 Git 忽略，不覆盖',
   'checkpoints.tag.oversized': '无法恢复：文件超过 {mb} MB',
   'checkpoints.tag.oversizedNoLimit': '无法恢复：文件超过大小上限',
   'checkpoints.tag.unsafePath': '无法恢复：目录符号链接指向工作区外',
   'checkpoints.tag.changedAfter': '恢复后仍与检查点不一致',
   'checkpoints.tag.skip': '不恢复',
+  'checkpoints.issue.sparse': '此文件不在稀疏检出范围内，已跳过。',
+  'checkpoints.issue.undoIgnored': 'Git 已忽略此文件。取消忽略后重试。',
+  'checkpoints.issue.undoSparse': '请将文件纳入稀疏检出范围或取消 skip-worktree 标记后重试。',
+  'checkpoints.issue.nestedRepo': '此文件属于另一个 Git 仓库或工作树，已跳过。',
+  'checkpoints.issue.notAttempted': '操作已中断，此项尚未执行。',
+  'checkpoints.issue.record': '{path} 已写入，但未能保存记录。{reason}',
+  'checkpoints.issue.checkDisk': '请检查磁盘状态后重试。',
+  'checkpoints.issue.space': '磁盘空间不足。请腾出空间后重试。',
+  'checkpoints.issue.permission': '没有写入权限。请检查文件和所在目录的权限后重试。',
+  'checkpoints.issue.busy': '文件被占用。请关闭正在使用它的程序后重试。',
+  'checkpoints.issue.write': '写入失败。请检查文件和磁盘状态后重试。',
+  'checkpoints.issue.preview': '文件在预览后有改动，已保留。请重新预览。',
+  'checkpoints.issue.restore': '文件在恢复后有改动，已保留当前内容。',
   'checkpoints.undoTag.submodule': '子模块，不撤销',
   'checkpoints.undoTag.oversized': '无法撤销：文件超过 {mb} MB',
   'checkpoints.undoTag.oversizedNoLimit': '无法撤销：文件超过大小上限',
@@ -87,7 +111,8 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.note.scope': '范围为整个仓库 {repo}（当前会话目录位于 {dir}）。被 .gitignore 忽略的文件不受影响。',
   'checkpoints.note.scopeRepo': '范围为整个仓库 {repo}。被 .gitignore 忽略的文件不受影响。',
   'checkpoints.note.ignored': '被 .gitignore 忽略的文件不受影响。',
-  'checkpoints.note.nongit': '此目录不在 git 仓库中：仅能恢复文件工具（写入、编辑、应用补丁、删除）修改的文件，不记录命令行所做的修改。',
+  'checkpoints.note.directory': '本轮切换过工作目录。此次使用在 {cwd} 保存的检查点。',
+  'checkpoints.note.nongit': '此检查点仅记录文件工具修改的文件，不记录命令行所做的修改。',
   'checkpoints.note.gitignoreChanged': '检查点创建后仓库的 .gitignore 已修改，原先被忽略的文件将保留。',
   'checkpoints.note.lfsOrFilters': '仓库使用了改写文件内容的过滤器（如 Git LFS），恢复后的内容可能与检查点时不完全一致。',
   'checkpoints.footer': '恢复前将当前状态保存为检查点',
@@ -97,14 +122,14 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.result.restored': '已恢复 {n} 个文件。',
   'checkpoints.result.partial': '已恢复 {n} 个文件，{skipped} 项没有恢复。',
   'checkpoints.result.undoHint': '恢复前的状态已保存为检查点，可撤销。',
-  'checkpoints.result.afterIncomplete': '恢复后的状态没有完整记录，之后撤销可能会覆盖恢复后的改动。',
-  'checkpoints.result.skippedTitle': '没有恢复的',
-  'checkpoints.result.undone': '已撤销。',
+  'checkpoints.result.afterIncomplete': '恢复后的状态未能完整记录。只能撤销可核对的改动。',
+  'checkpoints.result.skippedTitle': '未恢复的文件',
+  'checkpoints.result.undone': '已撤销',
   'checkpoints.result.notUndoneTitle': '没有撤销的',
   'checkpoints.error.restore': '未恢复：{reason}。',
   'checkpoints.error.undo': '未撤销：{reason}。',
-  'checkpoints.error.undoPartial': '撤销未完成：已撤销 {n} 个文件，{skipped} 项未撤销。请排除下方列出的原因后重试。',
-  'checkpoints.error.undoBlocked': '未撤销：{skipped} 项无法撤销。请排除下方列出的原因后重试。',
+  'checkpoints.error.undoPartial': '已撤销 {n} 项，另有 {skipped} 项保留。',
+  'checkpoints.error.undoBlocked': '未撤销，保留了 {skipped} 项。',
   'checkpoints.error.fork': '分叉失败：{reason}。',
   'checkpoints.error.preview': '无法计算将变更的文件：{reason}',
   'checkpoints.error.restoreInterrupted': '恢复中途失败：{detail}。',
@@ -113,21 +138,39 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.error.undoInterruptedModified': '撤销中途失败：{detail}。已修改：{paths}。',
   'checkpoints.error.restoreInterruptedUnknown': '恢复中途失败：{detail}。部分文件可能已修改。',
   'checkpoints.error.undoInterruptedUnknown': '撤销中途失败：{detail}。部分文件可能已修改。',
-  'checkpoints.error.undoPointUnsaved': '撤销进度没有保存：{detail}。再次撤销可能会被拒绝。',
-  'checkpoints.error.untouched': '文件没有改动。',
+  'checkpoints.error.undoPointUnsaved': '撤销状态无法保存：{detail}。再次撤销可能会被拒绝。',
+  'checkpoints.error.untouched': '文件未发生变化',
+  'checkpoints.cause.diskFull': '磁盘空间不足',
+  'checkpoints.cause.permission': '没有读写权限（{target}）',
+  'checkpoints.cause.fileBusy': '文件被占用（{target}）',
+  'checkpoints.cause.system': '文件系统错误（{code}），详情见 DSH 日志',
+  'checkpoints.cause.fileChanged': '文件已变化',
+  'checkpoints.cause.fileSizeChanged': '读取期间文件大小发生变化（{target}）',
+  'checkpoints.cause.backupIncomplete': '文件备份不完整',
+  'checkpoints.cause.backupMissing': '文件副本缺失或损坏',
+  'checkpoints.cause.nestedRepo': '路径属于另一个 Git 仓库',
+  'checkpoints.cause.snapshotIncomplete': '无法确认快照完整，请检查工作区文件和目录的读取权限',
+  'checkpoints.cause.gitIndex': '无法核对完整的 Git 索引',
+  'checkpoints.cause.gitObject': 'Git 对象无效或与记录不符',
+  'checkpoints.cause.gitFailed': '{command} 执行失败，详情见 DSH 日志',
+  'checkpoints.cause.gitTimeout': '{command} 执行超时',
+  'checkpoints.cause.configInvalid': '设置项“{field}”的值无效',
+  'checkpoints.cause.unknown': '发生内部错误，详情见 DSH 日志',
   'checkpoints.listSeparator': '、',
   'checkpoints.notice.forked': '已从第 {turn} 轮之前分叉，原会话保留。',
   'checkpoints.notice.restoredForked': '已恢复 {n} 个文件，并从第 {turn} 轮之前分叉，原会话保留。',
   'checkpoints.notice.partialForked': '已恢复 {n} 个文件（{skipped} 项没有恢复），并从第 {turn} 轮之前分叉，原会话保留。',
-  'checkpoints.notice.afterIncomplete': '{notice}恢复后的状态没有完整记录，之后撤销可能会覆盖恢复后的改动。',
-  'checkpoints.notice.queueFailed': '已从第 {turn} 轮之前分叉，但该轮的消息仍在排队消息中（{reason}）；发送新消息前请先删除。',
+  'checkpoints.notice.afterIncomplete': '{notice} 恢复后的状态未能完整记录。只能撤销可核对的改动。',
+  'checkpoints.notice.queueTimeout': '已从第 {turn} 轮之前分叉。排队消息加载超时，请在发送前核对新会话的队列。',
+  'checkpoints.notice.queueFailed': '已从第 {turn} 轮之前分叉。移除原消息失败（{reason}），请在发送前核对新会话的队列。',
+  'checkpoints.notice.queueUnknown': '已从第 {turn} 轮之前分叉。无法确认排队消息的状态（{reason}），请在发送前核对新会话的队列。',
   'checkpoints.page.summary': '配置检查点的保留时长、存储上限和排除的会话。',
   'checkpoints.page.keepDays': '保留天数',
   'checkpoints.page.keepDaysHint': '超过保留天数的检查点会被清理；已归档会话在归档满此天数后清理。',
-  'checkpoints.page.maxStoreMB': '每个会话最多占用（MB）',
+  'checkpoints.page.maxStoreMB': '每个会话的检查点占用上限（MB）',
   'checkpoints.page.maxStoreMBHint': '达到上限后，新的轮次不再保存检查点。',
-  'checkpoints.page.maxFileMB': '每个文件最多保存（MB）',
-  'checkpoints.page.maxFileMBHint': '仅用于不在 git 仓库中的目录：超出的文件不保存内容，恢复时跳过。',
+  'checkpoints.page.maxFileMB': '每个文件的检查点保存上限（MB）',
+  'checkpoints.page.maxFileMBHint': '仅用于不在 Git 仓库中的目录：超出的文件不保存内容，恢复时跳过。',
   'checkpoints.page.presets': '不保存这些预设的会话',
   'checkpoints.page.positiveInteger': '请输入大于 0 的整数',
   'checkpoints.form.unavailable': '检查点设置暂不可用',
@@ -138,30 +181,41 @@ export const CHECKPOINTS_EN = {
   'checkpoints.action': 'Back to before this turn',
   'checkpoints.reason.running': 'The session is running. You can go back to before this turn after it finishes',
   'checkpoints.reason.noCheckpoint': 'This turn has no checkpoint',
+  'checkpoints.configChanged': 'This setting changed elsewhere. Reopen settings and review the change.',
   'checkpoints.reason.expired': "This turn's checkpoint has expired: its contents were removed from the repository",
   'checkpoints.reason.full': "This session's checkpoints have reached the limit; new turns are not saved",
-  'checkpoints.reason.gitUnavailable': 'Git not found; checkpoints are unavailable for this directory',
+  'checkpoints.reason.gitUnavailable': 'Git was not found; checkpoints are unavailable for this directory',
+  'checkpoints.reason.previewChanged': 'Files changed. Preview the changes again',
   'checkpoints.reason.busy': 'Another checkpoint is being processed. Try again later',
   'checkpoints.reason.undoStale': 'The workspace changed after the restore; it cannot be undone',
   'checkpoints.reason.disconnected': 'The connection to DSH is down',
   'checkpoints.reason.loading': 'Reading checkpoints…',
   'checkpoints.reason.noUndo': 'There is no restore to undo',
   'checkpoints.reason.unavailable': 'Checkpoints are unavailable: {reason}',
-  'checkpoints.reason.notInRepo': 'The working directory {cwd} is no longer in a git repository',
+  'checkpoints.reason.rootUnverified': 'Files cannot be restored because the checkpoint directory cannot be verified',
+  'checkpoints.reason.forkOnly': 'The directory history is incomplete. Files cannot be restored. You can fork the session without changing files.',
+  'checkpoints.reason.forkDirectory': 'Cannot restore files and fork the session in the same directory. Preview again and use the separate actions',
+  'checkpoints.reason.currentUnverified': 'Cannot verify the current working directory. Reopen the session and try again',
+  'checkpoints.reason.directoryMismatch': 'Switch back to the working directory {cwd} and try again',
+  'checkpoints.reason.directoryMissing': 'Cannot access the original working directory {cwd}. Check whether it was moved or replaced',
+  'checkpoints.reason.notInRepo': 'The working directory {cwd} is no longer in a Git repository',
   'checkpoints.reason.badRequest': 'The request is invalid',
   'checkpoints.reason.badRequestDetail': 'The request is invalid: {detail}',
   'checkpoints.subtitle': 'Turn {turn} · {question}',
   'checkpoints.subtitleTurn': 'Turn {turn}',
   'checkpoints.option.files': 'Restore files only',
   'checkpoints.option.filesHint': 'Restores workspace files to their state before this turn; the conversation is unchanged.',
+  'checkpoints.option.filesAt': 'Restore files in {cwd} without changing the conversation.',
+  'checkpoints.option.repoAt': 'Restore files across the entire repository at {cwd} without changing the conversation.',
   'checkpoints.option.fork': 'Fork session only',
-  'checkpoints.option.forkHint': 'Forks a new session from before this message; files are unchanged.',
+  'checkpoints.option.forkHint': 'Fork from before this message without changing files. The new working directory is unconfirmed.',
+  'checkpoints.option.forkAt': 'Fork from before this message in {cwd} without changing files.',
   'checkpoints.option.both': 'Restore files and fork session',
   'checkpoints.option.bothHint': 'Restores files and continues from before this turn in a new session.',
   'checkpoints.option.noFork': 'This session does not support forking',
   'checkpoints.button.files': 'Restore files',
   'checkpoints.button.fork': 'Fork session',
-  'checkpoints.button.both': 'Restore files and fork session',
+  'checkpoints.button.both': 'Restore and fork',
   'checkpoints.button.cancel': 'Cancel',
   'checkpoints.button.retry': 'Retry',
   'checkpoints.button.undo': 'Undo',
@@ -178,12 +232,25 @@ export const CHECKPOINTS_EN = {
   'checkpoints.tag.binary': 'Binary',
   'checkpoints.tag.submodule': 'Submodule, not restored',
   'checkpoints.tag.ignoredInside': 'Directory contains ignored files',
-  'checkpoints.tag.ignoredNow': 'Ignored by git, not overwritten',
+  'checkpoints.tag.ignoredNow': 'Ignored by Git, not overwritten',
   'checkpoints.tag.oversized': 'Cannot restore: file exceeds {mb} MB',
   'checkpoints.tag.oversizedNoLimit': 'Cannot restore: file exceeds the size limit',
   'checkpoints.tag.unsafePath': 'Cannot restore: a directory symlink points outside the workspace',
   'checkpoints.tag.changedAfter': 'Still differs from the checkpoint after restoring',
   'checkpoints.tag.skip': 'Not restored',
+  'checkpoints.issue.sparse': 'Skipped because this file is outside the sparse checkout.',
+  'checkpoints.issue.undoIgnored': 'Git ignores this file. Remove the ignore rule and retry.',
+  'checkpoints.issue.undoSparse': 'Include the file in the sparse checkout or clear its skip-worktree flag, then retry.',
+  'checkpoints.issue.nestedRepo': 'Skipped because this file belongs to another Git repository or worktree.',
+  'checkpoints.issue.notAttempted': 'The operation stopped. This item was not processed.',
+  'checkpoints.issue.record': 'Changes to {path} were applied, but the result could not be recorded. {reason}',
+  'checkpoints.issue.checkDisk': 'Check the disk and try again.',
+  'checkpoints.issue.space': 'The disk is full. Free up space and try again.',
+  'checkpoints.issue.permission': 'Write permission denied. Check file and folder permissions and try again.',
+  'checkpoints.issue.busy': 'The file is in use. Close the app using it and try again.',
+  'checkpoints.issue.write': 'Write failed. Check the file and disk and try again.',
+  'checkpoints.issue.preview': 'The file changed after the preview. Your edits were kept. Preview again.',
+  'checkpoints.issue.restore': 'The file changed after the restore. Your edits were kept.',
   'checkpoints.undoTag.submodule': 'Submodule, not undone',
   'checkpoints.undoTag.oversized': 'Cannot undo: file exceeds {mb} MB',
   'checkpoints.undoTag.oversizedNoLimit': 'Cannot undo: file exceeds the size limit',
@@ -193,7 +260,8 @@ export const CHECKPOINTS_EN = {
   'checkpoints.note.scope': "Scope: the whole repository {repo} (this session's directory is in {dir}). Files ignored by .gitignore are not affected.",
   'checkpoints.note.scopeRepo': 'Scope: the whole repository {repo}. Files ignored by .gitignore are not affected.',
   'checkpoints.note.ignored': 'Files ignored by .gitignore are not affected.',
-  'checkpoints.note.nongit': 'This directory is not in a git repository: only files changed by the file tools (write, edit, apply patch, delete) can be restored; command-line changes are not recorded.',
+  'checkpoints.note.directory': 'The working directory changed during this turn. This checkpoint was saved in {cwd}.',
+  'checkpoints.note.nongit': 'This checkpoint covers changes made by file tools. Command-line changes are excluded.',
   'checkpoints.note.gitignoreChanged': "The repository's .gitignore changed after the checkpoint; previously ignored files are kept.",
   'checkpoints.note.lfsOrFilters': 'The repository uses filters that rewrite file contents (such as Git LFS); restored contents may not exactly match the checkpoint.',
   'checkpoints.footer': 'The current state is saved as a checkpoint before restoring',
@@ -203,14 +271,14 @@ export const CHECKPOINTS_EN = {
   'checkpoints.result.restored': 'Restored {n} files.',
   'checkpoints.result.partial': 'Restored {n} files; {skipped} items were not restored.',
   'checkpoints.result.undoHint': 'The pre-restore state was saved as a checkpoint and can be undone.',
-  'checkpoints.result.afterIncomplete': 'The post-restore state was not fully recorded, so undoing later may overwrite changes made after the restore.',
-  'checkpoints.result.skippedTitle': 'Not restored',
-  'checkpoints.result.undone': 'Undone.',
+  'checkpoints.result.afterIncomplete': 'The restore record is incomplete. Only verified changes can be undone.',
+  'checkpoints.result.skippedTitle': 'Files not restored',
+  'checkpoints.result.undone': 'Undone',
   'checkpoints.result.notUndoneTitle': 'Not undone',
   'checkpoints.error.restore': 'Not restored: {reason}.',
   'checkpoints.error.undo': 'Not undone: {reason}.',
-  'checkpoints.error.undoPartial': 'Undo is incomplete: {n} files were undone; {skipped} items were not. Resolve the causes listed below and retry.',
-  'checkpoints.error.undoBlocked': 'Not undone: {skipped} items could not be undone. Resolve the causes listed below and retry.',
+  'checkpoints.error.undoPartial': '{n} undone, {skipped} kept.',
+  'checkpoints.error.undoBlocked': 'Nothing was undone. Kept {skipped} unchanged.',
   'checkpoints.error.fork': 'Fork failed: {reason}.',
   'checkpoints.error.preview': 'Could not calculate the files to change: {reason}',
   'checkpoints.error.restoreInterrupted': 'Restore failed partway through: {detail}.',
@@ -219,21 +287,39 @@ export const CHECKPOINTS_EN = {
   'checkpoints.error.undoInterruptedModified': 'Undo failed partway through: {detail}. Modified: {paths}.',
   'checkpoints.error.restoreInterruptedUnknown': 'Restore failed partway through: {detail}. Some files may have been modified.',
   'checkpoints.error.undoInterruptedUnknown': 'Undo failed partway through: {detail}. Some files may have been modified.',
-  'checkpoints.error.undoPointUnsaved': 'The undo progress was not saved: {detail}. Undoing again may be refused.',
-  'checkpoints.error.untouched': 'No files were changed.',
+  'checkpoints.error.undoPointUnsaved': 'Undo state could not be saved: {detail}. Undoing again may be refused.',
+  'checkpoints.error.untouched': 'Files are unchanged',
+  'checkpoints.cause.diskFull': 'The disk is full',
+  'checkpoints.cause.permission': 'Permission denied ({target})',
+  'checkpoints.cause.fileBusy': 'The file is in use ({target})',
+  'checkpoints.cause.system': 'File system error ({code}). See the DSH log for details',
+  'checkpoints.cause.fileChanged': 'A file changed',
+  'checkpoints.cause.fileSizeChanged': 'The file size changed while it was being read ({target})',
+  'checkpoints.cause.backupIncomplete': 'The file backup is incomplete',
+  'checkpoints.cause.backupMissing': 'A saved file copy is missing or damaged',
+  'checkpoints.cause.nestedRepo': 'The path belongs to another Git repository',
+  'checkpoints.cause.snapshotIncomplete': 'The snapshot may be incomplete. Check read permissions for the workspace files and folders',
+  'checkpoints.cause.gitIndex': 'Unable to verify the full Git index',
+  'checkpoints.cause.gitObject': 'A Git object is invalid or does not match its record',
+  'checkpoints.cause.gitFailed': '{command} failed. See the DSH log for details',
+  'checkpoints.cause.gitTimeout': '{command} timed out',
+  'checkpoints.cause.configInvalid': 'The value of “{field}” is not valid',
+  'checkpoints.cause.unknown': 'Unexpected error. See the DSH log for details',
   'checkpoints.listSeparator': ', ',
   'checkpoints.notice.forked': 'Forked from before turn {turn}. The original session is kept.',
   'checkpoints.notice.restoredForked': 'Restored {n} files and forked from before turn {turn}. The original session is kept.',
   'checkpoints.notice.partialForked': 'Restored {n} files ({skipped} items not restored) and forked from before turn {turn}. The original session is kept.',
-  'checkpoints.notice.afterIncomplete': '{notice} The post-restore state was not fully recorded, so undoing later may overwrite changes made after the restore.',
-  'checkpoints.notice.queueFailed': "Forked from before turn {turn}, but that turn's message is still in the queued messages ({reason}). Remove it before sending a new message.",
+  'checkpoints.notice.afterIncomplete': '{notice} The restore record is incomplete. Only verified changes can be undone.',
+  'checkpoints.notice.queueTimeout': 'Forked from before turn {turn}. The queue timed out. Check the new session’s queue before sending.',
+  'checkpoints.notice.queueFailed': 'Forked from before turn {turn}. Could not remove the original message ({reason}). Check the new session’s queue before sending.',
+  'checkpoints.notice.queueUnknown': 'Forked from before turn {turn}. Queue status is unknown ({reason}). Check the new session’s queue before sending.',
   'checkpoints.page.summary': 'Configure checkpoint retention, storage limits and excluded sessions.',
   'checkpoints.page.keepDays': 'Days to keep',
   'checkpoints.page.keepDaysHint': 'Checkpoints older than this are cleared; archived sessions are cleared once archived this many days.',
-  'checkpoints.page.maxStoreMB': 'Maximum storage per session (MB)',
+  'checkpoints.page.maxStoreMB': 'Checkpoint storage limit per session (MB)',
   'checkpoints.page.maxStoreMBHint': 'Once the limit is reached, new turns no longer save checkpoints.',
-  'checkpoints.page.maxFileMB': 'Maximum size per file (MB)',
-  'checkpoints.page.maxFileMBHint': 'Only for directories outside git: larger files are not saved and are skipped when restoring.',
+  'checkpoints.page.maxFileMB': 'Checkpoint storage limit per file (MB)',
+  'checkpoints.page.maxFileMBHint': 'Only for directories outside Git repositories: oversized files are not saved and are skipped during restore.',
   'checkpoints.page.presets': 'Skip checkpoints for sessions on these agent presets',
   'checkpoints.page.positiveInteger': 'Enter a whole number greater than 0',
   'checkpoints.form.unavailable': 'Checkpoint settings are unavailable',
@@ -259,14 +345,29 @@ function checkpointsTargetOf(turn) {
  * @param {string} messageId 图标排条目收到的助手消息 id。
  * @returns {{turn: number, seq: number | undefined} | undefined} 这一轮的坐标；找不到时 undefined（不渲染图标）。
  */
+const CHECKPOINTS_TURN_INDEX = new WeakMap()
+
+/** 按 turns Map 懒建 messageId → turn 索引，流式每帧查找从 O(T²) 降为 O(T)。 */
+function checkpointsTurnByMessage(turns, messageId) {
+  let cached = CHECKPOINTS_TURN_INDEX.get(turns)
+  if (cached === undefined || cached.size !== turns.size) {
+    const byMessage = new Map()
+    for (const turn of turns.values()) {
+      const id = turn?.data?.get?.('turn-tail')?.closing?.finalNode?.messageId
+      if (typeof id === 'string' && id !== '' && !byMessage.has(id)) byMessage.set(id, turn)
+    }
+    cached = { size: turns.size, byMessage }
+    CHECKPOINTS_TURN_INDEX.set(turns, cached)
+  }
+  return cached.byMessage.get(messageId)
+}
+
 export function checkpointsTurnOf(snapshot, messageId) {
   if (typeof messageId !== 'string' || messageId === '') return undefined
   const turns = snapshot?.timeline?.turns
   if (!(turns instanceof Map)) return undefined
-  for (const turn of turns.values()) {
-    if (turn?.data?.get?.('turn-tail')?.closing?.finalNode?.messageId === messageId) return checkpointsTargetOf(turn)
-  }
-  return undefined
+  const turn = checkpointsTurnByMessage(turns, messageId)
+  return turn === undefined ? undefined : checkpointsTargetOf(turn)
 }
 
 /**
@@ -357,7 +458,8 @@ export function checkpointAvailability({ entries, eligible, full, running, turn,
     if (full === true && (last === undefined || turn > last)) return { ok: false, reason: 'full' }
     return { ok: false, reason: 'no-checkpoint' }
   }
-  if (expired?.has?.(turn) === true) return { ok: false, reason: 'expired' }
+  // 失效的是当前目录的树。另一份检查点仍需允许切换目录后重新预览。
+  if (expired?.has?.(turn) && !list.some(item => item !== entry && item?.turn === turn)) return { ok: false, reason: 'expired' }
   if (running === true) return { ok: false, reason: 'running' }
   return { ok: true, entry }
 }
@@ -387,6 +489,10 @@ const CHECKPOINTS_REASON_KEYS = {
   expired: 'checkpoints.reason.expired',
   full: 'checkpoints.reason.full',
   'git-unavailable': 'checkpoints.reason.gitUnavailable',
+  'preview-changed': 'checkpoints.reason.previewChanged',
+  'fork-directory': 'checkpoints.reason.forkDirectory',
+  'root-unverified': 'checkpoints.reason.rootUnverified',
+  'current-unverified': 'checkpoints.reason.currentUnverified',
   busy: 'checkpoints.reason.busy',
   'undo-stale': 'checkpoints.reason.undoStale',
   disconnected: 'checkpoints.reason.disconnected',
@@ -394,40 +500,80 @@ const CHECKPOINTS_REASON_KEYS = {
 }
 
 /** 宿主在改文件之前就拒绝的原因：这几种失败时「文件没有改动」一定成立。 */
-const CHECKPOINTS_UNTOUCHED_REASONS = new Set(['running', 'busy', 'expired', 'no-checkpoint', 'not-eligible', 'git-unavailable', 'not-in-repo', 'bad-request', 'undo-stale'])
+const CHECKPOINTS_UNTOUCHED_REASONS = new Set(['running', 'busy', 'expired', 'no-checkpoint', 'not-eligible', 'git-unavailable', 'not-in-repo', 'root-unverified', 'current-unverified', 'directory-mismatch', 'directory-missing', 'bad-request', 'undo-stale', 'fork-directory'])
 
 /** 重试也没用的原因（检查点不在了、不存在）：弹窗里不给「重试」。 */
-const CHECKPOINTS_FINAL_REASONS = new Set(['expired', 'no-checkpoint', 'not-eligible', 'undo-stale'])
+const CHECKPOINTS_FINAL_REASONS = new Set(['expired', 'no-checkpoint', 'not-eligible', 'undo-stale', 'root-unverified'])
 
-/** 失败里的原始报错（detail）：去掉首尾空白和末尾的句号，句子由词条收尾；没有时空串。 */
-function checkpointsDetailOf(failure) {
-  return String(failure?.detail ?? '').trim().replace(/[。.]+$/u, '')
+/** 宿主的错误码 → 词条键；不认识的错误码按 unknown 写。 */
+const CHECKPOINTS_CAUSE_KEYS = {
+  'disk-full': 'checkpoints.cause.diskFull',
+  'permission-denied': 'checkpoints.cause.permission',
+  'file-busy': 'checkpoints.cause.fileBusy',
+  'system-error': 'checkpoints.cause.system',
+  'file-changed': 'checkpoints.cause.fileChanged',
+  'file-size-changed': 'checkpoints.cause.fileSizeChanged',
+  'backup-incomplete': 'checkpoints.cause.backupIncomplete',
+  'backup-missing': 'checkpoints.cause.backupMissing',
+  'nested-repo': 'checkpoints.cause.nestedRepo',
+  'snapshot-incomplete': 'checkpoints.cause.snapshotIncomplete',
+  'git-index-unverified': 'checkpoints.cause.gitIndex',
+  'git-object-invalid': 'checkpoints.cause.gitObject',
+  'git-failed': 'checkpoints.cause.gitFailed',
+  'git-timeout': 'checkpoints.cause.gitTimeout',
+  'config-invalid': 'checkpoints.cause.configInvalid',
+  unknown: 'checkpoints.cause.unknown',
+}
+
+/** 配置项 → 它在配置页上的名称；页面上没有的项按原名写。 */
+const CHECKPOINTS_FIELD_KEYS = {
+  keepDays: 'checkpoints.page.keepDays',
+  maxStoreMB: 'checkpoints.page.maxStoreMB',
+  maxFileMB: 'checkpoints.page.maxFileMB',
+  skipPresets: 'checkpoints.page.presets',
 }
 
 /**
- * 一个失败原因怎么写，句子都由本功能的中英文词条按原因码和数据写，宿主写给日志的 message 不显示。
- * 有自己词条的原因给词条：not-in-repo 写出工作目录，bad-request 有 detail（配置校验的原文）时附在
- * 后面，'unavailable' 写读不到检查点列表的原因（cause）。failed 和不认识的原因没有自己的词条，原样
- * 显示 detail（git、文件系统的原始报错），没有 detail 时显示原因码；调用方把它套进所在步骤的词条
+ * 失败的原因：宿主给了错误码时是词条和参数；否则是网页端自己记下的原文 detail（HTTP 状态码、DSH 分叉接口的报错），
+ * 去掉首尾空白和末尾的句号，句子由词条收尾；都没有时空串。
+ */
+function checkpointsDetailOf(failure) {
+  const code = failure?.errorCode
+  if (typeof code !== 'string') return String(failure?.detail ?? '').trim().replace(/[。.]+$/u, '')
+  const params = { ...failure.errorParams }
+  if (Object.hasOwn(CHECKPOINTS_FIELD_KEYS, params.field)) params.field = { key: CHECKPOINTS_FIELD_KEYS[params.field] }
+  return { key: Object.hasOwn(CHECKPOINTS_CAUSE_KEYS, code) ? CHECKPOINTS_CAUSE_KEYS[code] : CHECKPOINTS_CAUSE_KEYS.unknown, params }
+}
+
+/**
+ * 一个失败原因怎么写，句子都由本功能的中英文词条按原因码、错误码和参数写，宿主写给日志的 message 不显示。
+ * 有自己词条的原因给词条：not-in-repo 写出工作目录，bad-request 有具体原因时附在后面，'unavailable'
+ * 写读不到检查点列表的原因（cause）。failed 和不认识的原因没有自己的词条：按错误码写原因
+ * （checkpoints.cause.*），没有错误码时显示 detail，再没有时显示原因码；调用方把它套进所在步骤的词条
  * （「未恢复：」「分叉失败：」）。纯函数。
- * @param {{reason?: string, detail?: string, cwd?: string, cause?: object} | undefined} failure 失败（数据层的 { reason, message, … }，或入口的 'loading'、'disconnected'、'unavailable'）。
+ * @param {{reason?: string, errorCode?: string, errorParams?: object, detail?: string, cwd?: string, cause?: object} | undefined} failure 失败（数据层的 { reason, message, … }，或入口的 'loading'、'disconnected'、'unavailable'）。
  * @returns {{key: string, params?: Record<string, unknown>} | {text: string}} 词条和参数，或者直接显示的原文。
  */
 export function checkpointsReasonText(failure) {
   const reason = failure?.reason
   if (Object.hasOwn(CHECKPOINTS_REASON_KEYS, reason)) return { key: CHECKPOINTS_REASON_KEYS[reason] }
+  if (reason === 'directory-mismatch' || reason === 'directory-missing') {
+    const key = reason === 'directory-mismatch' ? 'checkpoints.reason.directoryMismatch' : 'checkpoints.reason.directoryMissing'
+    return { key, params: { cwd: String(failure.cwd ?? '') } }
+  }
   if (reason === 'not-in-repo') return { key: 'checkpoints.reason.notInRepo', params: { cwd: String(failure.cwd ?? '') } }
   if (reason === 'unavailable') return { key: 'checkpoints.reason.unavailable', params: { reason: checkpointsReasonText(failure.cause) } }
   const detail = checkpointsDetailOf(failure)
   if (reason === 'bad-request') return detail === '' ? { key: 'checkpoints.reason.badRequest' } : { key: 'checkpoints.reason.badRequestDetail', params: { detail } }
+  if (typeof detail !== 'string') return detail
   return { text: detail === '' ? String(reason ?? '') : detail }
 }
 
 /**
- * 写回做到一半失败（宿主答 failed，带 operation、changed、detail）时弹窗里的那一整行：哪一种写回
- * 中途失败、原始报错、已经改动的文件（changed 由 checkpointsSay 按词典的分隔符拼）；changed 是 null
+ * 写回做到一半失败（宿主答 failed，带 operation、changed、错误码）时弹窗里的那一整行：哪一种写回
+ * 中途失败、原因、已经改动的文件（changed 由 checkpointsSay 按词典的分隔符拼）；changed 是 null
  * （宿主不知道改了哪些）时写「部分文件可能已修改」。不套「未恢复：」：文件可能已经改了一部分。纯函数。
- * @param {{reason: string, operation: 'restore' | 'undo', changed: string[] | null, detail?: string}} failure 失败。
+ * @param {{reason: string, operation: 'restore' | 'undo', changed: string[] | null, errorCode?: string, errorParams?: object, detail?: string}} failure 失败。
  * @returns {{key: string, params: Record<string, unknown>}} 词条和参数。
  */
 function checkpointsInterruptedLine(failure) {
@@ -466,33 +612,19 @@ export function restoreButtonLabel(option) {
   return 'checkpoints.button.both'
 }
 
-/** 跳过的原因 → 行里的标签：恢复（预览、恢复结果）一套，撤销没写回的列表一套；oversized 另分有没有上限，不认识的原因用 other。 */
+/** 逐项说明适用于恢复和撤销。 */
 const CHECKPOINTS_SKIP_TAGS = {
-  restore: {
-    reasons: {
-      submodule: 'checkpoints.tag.submodule',
-      'ignored-inside': 'checkpoints.tag.ignoredInside',
-      'ignored-now': 'checkpoints.tag.ignoredNow',
-      'changed-after': 'checkpoints.tag.changedAfter',
-      'unsafe-path': 'checkpoints.tag.unsafePath',
-    },
-    oversized: 'checkpoints.tag.oversized',
-    oversizedNoLimit: 'checkpoints.tag.oversizedNoLimit',
-    other: 'checkpoints.tag.skip',
-  },
-  // 撤销要回到的是恢复之前的样子，不是检查点：原因照撤销的说法写。目录里有被忽略的文件、现在被忽略不覆盖，两边一样。
-  undo: {
-    reasons: {
-      submodule: 'checkpoints.undoTag.submodule',
-      'ignored-inside': 'checkpoints.tag.ignoredInside',
-      'ignored-now': 'checkpoints.tag.ignoredNow',
-      'changed-after': 'checkpoints.undoTag.changedAfter',
-      'unsafe-path': 'checkpoints.undoTag.unsafePath',
-    },
-    oversized: 'checkpoints.undoTag.oversized',
-    oversizedNoLimit: 'checkpoints.undoTag.oversizedNoLimit',
-    other: 'checkpoints.undoTag.skip',
-  },
+  'ignored-inside': 'checkpoints.tag.ignoredInside',
+  'ignored-now': 'checkpoints.tag.ignoredNow',
+  'nested-repo': 'checkpoints.issue.nestedRepo',
+  'not-attempted': 'checkpoints.issue.notAttempted',
+  'disk-full': 'checkpoints.issue.space',
+  'permission-denied': 'checkpoints.issue.permission',
+  'file-busy': 'checkpoints.issue.busy',
+  sparse: 'checkpoints.issue.sparse',
+  'write-failed': 'checkpoints.issue.write',
+  'changed-since-preview': 'checkpoints.issue.preview',
+  'changed-since-restore': 'checkpoints.issue.restore',
 }
 
 /** 行数：非负整数，别的当 0。 */
@@ -515,13 +647,17 @@ export function fileRowView(file, { maxFileMB, undo = false } = {}) {
     if (file.binary === true) return { path, tag: { key: 'checkpoints.tag.binary' } }
     return { path, counts: { added: checkpointsCount(file.added), deleted: checkpointsCount(file.deleted) } }
   }
-  const tags = CHECKPOINTS_SKIP_TAGS[undo ? 'undo' : 'restore']
+  if (undo && file?.reason === 'ignored-now') return { path, tag: { key: 'checkpoints.issue.undoIgnored' } }
+  if (undo && file?.reason === 'sparse') return { path, tag: { key: 'checkpoints.issue.undoSparse' } }
+  if (Object.hasOwn(CHECKPOINTS_SKIP_TAGS, file?.reason)) return { path, tag: { key: CHECKPOINTS_SKIP_TAGS[file.reason] } }
+  const tags = undo ? 'checkpoints.undoTag.' : 'checkpoints.tag.'
   if (file?.reason === 'oversized') {
     return Number.isFinite(maxFileMB) && maxFileMB > 0
-      ? { path, tag: { key: tags.oversized, params: { mb: String(maxFileMB) } } }
-      : { path, tag: { key: tags.oversizedNoLimit } }
+      ? { path, tag: { key: tags + 'oversized', params: { mb: String(maxFileMB) } } }
+      : { path, tag: { key: tags + 'oversizedNoLimit' } }
   }
-  return { path, tag: { key: Object.hasOwn(tags.reasons, file?.reason) ? tags.reasons[file.reason] : tags.other } }
+  const reasons = { submodule: 'submodule', 'changed-after': 'changedAfter', 'unsafe-path': 'unsafePath' }
+  return { path, tag: { key: tags + (Object.hasOwn(reasons, file?.reason) ? reasons[file.reason] : 'skip') } }
 }
 
 /**
@@ -578,11 +714,14 @@ function checkpointsRelativeDir(root, cwd) {
 export function noteLines(preview, { cwd } = {}) {
   const notes = Array.isArray(preview?.notes) ? preview.notes : []
   const lines = []
+  if (notes.includes('multiple-directories') && preview.cwd) {
+    lines.push({ key: 'checkpoints.note.directory', params: { cwd: preview.cwd }, tone: 'info' })
+  }
   if (preview?.kind === 'files' || notes.includes('nongit')) {
     lines.push({ key: 'checkpoints.note.nongit', tone: 'warning' })
   } else if (preview?.cwdInside === false) {
     const repo = checkpointsBaseName(preview.root)
-    const dir = checkpointsRelativeDir(preview.root, cwd)
+    const dir = checkpointsRelativeDir(preview.root, preview.cwd ?? cwd)
     lines.push(dir === undefined
       ? { key: 'checkpoints.note.scopeRepo', params: { repo }, tone: 'info' }
       : { key: 'checkpoints.note.scope', params: { repo, dir }, tone: 'info' })
@@ -629,9 +768,14 @@ export function undoLine(undo, now) {
  * @returns {{key: string, params: Record<string, string>}} 词条和参数。
  */
 export function checkpointsResultLine(result, kind) {
-  if (kind === 'undo') return { key: 'checkpoints.result.undone', params: {} }
   const n = String(checkpointsCount(result?.restored))
   const skipped = Array.isArray(result?.skipped) ? result.skipped.length : 0
+  if (kind === 'undo') {
+    if (!skipped) return { key: 'checkpoints.result.undone', params: {} }
+    return n === '0'
+      ? { key: 'checkpoints.error.undoBlocked', params: { skipped: String(skipped) } }
+      : { key: 'checkpoints.error.undoPartial', params: { n, skipped: String(skipped) } }
+  }
   return skipped === 0 ? { key: 'checkpoints.result.restored', params: { n } } : { key: 'checkpoints.result.partial', params: { n, skipped: String(skipped) } }
 }
 
@@ -661,6 +805,16 @@ const CHECKPOINTS_DIALOG_CLOSED = Object.freeze({ phase: 'closed' })
 /** 三种做法的 id。 */
 const CHECKPOINTS_CHOICES = ['files', 'fork', 'both']
 
+// 分叉只能继承轮次开始之前的事件。后续进入的工作树不在这个事件前缀里。
+function checkpointsCanCombine(preview) {
+  return preview?.separateFork === false && typeof preview.cwd === 'string' && preview.cwd !== ''
+    && preview.forkCwd === preview.cwd && !preview.notes?.includes('multiple-directories')
+}
+
+function checkpointsNeedsPreview(error) {
+  return error?.step === 'restore' && (error.reason === 'preview-changed' || error.reason === 'fork-directory' || error.receiptError !== undefined || error.skipped?.length > 0)
+}
+
 /**
  * 弹窗现在用哪种布局：'open'（三个选项，正在算、算好了或算失败）、'done'（只恢复文件或撤销
  * 的结果）、'result'（恢复、分叉、撤销失败，和「两样都做」恢复完了正在分叉）。working 用
@@ -678,7 +832,8 @@ function checkpointsLayoutOf(state) {
 
 /** 「只恢复文件」有没有东西可恢复（preview 列出了要写回或删除的文件）。 */
 function checkpointsPreviewChanges(preview) {
-  return summaryOf(preview).total > 0
+  if (Number.isSafeInteger(preview?.counts?.skip)) return preview.total > preview.counts.skip
+  return preview?.files?.some(file => file.action !== 'skip') === true
 }
 
 /**
@@ -690,6 +845,10 @@ function checkpointsPreviewChanges(preview) {
  */
 export function checkpointsConfirmTask(state) {
   const choice = state?.choice
+  if (state?.error?.reason === 'root-unverified') {
+    return state.error.step !== 'undo' && state.forkAllowed ? 'fork' : undefined
+  }
+  if (choice === 'both' && !checkpointsCanCombine(state.preview)) return undefined
   switch (state?.phase) {
     case 'ready':
       if (choice === 'files') return checkpointsPreviewChanges(state.preview) ? 'restore' : undefined
@@ -699,7 +858,10 @@ export function checkpointsConfirmTask(state) {
     case 'error': {
       const step = state.error?.step
       if (step === 'preview') return choice === 'fork' ? 'fork' : undefined
-      if (step === 'restore') return choice === 'files' ? 'restore' : choice === 'both' ? 'both' : undefined
+      if (step === 'restore') {
+        if (checkpointsNeedsPreview(state.error)) return undefined
+        return choice === 'files' ? 'restore' : choice === 'both' ? 'both' : undefined
+      }
       if (step === 'fork') return 'fork'
       return undefined
     }
@@ -716,15 +878,15 @@ export function checkpointsConfirmTask(state) {
  */
 function checkpointsCanUndo(state) {
   const { phase } = state ?? {}
-  if (phase === 'done') return state.restored !== undefined && state.undone === undefined
+  if (phase === 'done') return state.restored?.undoId !== undefined && state.undone === undefined
   if (phase === 'loading' || phase === 'ready') return true
-  return phase === 'error' && (state.error?.step === 'preview' || state.error?.step === 'undo')
+  return phase === 'error' && (state.error?.step === 'preview' || state.error?.step === 'undo' || state.error?.undoId !== undefined)
 }
 
 /**
  * 失败留 reason 和 message（缺了补上），再带上宿主给的数据字段（checkpointsFailureData）：撤销做了
- * 一部分时的 restored、skipped（弹窗列出没有撤销的项），写回中途失败的 operation、changed，原始报错
- * detail，工作目录 cwd。
+ * 一部分时的 restored、skipped（弹窗列出没有撤销的项），写回中途失败的 operation、changed，原因的错误码和参数，
+ * 工作目录 cwd。
  */
 function checkpointsFailureOf(failure) {
   return {
@@ -756,21 +918,25 @@ export function reduceDialog(state, event) {
       const preferred = sameTarget ? state.choice : 'both'
       return { phase: 'loading', token: event.token, target: event.target, forkAllowed, choice: forkAllowed ? preferred : 'files' }
     }
-    case 'previewed':
+    case 'previewed': {
       if (phase !== 'loading' || event.token !== state.token) return state
-      return { ...state, phase: 'ready', preview: event.preview }
+      const choice = state.choice === 'both' && !checkpointsCanCombine(event.preview) ? 'files' : state.choice
+      return { ...state, choice, phase: 'ready', preview: event.preview }
+    }
     case 'previewFailed':
       if (phase !== 'loading' || event.token !== state.token) return state
       return { ...state, phase: 'error', error: { step: 'preview', ...checkpointsFailureOf(event.failure) } }
     case 'choose': {
       if (!CHECKPOINTS_CHOICES.includes(event.choice) || event.choice === state?.choice) return state
       if (state.forkAllowed !== true && event.choice !== 'files') return state
+      if (event.choice === 'both' && !checkpointsCanCombine(state.preview)) return state
       return checkpointsLayoutOf(state) === 'open' && phase !== 'working' ? { ...state, choice: event.choice } : state
     }
     case 'confirm': {
       const task = checkpointsConfirmTask(state)
       if (task === undefined) return state
-      return { ...state, phase: 'working', task, from: checkpointsLayoutOf(state), error: undefined }
+      // 旧记录只允许分叉。即便失败后重试，也不能带回打开时默认的组合操作。
+      return { ...state, choice: task === 'fork' ? 'fork' : state.choice, phase: 'working', task, from: checkpointsLayoutOf(state), error: undefined }
     }
     case 'succeeded':
       if (phase !== 'working' || event.token !== state.token) return state
@@ -781,12 +947,16 @@ export function reduceDialog(state, event) {
       return state
     case 'failed':
       if (phase !== 'working' || event.token !== state.token) return state
-      return { ...state, phase: 'error', error: { step: event.step, ...checkpointsFailureOf(event.failure) } }
+      return { ...state, ...(event.childId ? { childId: event.childId } : {}), phase: 'error', error: { step: event.step, ...checkpointsFailureOf(event.failure) } }
     case 'undo':
       if (!checkpointsCanUndo(state)) return state
-      return { ...state, phase: 'working', task: 'undo', from: checkpointsLayoutOf(state), error: undefined }
+      return { ...state, phase: 'working', task: 'undo', undoTarget: event.target, from: checkpointsLayoutOf(state), error: undefined }
     case 'undone':
       if (phase !== 'working' || state.task !== 'undo' || event.token !== state.token) return state
+      // 旧宿主可能在成功响应里返回未撤销项。保留原撤销点的选择，不把跳过当成全部完成。
+      if (event.result?.skipped?.length) {
+        return { ...state, phase: 'error', error: { step: 'undo', reason: 'undo-incomplete', ...checkpointsFailureData(event.result) } }
+      }
       return { ...state, phase: 'done', undone: event.result }
     case 'close':
       return phase === 'working' ? state : CHECKPOINTS_DIALOG_CLOSED
@@ -807,13 +977,15 @@ function checkpointsBusyLabel(state) {
  * 结果、错误、说明）、底部的说明和按钮。按钮的 action 是组件要做的动作：close、confirm、
  * undo、retryPreview（重新打开去算文件列表）。纯函数。
  * @param {object} state reduceDialog 的状态（不是 closed）。
- * @param {{undo?: object | null, now: number, cwd?: string, maxFileMB?: number}} context 数据层里这个会话最新的 undo、现在的时间、会话目录、单个文件的上限。
+ * @param {{undo?: object | null, now: number, cwd?: string, home?: string, maxFileMB?: number}} context 数据层里这个会话最新的 undo、现在的时间、会话目录、宿主家目录、单个文件的上限。
  * @returns {{undoLine?: object, options?: object[], body: object[], footerNote?: string, buttons: object[]}} 显示用的描述。
  */
-export function checkpointsDialogView(state, { undo, now, cwd, maxFileMB } = {}) {
+export function checkpointsDialogView(state, { undo, now, cwd, home, maxFileMB } = {}) {
   const working = state.phase === 'working'
   const layout = checkpointsLayoutOf(state)
-  const option = restoreOptions().find(item => item.id === state.choice) ?? restoreOptions()[2]
+  const combined = checkpointsCanCombine(state.preview)
+  const options = restoreOptions().filter(item => combined || item.id !== 'both')
+  const option = options.find(item => item.id === state.choice) ?? options[0]
   const view = { undoLine: undefined, options: undefined, body: [], footerNote: undefined, buttons: [] }
   const button = (id, label, variant, action, disabled = false) => ({ id, label, variant, action, disabled })
   const skippedBlock = (skipped, kind) => ({
@@ -828,21 +1000,41 @@ export function checkpointsDialogView(state, { undo, now, cwd, maxFileMB } = {})
     return body
   }
 
+  if (state.error?.reason === 'root-unverified' && state.error.step !== 'undo') {
+    const key = state.forkAllowed ? 'checkpoints.reason.forkOnly' : 'checkpoints.reason.rootUnverified'
+    view.body.push({ kind: 'result', tone: 'error', text: { key } })
+    view.buttons.push(button('cancel', 'checkpoints.button.cancel', state.forkAllowed ? 'ghost' : 'primary', 'close'))
+    if (state.forkAllowed) view.buttons.push(button('primary', 'checkpoints.button.fork', 'primary', 'confirm'))
+    return view
+  }
+
   if (layout === 'open') {
     const line = undoLine(undo, now)
     if (line !== undefined) view.undoLine = { text: line, disabled: working, working: working && state.task === 'undo' }
-    view.options = restoreOptions().map(item => {
+    view.options = options.map(item => {
       const noFork = item.forks && state.forkAllowed !== true
+      let hint = noFork ? 'checkpoints.option.noFork' : item.hint
+      let params
+      if (item.id === 'fork' && !noFork && state.preview?.forkCwd) {
+        hint = 'checkpoints.option.forkAt'
+        const { forkCwd } = state.preview
+        const relative = home && home !== '/' ? workbenchPathBelow(home, forkCwd) : undefined
+        params = { cwd: relative === undefined ? forkCwd : ['~', ...relative].join('/') }
+      } else if (item.id === 'files' && !combined && state.preview?.root) {
+        hint = state.preview.kind === 'git' ? 'checkpoints.option.repoAt' : 'checkpoints.option.filesAt'
+        params = { cwd: state.preview.root }
+      }
       return {
         id: item.id, label: item.label, selected: item.id === state.choice, disabled: working || noFork,
-        hint: noFork ? 'checkpoints.option.noFork' : item.hint,
+        hint, params,
       }
     })
     if (option.restoresFiles) {
       if (state.phase === 'error') {
-        // 有自己词条的原因单独成句；只有原始报错的（failed 之类）前面写「无法计算将变更的文件：」。
+        // 有自己词条的原因单独成句；只有错误码或原文的（failed 之类）前面写「无法计算将变更的文件：」。
         const reason = checkpointsReasonText(state.error)
-        view.body.push({ kind: 'result', tone: 'error', text: 'text' in reason ? { key: 'checkpoints.error.preview', params: { reason } } : reason })
+        const standalone = 'key' in reason && !reason.key.startsWith('checkpoints.cause.')
+        view.body.push({ kind: 'result', tone: 'error', text: standalone ? reason : { key: 'checkpoints.error.preview', params: { reason } } })
       } else if (state.preview === undefined) {
         view.body.push({ kind: 'loading', text: { key: 'checkpoints.loading' } })
       } else {
@@ -861,7 +1053,7 @@ export function checkpointsDialogView(state, { undo, now, cwd, maxFileMB } = {})
     } else if (state.phase === 'error' && option.restoresFiles && !CHECKPOINTS_FINAL_REASONS.has(state.error?.reason)) {
       view.buttons.push(button('retry', 'checkpoints.button.retry', 'primary', 'retryPreview'))
     } else {
-      view.buttons.push(button('primary', restoreButtonLabel(state.choice), 'primary', 'confirm', checkpointsConfirmTask(state) === undefined))
+      view.buttons.push(button('primary', restoreButtonLabel(option.id), 'primary', 'confirm', checkpointsConfirmTask(state) === undefined))
     }
     return view
   }
@@ -872,8 +1064,11 @@ export function checkpointsDialogView(state, { undo, now, cwd, maxFileMB } = {})
       view.buttons.push(button('done', 'checkpoints.button.done', 'primary', 'close'))
       return view
     }
-    view.body = [...resultBody(state.restored, 'restore'), { kind: 'note', tone: 'info', text: { key: 'checkpoints.result.undoHint' } }]
-    view.buttons.push(button('undo', working ? 'checkpoints.working.undo' : 'checkpoints.button.undo', 'ghost', 'undo', working))
+    view.body = resultBody(state.restored, 'restore')
+    if (state.restored?.undoId !== undefined) {
+      view.body.push({ kind: 'note', tone: 'info', text: { key: 'checkpoints.result.undoHint' } })
+      view.buttons.push(button('undo', working ? 'checkpoints.working.undo' : 'checkpoints.button.undo', 'ghost', 'undo', working))
+    }
     view.buttons.push(button('done', 'checkpoints.button.done', 'primary', 'close', working))
     return view
   }
@@ -887,16 +1082,18 @@ export function checkpointsDialogView(state, { undo, now, cwd, maxFileMB } = {})
     return view
   }
   const step = state.error?.step
-  const notUndone = step === 'undo' && Array.isArray(state.error?.skipped) ? state.error.skipped : []
-  if (notUndone.length > 0) {
-    // 撤销做了一部分（宿主答 failed，带 restored、skipped）：写已经撤销了几个，列出没有撤销的项和原因。撤销点还在，可以重试。
-    const n = checkpointsCount(state.error.restored)
-    const text = n > 0
-      ? { key: 'checkpoints.error.undoPartial', params: { n: String(n), skipped: String(notUndone.length) } }
-      : { key: 'checkpoints.error.undoBlocked', params: { skipped: String(notUndone.length) } }
-    view.body.push({ kind: 'result', tone: 'error', text }, skippedBlock(notUndone, 'undo'))
+  const skipped = step === 'fork' ? undefined : state.error?.skipped
+  const receipt = state.error?.receiptError
+  if (skipped?.length || receipt) {
+    if (skipped?.length) view.body.push({ kind: 'result', tone: 'error', text: checkpointsResultLine(state.error, step) })
+    if (receipt) {
+      const key = receipt.reason === 'write-failed' ? 'checkpoints.issue.checkDisk' : CHECKPOINTS_SKIP_TAGS[receipt.reason]
+      const text = { key: 'checkpoints.issue.record', params: { path: receipt.path, reason: { key } } }
+      view.body.push({ kind: 'result', tone: 'error', text })
+    }
+    if (skipped?.length) view.body.push(skippedBlock(skipped, step))
   } else if (step !== 'fork' && state.error?.operation !== undefined) {
-    // 写回做到一半失败（宿主答 failed，带 operation、changed、detail）：整行由 checkpointsInterruptedLine 写。
+    // 写回做到一半失败（宿主答 failed，带 operation、changed、错误码）：整行由 checkpointsInterruptedLine 写。
     // 改过（或可能改过）文件的恢复写「可撤销」（结果视图里没有撤销按钮）；撤销有「重试」；
     // 宿主确知一个都没改（changed 是空数组）时才写「文件没有改动」，不知道改了哪些（null）时不写。
     view.body.push({ kind: 'result', tone: 'error', text: checkpointsInterruptedLine(state.error) })
@@ -912,16 +1109,17 @@ export function checkpointsDialogView(state, { undo, now, cwd, maxFileMB } = {})
       view.body.push({ kind: 'note', tone: 'info', text: { key: 'checkpoints.error.untouched' } })
     }
   }
-  if (step === 'undo' && typeof state.error?.undoPointError === 'string') {
+  if (step === 'undo' && !receipt && state.error?.undoPointError !== undefined) {
     // 宿主没能把撤销进度记进撤销点：再撤销时多半答「恢复后工作区已有改动」。
-    view.body.push({ kind: 'note', tone: 'warning', text: { key: 'checkpoints.error.undoPointUnsaved', params: { detail: checkpointsDetailOf({ detail: state.error.undoPointError }) } } })
+    view.body.push({ kind: 'note', tone: 'warning', text: { key: 'checkpoints.error.undoPointUnsaved', params: { detail: checkpointsDetailOf(state.error.undoPointError) } } })
   }
   if (step !== 'fork' && CHECKPOINTS_FINAL_REASONS.has(state.error?.reason)) {
     view.buttons.push(button('cancel', closeLabel, 'primary', 'close'))
     return view
   }
   view.buttons.push(button('cancel', closeLabel, 'ghost', 'close'))
-  view.buttons.push(button('retry', 'checkpoints.button.retry', 'primary', step === 'undo' ? 'undo' : 'confirm'))
+  if (step === 'restore' && state.error.undoId) view.buttons.push(button('undo', 'checkpoints.button.undo', 'ghost', 'undo'))
+  view.buttons.push(button('retry', 'checkpoints.button.retry', 'primary', step === 'undo' ? 'undo' : checkpointsNeedsPreview(state.error) ? 'retryPreview' : 'confirm'))
   return view
 }
 
@@ -949,11 +1147,15 @@ function checkpointsEntryOk(entry) {
     && Number.isFinite(entry.time) && (entry.kind === 'git' || entry.kind === 'files')
 }
 
+function checkpointsUndoId(value) {
+  return typeof value?.undoId === 'string' && value.undoId.length > 0 ? { undoId: value.undoId } : {}
+}
+
 /** 各路由成功回答的字段核对（wire 边界）：过了返回整理后的回答，不过返回 undefined。 */
 const CHECKPOINTS_ADOPT = {
   list(body) {
     if (typeof body.eligible !== 'boolean' || typeof body.full !== 'boolean' || !Array.isArray(body.entries)) return undefined
-    const undo = checkpointsIsObject(body.undo) && Number.isFinite(body.undo.time) ? { time: body.undo.time, turn: body.undo.turn } : null
+    const undo = checkpointsIsObject(body.undo) && Number.isFinite(body.undo.time) ? { time: body.undo.time, turn: body.undo.turn, ...checkpointsUndoId(body.undo) } : null
     return { ok: true, eligible: body.eligible, full: body.full, entries: body.entries.filter(checkpointsEntryOk), undo }
   },
   preview(body) {
@@ -961,11 +1163,16 @@ const CHECKPOINTS_ADOPT = {
     if (!Array.isArray(body.files) || !Number.isSafeInteger(body.total) || typeof body.truncated !== 'boolean') return undefined
     const files = body.files.filter(file => checkpointsIsObject(file) && typeof file.path === 'string' && typeof file.action === 'string')
     const notes = Array.isArray(body.notes) ? body.notes.filter(note => typeof note === 'string') : []
-    return { ok: true, root: body.root, cwdInside: body.cwdInside, kind: body.kind, files, total: body.total, truncated: body.truncated, notes }
+    const preview = { ok: true, root: body.root, cwdInside: body.cwdInside, kind: body.kind, files, total: body.total, truncated: body.truncated, notes }
+    for (const key of ['version', 'cwd', 'forkCwd']) if (typeof body[key] === 'string') preview[key] = body[key]
+    if (typeof body.separateFork === 'boolean') preview.separateFork = body.separateFork
+    if (Array.isArray(body.manifest)) preview.manifest = body.manifest
+    if (body.counts) preview.counts = body.counts
+    return preview
   },
   restore(body) {
     if (!Number.isSafeInteger(body.restored) || !Array.isArray(body.skipped)) return undefined
-    const adopted = { ok: true, restored: body.restored, skipped: body.skipped.filter(item => checkpointsIsObject(item) && typeof item.path === 'string') }
+    const adopted = { ok: true, ...checkpointsUndoId(body), restored: body.restored, skipped: body.skipped.filter(item => checkpointsIsObject(item) && typeof item.path === 'string') }
     return body.afterIncomplete === true ? { ...adopted, afterIncomplete: true } : adopted
   },
   config(body) {
@@ -973,20 +1180,34 @@ const CHECKPOINTS_ADOPT = {
   },
 }
 
+/** 回答里的错误码和参数：errorCode 要是字符串，参数只留字符串和数字；不合格时答 {}。 */
+function checkpointsCauseData(source) {
+  if (typeof source?.errorCode !== 'string') return {}
+  const params = Object.entries(checkpointsIsObject(source.errorParams) ? source.errorParams : {})
+    .filter(([, value]) => typeof value === 'string' || typeof value === 'number')
+  return { errorCode: source.errorCode, ...(params.length === 0 ? {} : { errorParams: Object.fromEntries(params) }) }
+}
+
 /**
- * 失败回答里的数据字段（接口文档「失败的 reason」）：核过类型才留，类型不对的丢掉。detail 是原始报错，
- * cwd 是 not-in-repo 的工作目录；operation 是 'restore' 或 'undo' 时才和 changed 一起留，changed 是数组
+ * 失败回答里的数据字段（接口文档「失败的 reason」）：核过类型才留，类型不对的丢掉。errorCode、errorParams 是
+ * 原因的错误码和参数，detail 是网页端记下的原文，cwd 是 not-in-repo 的工作目录；operation 是 'restore' 或 'undo' 时才和 changed 一起留，changed 是数组
  * 时只留字符串，不是数组（宿主答 null，不知道改了哪些）时为 null；撤销做了一部分时的 restored、skipped
- * 照 restore 的成功回答核；undoPointError 是撤销没做完时撤销进度没存上的原始报错。
+ * 照 restore 的成功回答核；undoPointError 是撤销没做完时撤销进度没存上的错误码和参数。
  * @param {unknown} source 宿主的失败回答，或数据层整理过的失败。
- * @returns {{detail?: string, cwd?: string, undoPointError?: string, operation?: 'restore' | 'undo', changed?: string[] | null, restored?: number, skipped?: object[]}} 数据字段。
+ * @returns {{errorCode?: string, errorParams?: object, detail?: string, cwd?: string, undoPointError?: object, operation?: 'restore' | 'undo', changed?: string[] | null, restored?: number, skipped?: object[]}} 数据字段。
  */
 function checkpointsFailureData(source) {
   const data = {}
   if (!checkpointsIsObject(source)) return data
+  Object.assign(data, checkpointsCauseData(source))
   if (typeof source.detail === 'string') data.detail = source.detail
   if (typeof source.cwd === 'string') data.cwd = source.cwd
-  if (typeof source.undoPointError === 'string') data.undoPointError = source.undoPointError
+  const undoPointError = checkpointsCauseData(source.undoPointError)
+  if (undoPointError.errorCode !== undefined) data.undoPointError = undoPointError
+  const receipt = source.receiptError
+  if (typeof receipt?.path === 'string' && ['disk-full', 'permission-denied', 'file-busy', 'write-failed'].includes(receipt.reason)) {
+    data.receiptError = { path: receipt.path, reason: receipt.reason }
+  }
   if (source.operation === 'restore' || source.operation === 'undo') {
     data.operation = source.operation
     data.changed = Array.isArray(source.changed) ? source.changed.filter(path => typeof path === 'string') : null
@@ -995,6 +1216,7 @@ function checkpointsFailureData(source) {
   if (partial !== undefined) {
     data.restored = partial.restored
     data.skipped = partial.skipped
+    if (partial.undoId) data.undoId = partial.undoId
   }
   return data
 }
@@ -1126,13 +1348,13 @@ export function createCheckpointsApi(fetchImpl, { now = () => Date.now(), ttlMs 
       if (result.ok || result.reason === 'expired') markExpired(sessionId, turn, !result.ok)
       return result
     },
-    async restore(sessionId, turn) {
-      const result = await call('restore', 'POST', { sessionId, turn })
+    async restore(sessionId, turn, version, cwd, manifest, fork) {
+      const result = await call('restore', 'POST', { sessionId, turn, version, cwd, manifest, ...(fork ? { fork: true } : {}) })
       invalidate(sessionId)
       return result
     },
-    async undo(sessionId) {
-      const result = await call('undo', 'POST', { sessionId })
+    async undo(sessionId, undoId) {
+      const result = await call('undo', 'POST', { sessionId, undoId })
       invalidate(sessionId)
       return result
     },
@@ -1142,8 +1364,8 @@ export function createCheckpointsApi(fetchImpl, { now = () => Date.now(), ttlMs 
         if (result.ok) configValue = result.config
         return result
       },
-      async write(config) {
-        const result = await call('config', 'POST', config)
+      async write(config, base) {
+        const result = await call('config', 'POST', base ? { config, base } : config)
         if (result.ok) configValue = result.config
         return result
       },
@@ -1193,22 +1415,27 @@ export function startCheckpointsRunWatcher(deps) {
  * @throws {Error} 分叉失败时。
  */
 export async function checkpointsForkSession(deps, request) {
-  const childId = await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
+  const childId = request.childId ?? await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
+  request.onCreated?.(childId)
   return deps.using(childId, { source: 'workbenchCheckpoints' }, async reference => {
     await reference.ready
     deps.openSession(childId)
     let outcome = 'forked'
     let level = 'info'
-    let notice = checkpointsForkNotice(request.turn, request.restored)
+    const notices = [checkpointsForkNotice(request.turn, request.restored)]
     try {
-      await clearInheritedQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS)
+      await clearInheritedQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS, deps.t)
     } catch (error) {
       outcome = 'queue-failed'
       level = 'error'
-      notice = { key: 'checkpoints.notice.queueFailed', params: { turn: String(request.turn), reason: checkpointsErrorMessage(error) } }
+      if (request.restored === undefined) notices.length = 0
+      notices.push(error?.code === 'queue-timeout'
+        ? { key: 'checkpoints.notice.queueTimeout', params: { turn: String(request.turn) } }
+        : { key: error?.code === 'queue-remove-refused' ? 'checkpoints.notice.queueFailed' : 'checkpoints.notice.queueUnknown',
+            params: { turn: String(request.turn), reason: checkpointsErrorMessage(error) } })
     }
     try {
-      deps.inputFor(reference.binding.ctx)?.notify(level, checkpointsSay(deps.t, notice))
+      deps.inputFor(reference.binding.ctx)?.notify(level, notices.map(notice => checkpointsSay(deps.t, notice)).join('\n'))
     } catch (error) {
       // 提示发不出去（conversation 服务没装上之类）不影响结果：会话已经分叉并切过去。
       deps.warn?.(`dsh-workbench/checkpoints: 显示分叉提示失败：${checkpointsErrorMessage(error)}`)
@@ -1229,28 +1456,33 @@ export async function checkpointsForkSession(deps, request) {
  */
 export async function runCheckpointsTask(task, context, deps, dispatch) {
   const { token, sessionId, turn } = context
+  if (task === 'both' && !checkpointsCanCombine(context)) {
+    dispatch({ type: 'failed', token, step: 'restore', failure: { reason: 'fork-directory' } })
+    return
+  }
   if (task === 'undo') {
-    const result = await deps.api.undo(sessionId)
+    const result = await deps.api.undo(sessionId, context.restored?.undoId ?? context.undoId)
     dispatch(result.ok ? { type: 'undone', token, result } : { type: 'failed', token, step: 'undo', failure: result })
     return
   }
   let restored = context.restored
   if (task === 'restore' || (task === 'both' && restored === undefined)) {
-    const result = await deps.api.restore(sessionId, turn)
+    const result = await deps.api.restore(sessionId, turn, context.version, context.cwd, context.manifest, task === 'both')
     if (!result.ok) {
       dispatch({ type: 'failed', token, step: 'restore', failure: result })
       return
     }
-    restored = { restored: result.restored, skipped: result.skipped, ...(result.afterIncomplete === true ? { afterIncomplete: true } : {}) }
+    restored = { ...checkpointsUndoId(result), restored: result.restored, skipped: result.skipped, ...(result.afterIncomplete === true ? { afterIncomplete: true } : {}) }
     dispatch({ type: 'succeeded', token, step: 'restore', result: restored })
     if (task === 'restore') return
   }
+  let childId = context.childId
   try {
-    await checkpointsForkSession(deps.fork, { sessionId, atSeq: context.atSeq, turn, restored })
+    await checkpointsForkSession(deps.fork, { sessionId, atSeq: context.atSeq, turn, restored, childId, onCreated: id => { childId = id } })
   } catch (error) {
     // DSH 分叉接口抛出的原文：弹窗原样附在「分叉失败：」后面。
     const detail = checkpointsErrorMessage(error)
-    dispatch({ type: 'failed', token, step: 'fork', failure: { reason: 'failed', message: detail, detail } })
+    dispatch({ type: 'failed', token, step: 'fork', ...(childId ? { childId } : {}), failure: { reason: 'failed', message: detail, detail } })
     return
   }
   dispatch({ type: 'succeeded', token, step: 'fork' })
@@ -1356,8 +1588,9 @@ function CheckpointsEntry({ app, api, variant, sessionId, target, question, runn
       dispatch(result.ok ? { type: 'previewed', token, preview: result } : { type: 'previewFailed', token, failure: result })
     })
   }
-  const start = (task) => {
-    const context = { token: tokenRef.current, sessionId, turn: target.turn, atSeq: forkSeq - 1, restored: dialog.restored }
+  const start = (task, undoId) => {
+    const { version, cwd, manifest, separateFork, forkCwd, notes } = dialog.preview ?? {}
+    const context = { token: tokenRef.current, sessionId, turn: target.turn, atSeq: forkSeq - 1, restored: dialog.restored, childId: dialog.childId, version, cwd, manifest, separateFork, forkCwd, notes, undoId }
     void runCheckpointsTask(task, context, { api, fork: rerunDepsOf(app) }, dispatch)
   }
   const act = (action) => {
@@ -1367,8 +1600,10 @@ function CheckpointsEntry({ app, api, variant, sessionId, target, question, runn
       openDialog()
     } else if (action === 'undo') {
       if (reduceDialog(dialog, { type: 'undo' }) === dialog) return
-      dispatch({ type: 'undo' })
-      start('undo')
+      // 失败后列表会重读。连旧版无标识的选择也要保留，不能误撤销新点。
+      const selected = dialog.undoTarget ?? { undoId: dialog.error?.undoId ?? listState?.value?.undo?.undoId }
+      dispatch({ type: 'undo', target: selected })
+      start('undo', selected.undoId)
     } else if (action === 'confirm') {
       const task = checkpointsConfirmTask(dialog)
       if (task === undefined) return
@@ -1394,7 +1629,7 @@ function CheckpointsEntry({ app, api, variant, sessionId, target, question, runn
     trigger,
     dialog.phase === 'closed' ? null : h(CheckpointsDialog, {
       t, dialog, act, dispatch, subtitle: checkpointsSubtitle(target.turn, question),
-      context: { undo: listState?.value?.undo ?? null, now: Date.now(), cwd, maxFileMB: api.config.peek()?.maxFileMB },
+      context: { undo: listState?.value?.undo ?? null, now: Date.now(), cwd, home: app.ctx.remote?.$host?.home, maxFileMB: api.config.peek()?.maxFileMB },
     }))
 }
 
@@ -1428,7 +1663,7 @@ function CheckpointsDialog({ t, dialog, act, dispatch, subtitle, context }) {
         onChange: () => { dispatch({ type: 'choose', choice: option.id }) },
       }),
       h('span', { className: 'dwb-cp-opt-title' }, t(option.label)),
-      h('span', { className: 'dwb-cp-opt-hint' }, t(option.hint))))),
+      h('span', { className: 'dwb-cp-opt-hint' }, t(option.hint, option.params))))),
     ...view.body.map((block, at) => h(CheckpointsBlock, { key: at, t, block }))))
 }
 
@@ -1449,10 +1684,13 @@ function CheckpointsBlock({ t, block }) {
       : h('div', { className: 'dwb-cp-fh' }, h('span', null, say(block.title)))
     return h('div', { className: 'dwb-cp-files' },
       head,
-      h('ul', { className: 'dwb-cp-rows' }, block.rows.map((row, at) => h('li', { key: `${at}:${row.path}`, className: 'dwb-cp-row' },
-        h(ui.FileTypeIcon, { path: row.path, size: 14 }),
-        h(ui.PathLabel, { path: row.path, className: 'dwb-cp-path' }),
-        row.tag === undefined ? counts(row.counts) : h('span', { className: 'dwb-cp-tag' }, say(row.tag))))),
+      h('ul', { className: 'dwb-cp-rows' }, block.rows.map((row, at) => {
+        const issue = row.tag?.key.startsWith('checkpoints.issue.')
+        return h('li', { key: `${at}:${row.path}`, className: 'dwb-cp-row', 'data-issue': issue || undefined },
+          h(ui.FileTypeIcon, { path: row.path, size: 14 }),
+          issue ? h('span', { className: 'dwb-cp-path' }, row.path) : h(ui.PathLabel, { path: row.path, className: 'dwb-cp-path' }),
+          row.tag === undefined ? counts(row.counts) : h('span', { className: 'dwb-cp-tag' }, say(row.tag)))
+      })),
       block.kind === 'files' && block.summary.more > 0
         ? h('div', { className: 'dwb-cp-more' }, t('checkpoints.files.more', { n: String(block.summary.more) }))
         : null)
@@ -1475,11 +1713,12 @@ function CheckpointsAction(props) {
   const running = useSession(session => session.running === true)
   const forkAllowed = useAccess('session/fork')
   const cwd = useSessions(state => state.byId[sessionId]?.cwd)
-  if (target === undefined) return null
+  const side = useSessions(state => state.byId[sessionId]?.origin === 'side')
+  if (target === undefined || side) return null
   return h(CheckpointsEntry, { app, api, variant: 'icon', sessionId, target, question, running, forkAllowed, cwd })
 }
 
-/** 轮次末尾的小按钮（样稿 B）：只给图标排不出现的已结束轮次。钩子都在提前返回之前调用。 */
+/** 轮次末尾的小按钮（样稿 B）：只给图标排不出现的已结束轮次；侧边对话不存检查点，不显示。钩子都在提前返回之前调用。 */
 function CheckpointsTail(props) {
   const { app, api, sessionId, turn, useChat, useSession, useAccess, useSessions } = props
   const target = checkpointsTailTarget(turn)
@@ -1487,7 +1726,8 @@ function CheckpointsTail(props) {
   const running = useSession(session => session.running === true)
   const forkAllowed = useAccess('session/fork')
   const cwd = useSessions(state => state.byId[sessionId]?.cwd)
-  if (target === undefined) return null
+  const side = useSessions(state => state.byId[sessionId]?.origin === 'side')
+  if (target === undefined || side) return null
   return h('div', { className: 'dwb-cp-tail' },
     h(CheckpointsEntry, { app, api, variant: 'button', sessionId, target, question, running, forkAllowed, cwd }))
 }
@@ -1534,10 +1774,10 @@ function CheckpointsConfigPage({ app, api }) {
   }
   const save = async () => {
     setSaving(true)
-    const result = await api.config.write(config)
+    const result = await api.config.write(config, loaded)
     setSaving(false)
     if (!result.ok) {
-      setFailed(checkpointsSay(t, checkpointsReasonText(result)))
+      setFailed(result.reason === 'config-changed' ? t('checkpoints.configChanged') : checkpointsSay(t, checkpointsReasonText(result)))
       return
     }
     setLoaded(result.config)
@@ -1588,21 +1828,23 @@ const CHECKPOINTS_CSS = `
 .dwb-cp-act[aria-disabled=true]:hover{background:transparent;color:var(--dsw-alias-label-tertiary)}
 .dwb-cp-tail{display:flex;padding:2px 0}
 .dwb-cp-tailbtn[aria-disabled=true]{cursor:default;opacity:.45}
-.dwb-cp-modal{width:min(520px,calc(100vw - 32px))}
+.dwb-cp-modal{width:min(520px,calc(100vw - 32px));max-height:100%;container-type:inline-size}
+.dwb-cp-modal>:has(.dwb-cp-body){min-height:0;overflow-y:auto}
 .dwb-cp-body{display:flex;flex-direction:column;gap:10px;font-size:13px;line-height:20px}
-.dwb-cp-undo{display:flex;align-items:center;gap:6px;padding:8px 12px;border-radius:12px;background:var(--dsw-alias-interactive-bg-hover);font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.dwb-cp-undo{display:flex;align-items:center;gap:6px;padding:8px 12px;border-radius:var(--dsw-radius-lg);background:transparent;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l3);font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.dwb-cp-undo:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-cp-undo svg{flex:none}
 .dwb-cp-link{border:none;padding:0;background:transparent;color:var(--dsw-alias-link);font:inherit;cursor:pointer}
 .dwb-cp-link:disabled{cursor:default;opacity:.6}
 .dwb-cp-options{display:flex;flex-direction:column;gap:6px}
-.dwb-cp-opt{display:grid;grid-template-columns:20px 1fr;gap:1px 8px;padding:9px 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:12px;cursor:pointer}
-.dwb-cp-opt[data-on]{border-color:var(--dsw-alias-link);background:color-mix(in srgb,var(--dsw-alias-link) 8%,transparent)}
+.dwb-cp-opt{display:grid;grid-template-columns:20px minmax(0,1fr);gap:1px 8px;padding:9px 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);cursor:pointer}
+.dwb-cp-opt[data-on]{border-color:var(--dsw-alias-state-business-primary)}
 .dwb-cp-opt[data-disabled]{cursor:default;opacity:.55}
-.dwb-cp-opt input{margin:4px 0 0;accent-color:var(--dsw-alias-link)}
+.dwb-cp-opt input{margin:4px 0 0;accent-color:var(--dsw-alias-brand-primary)}
 .dwb-cp-opt-title{font-size:13px;font-weight:500;line-height:22px;color:var(--dsw-alias-label-primary)}
-.dwb-cp-opt-hint{grid-column:2;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-.dwb-cp-files{border:.5px solid var(--dsw-alias-border-l2);border-radius:12px;overflow:hidden}
-.dwb-cp-fh{display:flex;justify-content:space-between;gap:8px;padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-2)}
+.dwb-cp-opt-hint{grid-column:2;overflow-wrap:anywhere;user-select:text;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+.dwb-cp-files{border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);overflow:hidden}
+.dwb-cp-fh{display:flex;justify-content:space-between;gap:8px;padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-1)}
 .dwb-cp-rows{margin:0;padding:0;list-style:none;max-height:240px;overflow-y:auto}
 .dwb-cp-row{display:flex;align-items:center;gap:8px;padding:5px 12px;border-top:.5px solid var(--dsw-alias-border-l1)}
 .dwb-cp-row svg{flex:none}
@@ -1610,31 +1852,29 @@ const CHECKPOINTS_CSS = `
 .dwb-cp-counts{display:flex;gap:6px;flex:none;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:12px}
 .dwb-cp-add{color:var(--dsw-alias-state-success-primary)}
 .dwb-cp-del{color:var(--dsw-alias-state-error-primary)}
-.dwb-cp-tag{flex:none;font-size:12px;line-height:16px;padding:0 6px;border-radius:5px;border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.dwb-cp-tag{flex:none;font-size:12px;line-height:16px;padding:0 6px;border-radius:var(--dsw-radius-xs);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.dwb-cp-row[data-issue]{display:grid;grid-template-columns:14px minmax(0,1fr);row-gap:2px;overflow-wrap:anywhere;user-select:text}
+.dwb-cp-row[data-issue] .dwb-cp-tag{grid-column:2;white-space:normal;line-height:1.5;border:0;padding:0}
 .dwb-cp-more{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);border-top:.5px solid var(--dsw-alias-border-l1)}
 .dwb-cp-line{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .dwb-cp-line svg{flex:none;margin-top:2px}
 .dwb-cp-line[data-tone=warning] svg{color:var(--dsw-alias-state-warn-primary)}
 .dwb-cp-result{display:flex;align-items:center;gap:8px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}
 .dwb-cp-result svg{flex:none}
+.dwb-cp-result>span,.dwb-cp-line>span{min-width:0;overflow-wrap:anywhere;user-select:text}
 .dwb-cp-result[data-tone=success] svg{color:var(--dsw-alias-state-success-primary)}
 .dwb-cp-result[data-tone=error] svg{color:var(--dsw-alias-state-error-primary)}
-.dwb-cp-foot{display:flex;align-items:center;gap:8px;width:100%}
-.dwb-cp-foot-note{flex:1 1 auto;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+.dwb-cp-foot{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;width:100%}
+.dwb-cp-foot-note{flex:1 1 0;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+.dwb-cp-foot-note:empty{display:none}
 .dwb-cp-foot>button{flex:none;white-space:nowrap}
+@container (max-width:460px){.dwb-cp-foot-note{flex-basis:100%}}
+@container (max-width:285px){.dwb-cp-foot>button{padding-inline:8px}}
 `
 
 /** 窗口重新获得焦点时作废 list（另一个窗口可能恢复过）；返回移除函数（没有 window 的环境是 no-op）。 */
 function mountCheckpointsFocusReload(reload) {
-  if (typeof window === 'undefined') return () => {}
-  const onFocus = () => { reload() }
-  const onVisible = () => { if (document.visibilityState === 'visible') reload() }
-  window.addEventListener('focus', onFocus)
-  document.addEventListener('visibilitychange', onVisible)
-  return () => {
-    window.removeEventListener('focus', onFocus)
-    document.removeEventListener('visibilitychange', onVisible)
-  }
+  return mountWindowFocusReload(reload)
 }
 
 /**
@@ -1657,9 +1897,12 @@ export function applyCheckpoints(app, { fetch: fetchImpl = (...args) => globalTh
     // 排在官方交付物、计划、日程、动作卡片（0、20）和收尾框（20）后面。
     { name: 'conversation.chat.turnTail', id: 'dsh-workbench-checkpoints', order: 90, locale: '@miint-sunny/dsh-workbench' },
     (props) => h(CheckpointsTail, { app, api, ...props }))))
-  keep(ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-    { name: 'plugins.row.config', key: '@miint-sunny/dsh-workbench#dsh-workbench-checkpoints', locale: '@miint-sunny/dsh-workbench' },
-    (props) => h(CheckpointsConfigEntry, { app, api, ...props }))))
+  // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
+  for (const key of ['@miint-sunny/dsh-workbench#dsh-workbench-checkpoints', 'dsh-desks#dsh-workbench-checkpoints']) {
+    keep(ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+      { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
+      (props) => h(CheckpointsConfigEntry, { app, api, ...props }))))
+  }
   keep(ctx.effect(() => ctx.on('connection/reset', () => { api.invalidate() }), '@miint-sunny/dsh-workbench/checkpoints: refetch on reconnect'))
   keep(mountCheckpointsFocusReload(() => { api.invalidate() }))
   keep(ctx.effect(() => startCheckpointsRunWatcher({

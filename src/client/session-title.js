@@ -1,12 +1,12 @@
 /**
- * 会话标题这一行的网页端：侧栏会话菜单里的「重新起名」，加在 DSH 的 ctx.contextMenus 上（target `session`，
+ * 会话标题这一行的网页端：侧栏会话菜单里的「重新生成标题」，加在 DSH 的 ctx.contextMenus 上（target `session`，
  * order 250：DSH 的「重命名」200 和「分叉会话」300 之间）；行上的「⋯」和右键打开的是同一个菜单。
  * 点了经 DSH 的 remote.commands.execute 对打开菜单时的那个会话执行 `/retitle`，标题按首条和最近的对话重算；
  * 命令结果和手打的 `/retitle` 一样记在会话里。宿主拒绝、没有 `/retitle` 或命令报错时 reject，菜单显示 DSH 自己的失败提示。
  * 从独立插件 dsh-session-title-headtail 的 lib/client.js 搬来。
  */
 
-/** 「重新起名」要用的 DSH 服务，只给这一行的子 fiber。 */
+/** 「重新生成标题」要用的 DSH 服务，只给这一行的子 fiber。 */
 const SESSION_TITLE_INJECT = ['slots', 'contextMenus', 'remote', 'remote.commands']
 
 /** 菜单项和它的图标的键。 */

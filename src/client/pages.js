@@ -15,17 +15,21 @@
  */
 import { workbenchPathBelow } from './features.js'
 import { mountModuleStyle } from './style.js'
+import { formatBytes, PAGES_ERRORS } from '../../lib/pages-error.js'
 import { allowPagesScripts, pagesActiveContent, pagesPreviewHtml, pagesPreviewSandbox, pagesScriptsAllowed } from '../../lib/pages-scripts.js'
 
-/** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。remote.session 的 openWorkspacePath
+/** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。remote.desktopFiles 的 open
  * 做「显示文件位置」（调研 E 第 8 节，0.2.2-rc.1 的 ui-open-in-app 同款）。 */
-const PAGES_INJECT = ['sidebarRight', 'resources', 'layout', 'uiWorkspace', 'remote', 'remote.session', 'sessions']
+const PAGES_INJECT = ['sidebarRight', 'resources', 'layout', 'uiWorkspace', 'remote', 'remote.desktopFiles', 'sessions']
+
+/** 和工具共用的报错句子（lib/pages-error.js），词条键是 pages.err.<键>。 */
+const pagesErrorEntries = locale => Object.fromEntries(Object.entries(PAGES_ERRORS[locale]).map(([key, text]) => [`pages.err.${key}`, text]))
 
 /** 本功能的中文界面文字；键以 `pages.` 开头，词照 DESIGN.md 和 dsh-terms 查过的 DSH 叫法。 */
 const PAGES_ZH = {
   'pages.panel': '页面',
   'pages.tab.fallback': '页面',
-  'pages.tab.loading': '加载中…',
+  'pages.tab.loading': '正在加载…',
   'pages.tab.missing': '此页面已被删除或文件已损坏',
   'pages.tab.copy': '复制 HTML',
   'pages.tab.copied': '已复制',
@@ -38,7 +42,7 @@ const PAGES_ZH = {
   'pages.tab.undoFailed': '撤销失败，请重试',
   'pages.tab.blocked': '已拦截页面对 {blocked} 的访问。页面仅能从 cdnjs、jsDelivr、unpkg 和 Google Fonts 加载内容。',
   'pages.tab.blockedClose': '关闭',
-  'pages.tab.scripts': '这个页面带脚本或会自己运行的内容，默认不运行。运行后，页面能跳到别的网址，把页面里的内容带过去。点过的这一版在本机记住，预览和设计面板都直接运行；新版本要再点一次。',
+  'pages.tab.scripts': '此页面包含脚本或自动运行的内容，默认不运行。运行后，页面可跳转到其他网址，并带走页面中的内容。已允许运行的版本在本机记录；新版本需重新允许。',
   'pages.tab.runScripts': '运行脚本',
   'pages.version': '第 {n} 版',
   'pages.versionOption': '第 {n} 版 · {time}',
@@ -56,6 +60,21 @@ const PAGES_ZH = {
   'pages.publishing': '发布中…',
   'pages.publishFailed': '发布失败：{reason}',
   'pages.networkError': '网络错误，请重试',
+  'pages.time.now': '刚刚',
+  'pages.time.yesterday': '昨天',
+  'pages.time.date': '{month} 月 {day} 日',
+  'pages.time.dateYear': '{year} 年 {month} 月 {day} 日',
+  'pages.bytes': '{n} 字节',
+  'pages.err.invalid-page': '页面 id 不合法。',
+  'pages.err.trash-missing': '回收目录中不存在页面 {id}。',
+  'pages.err.bad-json': '请求体不是 JSON。',
+  'pages.err.bad-body': '请求体不是 JSON 对象。',
+  'pages.err.unknown-param': '未知参数：{name}。',
+  'pages.err.invalid-session': '会话 ID 不合法。',
+  'pages.err.invalid-path': 'path 必须是工作区中的相对路径。',
+  'pages.err.session-not-found': '会话 {sessionId} 不存在。',
+  'pages.err.failed': '处理请求时出错，请重试。',
+  ...pagesErrorEntries('zh'),
 }
 
 /** 本功能的英文界面文字，键和 PAGES_ZH 一一对应。 */
@@ -75,7 +94,7 @@ const PAGES_EN = {
   'pages.tab.undoFailed': 'Undo failed. Try again',
   'pages.tab.blocked': "Blocked the page's request to {blocked}. Pages can load content only from cdnjs, jsDelivr, unpkg and Google Fonts.",
   'pages.tab.blockedClose': 'Close',
-  'pages.tab.scripts': 'This page has scripts or other content that runs on its own, which does not run by default. Once it runs, the page can go to another site and take its content with it. The version you run is remembered on this device for both the preview and the design panel; a new version asks again.',
+  'pages.tab.scripts': 'This page has scripts or other content that runs on its own, which does not run by default. Once it runs, the page can go to another site and take its content with it. The version you run is remembered on this device; a new version asks again.',
   'pages.tab.runScripts': 'Run scripts',
   'pages.version': 'Version {n}',
   'pages.versionOption': 'Version {n} · {time}',
@@ -93,6 +112,21 @@ const PAGES_EN = {
   'pages.publishing': 'Publishing…',
   'pages.publishFailed': 'Publish failed: {reason}',
   'pages.networkError': 'Network error. Try again',
+  'pages.time.now': 'Just now',
+  'pages.time.yesterday': 'Yesterday',
+  'pages.time.date': '{monthName} {day}',
+  'pages.time.dateYear': '{monthName} {day}, {year}',
+  'pages.bytes': '{n} B',
+  'pages.err.invalid-page': 'The page ID is not valid.',
+  'pages.err.trash-missing': 'The page {id} is not in the trash.',
+  'pages.err.bad-json': 'The request body is not JSON.',
+  'pages.err.bad-body': 'The request body is not a JSON object.',
+  'pages.err.unknown-param': 'Unknown parameter: {name}.',
+  'pages.err.invalid-session': 'The session ID is not valid.',
+  'pages.err.invalid-path': 'path must be a relative path in the workspace.',
+  'pages.err.session-not-found': 'The session {sessionId} does not exist.',
+  'pages.err.failed': 'Could not process the request. Try again.',
+  ...pagesErrorEntries('en'),
 }
 
 /** 资源协议，也是标签类型的 kind。 */
@@ -171,39 +205,58 @@ export function pagesShouldOfferPublish(absolutePath, cwd) {
   return out.join('/')
 }
 
-const PAGES_KIB = 1024
-const PAGES_MIB = 1024 * 1024
+/** 没有界面词典时（单测直接调纯函数）用中文词典取字。 */
+const pagesZhText = (key, params = {}) => PAGES_ZH[key].replace(/\{(\w+)\}/g, (_, name) => String(params[name]))
 
 /**
- * 字节数的写法（和宿主端 lib/pages-error.js 的 formatBytes 一致；样稿里的「182 KB」「6.2 MiB」）。
+ * 字节数的写法（复用宿主端 lib/pages-error.js 的 formatBytes）。
  * @param {number} bytes 字节数。
+ * @param {Function} [t] 界面词典。
  * @returns {string} 例如「182 KB」。
  */
-export function pagesFormatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 KB'
-  if (bytes < PAGES_KIB) return `${bytes} 字节`
-  if (bytes < PAGES_MIB) return `${Math.round(bytes / PAGES_KIB)} KB`
-  const mib = bytes / PAGES_MIB
-  return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`
+export function pagesFormatBytes(bytes, t = pagesT) {
+  const say = t ?? pagesZhText
+  return formatBytes(bytes, n => say('pages.bytes', { n }))
 }
 
 /**
- * 相对时间的写法：不到一分钟「刚刚」，今天 HH:mm，昨天写「昨天」，今年「M 月 D 日」，更早带年份。
+ * 宿主拒绝时显示的一句话：认得它的词典键就按界面语言取字，不认得的原样显示它给的说明。
+ * @param {Function} t 界面词典。
+ * @param {{key?: string, params?: object, message?: string}} body 路由的回答。
+ * @returns {string} 显示的文字；什么都没给时是空串。
+ */
+export function pagesErrorText(t, { key, params = {}, message }) {
+  if (typeof key === 'string' && Object.hasOwn(PAGES_ZH, `pages.err.${key}`)) {
+    // 名字以 Bytes 结尾的是字节数：换算好了再插进去。
+    const values = Object.entries(params).map(([name, value]) => (name.endsWith('Bytes')
+      ? [name.slice(0, -'Bytes'.length), pagesFormatBytes(value, t)] : [name, value]))
+    return t(`pages.err.${key}`, Object.fromEntries(values))
+  }
+  return typeof message === 'string' ? message.trim() : ''
+}
+
+/**
+ * 相对时间的写法：不到一分钟「刚刚」，今天 HH:mm，昨天写「昨天」，今年「M 月 D 日」，更早带年份；跟着界面语言。
  * @param {number} ts 时间戳（毫秒）。
  * @param {number} now 当前时间（毫秒，测试注入）。
+ * @param {Function} [t] 界面词典。
  * @returns {string} 时间文字。
  */
-export function pagesFormatTime(ts, now = Date.now()) {
+export function pagesFormatTime(ts, now = Date.now(), t = pagesT) {
+  const say = t ?? pagesZhText
   const date = new Date(ts)
   const current = new Date(now)
   const minutes = Math.floor((now - ts) / 60000)
-  if (minutes < 1) return '刚刚'
+  if (minutes < 1) return say('pages.time.now')
   const sameDay = date.toDateString() === current.toDateString()
   if (sameDay) return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
   const yesterday = new Date(now - 24 * 60 * 60 * 1000)
-  if (date.toDateString() === yesterday.toDateString()) return '昨天'
-  if (date.getFullYear() === current.getFullYear()) return `${date.getMonth() + 1} 月 ${date.getDate()} 日`
-  return `${date.getFullYear()} 年 ${date.getMonth() + 1} 月 ${date.getDate()} 日`
+  if (date.toDateString() === yesterday.toDateString()) return say('pages.time.yesterday')
+  const parts = {
+    year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate(),
+    monthName: new Intl.DateTimeFormat('en-US', { month: 'short' }).format(date),
+  }
+  return say(date.getFullYear() === current.getFullYear() ? 'pages.time.date' : 'pages.time.dateYear', parts)
 }
 
 /**
@@ -284,21 +337,27 @@ export function createPagesClientStore() {
   let state = { status: 'loading', pages: [] }
   const listeners = new Set()
   const changed = () => { for (const listener of listeners) listener() }
+  let revision = 0
   const load = async () => {
+    const mine = ++revision
     let next
     try {
       const response = await fetch('api/dsh-workbench.pages.list', { credentials: 'same-origin' })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const body = await response.json()
-      next = { status: 'ready', pages: Array.isArray(body?.pages) ? body.pages : [] }
+      if (!Array.isArray(body?.pages) || body.pages.some(page => typeof page?.id !== 'string' || !page.id.trim())) {
+        throw new Error('invalid page list')
+      }
+      next = { status: 'ready', pages: body.pages }
     } catch {
       // 读失败保留上一份和 error 标记；面板写「加载失败」带重试。
-      if (state.status !== 'ready') {
+      if (mine === revision && state.status !== 'ready') {
         state = { status: 'error', pages: [] }
         changed()
       }
       return
     }
+    if (mine !== revision) return
     state = next
     changed()
   }
@@ -312,17 +371,32 @@ export function createPagesClientStore() {
   }
 }
 
-/** POST pages 的某个动作，把 { ok, … } 答回来；网络错误按 ok: false 处理。 */
+/** 发布接口和工具行都需要可用于打开页面的标识与正整数版本号。 */
+function pagesCanOpenPublished(page) {
+  return typeof page?.id === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(page.id)
+    && Number.isSafeInteger(page.n) && page.n > 0
+}
+
+/** POST pages 的某个动作。只有明确的成功答复才能切换界面，失败始终带有说明。 */
 async function pagesPost(name, body) {
-  const response = await fetch(`api/dsh-workbench.pages.${name}`, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  const parsed = await response.json().catch(() => ({}))
-  if (!response.ok) return { ok: false, message: typeof parsed?.message === 'string' ? parsed.message : `HTTP ${response.status}` }
-  return parsed
+  const t = pagesT
+  let response, parsed
+  try {
+    response = await fetch(`api/dsh-workbench.pages.${name}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    parsed = await response.json()
+  } catch {
+    // 断线、截断和网关返回的 HTML 都走同一个失败分支。
+  }
+  const object = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+  if (response?.ok && object && parsed.ok === true && (name !== 'publish' || pagesCanOpenPublished(parsed.page))) return parsed
+  const message = object ? pagesErrorText(t, parsed) : ''
+  if (message) return { ok: false, message }
+  return { ok: false, message: response && !response.ok ? `HTTP ${response.status}` : t('pages.networkError') }
 }
 
 /**
@@ -365,7 +439,14 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
   const [deleted, setDeleted] = useState(false)
   // 删除后不马上重读列表：页面一从列表里消失，这个预览和它的撤销条就跟着卸载了。离开时（换页、关标签）才重读。
   const deletedRef = useRef(false)
-  useEffect(() => () => { if (deletedRef.current) onDeleted?.() }, [])
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (deletedRef.current) onDeleted?.()
+    }
+  }, [])
   const frameRef = useRef(null)
   const urlRef = useRef(undefined)
   // 等「运行脚本」时这一版的完整 HTML：点了就用它重新建预览地址；点过、换版本或卸载时清掉。
@@ -462,7 +543,7 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
       return
     }
     try {
-      const result = await pagesCtx.remote.session.openWorkspacePath({ path: revealPath, action: 'reveal' })
+      const result = await pagesCtx.remote.desktopFiles.open({ path: revealPath, action: 'reveal' })
       if (result?.ok !== true) throw new Error('reveal')
     } catch {
       setActionError(pagesT('pages.tab.revealFailed'))
@@ -472,6 +553,10 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
   const remove = async () => {
     setActionError(undefined)
     const result = await pagesPost('delete', { page: page.id })
+    if (!mounted.current) {
+      if (result.ok) onDeleted?.()
+      return
+    }
     if (!result.ok) {
       setActionError(result.message)
       return
@@ -483,6 +568,10 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
   const undo = async () => {
     setActionError(undefined)
     const result = await pagesPost('restore', { page: page.id })
+    if (!mounted.current) {
+      if (result.ok) onRestored?.()
+      return
+    }
     if (!result.ok) {
       setActionError(pagesT('pages.tab.undoFailed'))
       return
@@ -497,24 +586,23 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
   if (deleted) {
     // 刚删掉的页面只给撤销条（样稿 E）；「已删除或文件损坏」是页面本来就不在时的说法。
     return h('div', { className: 'dwb-pg-state' },
+      actionError === undefined ? null : h('div', { className: 'dwb-pg-error', role: 'alert' }, actionError),
       h('div', { className: 'dwb-pg-undo' },
         h('span', null, pagesT('pages.tab.undoBar', { title: page.title ?? page.id, n: page.versions?.length ?? 1 })),
         h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: undo }, pagesT('pages.tab.undo'))))
   }
 
-  return h('div', { className: 'dwb-pg-preview', 'data-dsh-workbench-pages': page.id, tabIndex: 0, onContextMenu: event => designPageMenu(event,page,selected), onKeyDown: event => designPageMenu(event,page,selected) },
+  return h('div', { className: 'dwb-pg-preview', 'data-dsh-workbench-pages': page.id, tabIndex: 0 },
     h('div', { className: 'dwb-pg-tool' },
-      h('label', { className: 'dwb-pg-version' },
-        h('span', { className: 'dwb-pg-vlabel' }, pagesT('pages.version', { n: selected })),
-        h(ui.IconChevronDownOutlineRegular, { size: 12 }),
-        h('select', {
-          value: String(selected),
-          'aria-label': pagesT('pages.version', { n: selected }),
-          onChange: (event) => { setSelected(Number(event.target.value)) },
-        }, (page.versions ?? []).map(item => h('option', {
-          key: item.n,
-          value: String(item.n),
-        }, pagesT('pages.versionOption', { n: item.n, time: pagesFormatTime(item.createdAt) }))))),
+      h('select', {
+        className: 'dwb-pg-version',
+        value: String(selected),
+        'aria-label': pagesT('pages.version', { n: selected }),
+        onChange: (event) => { setSelected(Number(event.target.value)) },
+      }, (page.versions ?? []).map(item => h('option', {
+        key: item.n,
+        value: String(item.n),
+      }, pagesT('pages.versionOption', { n: item.n, time: pagesFormatTime(item.createdAt) })))),
       h('span', { className: 'dwb-pg-grow' }),
       h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: copyHtml },
         h(ui.IconCopyOutlineRegular, { size: 14 }),
@@ -567,10 +655,21 @@ function PagesTabBody({ useTabInfo }) {
     return pagesStore.subscribe(() => { setSnapshot(pagesStore.get()) })
   }, [])
   const reload = useCallback(() => { void pagesStore.load() }, [])
-  if (parsed === undefined) return h('div', { className: 'dwb-pg-state' }, pagesT('pages.tab.missing'))
-  const page = snapshot.pages.find(item => item.id === parsed.pageId && item.corrupt !== true)
-  if (page === undefined) return h('div', { className: 'dwb-pg-state' }, pagesT('pages.tab.missing'))
-  const version = page.versions?.some(item => item.n === parsed.version) ? parsed.version : (pagesLatestVersion(page)?.n ?? parsed.version)
+  const page = snapshot.pages.find(item => item.id === parsed?.pageId && item.corrupt !== true)
+  const found = page?.versions?.some(item => item.n === parsed?.version) === true
+  const [checked, setChecked] = useState()
+  useEffect(() => {
+    if (!parsed || found) return
+    let live = true
+    void pagesStore.load().then(() => { if (live) setChecked(tab.contentId) })
+    return () => { live = false }
+  }, [tab.contentId, found])
+  if (!found) {
+    if (parsed && checked !== tab.contentId) return h('div', { className: 'dwb-pg-state' }, pagesT('pages.tab.loading'))
+    return h('div', { className: 'dwb-pg-state' }, pagesT('pages.tab.missing'),
+      parsed ? h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: reload }, pagesT('pages.panel.retry')) : null)
+  }
+  const version = parsed.version
   return h('div', { className: 'dwb-pg-tab' },
     h(PagesPreview, { page, version, onDeleted: reload, onRestored: reload }))
 }
@@ -622,8 +721,6 @@ function PagesPanelPage() {
               return h('li', { key: page.id },
                 h('button', {
                   type: 'button', className: 'dwb-pg-item',
-                  onContextMenu: event => designPageMenu(event,page,latest?.n),
-                  onKeyDown: event => designPageMenu(event,page,latest?.n),
                   'data-selected': selected?.id === page.id || undefined,
                   'aria-current': selected?.id === page.id ? 'true' : undefined,
                   onClick: () => { setSelectedId(page.id) },
@@ -667,7 +764,7 @@ function PublishRow({ phase, block }) {
         running: true,
       }))
   }
-  const meta = block.meta !== undefined && typeof block.meta === 'object' ? block.meta : undefined
+  const meta = pagesCanOpenPublished(block.meta) ? block.meta : undefined
   const details = (block.content ?? []).map(item => (item.type === 'text' ? item.text : JSON.stringify(item))).join('\n')
   const args = block.call?.argsRaw ?? block.argsRaw ?? ''
   if (block.isError) {
@@ -726,7 +823,6 @@ function PublishPageAction({ absolutePath, sessionId }) {
     setBusy(true)
     setError(undefined)
     const result = await pagesPost('publish', { sessionId, path: relative })
-      .catch(() => ({ ok: false, message: pagesT('pages.networkError') }))
     setBusy(false)
     if (!result.ok) {
       setError(result.message)
@@ -747,22 +843,21 @@ function PublishPageAction({ absolutePath, sessionId }) {
 const PAGES_CSS = `
 .dwb-pg-tab{height:100%;min-height:0;display:flex;flex-direction:column}
 .dwb-pg-preview{height:100%;min-height:0;display:flex;flex-direction:column}
-.dwb-pg-tool{flex:none;display:flex;align-items:center;gap:4px;padding:6px 8px;border-bottom:.5px solid var(--dsw-alias-border-l3)}
-.dwb-pg-version{display:inline-flex;align-items:center;gap:4px;color:var(--dsw-alias-label-secondary);font-size:12px}
-.dwb-pg-vlabel{font-size:12px}
-.dwb-pg-version select{border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;outline:none;cursor:pointer;max-width:150px}
+.dwb-pg-tool{flex:none;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:4px;padding:6px 8px;border-bottom:.5px solid var(--dsw-alias-border-l3)}
+.dwb-pg-version{border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;cursor:pointer;max-width:150px}
 .dwb-pg-grow{flex:1 1 auto}
-.dwb-pg-ghost{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 8px;border:none;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
+.dwb-pg-ghost{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
 .dwb-pg-ghost:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .dwb-pg-ghost:disabled{opacity:.5;cursor:default}
 .dwb-pg-error{flex:none;padding:5px 10px;font-size:12px;color:var(--dsw-alias-state-error-primary);border-bottom:.5px solid var(--dsw-alias-border-l3)}
-.dwb-pg-blocked{flex:none;display:flex;align-items:center;gap:8px;margin:8px 8px 0;padding:6px 10px;border-radius:8px;border:.5px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 10%,transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
+.dwb-pg-blocked{flex:none;display:flex;align-items:center;gap:8px;margin:8px 8px 0;padding:6px 10px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
 .dwb-pg-blocked svg{flex:none;color:var(--dsw-alias-state-warn-primary)}
 .dwb-pg-blockedtext{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
-.dwb-pg-scripts{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:8px 8px 0;padding:6px 10px;border-radius:8px;border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
+.dwb-pg-scripts{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:8px 8px 0;padding:6px 10px;border-radius:var(--dsw-radius-lg);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
 .dwb-pg-scripts svg{flex:none;color:var(--dsw-alias-label-secondary)}
 .dwb-pg-scripts .dwb-pg-blockedtext{flex:1 1 200px}
 .dwb-pg-scripts .dwb-pg-ghost{flex:none;white-space:nowrap;border:.5px solid var(--dsw-alias-border-l2)}
+/* 网页预览的画布：预览的是别人写的网页，网页内容默认白底，深色主题下也是白的，所以这里写死 #fff。 */
 .dwb-pg-frame{flex:1 1 auto;min-height:0;width:100%;border:none;background:#fff}
 body[data-ds-dark-theme] .dwb-pg-frame{background:#fff}
 .dwb-pg-frame-empty{display:grid;place-content:center;justify-items:center;background:transparent;color:var(--dsw-alias-label-tertiary);font-size:13px}
@@ -771,12 +866,17 @@ body[data-ds-dark-theme] .dwb-pg-frame{background:#fff}
 .dwb-pg-linkbtn{border:none;background:transparent;color:var(--dsw-alias-link);font-size:12px;cursor:pointer;padding:0}
 .dwb-pg-linkbtn:hover{text-decoration:underline}
 .dwb-pg-panel{height:100%;min-height:0;display:grid;grid-template-columns:minmax(240px,340px) minmax(0,1fr)}
+/* 列表与版本选择放不下时，工具栏随预览移到列表下方。 */
+@media (max-width:640px){
+  .dwb-pg-panel:has(.dwb-pg-tool){grid-template-columns:minmax(0,1fr);grid-template-rows:fit-content(35%) minmax(0,1fr)}
+  .dwb-pg-list{min-height:0}
+}
 .dwb-pg-list{min-width:0;display:flex;flex-direction:column;border-right:.5px solid var(--dsw-alias-border-l3)}
-.dwb-pg-search{flex:none;display:flex;align-items:center;gap:6px;margin:10px 10px 6px;padding:4px 8px;border:.5px solid var(--dsw-alias-border-l3);border-radius:9px;color:var(--dsw-alias-label-tertiary)}
+.dwb-pg-search{flex:none;display:flex;align-items:center;gap:6px;margin:10px 10px 6px;padding:4px 8px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-tertiary)}
 .dwb-pg-search input{flex:1 1 auto;min-width:0;border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;outline:none}
 .dwb-pg-search input::placeholder{color:var(--dsw-alias-label-dimmed)}
 .dwb-pg-items{flex:1 1 auto;min-height:0;overflow-y:auto;margin:0;padding:4px 6px 10px;list-style:none}
-.dwb-pg-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:8px 10px;border:none;border-radius:9px;background:transparent;text-align:left;cursor:pointer}
+.dwb-pg-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:8px 10px;border:none;border-radius:var(--dsw-radius-md);background:transparent;text-align:left;cursor:pointer}
 .dwb-pg-item:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-pg-item[data-selected]{background:var(--dsw-alias-interactive-bg-active)}
 .dwb-pg-itemtitle{font-size:13px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -784,11 +884,11 @@ body[data-ds-dark-theme] .dwb-pg-frame{background:#fff}
 .dwb-pg-empty{flex:1 1 auto;display:grid;place-content:center;justify-items:center;gap:6px;padding:24px;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:13px}
 .dwb-pg-empty>b{font-size:14px;font-weight:500;color:var(--dsw-alias-label-secondary)}
 .dwb-pg-main{min-width:0;min-height:0;display:flex;flex-direction:column}
-.dwb-pg-openbtn{flex:none;display:inline-flex;align-items:center;height:24px;padding:0 10px;border:none;border-radius:7px;background:var(--dsw-alias-interactive-bg-active);color:var(--dsw-alias-label-primary);font-size:12px;cursor:pointer}
+.dwb-pg-openbtn{flex:none;display:inline-flex;align-items:center;height:24px;padding:0 10px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);font-size:12px;cursor:pointer}
 .dwb-pg-openbtn:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-pg-raw{margin:0;padding:8px 12px;font:var(--dsw-font-markdown-code-block,12px ui-monospace,monospace);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);max-height:280px;overflow-y:auto}
 .dwb-pg-docaction{display:inline-flex;align-items:center;gap:8px}
-.dwb-pg-publishbtn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:none;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
+.dwb-pg-publishbtn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
 .dwb-pg-publishbtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .dwb-pg-publishbtn:disabled{opacity:.5;cursor:default}
 .dwb-pg-docerror{font-size:12px;color:var(--dsw-alias-state-error-primary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

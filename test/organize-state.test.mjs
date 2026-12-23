@@ -213,3 +213,22 @@ test('organize file: first write backs up a corrupt file, then writes fresh; wri
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('FW1-19 整理状态暂不可读时拒绝覆盖原标签', { skip: process.getuid?.() === 0 }, async t => {
+  const { chmodSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'organize-denied-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = createOrganizeFile(dir)
+  await file.apply({ op: 'setLabel', sessionIds: ['a'], labelId: 'red' })
+  const path = join(dir, 'organize.json')
+  chmodSync(path, 0)
+  try { await assert.rejects(file.apply({ op: 'setUnread', sessionIds: ['b'], unread: true }), { code: 'EACCES' }) }
+  finally { chmodSync(path, 0o600) }
+  assert.equal(file.read().state.assignments.a, 'red')
+})
+
+test('FW4-3 标签改名拒绝基于旧名字的覆盖', () => {
+  const state = defaultOrganizeState()
+  const result = organizeApply(state, { op: 'renameLabel', labelId: 'red', name: 'Mine', expectedName: 'Old' })
+  assert.equal(result.code, 'name.changed')
+})

@@ -1,55 +1,29 @@
-/**
- * 轮次导航（dsh-workbench/turn-nav）的纯逻辑：选中 DSH 轮次导航的选择器、窄栏门槛、加载时和打开对话时的自查、
- * 这一行生没生效的状态。不碰 DOM，测试直接 import；读 DOM 的部分在 turn-nav.js。
- *
- * DSH 0.2.2-rc.2 对话页（dsh-client-ui-chat 的 ChatView，结构和样式表与 rc.1 相同）的结构：对话视图最外层的第一个子元素是轮次导航的槽
- * （宽度容器，左右各留 `--dsh-composer-side-clearance` 加 16），槽里是 `nav[aria-label]`；第二个子元素往下两层是
- * `[data-chat-flow]` 对话流。槽内宽不到 900 时 DSH 用容器查询把 nav 藏起来，所以主区域宽过 964 才出。
- */
-
-/** 主区域的插槽；右侧栏里的对话不在里面。 */
+/** Turn navigation's semantic host selector and DSH stylesheet compatibility checks. */
 const TURN_NAV_MAIN = '[data-slot="main.conversation"]'
-
-/** 对话视图里 DSH 的轮次导航：对话流（`data-chat-flow`）往上三层那个元素的第一个子元素里的 nav。 */
-const TURN_NAV_RAIL = ':has(> * > * > [data-chat-flow]) > :first-child > nav[aria-label]'
-
-/**
- * 主区域（`main.conversation` 插槽）对话页里 DSH 的轮次导航。右侧栏里的对话不在这个插槽里，选不中。
- * 只靠插槽名、`data-chat-flow` 和层级，不靠带哈希的类名。
- */
-export const TURN_NAV_SELECTOR = `${TURN_NAV_MAIN} ${TURN_NAV_RAIL}`
-
-/**
- * 槽内宽到这个值就显示轮次导航（像素）：主区域 380，减去槽左右各 32 的留白和 DSH 对话区 5 像素的滚动条。
- * 0.2.2-rc.1 实测（rc.2 的轮次导航样式表与它相同）：主区域 422 时槽内宽 353，998 时 929。
- */
-export const TURN_NAV_MIN_CONTAINER = 311
-
-/** DSH 轮次导航样式表的 data-plugin-css（dsh-client-ui-chat 加载时插进 head）。 */
-export const TURN_NAV_DSH_STYLE = '@deepseek-ai/dsh-client-ui-chat/TurnNavigator.module.css'
-
-/**
- * 加载时查 DSH 的轮次导航样式：这一行的样式要靠槽是宽度容器、窄了用容器查询藏起来这两点，任一处变了就对不上。
- * @param {string | null | undefined} cssText DSH 轮次导航样式表的文字；样式表不在时 null。
- * @returns {boolean} 对得上时 true。
- */
-export function turnNavStyleMatches(cssText) {
-  if (typeof cssText !== 'string') return false
-  const compact = cssText.replace(/\s+/g, '')
-  return compact.includes('container-type:inline-size') && /@container\([^)]*\)\{[^{}]*\{[^}]*display:none/.test(compact)
-}
-
-/** DSH 写在预览卡片行内样式上的变量：指着的那根刻度的中心，从轨道上边量起（像素，已减去轨道的滚动）。 */
+const TURN_NAV_SCROLL = '[data-conversation-scroll]'
+const TURN_NAV_RAIL = 'nav[aria-label]'
+export const TURN_NAV_SELECTOR = `${TURN_NAV_MAIN} ${TURN_NAV_SCROLL} ${TURN_NAV_RAIL}`
+export const TURN_NAV_DSH_STYLE = '@deepseek-ai/dsh-client-ui-chat'
+export const TURN_NAV_DSH_STYLE_PATH = 'src/client/chat/TurnNavigator.module.css'
 export const TURN_NAV_PREVIEW_CENTER = '--turn-preview-center'
 
-/**
- * 加载时查 DSH 预览卡片的定位：卡片的上边还按 TURN_NAV_PREVIEW_CENTER 算时，这一行才改卡片的定位，对不上就照 DSH 原来的。
- * @param {string | null | undefined} cssText DSH 轮次导航样式表的文字；样式表不在时 null。
- * @returns {boolean} 对得上时 true。
- */
+/** DSH renders its rail in the left gutter and lets its width-container queries own visibility. */
+export function turnNavStyleMatches(cssText) {
+  if (typeof cssText !== 'string') return false
+  const compact = cssText.replace(/\s+/g, '').toLowerCase()
+  return compact.includes('container-type:inline-size') && compact.includes('left:12px')
+    && /@container\(width<48px\)\{[^{}]*\{[^}]*display:none/.test(compact)
+    && /@container\(width<74px\)\{[^{}]*\{[^}]*display:none/.test(compact)
+}
+
+/** DSH still centers preview placement on the live rail, so its edge guard can use that same center. */
 export function turnNavPreviewPlaceMatches(cssText) {
   if (typeof cssText !== 'string') return false
-  return new RegExp(`[{;]top:[^;}]*var\\(${TURN_NAV_PREVIEW_CENTER}\\)`).test(cssText.replace(/\s+/g, ''))
+  const compact = cssText.replace(/\s+/g, '').toLowerCase()
+  const rule = compact.match(/[^{}]*\{[^{}]*\}/g)?.find(item => item.includes('preview{')
+    && item.includes('top:clamp(0px,calc(var(--turn-preview-center)-var(--turn-preview-height)/2),calc(100%-var(--turn-preview-height)))')
+    && item.includes('max-height:var(--turn-preview-height)') && item.includes('transition:top'))
+  return rule !== undefined
 }
 
 /**
@@ -266,9 +240,29 @@ export function turnNavToggleBookmark(bookmarks, session, turn) {
  * @returns {{getSnapshot: () => Record<string, number[]>, subscribe: (listener: () => void) => () => void, has: (session: string, turn: number) => boolean, toggle: (session: string, turn: number) => void, reload: () => void}} 书签。
  */
 export function createTurnNavBookmarks(storage) {
+  const prefix = TURN_NAV_BOOKMARK_KEY + ':'
   const read = () => {
     try {
-      return turnNavBookmarksFrom(storage().getItem(TURN_NAV_BOOKMARK_KEY))
+      const local = storage()
+      const saved = turnNavBookmarksFrom(local.getItem(TURN_NAV_BOOKMARK_KEY))
+      // 旧版整表只读。新版每轮独立存储，删除旧书签时以 0 覆盖。
+      for (let i = 0; i < local.length; i++) {
+        const key = local.key(i)
+        if (!key?.startsWith(prefix)) continue
+        const split = key.lastIndexOf(':')
+        const session = key.slice(prefix.length, split)
+        const turn = Number(key.slice(split + 1))
+        if (!session || !Number.isSafeInteger(turn) || turn < 1) continue
+        const turns = Object.hasOwn(saved, session) ? saved[session] : []
+        const value = local.getItem(key)
+        if (value === '1' && !turns.includes(turn)) {
+          Object.defineProperty(saved, session, { value: [...turns, turn].sort((a, b) => a - b), writable: true, enumerable: true, configurable: true })
+        } else if (value === '0' && turns.includes(turn)) {
+          if (turns.length === 1) delete saved[session]
+          else saved[session] = turns.filter(item => item !== turn)
+        }
+      }
+      return saved
     } catch {
       // 存储不可用（隐私模式之类）：没有存下来的书签。
       return {}
@@ -291,7 +285,12 @@ export function createTurnNavBookmarks(storage) {
     toggle(session, turn) {
       const next = turnNavToggleBookmark(bookmarks, session, turn)
       try {
-        storage().setItem(TURN_NAV_BOOKMARK_KEY, JSON.stringify(next))
+        const local = storage()
+        const key = prefix + session + ':' + turn
+        const legacy = turnNavBookmarksFrom(local.getItem(TURN_NAV_BOOKMARK_KEY))
+        const on = next[session]?.includes(turn) === true
+        if (on === (legacy[session]?.includes(turn) === true)) local.removeItem(key)
+        else local.setItem(key, on ? '1' : '0')
       } catch {
         // 存不下：这个页面里照样记着。
       }
@@ -319,7 +318,7 @@ export function turnNavBookmarkCss(bookmarks, labels) {
   const marks = { loaded: [], unloaded: [] }
   const described = []
   for (const [session, turns] of Object.entries(bookmarks)) {
-    const nav = `${TURN_NAV_MAIN} [data-conversation-session=${turnNavQuote(session)}] ${TURN_NAV_RAIL}`
+    const nav = `${TURN_NAV_MAIN} [data-conversation-session=${turnNavQuote(session)}] ${TURN_NAV_SCROLL} ${TURN_NAV_RAIL}`
     for (const turn of turns) {
       for (const kind of ['loaded', 'unloaded']) {
         const mark = `button[aria-label=${turnNavQuote(labels[kind](turn))}]`
@@ -337,7 +336,7 @@ export function turnNavBookmarkCss(bookmarks, labels) {
     `:where(${list(all, '[aria-describedby]')}){--dwb-len:.9;--dwb-dot:var(--dsw-alias-label-tertiary)}`,
     `:where(${list(all, '[aria-current="true"]')}){--dwb-len:1;--dwb-dot:var(--dsw-alias-label-primary)}`,
     `${list(all, ':not([aria-current="true"]):not([aria-describedby]):not(:focus-visible):not(:hover):not([data-dwb-near="0"])::before')}{background:var(--dsw-alias-label-caption)}`,
-    `${list(all, ':not(:focus-visible)::after')}{content:"";position:absolute;top:50%;right:min(calc(20px * var(--dwb-len, .6) + 2px), 26px);width:2px;height:2px;border-radius:50%;background:var(--dwb-dot, var(--dsw-alias-label-caption));transform:translateY(-50%);transition:right .14s}`,
+    `${list(all, ':not(:focus-visible)::after')}{content:"";position:absolute;top:50%;left:min(calc(20px * var(--dwb-len, .6) + 2px), 26px);width:2px;height:2px;border-radius:50%;background:var(--dwb-dot, var(--dsw-alias-label-caption));transform:translateY(-50%);transition:left .14s}`,
     `${list(described, ' > [role="tooltip"]::after')}{background:var(--dsw-alias-label-primary);-webkit-mask-image:${TURN_NAV_BOOKMARK_FILLED};mask-image:${TURN_NAV_BOOKMARK_FILLED}}`,
   ].join('\n')
 }

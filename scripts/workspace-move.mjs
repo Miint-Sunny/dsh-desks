@@ -2,8 +2,8 @@
 /**
  * 会话迁移（feat#187）的命令行入口：DSH App 退出时，把一个工作区整组搬到另一个文件夹，或撤回。
  *
- *   node scripts/workspace-move.mjs plan  --from <工作区 id 或文件夹> --to <文件夹> [--home <DSH_HOME>] [--json]
- *   node scripts/workspace-move.mjs apply --from … --to … --yes [--home …]
+ *   node scripts/workspace-move.mjs plan  --from <工作区 id 或文件夹> --to <文件夹> [--home <DSH_HOME>] [--memory-max-bytes <字节数>] [--json]
+ *   node scripts/workspace-move.mjs apply --from … --to … --yes [--home …] [--memory-max-bytes <字节数>]
  *   node scripts/workspace-move.mjs undo  --move <moveId> --yes [--home …]
  *   node scripts/workspace-move.mjs check [--home …]     用 App 自己的代码核对一遍
  *   node scripts/workspace-move.mjs list  [--home …]     以前的迁移和状态
@@ -17,16 +17,29 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { compareAppChecks, runAppCheck } from '../lib/workspace-move-check.js'
+import { parseMemoryConfig } from '../lib/memory-store.js'
 import { applyWorkspaceMove, planWorkspaceMove, undoWorkspaceMove } from '../lib/workspace-move.js'
 
 const APP_BINARY = join(process.env.DSH_APP ?? '/Applications/DeepSeek Harness.app', 'Contents/MacOS/DeepSeek Harness')
 
 const [command, ...rest] = process.argv.slice(2)
-const options = {}
+const options = Object.create(null)
+const flags = new Set(['json', 'yes'])
+const parameters = new Set(['home', 'from', 'to', 'move', 'memory-max-bytes'])
+let optionError
 for (let i = 0; i < rest.length; i++) {
-  const name = rest[i].replace(/^--/, '')
-  if (['json', 'yes'].includes(name)) options[name] = true
-  else options[name] = rest[++i]
+  const arg = rest[i]
+  const name = arg.slice(2)
+  if (!arg.startsWith('--') || Object.hasOwn(options, name) || (!flags.has(name) && !parameters.has(name))) {
+    optionError = '命令行参数未知或重复。'
+    break
+  }
+  if (flags.has(name)) options[name] = true
+  else {
+    const value = rest[++i]
+    if (!value?.trim() || value.startsWith('--')) { optionError = `参数 --${name} 缺少值。`; break }
+    options[name] = value
+  }
 }
 const home = options.home ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
 const say = text => process.stdout.write(`${text}\n`)
@@ -62,9 +75,15 @@ function describe(plan) {
 
 
 async function main() {
+  if (optionError) throw new Error(optionError)
   if (command === 'plan' || command === 'apply') {
     if (!options.from || !options.to) throw new Error('要 --from 和 --to')
-    const plan = await planWorkspaceMove({ home, workspaceId: workspaceIdOf(options.from), targetPath: options.to })
+    const supplied = Object.hasOwn(options, 'memory-max-bytes')
+    const { maxBytes: memoryMaxBytes } = parseMemoryConfig(supplied ? { maxBytes: Number(options['memory-max-bytes']) } : {})
+    const plan = await planWorkspaceMove({ home, workspaceId: workspaceIdOf(options.from), targetPath: options.to, memoryMaxBytes })
+    if (!supplied && plan.workbench.memory.action === 'move') {
+      plan.warnings.push({ code: 'memory-limit-default', message: `独立迁移无法读取宿主的记忆上限，按默认 ${memoryMaxBytes} 字节核对。若已自定义，请为 plan 和 apply 指定 --memory-max-bytes。` })
+    }
     if (command === 'plan' && options.json) {
       say(JSON.stringify(plan, null, 2))
       return plan.blockers.length > 0 ? 2 : 0
@@ -128,7 +147,7 @@ async function main() {
   return 1
 }
 
-main().then(code => process.exit(code), (error) => {
+main().then(code => { process.exitCode = code }, (error) => {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
-  process.exit(error?.code === 'app-running' ? 2 : 1)
+  process.exitCode = error?.code === 'app-running' ? 2 : 1
 })

@@ -1,0 +1,95 @@
+# Usage Desk guide
+
+[简体中文](usage-desk.md) · [Plugin page](https://github.com/Miint-Sunny/dsh-desks/blob/main/packages/dsh-usage-desk/README.en.md) · [Home](../README.en.md)
+
+Each feature of Usage Desk (`dsh-usage-desk`) has its own row on the Plugins page. Turning a row off restores the DSH interface. `$DSH_HOME` is the DSH data directory.
+
+## Model settings
+
+Replaces **Settings → Models**: categories on the left, providers on the right. An added provider opens its details page; one not yet added opens a form. Providers, models, the default model and API keys stay stored in DSH. Turn the row off to get DSH’s page back.
+
+![The Model settings page with provider categories on the left and providers on the right](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-usage-desk/screenshots/usage-2.en.webp)
+
+### Providers and models
+
+- Ready-made cards for Volcengine Ark (Agent Plan, Coding Plan, API); a custom provider with the same address counts as added.
+- A MiniMax M Plan subscription key goes on the China or International line of the MiniMax card. It is not interchangeable with a pay-as-you-go key, and each line takes one of them.
+- On a provider’s details page, you can replace or clear keys and edit the model list. **Check connection** sends a short test message to the model and uses tokens.
+- **Fetch available models** detects the protocol automatically on custom routes. After certain request errors or an unexpected list format, the plugin tries other protocols. Each attempt sends the configured key. Select a protocol manually to avoid these retries.
+- For providers that mix protocols, such as OpenCode and OpenRouter, models outside the catalog can be added and are stored in an entry per protocol. The protocol is inferred from the model ID; correct it by hand if wrong.
+- Reasoning effort can be set for models outside the catalog.
+
+### Updating model capabilities
+
+Capability data comes from `models.dev` and `openrouter.ai`. Data older than 7 days is refreshed in the background when you open Model settings or Usage; you can also update manually. A refresh changes only the capability table; model settings change after you confirm the list, and your maximum output tokens are kept. Unusual price or context window changes are applied only after two consistent refreshes. See the [configuration guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/configuration.en.md).
+
+### Limits of Model settings
+
+- **Custom settings** edits the display name and API protocol (custom providers only), API address and retry policy. Provider ID and credential name are read-only; other fields need the profile’s `cordis.patch.yml`.
+- Account-based lines show status only. Only the DeepSeek account has a sign-in entry on the Models page.
+- Deleting the provider of the default model does not choose another default.
+- Only the per-protocol entries created here (named “Provider (protocol)”) are recognised; if renamed, they show as custom providers.
+- DSH’s own Models page does not show built-in model overrides saved here. Restore defaults and save before turning the row off.
+- Volcengine Ark Coding Plan and Agent Plan are, by their terms, for AI coding tools only.
+
+## Model switch prompt
+
+When you switch providers or models mid-session, a prompt above the input offers to compact the context or switch back if the model would need to reread at least 20,000 tokens. Changing reasoning effort alone does not trigger the prompt. If the estimate is unreliable, the prompt omits the count.
+
+**Don’t show again** turns off all model switch prompts. If local storage is available, the setting survives a reload. To turn prompts back on, enable **Prompt when switching models** next to the title in **Settings → Models**. This requires **Model settings**.
+
+If you compacted the context or it was too short to compact, the window remembers that switch between the two models. After a reload, the plugin checks again the next time you switch.
+
+## OpenCode session header
+
+For models you add outside the OpenCode or OpenCode Go catalog in **Model settings**, the plugin sends the session ID to the model’s configured API address. If you use a relay, the relay receives the ID.
+
+To stop adding the ID, turn off **OpenCode session header** on the Plugins page. Turning off **Model settings** alone leaves the header enabled. Some models require the ID. Check your default model and current sessions and switch models if needed before turning off the header or uninstalling Usage Desk.
+
+## Usage overview
+
+Calculates tokens, request status, cache hits and estimated cost from session logs, with time ranges, trends and breakdowns. Data is read when you open or refresh; there is no polling. The usage line under a reply gains output speed and estimated cost details.
+
+![The Usage overview with token usage, estimated cost and a trend chart](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-usage-desk/screenshots/usage-1.en.webp)
+
+Cost is estimated per model ID from your configured prices, default rules and vendor price lists, in that order. Vendor unit prices are kept per UTC date in `$DSH_HOME/dsh-workbench/usage-prices.json`, and capability updates do not rewrite them. Unpriced usage is left out of totals. Estimates can differ from subscription or relay billing.
+
+Amounts are converted to CNY, marked “≈” with the rate and its date. When there is no rate for today, `api.frankfurter.dev` is asked once; after a failure the latest rate is used and no retry happens for 10 minutes; with no rate at all, currencies are listed separately.
+
+## Balances and quotas
+
+Usage Desk uses your configured keys to check the DeepSeek balance and OpenCode Go, GLM Coding Plan and MiniMax M Plan quotas. Built-in routes must use the official domain for that site and HTTPS on the default port (443). Changing the API path does not affect checks. If you switch to a relay domain, HTTP or a different port, Usage Desk skips that route and hides cached results. MiniMax checks require a subscription key starting with `sk-cp-`. The plugin uses third-party notes to interpret quotas for text models only.
+
+Opening **Usage overview** or expanding the **Today** card in the sidebar loads balances and quotas. If you pin the card open, it can also reload them when you reopen the window or a session ends. Results stay cached for 5 minutes by default. Refresh manually to bypass the cache. To stop queries, turn off **Balances and quotas** on the Plugins page.
+
+## Context breakdown
+
+`/context` opens the context page, which shows what the system prompt, tools, skills, memory and tool results take up, plus recent requests and compaction history. Viewing it does not call the model.
+
+![The context breakdown page showing tokens used by the system prompt, tools and messages](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-usage-desk/screenshots/usage-3.en.webp)
+
+## Auto-compact when idle
+
+The idle timer is off by default. When enabled, it compacts context once the session exceeds the threshold and stays idle for the selected time. By default this applies to Standard, Code and Full modes. You can choose a compaction prompt or add instructions after `/compact`.
+
+After you switch models, DSH may still use the previous model for manual or mid-turn compaction. If that model fails before returning content, the plugin sends the same messages to the current model for one retry. A different provider may receive the messages, and the retry can use extra tokens. The plugin skips this retry if you cancel, the previous model has already returned content, or the idle timer started compaction.
+
+To prevent this retry, turn off the entire **Auto-compact when idle** row on the Plugins page. Turning off the timer alone still allows retries.
+
+## Defaults
+
+| Feature | Default |
+| --- | --- |
+| Balances and quotas | 300 s cache, 10 s timeout |
+| Auto-compact when idle | Timer off by default. Choose 15, 30, 60, 120 or 240 minutes. Requires at least 20,000 tokens to compact |
+| Model switch prompt | `minReloadTokens: 20000` |
+| Capability data | `capabilitiesRefreshDays: 7` (`0` turns automatic refresh off) |
+| Check connection | At most 16 output tokens, 20 s timeout |
+
+## Network and files
+
+The addresses, timing, keys and how to turn each off are in the table on the [plugin page](https://github.com/Miint-Sunny/dsh-desks/blob/main/packages/dsh-usage-desk/README.en.md). Capability requests carry only public headers and refuse redirects.
+
+All session logs are read. Statistics, price records, capability data and settings are kept in `$DSH_HOME/dsh-workbench/`; providers and models are written to DSH settings, keys to DSH credentials.
+
+See [NOTICE](https://github.com/Miint-Sunny/dsh-desks/blob/main/packages/dsh-usage-desk/NOTICE) for third-party code and data.

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH data and workspace protection",
+    "description": "Asks for approval when an agent may change the DSH sessions or storages folder or move or delete a workspace folder. Blocks these actions under Full access and in subagents."
+  }
+}

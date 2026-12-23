@@ -23,8 +23,8 @@
  * 所以本模块的顶层名字都带 turnNav/TurnNav/TURN_NAV 标记。
  */
 import { mountModuleStyle } from './style.js'
-import { mainViewSessionId } from './features.js'
-import { TURN_NAV_SELECTOR, TURN_NAV_MIN_CONTAINER, TURN_NAV_DSH_STYLE, TURN_NAV_PREVIEW_CENTER, TURN_NAV_GROW, TURN_NAV_BOOKMARK_KEY, TURN_NAV_BOOKMARK_HOLLOW, turnNavStyleMatches, turnNavPreviewPlaceMatches, turnNavCheck, createTurnNavStatus, turnNavNear, turnNavGeometry, turnNavIndexAt, turnNavCount, turnNavReveal, turnNavKeyTarget, turnNavTurnMatcher, createTurnNavBookmarks, turnNavBookmarkCss } from './turn-nav-model.js'
+import { mainViewSessionId, dismissedPreviewEvents } from './features.js'
+import { TURN_NAV_SELECTOR, TURN_NAV_DSH_STYLE, TURN_NAV_DSH_STYLE_PATH, TURN_NAV_PREVIEW_CENTER, TURN_NAV_GROW, TURN_NAV_BOOKMARK_KEY, TURN_NAV_BOOKMARK_HOLLOW, turnNavStyleMatches, turnNavPreviewPlaceMatches, turnNavCheck, createTurnNavStatus, turnNavNear, turnNavGeometry, turnNavIndexAt, turnNavCount, turnNavReveal, turnNavKeyTarget, turnNavTurnMatcher, createTurnNavBookmarks, turnNavBookmarkCss } from './turn-nav-model.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）：刻度上的右键菜单用共享菜单。 */
 const TURN_NAV_INJECT = ['contextMenus']
@@ -32,7 +32,7 @@ const TURN_NAV_INJECT = ['contextMenus']
 /** 本功能的中文界面文字；键以 `turnNav.` 开头。「添加」「移除」照 DSH 的用词；书签用于保存轮次位置。 */
 const TURN_NAV_ZH = {
   'turnNav.status.waiting': '未检查：打开包含两轮以上的对话后检查。',
-  'turnNav.status.ok': '已生效。',
+  'turnNav.status.ok': '已生效',
   'turnNav.status.mismatch': '未生效：{why}。此行当前不起作用，DSH 自带的轮次导航不受影响。',
   'turnNav.why.style': 'DSH 轮次导航的样式已变更',
   'turnNav.why.slot': '未找到主区域的对话',
@@ -45,7 +45,7 @@ const TURN_NAV_ZH = {
 /** 本功能的英文界面文字，键和 TURN_NAV_ZH 一一对应。 */
 const TURN_NAV_EN = {
   'turnNav.status.waiting': 'Not checked: checked after a conversation with two or more turns is opened.',
-  'turnNav.status.ok': 'In effect.',
+  'turnNav.status.ok': 'In effect',
   'turnNav.status.mismatch': 'Not in effect: {why}. This row has no effect; DSH’s own turn navigation is not affected.',
   'turnNav.why.style': 'DSH’s turn navigation styles changed',
   'turnNav.why.slot': 'the conversation in the main area was not found',
@@ -75,17 +75,16 @@ function turnNavNearSelectors(near) {
 const TURN_NAV_ICON = Object.freeze({ top: 13, right: 11, size: 14, gap: 5, cardPadding: 12, slop: 5 })
 
 /**
- * 本功能的样式。第一条：主区域 380 以上就显示 DSH 的轮次导航（选择器比 DSH 藏它的那条规则更具体）。
+ * 本功能只增强 DSH 自带的左侧轨道，不覆盖 DSH 按留白宽度显示/隐藏的规则。
  * 其余：拖的时候不选中文字；按 Esc 收起的预览藏起来；预览能移上去、点，露着时轨道和预览之间 10 像素的空隙算轨道；
  * 放大按离指着的那根多远取倍数，当前那一轮和键盘焦点所在的那根至少整根（DSH 原来就是整根）；指着的那根用最亮的颜色；
  * 放大的几档也给书签圆点用的 `--dwb-len`、`--dwb-dot`（书签样式表见 turnNavBookmarkCss）；卡片右上角画空心的书签，第一行给它让位置。
  */
 const TURN_NAV_CSS = `
-@container (min-width:${TURN_NAV_MIN_CONTAINER}px){${TURN_NAV_SELECTOR}{display:block}}
 ${TURN_NAV_SELECTOR}{user-select:none;-webkit-user-select:none;touch-action:none}
 ${TURN_NAV_SELECTOR}[data-dwb-dismissed]>[role="tooltip"]{display:none}
 ${TURN_NAV_SELECTOR}>[role="tooltip"]{pointer-events:auto;cursor:pointer}
-${TURN_NAV_SELECTOR}:not([data-dwb-dismissed]):has(>[role="tooltip"])::before{content:"";position:absolute;top:0;bottom:0;right:100%;width:10px}
+${TURN_NAV_SELECTOR}:not([data-dwb-dismissed]):has(>[role="tooltip"])::before{content:"";position:absolute;top:0;bottom:0;left:100%;right:auto;width:10px}
 ${TURN_NAV_SELECTOR} button[aria-current="true"],${TURN_NAV_SELECTOR} button:focus-visible{--dwb-floor:1}
 ${TURN_NAV_GROW.map((grow, near) => `${turnNavNearSelectors(near).join(',')}{--dwb-grow:${grow};--dwb-len:max(var(--dwb-floor,0),${grow})${near === 0 ? ';--dwb-dot:var(--dsw-alias-label-primary)' : ''}}`).join('\n')}
 ${TURN_NAV_GROW.flatMap((grow, near) => turnNavNearSelectors(near)).map(selector => `${selector}::before`).join(',')}{transform:translateY(-50%) scaleX(max(var(--dwb-floor,0),var(--dwb-grow)))}
@@ -95,13 +94,8 @@ ${TURN_NAV_SELECTOR}>[role="tooltip"]::after{content:"";position:absolute;top:${
 @media (prefers-reduced-motion:reduce){${TURN_NAV_SELECTOR} button::after{transition:none}}
 `
 
-/**
- * 预览卡片的定位，DSH 的卡片还按 TURN_NAV_PREVIEW_CENTER 定上边时才挂。DSH 按卡片高 100 把它夹在轨道里，矮的卡片在最下面几根时
- * 盖不住指着的那一行，指针往左移会出轨道。这里把卡片的上下边设成以那根的中心为中点、不出轨道的最长一段，卡片按实际高度在段里居中；
- * 段比卡片短时，浏览器按绝对定位的默认溢出对齐把卡片挪回轨道里，轨道比卡片还矮时贴着轨道上边。上下边照 DSH 原来的上边滑动，时长和缓动用 DSH 的。
- */
-const TURN_NAV_PLACE_CSS = `${TURN_NAV_SELECTOR}>[role="tooltip"]{top:max(0px,calc(2 * var(${TURN_NAV_PREVIEW_CENTER}) - 100%));bottom:max(0px,calc(100% - 2 * var(${TURN_NAV_PREVIEW_CENTER})));align-self:center;transition-property:top,bottom}
-`
+/** Restore the preview's edge guard only while DSH keeps its shared center variable and 100px max-height. */
+const TURN_NAV_PLACE_CSS = `${TURN_NAV_SELECTOR}>[role="tooltip"]{top:max(0px,calc(2 * var(${TURN_NAV_PREVIEW_CENTER}) - 100%));bottom:max(0px,calc(100% - 2 * var(${TURN_NAV_PREVIEW_CENTER})));align-self:center;transition-property:top,bottom}`
 
 /** 打开会话、加载完、一轮结束后等这么久再查：DSH 排好对话页、放好轮次导航以后。 */
 const TURN_NAV_SETTLE_MS = 1200
@@ -140,12 +134,13 @@ function turnNavReport(result) {
  * @returns {object} turnNavCheck 要的 seen。
  */
 function turnNavSeen(anchor, label) {
-  const scroll = anchor.closest('[data-conversation-scroll]')
+  const main = anchor.closest('[data-slot="main.conversation"]')
+  const scroll = main?.querySelector('[data-conversation-scroll]') ?? null
   const flow = scroll?.querySelector('[data-chat-flow]') ?? null
   const turns = flow === null ? 0 : new Set([...flow.querySelectorAll('[data-chat-turn]')].map(row => row.getAttribute('data-chat-turn'))).size
-  const nav = flow === null ? undefined : [...scroll.querySelectorAll('nav[aria-label]')].find(item => item.parentElement?.parentElement?.contains(flow))
+  const nav = main === null ? undefined : [...main.querySelectorAll('nav[aria-label]')].find(item => item.getAttribute('aria-label') === label)
   return {
-    main: anchor.closest('[data-slot="main.conversation"]') !== null,
+    main: main !== null,
     scroll: scroll !== null,
     flow: flow !== null,
     turns,
@@ -200,8 +195,10 @@ function turnNavAttach(nav, env) {
   const conversation = nav.closest('[data-conversation-scroll]')
   /** 按 Esc 收起预览时它对着的那根；指针或焦点到了别的刻度再放开。-1 是没收。 */
   let dismissed = -1
-  /** 按住刻度：pointerId、现在拖到哪根、拖动过没有、按下时对话滚到哪、刻度的间距和总数。 */
+  let navigation = 0
+  /** 按住刻度：pointerId、现在拖到哪根、是否已跳到目标、按下时对话滚到哪、刻度的间距和总数。 */
   let drag = null
+  let released = null
   /** 这次按下由 pointerup 处理了，紧跟着的指针点击不再交给 DSH。 */
   let pressed = false
   /** 正在替用户点 DSH 的刻度按钮，这次点击放行。 */
@@ -289,17 +286,21 @@ function turnNavAttach(nav, env) {
     if (drag.sizes === undefined || marks === null) return
     const index = turnNavIndexAt(event.clientY - marks.getBoundingClientRect().top, drag.sizes.geometry, drag.sizes.count)
     if (index === drag.index) return
+    const active = drag
+    drag.jumped = false
     drag.index = index
-    drag.moved = true
     paintNear(index)
     reveal(index, drag.sizes)
     whenDrawn(index, (button) => {
-      if (drag === null || drag.index !== index) return
+      if (drag !== active || drag.index !== index || drag.jumped) return
       // 轨道滚动以后新画出来的刻度也要标档位。
       paintNear(index)
       // 焦点跟着走，DSH 的预览跟焦点；按下时焦点是指针给的，换过去也不显示键盘焦点框。
       button.focus({ preventScroll: true })
-      if (env.loaded(button.getAttribute('aria-label'))) jump(button)
+      if (env.loaded(button.getAttribute('aria-label'))) {
+        drag.jumped = true
+        jump(button)
+      }
     })
   }
   /** 拖的时候按 Esc：对话回到按下前，预览收起，这次按下不再跳。 */
@@ -324,27 +325,30 @@ function turnNavAttach(nav, env) {
       if (previewOf()?.contains(event.target)) event.preventDefault()
     },
     pointerdown: (event) => {
+      released = null
       pressed = false
       if (event.button !== 0 || previewOf()?.contains(event.target)) return
       const mark = markOf(event.target)
       if (mark === null) return
       // 不拦默认行为：按下照常把焦点给这根刻度，后面用脚本挪焦点才不会显示键盘焦点框。
       pressed = true
-      drag = { id: event.pointerId, index: indexOf(mark), moved: false, before: conversation?.scrollTop ?? 0, sizes: measure() }
+      drag = { id: event.pointerId, index: indexOf(mark), jumped: false, before: conversation?.scrollTop ?? 0, sizes: measure() }
       nav.setPointerCapture(event.pointerId)
       dismiss(-1)
       paintNear(drag.index)
     },
     pointerup: (event) => {
       if (drag === null || event.pointerId !== drag.id) return
-      const { index, moved } = drag
+      const final = drag
+      released = final
       drag = null
       paintNear(-1)
-      const button = markAt(index)
-      if (button === null) return
-      button.focus({ preventScroll: true })
-      // 没拖动就是点了这根；拖动停在没加载的轮次上，松手才加载。已加载的拖动时已经跳过去了。
-      if (!moved || !env.loaded(button.getAttribute('aria-label'))) jump(button)
+      whenDrawn(final.index, button => {
+        if (released !== final) return
+        released = null
+        button.focus({ preventScroll: true })
+        if (!final.jumped) jump(button)
+      })
     },
     lostpointercapture: () => {
       if (drag === null) return
@@ -380,6 +384,7 @@ function turnNavAttach(nav, env) {
       const keyboard = event.clientX === 0 && event.clientY === 0
       env.openMenu(target, keyboard ? { x: box.left, y: box.bottom } : { x: event.clientX, y: event.clientY })
     },
+    focusout: () => { navigation++ },
     focusin: (event) => {
       const mark = markOf(event.target)
       if (mark !== null) reach(indexOf(mark))
@@ -390,7 +395,7 @@ function turnNavAttach(nav, env) {
       if ((event.key === 'b' || event.key === 'B') && !event.metaKey && !event.ctrlKey && !event.altKey && !event.isComposing) {
         // 焦点在刻度上按 B 切换这一轮的书签。
         event.preventDefault()
-        toggleBookmark(mark)
+        if (!event.repeat) toggleBookmark(mark)
         return
       }
       if (event.key === 'Escape') {
@@ -406,7 +411,10 @@ function turnNavAttach(nav, env) {
       if (index === undefined) return
       event.preventDefault()
       reveal(index, sizes)
-      whenDrawn(index, button => button.focus({ preventScroll: true }))
+      const mine = ++navigation
+      whenDrawn(index, button => {
+        if (mine === navigation && document.activeElement === mark) button.focus({ preventScroll: true })
+      })
     },
   }
   const capture = new Set(['click'])
@@ -421,9 +429,14 @@ function turnNavAttach(nav, env) {
         event.preventDefault()
         return
       }
-      if (dismissed < 0 && previewOf() !== null) dismiss(Math.max(describedIndex(), 0))
+      if (dismissed < 0 && previewOf() !== null) {
+        dismiss(Math.max(describedIndex(), 0))
+        dismissedPreviewEvents.add(event)
+      }
     },
     detach() {
+      navigation++
+      released = drag = null
       for (const [type, listener] of Object.entries(listeners)) nav.removeEventListener(type, listener, capture.has(type))
       nav.removeAttribute('data-dwb-dismissed')
       paintNear(-1)
@@ -485,7 +498,7 @@ function turnNavWire(app) {
   turnNavBookmarks.reload()
   paintBookmarks()
   const unsubscribe = turnNavBookmarks.subscribe(paintBookmarks)
-  const storage = (event) => { if (event.key === TURN_NAV_BOOKMARK_KEY) turnNavBookmarks.reload() }
+  const storage = (event) => { if (event.key === null || event.key === TURN_NAV_BOOKMARK_KEY || event.key?.startsWith(TURN_NAV_BOOKMARK_KEY + ':')) turnNavBookmarks.reload() }
   const attached = new Map()
   const live = () => {
     for (const [nav, controller] of attached) {
@@ -496,8 +509,8 @@ function turnNavWire(app) {
     return [...attached.values()]
   }
   const adopt = (event) => {
-    const nav = event.target instanceof Element ? event.target.closest('nav[aria-label]') : null
-    if (nav === null || attached.has(nav) || !nav.matches(TURN_NAV_SELECTOR)) return
+    const nav = event.target instanceof Element ? event.target.closest(TURN_NAV_SELECTOR) : null
+    if (nav === null || attached.has(nav) || nav.getAttribute('aria-label') !== label('chat.turnNavigation.label')) return
     live()
     attached.set(nav, turnNavAttach(nav, env))
     // 会话打开时停在其他会话页面，停靠条里的检查看不出来，换到对话页也不会再查；第一次接上这条轨道时拿它再查一次。
@@ -564,15 +577,17 @@ export function applyTurnNav(app) {
   const { ctx } = app
   turnNavStatus.reset()
   turnNavWarned.clear()
-  const disposers = [ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-    { name: 'plugins.row.config', key: '@miint-sunny/dsh-workbench#dsh-workbench-turn-nav', locale: '@miint-sunny/dsh-workbench' },
-    (props) => h(TurnNavConfigEntry, { app, ...props })))]
-  const dshStyle = typeof document === 'undefined' ? null : document.querySelector(`style[data-plugin-css="${TURN_NAV_DSH_STYLE}"]`)
+  // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
+  const disposers = ['@miint-sunny/dsh-workbench#dsh-workbench-turn-nav', 'dsh-desks#dsh-workbench-turn-nav'].map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+    { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
+    (props) => h(TurnNavConfigEntry, { app, ...props }))))
+  const dshStyle = typeof document === 'undefined' ? null : document.querySelector(`style[data-plugin="@deepseek-ai/dsh-client-ui-chat"][data-path="${TURN_NAV_DSH_STYLE_PATH}"]`)
   if (!turnNavStyleMatches(dshStyle?.textContent ?? null)) {
     turnNavReport({ state: 'mismatch', reason: 'style' })
   } else {
-    const css = turnNavPreviewPlaceMatches(dshStyle.textContent) ? TURN_NAV_CSS + TURN_NAV_PLACE_CSS : TURN_NAV_CSS
-    if (css === TURN_NAV_CSS) console.warn(`dsh-workbench/turn-nav: DSH's turn preview no longer positions from ${TURN_NAV_PREVIEW_CENTER}; the preview keeps DSH's placement.`)
+    const previewPlacementMatches = turnNavPreviewPlaceMatches(dshStyle.textContent)
+    const css = previewPlacementMatches ? TURN_NAV_CSS + TURN_NAV_PLACE_CSS : TURN_NAV_CSS
+    if (!previewPlacementMatches) console.warn(`dsh-workbench/turn-nav: DSH's turn preview no longer positions from ${TURN_NAV_PREVIEW_CENTER}; the preview keeps DSH's placement.`)
     disposers.push(ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
       { name: 'conversation.input.dock', id: 'dsh-workbench-turn-nav', order: 101, locale: '@miint-sunny/dsh-workbench' },
       props => h(TurnNavDock, { ...props, app }))))

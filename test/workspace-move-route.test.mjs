@@ -108,7 +108,7 @@ test('预览给界面看的部分：App 在运行不算阻碍；没改的工作�
   }
   const view = planView(plan, ['/u'])
   assert.deepEqual(view.blockers, [{ code: 'open-turn', sessionId: 'a' }])
-  assert.deepEqual(view.carries, ['checkpoints', 'trust'])
+  assert.deepEqual(view.carries, ['trust'])
   assert.deepEqual(view.untouched, ['rules', 'pages', 'mcp'])
   assert.deepEqual(view.warnings, [{ code: 'memory-conflict' }, { code: 'subfolder-sessions', count: 2 }])
   assert.deepEqual(view.target, { kind: 'workspace', title: 'work', display: '~/work/', sessions: 1 })
@@ -124,7 +124,8 @@ test('预览并开始：开始只认宿主里留着的预览（planId），小�
   assert.equal(preview.kind, 'command')
   assert.deepEqual(preview.preview.counts, { sessions: 3, forks: 1, subagents: 1, archived: 1 })
   assert.deepEqual(preview.preview.blockers, [])
-  assert.deepEqual(preview.preview.carries, ['checkpoints', 'memory', 'trust'])
+  assert.deepEqual(preview.preview.carries, ['memory', 'trust'])
+  assert.deepEqual(preview.preview.warnings, [{ code: 'checkpoints-retained', count: 1 }])
   assert.equal(preview.preview.target.kind, 'folder')
   assert.equal((await server.post({ action: 'start', planId: 'made-up' })).reason, 'stale-plan')
   const started = await server.post({ action: 'start', planId: preview.planId, plan: { sessions: [] } })

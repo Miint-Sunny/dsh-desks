@@ -11,9 +11,9 @@ import { readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, createCheckpointsService, registerCheckpointsRoutes } from '../lib/checkpoints.js'
+import { apply, registerCheckpointsRoutes } from '../lib/checkpoints.js'
 import { parseCheckpointsConfig, writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
 import { tempDirSync } from './helpers/temp-dir.mjs'
 
 /**
@@ -72,11 +72,11 @@ test('wiring：apply 在假 ctx 上登记功能、挂钩子、注册路由，卸
     const { ctx, book } = makeCtx(fakeServices(work))
     apply(ctx)
     assert.equal(book.effects.length, 1) // 功能登记
-    assert.deepEqual(book.injects.map(item => item.deps), [['subprocess', 'fs', 'agents', 'sessionPersistence']])
+    assert.deepEqual(book.injects.map(item => item.deps), [['subprocess', 'fs', 'agents', 'sessionPersistence', 'workingDirectory']])
     book.runInjects()
     // 钩子挂上了；connection 的 inject 排在队尾也被驱动，路由注册过。
     assert.deepEqual(book.listeners.map(item => item.event).sort(), [
-      'domain/changed', 'fs/delete-intent', 'fs/edit-intent', 'fs/write-intent', 'session/disposed', 'session/event', 'tools/pre-execute',
+      'domain/changed', 'fs/delete-intent', 'fs/edit-intent', 'fs/write-intent', 'session/disposed', 'session/event', 'tools/pre-execute', 'working-directory/access',
     ])
     // 撤销：全部注销函数跑一遍不抛错。
     for (const dispose of book.effects.splice(0)) await dispose()
@@ -94,7 +94,7 @@ test('wiring：session/event 存档（合格才存）、tools/pre-execute 等队
   const home = join(work, 'dsh-home')
   writeCheckpointsConfig(join(home, 'dsh-workbench'), parseCheckpointsConfig({ keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 5, maxFileMB: 2 }))
   const calls = []
-  const service = createCheckpointsService({
+  const service = createLocalCheckpointsService({
     subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
     agents: { get: () => undefined },
     dataRoot: join(home, 'dsh-workbench', 'checkpoints'),
@@ -116,7 +116,7 @@ test('wiring：session/event 存档（合格才存）、tools/pre-execute 等队
     })
     assert.equal(decision, 'allowed')
     assert.deepEqual(calls, ['next'])
-    const raw = await readFile(join(home, 'dsh-workbench', 'checkpoints', 's1', 'checkpoints.jsonl'), 'utf8')
+    const raw = await readFile(join(home, 'dsh-workbench', 'checkpoints', 's1', 'checkpoints-v2.jsonl'), 'utf8')
     assert.equal(raw.trim().split('\n').length, 1)
     assert.equal(existsSync(join(home, 'dsh-workbench', 'checkpoints', 'sub-1')), false)
     // 没登记过的会话直接放行。
@@ -142,7 +142,7 @@ test('wiring：等检查点超过 waitSeconds 秒先放行，检查点之后存�
       return base.resolveExecutable(...args)
     },
   }
-  const service = createCheckpointsService({
+  const service = createLocalCheckpointsService({
     subprocess: slow,
     agents: { get: () => undefined },
     dataRoot: join(home, 'dsh-workbench', 'checkpoints'),
@@ -165,7 +165,7 @@ test('wiring：等检查点超过 waitSeconds 秒先放行，检查点之后存�
     releaseGit.resolve()
     await service.dispose()
   }
-  const raw = await readFile(join(home, 'dsh-workbench', 'checkpoints', 's1', 'checkpoints.jsonl'), 'utf8')
+  const raw = await readFile(join(home, 'dsh-workbench', 'checkpoints', 's1', 'checkpoints-v2.jsonl'), 'utf8')
   assert.ok(raw.includes('"turn":1'), `检查点最终要存上，实际：${raw}`)
 })
 
@@ -178,7 +178,7 @@ test('wiring：清理（过期、归档满天数、对账），domain/changed �
   const config = parseCheckpointsConfig({ keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 5, maxFileMB: 2 })
   writeCheckpointsConfig(join(home, 'dsh-workbench'), config)
   const persistenceHeaders = [{ header: { id: 's1' } }, { header: { id: 'arch-old' } }, { header: { id: 'arch-new' } }, { header: { id: 'fresh' } }]
-  const service = createCheckpointsService({
+  const service = createLocalCheckpointsService({
     subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
     agents: { get: () => undefined },
     sessionPersistence: { list: async () => persistenceHeaders },
@@ -237,7 +237,7 @@ test('wiring：session/disposed 只放内存状态，不删磁盘数据', async 
   await runGit(work, ['init', repo])
   const home = join(work, 'dsh-home')
   writeCheckpointsConfig(join(home, 'dsh-workbench'), parseCheckpointsConfig({ keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 5, maxFileMB: 2 }))
-  const service = createCheckpointsService({
+  const service = createLocalCheckpointsService({
     subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
     agents: { get: () => undefined },
     dataRoot: join(home, 'dsh-workbench', 'checkpoints'),
@@ -250,7 +250,7 @@ test('wiring：session/disposed 只放内存状态，不删磁盘数据', async 
     await service.onPreExecute({ agent: { session: { id: 's1' } } }, () => undefined)
     service.onSessionDisposed('s1')
     await service.dispose()
-    assert.equal(existsSync(join(home, 'dsh-workbench', 'checkpoints', 's1', 'checkpoints.jsonl')), true)
+    assert.equal(existsSync(join(home, 'dsh-workbench', 'checkpoints', 's1', 'checkpoints-v2.jsonl')), true)
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
@@ -263,7 +263,7 @@ test('wiring：占用满了不再存新的，上限调大后能恢复存', async
   await runGit(work, ['init', repo])
   const home = join(work, 'dsh-home')
   writeCheckpointsConfig(join(home, 'dsh-workbench'), parseCheckpointsConfig({ keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 5, maxFileMB: 2 }))
-  const service = createCheckpointsService({
+  const service = createLocalCheckpointsService({
     subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
     agents: { get: () => undefined },
     dataRoot: join(home, 'dsh-workbench', 'checkpoints'),

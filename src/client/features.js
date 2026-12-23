@@ -12,13 +12,14 @@ export const USAGE_PALETTE_SLOT = 'dsh-workbench.usage.palette'
  * @param {string} sessionId 会话 id。
  * @param {string} text 消息文字。
  * @param {string} disconnectedKey 连接断开时用的词典键（各功能自己的「和 DSH 的连接已断开」）。
+ * @param {string} [requestId] 需要从会话日志识别发送来源时提供，否则由 DSH 生成。
  * @returns {Promise<string | undefined>} 失败原因；成功时 undefined。
  */
-export async function sendUserMessage(app, sessionId, text, disconnectedKey) {
+export async function sendUserMessage(app, sessionId, text, disconnectedKey, requestId) {
   const session = app.ctx.sessions?.binding(sessionId)?.session
   if (session === undefined) return app.t(disconnectedKey)
   try {
-    const result = await session.prompt([{ type: 'text', text }], 'queue')
+    const result = await session.prompt([{ type: 'text', text }], 'queue', undefined, requestId)
     return result.ok ? undefined : (result.error?.message ?? app.t(disconnectedKey))
   } catch (error) {
     return error instanceof Error ? error.message : app.t(disconnectedKey)
@@ -82,15 +83,15 @@ export function sessionWorkspaceName(cwd) {
  */
 export function mainViewSessionId(byId) {
   if (typeof byId !== 'object' || byId === null) return undefined
-  for (const entry of Object.values(byId)) {
-    if (entry && (entry.retainedBy?.mainView ?? 0) > 0) return entry.id
+  for (const [key, entry] of Object.entries(byId)) {
+    if (entry && (entry.retainedBy?.mainView ?? 0) > 0) return entry.id ?? key
   }
   return undefined
 }
 
 /**
- * 列给用户选的会话（侧边对话的选择页、会话整理的「会话」页）：去掉 currentId 那个（给了时）、
- * 子智能体（origin === 'subagent'）、已归档的和空白的，按最近活动从新到旧（updatedAt 相同按 id，
+ * 列给用户选的会话（会话整理的「会话」页）：去掉 currentId 那个（给了时）、
+ * 子智能体（origin === 'subagent'）、侧边对话（origin === 'side'，官方也不列进左侧栏）、已归档的和空白的，按最近活动从新到旧（updatedAt 相同按 id，
  * 照 DSH orderByRecency）；query 非空时按标题和工作区目录名过滤，不分大小写。
  * @param {{byId: Record<string, object>}} list 会话列表快照（ctx.sessions.list.getSnapshot()）。
  * @param {{currentId?: string, query?: string, archivedIds?: ReadonlySet<string> | readonly string[]}} options 不列的当前会话、搜索词和已归档集合。
@@ -103,7 +104,7 @@ export function listedSessions(list, { currentId, query, archivedIds } = {}) {
   const entries = Object.values(list.byId ?? {}).filter(entry => {
     if (!entry || typeof entry !== 'object') return false
     if (currentId !== undefined && entry.id === currentId) return false
-    if (entry.origin === 'subagent') return false
+    if (entry.origin === 'subagent' || entry.origin === 'side') return false
     if (entry.blank === true) return false
     if (archived.has(entry.id)) return false
     if (needle === '') return true
@@ -138,37 +139,52 @@ function sameIds(left, right) {
 
 /**
  * 建一个功能开关的读取器。load 读一次并通知订阅者；内容没变不通知。
- * @param {object} ctx 客户端上下文（未直接使用，留着给调用方和将来排查）。
- * @returns {{load: () => Promise<void>, has: (id: string) => boolean, subscribe: (listener: () => void) => () => void}} 读取器。
+ * @returns {{load: (options?: {fresh?: boolean}) => Promise<void>, has: (id: string) => boolean, subscribe: (listener: () => void) => () => void}} 读取器。
  */
-export function createFeatureStore(ctx) {
+export function createFeatureStore() {
   let ids = new Set()
   const listeners = new Set()
+  // 重连后只接受最新请求。新请求失败时保留原清单，不应用断线前的回答。
+  let inFlight, requested = 0
   const changed = () => { for (const listener of listeners) listener() }
-  const load = async () => {
-    let next
-    try {
-      const response = await fetch(FEATURES_PATH, { credentials: 'same-origin' })
-      if (response.status === 404) {
-        // 根行被关了，路由不在：按全关处理。
-        next = new Set()
-      } else if (response.ok) {
-        const body = await response.json()
-        if (typeof body !== 'object' || body === null || !Array.isArray(body.features)) return
-        next = new Set(body.features
-          .map(feature => (typeof feature === 'object' && feature !== null ? feature.id : undefined))
-          .filter(id => typeof id === 'string'))
-      } else {
-        // 5xx 等别的状态：保留上一次的清单。
+  /**
+   * 读一次清单。
+   * @param {{fresh?: boolean}} [options] fresh 为 true 是重连、插件清单变化这类要求拿到新版本的读取：不并入在途的那一次
+   *   （它拿到的可能是变化前的清单，也可能失败）。其余读取并入在途的那一次。
+   */
+  const load = ({ fresh = false } = {}) => {
+    if (inFlight !== undefined && !fresh) return inFlight
+    const mine = ++requested
+    const pending = (async () => {
+      let next
+      try {
+        const response = await fetch(FEATURES_PATH, { credentials: 'same-origin' })
+        if (response.status === 404) {
+          // 根行被关了，路由不在：按全关处理。
+          next = new Set()
+        } else if (response.ok) {
+          const body = await response.json()
+          if (typeof body !== 'object' || body === null || !Array.isArray(body.features)) return
+          if (body.features.some(item => typeof item?.id !== 'string' || !item.id.trim())) return
+          next = new Set(body.features.map(item => item.id))
+        } else {
+          // 5xx 等别的状态：保留上一次的清单。
+          return
+        }
+      } catch {
+        // 网络错误：保留上一次的清单。
         return
       }
-    } catch {
-      // 网络错误：保留上一次的清单。
-      return
-    }
-    if (sameIds(ids, next)) return
-    ids = next
-    changed()
+      if (mine !== requested) return
+      if (sameIds(ids, next)) return
+      ids = next
+      changed()
+    })()
+    inFlight = pending
+    // 重叠的读取里先结束的那一次不清掉后一次的在途标记。
+    const settled = () => { if (inFlight === pending) inFlight = undefined }
+    pending.then(settled, settled)
+    return pending
   }
   return {
     load,
@@ -178,6 +194,66 @@ export function createFeatureStore(ctx) {
       return () => { listeners.delete(listener) }
     },
   }
+}
+
+/**
+ * 窗口回到前台（focus 或 visibilityState === 'visible'）时触发一次刷新，合并同一次切换中连续派发的双事件，
+ * 且隐藏时不触发。返回注销函数。
+ * @param {() => void} reload 刷新回调。
+ * @param {number} [minGapMs] 连续事件的去重窗口（毫秒），默认 500。
+ * @returns {() => void} 注销函数。
+ */
+export function mountWindowFocusReload(reload, minGapMs = 500) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return () => {}
+  let lastAt = -Infinity
+  const trigger = () => {
+    if (document.visibilityState === 'hidden') return
+    const now = Date.now()
+    if (now - lastAt < minGapMs) return
+    lastAt = now
+    reload()
+  }
+  const reset = () => { lastAt = -Infinity }
+  const onVisible = () => {
+    if (document.visibilityState === 'hidden') reset()
+    else if (document.visibilityState === 'visible') trigger()
+  }
+  window.addEventListener('blur', reset)
+  window.addEventListener('focus', trigger)
+  document.addEventListener('visibilitychange', onVisible)
+  return () => {
+    window.removeEventListener('blur', reset)
+    window.removeEventListener('focus', trigger)
+    document.removeEventListener('visibilitychange', onVisible)
+  }
+}
+
+/**
+ * 顺序执行一组挂载函数（每个返回撤销函数）；其中任一步同步抛错时，逆序撤销前面已经成功的步骤，
+ * 再把原错抛回给调用方（如 reconcileFeatures），避免残留样式、事件定义或插槽。
+ * @param {object} app 传给每个挂载函数的入口上下文。
+ * @param {...((app: object) => () => void)} mounts 按顺序执行的挂载函数。
+ * @returns {() => void} 逆序撤销所有步骤的函数。
+ */
+export function mountSequence(app, ...mounts) {
+  const disposers = []
+  try {
+    for (const mount of mounts) disposers.push(mount(app))
+  } catch (error) {
+    while (disposers.length > 0) {
+      try { disposers.pop()?.() } catch { /* 回滚清理失败不掩盖原始挂载错误 */ }
+    }
+    throw error
+  }
+  return () => disposeFeatures(disposers)
+}
+
+function disposeFeatures(disposers) {
+  let failure
+  while (disposers.length > 0) {
+    try { disposers.pop()?.() } catch (error) { failure ??= error }
+  }
+  if (failure) throw failure
 }
 
 /**
@@ -211,3 +287,6 @@ export function reconcileFeatures(mounted, has, ui, app) {
     }
   }
 }
+
+/** 仅协调工作台内部的 Esc 处理，保留宿主停止快捷键。 */
+export const dismissedPreviewEvents = new WeakSet()

@@ -4,11 +4,11 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { presetHost } from './helpers/preset-host.mjs'
+import { presetHost, presetHostAvailable } from './helpers/preset-host.mjs'
 import { buildPacks } from '../scripts/build-packs.mjs'
 
 const ids = ['dsh-workbench-coding', 'dsh-workbench-full']
-const host = { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 60000 }
+const host = { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 60000 }
 function scratch(t) { const dir = mkdtempSync(join(tmpdir(), 'dwb-138-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir }
 function healthy(result) {
   for (const id of ids) {
@@ -31,7 +31,7 @@ const reconcile = `
   const base = structuredClone(loader.resolve('include').options.config.patches)
 `
 
-test('chore138 preset names and descriptions follow live DSH language including internal review', host, async () => {
+test('chore138 preset names and descriptions follow live DSH language', host, async () => {
   const result = await presetHost({ rows: [{ id: 'locale', config: { preference: 'en' } }], inspect: `
     const states = [await registry.list()]
     for (const preference of ['zh', 'en']) {
@@ -43,7 +43,7 @@ test('chore138 preset names and descriptions follow live DSH language including 
   healthy(result)
   for (const [index, roster] of result.extra.states.entries()) {
     const chinese = index === 1
-    for (const id of [...ids, 'dsh-workbench-readonly-review']) {
+    for (const id of ids) {
       const row = roster.find(row => row.id === id); assert(row)
       assert.equal(/[\u3400-\u9fff]/.test(row.name), chinese, row.name)
       assert.equal(/[\u3400-\u9fff]/.test(row.description), chinese, row.description)
@@ -53,10 +53,10 @@ test('chore138 preset names and descriptions follow live DSH language including 
 
 test('chore138 explicit preset locale overrides the DSH language', host, async () => {
   const result = await presetHost({ rows: [{ id: 'locale', config: { preference: 'en' } },
-    { id: 'dsh-workbench-presets', config: { locale: 'zh' } }, { id: 'dsh-workbench-local-review', config: { locale: 'zh' } }],
+    { id: 'dsh-workbench-presets', config: { locale: 'zh' } }],
     inspect: `await ctx.get('settings').update('locale', { preference: 'en' }); return { roster: await registry.list() }` })
   healthy(result)
-  for (const row of result.extra.roster.filter(row => [...ids, 'dsh-workbench-readonly-review'].includes(row.id))) assert.match(row.name, /[\u3400-\u9fff]/)
+  for (const row of result.extra.roster.filter(row => ids.includes(row.id))) assert.match(row.name, /[\u3400-\u9fff]/)
 })
 
 test('chore138 unrelated row toggles keep both presets present and retain MCP processes', host, async t => {
@@ -71,10 +71,14 @@ test('chore138 unrelated row toggles keep both presets present and retain MCP pr
       ${reconcile}
       const { readFileSync } = await import('node:fs')
       const started = () => readFileSync(${JSON.stringify(starts)}, 'utf8').trim().split('\\n').map(Number).sort()
+      const pluginManager = ctx.get('pluginManager')
+      const entry = (await pluginManager.listPlugins()).find(row => row.patchId === 'chore138-unrelated')
       const before = started(), missing = [], reads = []
       const timer = setInterval(() => { for (const id of ${JSON.stringify(ids)}) reads.push(registry.resolve(id).catch(() => missing.push(id))) }, 1)
       try {
-        for (const disabled of [false, true, false, true]) await reconcileProfilePatches(ctx.root, [...base, { id: 'chore138-unrelated', disabled }], 'chore138')
+        for (const disabled of [false, true, false, true]) {
+          await pluginManager.setPluginEnabled(entry.entryId, !disabled)
+        }
       } finally { clearInterval(timer) }
       await Promise.all(reads)
       await ctx.get('settings').update('locale', { preference: 'zh' })
@@ -107,7 +111,7 @@ test('chore138 presets row exposes bilingual plugin metadata through the officia
 })
 
 test('chore138 directories in any language server path omit LSP without breaking either preset',
-  { ...host, skip: !(process.env.DSH_APP && process.env.DSH_LSP_CONFIG && process.env.DSH_LSP_FIXTURES) && 'requires cached LSP fixtures' }, async t => {
+  { ...host, skip: !(presetHostAvailable() && process.env.DSH_LSP_CONFIG && process.env.DSH_LSP_FIXTURES) && 'requires cached LSP fixtures' }, async t => {
     const dir = scratch(t), { lsp } = JSON.parse(readFileSync(process.env.DSH_LSP_CONFIG, 'utf8'))
     for (const key of ['nodePath', 'serverPath', 'typescriptPath']) {
       const result = await presetHost({ dependencies: lspDependencies(), rows: [{ id: 'dsh-workbench-presets', config: { lsp: { ...lsp, [key]: dir } } }] })
@@ -132,26 +136,29 @@ for (const [label, fields] of [
   }
 })
 
-test('chore138 enabling standalone Essentials discovery filters Standard mode tools', host, async t => {
-  const dir = scratch(t), packageName = '@miint-sunny/dsh-workbench-essentials'
+test('chore138 Guard Desk keeps on-demand tool loading on for Code mode', host, async t => {
+  const dir = scratch(t), packageName = 'dsh-guard-desk'
   const source = buildPacks({ output: join(dir, 'packs') }).find(pack => pack.name === packageName).dir
-  const result = await presetHost({ packageName, source, rows: [{ id: 'dsh-workbench-tool-discovery', disabled: false }], inspect: `
-    const handle = await ctx.get('agents').create({ sessionId: 'small-discovery', meta: { cwd: process.cwd(), agentPreset: 'standard' },
-      setup: async scope => { await registry.mount(scope, 'standard') } })
+  const result = await presetHost({ packageName, source, inspect: `
+    const handle = await ctx.get('agents').create({ sessionId: 'small-discovery', meta: { cwd: process.cwd(), agentPreset: 'dsh-workbench-coding' },
+      setup: async scope => { await registry.mount(scope, 'dsh-workbench-coding') } })
     try {
       handle.agent.session.append('turn/start', { turn: 1 })
-      const defs = tools.definitions(handle.agent)
-      return { all: defs.map(t => t.name), visible: tools.selectExecutor(handle.agent).describe(defs).schemas.map(t => t.name), bundles: await ctx.get('pluginManager').listBundles() }
+      const visible = tools.getAll(handle.agent).map(t => t.name)
+      const discover = tools.get('workbench_discover_tools', handle.agent)
+      const matches = discover ? await discover.execute({ query: 'schedule_list' }, { agent: handle.agent }) : { matches: [] }
+      const all = [...new Set([...visible, ...matches.matches.map(value => value.split(' — ', 1)[0])])]
+      return { all, visible, bundles: await ctx.get('pluginManager').listBundles() }
     } finally { await handle.dispose() }
   ` })
-  assert(!result.roster.some(row => ids.includes(row.id)))
+  healthy(result)
   assert(result.extra.visible.includes('workbench_discover_tools'))
   assert(result.extra.visible.includes('read'))
   assert(result.extra.all.includes('schedule_list'))
   assert(!result.extra.visible.includes('schedule_list'))
   const row = result.extra.bundles.find(b => b.name === packageName).rows.find(r => r.rowId === 'dsh-workbench-tool-discovery')
-  assert.match(row.meta.description.zh, /标准模式/)
-  assert.match(row.meta.description.en, /Standard mode/)
+  assert.match(row.meta.description.zh, /代码模式/)
+  assert.match(row.meta.description.en, /Code mode/)
 })
 
 test('chore138 connected MCP disconnects visibly while both base presets stay healthy', host, async t => {
@@ -208,4 +215,11 @@ test('chore138 disabling the runtime during MCP handshake leaves no presets or c
   assert.deepEqual(result.extra.alive, [])
   assert.deepEqual(result.extra.finalPids, result.extra.pids)
   assert.deepEqual(result.extra.roster.filter(row => ids.includes(row.id)), [])
+})
+
+test('预设宿主路径不存在时与未指定一样跳过', async t => {
+  const dir = scratch(t)
+  assert.equal(presetHostAvailable(join(dir, 'missing.app')), false)
+  assert.equal(presetHostAvailable(''), false)
+  assert.equal(presetHostAvailable(dir), true)
 })

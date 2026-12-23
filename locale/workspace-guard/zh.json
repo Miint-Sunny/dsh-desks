@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "保护 DSH 数据和工作区",
-    "description": "智能体要改动 DSH 的 storages、sessions 目录，或移动、删除已登记的工作区文件夹时，先请求人工审批；放行规则不代答，自动审查不放行。"
+    "title": "DSH 数据和工作区保护",
+    "description": "智能体可能改动 DSH 的 sessions 或 storages 文件夹，或移动、删除工作区文件夹时，请求人工审批。完全权限下和子智能体中的此类操作会被阻止。"
   }
 }

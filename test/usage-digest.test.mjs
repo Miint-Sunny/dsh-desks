@@ -105,3 +105,21 @@ test('feat#273 主请求行的 added：DSH 记下的新增工具，只算给紧�
   ])
   assert.equal('added' in d.rows.find(r => r.kind === 'attempt'), false, '失败的尝试不是主请求')
 })
+
+test('版本 4 工具结果沿用逐码点累加后的舍入', () => {
+  const source = fixture()
+  const result = source.events.find(e => e.type === 'tool/result')
+  result.data.message.content = [{ type: 'text', text: 'a'.repeat(108) }]
+  assert.equal(mod.digestSession(source).tools[0].tok, 40)
+})
+
+test('FW1-38 同调用替换工具结果只更新上下文，不新增耗时和错误', () => {
+  const source = fixture()
+  const before = mod.digestSession(source)
+  const original = source.events.find(event => event.type === 'tool/result')
+  for (const surfaceOp of [undefined, { op: 'replace', startSeq: original.seq, endSeq: original.seq }]) {
+    const next = { ...original, seq: source.events.at(-1).seq + 1, time: original.time + 40, surfaceOp,
+      data: { ...original.data, message: { ...original.data.message, content: 'x', isError: true } } }
+    assert.deepEqual(mod.digestSession({ ...source, events: [...source.events, next] }).tools, before.tools)
+  }
+})

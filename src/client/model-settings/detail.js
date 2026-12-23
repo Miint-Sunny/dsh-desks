@@ -4,7 +4,7 @@
 const HEADER_STATUS = new Set(['statusSignedIn', 'statusCatalogError', 'statusUnknown', 'statusNotRunning', 'statusNotRunningWhy'])
 
 function DetailHeader({ app, snapshot, row, go, saved, notice, action }) {
-  const meta = metaOf(row)
+  const meta = metaOf(app, row)
   const status = statusOf(app, snapshot, row)
   const headerStatus = HEADER_STATUS.has(status.key) ? status : undefined
   return h(Fragment, null,
@@ -31,6 +31,87 @@ function AccountDetail({ app, snapshot, row, go }) {
 }
 
 const isRecordValue = value => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const MODEL_OVERRIDE_FIELDS = {
+  contextWindow: 'contextWindow', maxTokens: 'maxTokens', input: 'inputTypes', inputModalities: 'inputTypes',
+  reasoningEfforts: 'modelReasoning', name: 'modelName', compat: 'modelCompat',
+}
+
+function modelOverrideFieldLabel(app, field) {
+  return app.t(MODEL_OVERRIDE_FIELDS[field] ?? field)
+}
+
+function modelOverrideValueText(app, field, value) {
+  if (field === 'contextWindow' || field === 'maxTokens') return formatCapacity(value)
+  if (field === 'input' || field === 'inputModalities') return (Array.isArray(value) ? value : []).map(item => app.t(item === 'image' ? 'inputImage' : 'inputText')).join(punctuation(app).list)
+  if (field === 'reasoningEfforts') return Object.entries(value ?? {}).map(([level, wire]) => level + punctuation(app).colon + (wire === null ? app.t('modelValueDisabled') : wire)).join(punctuation(app).list)
+  if (typeof value === 'number') return formatCapacity(value)
+  if (typeof value === 'string') return value
+  if (typeof value === 'boolean') return app.t(value ? 'modelValueEnabled' : 'modelValueDisabled')
+  if (isRecordValue(value)) {
+    return Object.entries(value).map(([key, item]) => {
+      const label = key.replace(/([a-z0-9])([A-Z])/gu, '$1 $2')
+      const display = typeof item === 'boolean' ? app.t(item ? 'modelValueEnabled' : 'modelValueDisabled')
+        : Array.isArray(item) ? item.join(punctuation(app).list)
+          : isRecordValue(item) ? app.t('followCustomValues', { count: Object.keys(item).length }) : String(item)
+      return label + punctuation(app).colon + display
+    }).join(punctuation(app).list)
+  }
+  if (Array.isArray(value)) return value.map(item => typeof item === 'string' || typeof item === 'number' ? item : app.t('customized')).join(punctuation(app).list)
+  return String(value)
+}
+
+function PendingModelEditPrompt({ app, pending, promptRef, onCancel, onChoice, onContinue }) {
+  const ready = pending.conflicts.every(item => pending.choices[item.key] !== undefined)
+  const action = pending.invalid.length > 0 && pending.mergeIds.length > 0 ? 'invalidOverridesMergeRemove'
+    : pending.invalid.length > 0 ? 'invalidOverridesRemove' : 'retiredOverrideMergeContinue'
+  return h('section', { ref: promptRef, className: 'dms-fold dms-invalid-overrides' },
+    pending.invalid.length === 0 ? null : h('p', { className: 'dms-note dms-warn', role: 'status' },
+      app.t('invalidOverridesPrompt', { models: pending.invalid.join(punctuation(app).list) })),
+    pending.mergeIds.length === 0 ? null : h('p', { className: 'dms-note dms-warn', role: 'status' },
+      app.t('retiredOverrideMergePrompt', { models: pending.mergeIds.join(punctuation(app).list) })),
+    pending.conflicts.map(item => h('div', { key: item.key, className: 'dms-field' },
+      h('label', { className: 'dms-label', htmlFor: 'dms-override-choice-' + item.key },
+        app.t('retiredOverrideFieldConflict', { model: item.model, field: modelOverrideFieldLabel(app, item.field) })),
+      h('select', {
+        id: 'dms-override-choice-' + item.key, className: 'dms-select dms-select-full',
+        value: pending.choices[item.key] ?? '',
+        'aria-label': app.t('retiredOverrideChoice', { model: item.model, field: modelOverrideFieldLabel(app, item.field) }),
+        onChange: event => onChoice(item.key, event.target.value),
+      },
+      h('option', { value: '', disabled: true }, app.t('retiredOverrideChoicePlaceholder')),
+      h('option', { value: 'row' }, app.t('retiredOverrideKeepRow', { value: modelOverrideValueText(app, item.field, item.rowValue) })),
+      h('option', { value: 'saved' }, app.t('retiredOverrideKeepSaved', { value: modelOverrideValueText(app, item.field, item.savedValue) }))))),
+    h('div', { className: 'dms-row' },
+      h(ui.Button, { variant: 'outline', onClick: onCancel }, app.t('cancel')),
+      h(ui.Button, { variant: 'outline', disabled: !ready, onClick: onContinue }, app.t(action))))
+}
+
+/** 恢复摘要突出保留的修改，完整恢复名单按需展开。 */
+function FollowCatalogDialog({ app, plan, onCancel, onConfirm }) {
+  const overrides = Object.entries(plan.overrides)
+  const invalid = plan.invalid ?? []
+  const changes = overrides.reduce((total, [, fields]) => total + Object.keys(fields).length, 0)
+  const overrideText = (model, fields) => Object.entries(fields).map(([field, value]) => app.t('followField', {
+    model, field: modelOverrideFieldLabel(app, field), value: modelOverrideValueText(app, field, value),
+  })).join(punctuation(app).clause)
+  return h(ui.Modal, {
+    open: true, title: app.t('followCatalogTitle'), closeLabel: app.t('close'), description: app.t('followCatalogDescription'), className: 'dms-cdlg', onClose: onCancel,
+    footer: h(Fragment, null,
+      h(ui.Button, { variant: 'outline', onClick: onCancel }, app.t('cancel')),
+      invalid.length > 0
+        ? h(ui.Button, { variant: 'primary', disabled: plan.blocked.length > 0, onClick: () => onConfirm(true) }, app.t('followCatalogRemoveInvalid'))
+        : h(ui.Button, { variant: 'primary', disabled: plan.blocked.length > 0, onClick: () => onConfirm(false) }, app.t('followCatalog'))),
+  }, h('div', { className: 'dms-follow-body' },
+    h('p', { className: 'dms-note' }, app.t('followCatalogSummary', { models: plan.restored.length, changes, order: app.t(plan.orderChanged ? 'followCatalogOrderChanged' : 'followCatalogOrderSame') })),
+    overrides.map(([model, fields]) => h('p', { key: model, className: 'dms-note' }, overrideText(model, fields))),
+    plan.moved.map(model => h('p', { key: model.id, className: 'dms-note' }, app.t('followCatalogMove', { model: model.id, protocol: protocolLabel(app, model.__api) }))),
+    invalid.map(item => h('p', { key: `invalid-${item.id}`, className: 'dms-note dms-err', role: 'alert' }, app.t('followCatalogInvalidOverride', { model: item.id, fields: overrideText(item.id, item.fields) }))),
+    plan.blocked.map(item => h('p', { key: item.model, className: 'dms-note dms-err', role: 'alert' }, app.t(item.key, { model: item.model }))),
+    plan.restored.length === 0 ? null : h('details', { className: 'dms-follow-group' },
+      h('summary', null, app.t('followCatalogRestored', { count: plan.restored.length })),
+      h('ul', { className: 'dms-follow-list' }, plan.restored.map(id => h('li', { key: id, className: 'dms-mono' }, id))))))
+}
 
 /**
  * 目录外的模型实际发往哪里：每种协议一行。原提供商在自定义设置里写了地址时，它和安装包目录的地址都能选，并写明为什么要选；
@@ -66,7 +147,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const path = row.entry.settingsPath
   const family = namespace.ns === 'llm-deepseek' ? 'deepseek' : 'pi-ai'
   const declared = row.entry.declared === true
-  const meta = metaOf(row)
+  const meta = metaOf(app, row)
   const readOnly = !snapshot.writable
   const userOf = (view) => {
     const value = schema.getPath(view.user, path)
@@ -74,11 +155,17 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   }
   const [base, setBase] = useState(() => ({ original: userOf(namespace), revision: namespace.revision }))
   const [draft, setDraft] = useState(() => structuredClone(base.original ?? {}))
-  // 密钥的草稿：undefined 没动；字符串是新输入的；{ remove: true } 是要清除，removed 表示凭据已经清掉、配置还没写完。
+  const [followCatalogPlan, setFollowCatalogPlan] = useState(undefined)
+  const [pendingModelEdit, setPendingModelEdit] = useState(undefined)
+  const pendingModelEditRef = useRef(undefined)
+  useEffect(() => {
+    if (pendingModelEdit !== undefined) pendingModelEditRef.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [pendingModelEdit])
+  // 密钥的草稿：undefined 没动；字符串是新输入的；清除时记下当时所见的凭据名和修订号。
   const [keyDraft, setKeyDraft] = useState(undefined)
   const keyDirty = keyDraft !== undefined
   // 换密钥时别的提供商也在用这个凭据名：选 both 两边一起换，only 只给这一家另起凭据名（feat#174）。
-  const [replaceMode, setReplaceMode] = useState(undefined)
+  const [replacement, setReplacement] = useState(undefined)
   // 配置已把这一家改点名到新凭据名、但后面的 storeCredential 失败且快照还没重读时记住它，防止切回旧凭据名或再次递增。
   const [committedKeyRef, setCommittedKeyRef] = useState(undefined)
   // ---- 目录外的模型（协议混合的提供商的伴随条目，Provider ID 为 <这一家>--<协议简称>）----
@@ -100,8 +187,13 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const fallback = schema.getPath(namespace.value, path) ?? {}
   const inheritedProfile = schema.getPath(namespace.base, path) ?? {}
   const urlNow = (draft.baseURL ?? fallback.baseURL ?? row.entry.defaultBaseURL ?? '').trim()
+  const catalogOverrides = isRecordValue(inheritedProfile.modelOverrides) ? inheritedProfile.modelOverrides : {}
   // 别处改了这份设置、这一页又没有未保存的修改时，直接换成最新的值。
   useEffect(() => {
+    if (followCatalogPlan !== undefined && namespace.revision !== followCatalogPlan.revision) {
+      setFollowCatalogPlan(undefined)
+      setNotice({ ok: false, text: app.t('followCatalogChanged') })
+    }
     if (dirty || namespace.revision === base.revision) return
     const original = userOf(namespace)
     setBase({ original, revision: namespace.revision })
@@ -117,11 +209,18 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const [savedHere, setSavedHere] = useState(saved === provider)
   const [notice, setNotice] = useState(undefined)
   const [inherited, setInherited] = useState(undefined)
+  const [catalogFailed, setCatalogFailed] = useState(false)
+  const installedCatalogRows = (inherited ?? []).map(candidate => adoptCandidate(candidate, family, urlNow))
+  const catalogBaseRows = catalogRowsWithOverrides(installedCatalogRows, catalogOverrides)
   // 打开详情时读一次安装包目录，只为拿每个模型默认的输入类型和「数据不全」的判断：DSH 本机回答，不发请求（官方页同样这样做）。
   useEffect(() => {
     if (family !== 'pi-ai' || declared) return undefined
     let live = true
-    void app.ops.discoverModels(namespace.ns, { provider }).then((answer) => { if (live) setInherited(answer.kind === 'found' ? answer.models : []) })
+    void app.ops.discoverModels(namespace.ns, { provider }).then(answer => {
+      if (!live) return
+      setCatalogFailed(answer.kind !== 'found')
+      setInherited(answer.kind === 'found' ? answer.models : [])
+    }).catch(() => { if (live) setCatalogFailed(true) })
     return () => { live = false }
   }, [provider])
   // 协议混合的提供商要知道目录里每个模型的协议、每种协议的地址和兼容开关：宿主端只读安装包目录，不发请求。
@@ -135,8 +234,13 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       .catch(() => { if (live) setCatalogInfo({ ok: false }) })
     return () => { live = false }
   }, [provider])
-  const ownModels = Array.isArray(draft.models) ? modelDrafts(draft.models) : undefined
-  const rowsNow = ownModels ?? (family === 'deepseek' || declared ? modelDrafts(fallback.models) : (inherited ?? []).map(candidate => adoptCandidate(candidate, family, urlNow, snapshot.capabilities)))
+  const effectiveProfile = effectiveModelProfile(inheritedProfile, draft)
+  const ownModels = hasFixedModels(draft) ? modelDrafts(draft.models) : undefined
+  const fixedModels = hasFixedModels(effectiveProfile)
+  const rowsNow = family === 'deepseek' || declared ? modelDrafts(draft.models ?? fallback.models)
+    : fixedModels ? modelDrafts(effectiveProfile.models) : catalogRowsWithOverrides(catalogBaseRows, draft.modelOverrides)
+  const missingOverrideIds = Object.keys(draft.modelOverrides ?? {}).filter(id => inherited !== undefined && !inherited.some(model => model.id === id))
+  const catalogEmpty = !catalogFailed && inherited !== undefined && inherited.length === 0
   const inputDefaults = useMemo(() => new Map((inherited ?? []).map(candidate => [candidate.id, candidate.inputModalities])), [inherited])
   const catalogIds = useMemo(() => (family === 'pi-ai' && !declared && inherited !== undefined ? new Set(inherited.map(candidate => candidate.id)) : undefined), [inherited])
   const group = snapshot.catalog?.groups.find(candidate => candidate.id === provider)
@@ -177,28 +281,32 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       const route = companionRoute(provider, api)
       if (!isRecordValue(providers) || providers[route] === undefined || ownRoutes.has(route)) return []
       const named = snapshot.rows.find(candidate => candidate.entry.provider === route)
-      return [[api, named === undefined ? route : metaOf(named).name]]
+      return [[api, named === undefined ? route : metaOf(app, named).name]]
     }))
   }, [namespace.value, snapshot.rows])
   const configuredRows = snapshot.rows.filter(candidate => candidate.configured === true)
   const otherUsers = ref => credentialUsers(configuredRows, ref, provider).filter(notOwnCompanion)
   const keyView = keyViewOf(row, otherUsers(keyRef))
-  const showKey = needsKey(row) || protocolNeedsKey(protocol)
+  const keyRequired = protocolNeedsKey(protocol) || row.apiKeyEnv !== undefined || (row.entry.nativeAuth?.env?.length ?? 0) > 0
+  const showKey = needsKey(row) || keyRequired
   const keyText = typeof keyDraft === 'string' ? keyDraft : ''
   const keyValue = keyText.trim()
   const keyFailure = apiKeyFailure(keyText)
   // 存这把新密钥会改到别的提供商也在用的凭据名（点名的，或已配置且按目录环境变量读取的非同源入口）：能改 apiKeyEnv 的命名空间让人选两边一起换或只换这一家，改不了的照旧拦下（TS-001、feat#174）。
   const canSetKeyRef = namespace.ns === 'llm-pi-ai' || namespace.ns === 'llm-deepseek' || schema.nodeAtPath(rootSchema, [...path, 'apiKeyEnv']) !== undefined
   const replaceSharers = keyValue.length > 0 ? credentialReplaceSharers(snapshot.rows, effectiveKeyRef, row).filter(notOwnCompanion) : []
+  const sharing = JSON.stringify([effectiveKeyRef, ...replaceSharers.slice().sort()])
+  const replaceMode = replacement?.sharing === sharing ? replacement.mode : undefined
+  const setReplaceMode = mode => setReplacement(mode ? { mode, sharing } : undefined)
   const keyTaken = canSetKeyRef ? undefined : keyRefTakenText(app, snapshot, effectiveKeyRef, replaceSharers, 'keyRefTakenSave')
   const replaceWith = canSetKeyRef && replaceSharers.length > 0 ? sharersLabel(app, snapshot, replaceSharers) : undefined
-  const separate = useSeparateKeyRef(app, snapshot.rows, effectiveKeyRef, replaceWith !== undefined, committedKeyRef)
+  const separate = useKeyDestination(app, snapshot.rows, effectiveKeyRef, replaceWith !== undefined, !!committedKeyRef && !!keyValue)
   const onlyRef = separate.ref
   const replaceChoice = replaceWith === undefined ? undefined : [
     { value: 'both', label: app.t('keyReplaceBoth'), note: spaced(app.t('keyReplaceBothNote', { provider: replaceWith })) },
-    { value: 'only', label: spaced(app.t('keyReplaceOnly', { name: metaOf(row).name })), note: spaced(app.t('keyReplaceOnlyNote', { ref: onlyRef, provider: replaceWith })) },
+    { value: 'only', label: spaced(app.t('keyReplaceOnly', { name: metaOf(app, row).name })), note: spaced(app.t('keyReplaceOnlyNote', { ref: onlyRef, provider: replaceWith })) },
   ]
-  const replacePending = replaceChoice !== undefined && (replaceMode === undefined || (replaceMode === 'only' && separate.pending))
+  const replacePending = separate.blocked || replaceChoice !== undefined && (replaceMode === undefined || (replaceMode === 'only' && separate.pending))
   // 清除后接上的环境变量：目录给的第一个不是登录凭据的名字。
   const envFallback = (row.entry.nativeAuth?.env ?? []).find(name => !/oauth/i.test(name) && name !== keyRef)
   const keyHint = keyHintOf(app, keyView, keyDraft, keyView.state === 'saved' ? envFallback : undefined)
@@ -206,6 +314,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     ? keyRefTakenText(app, snapshot, keyRef, otherUsers(keyRef), 'keyTakenNoClear') : undefined
   const geminiKeyMissing = protocolNeedsKey(protocol) && keyView.state === 'unset' && keyValue.length === 0
 
+  const protocolBlocked = declared && protocol !== base.original?.api && geminiKeyMissing
   // ---- 检查连接 ----
   const check = snapshot.checks.get(provider)
   const [checking, setChecking] = useState(false)
@@ -214,18 +323,25 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     ? group.models.map(model => model.id)
     : rowsNow.map(model => model.id).filter(id => typeof id === 'string' && id.length > 0)
   const checkModel = pickCheckModel(knownIds, defaultModel)
+  const checkVersion = useRef(0)
+  useEffect(() => () => { checkVersion.current++ }, [provider, namespace.revision, checkModel, row.checkInput])
+  const checkChanged = draft.baseURL !== base.original?.baseURL || draft.api !== base.original?.api
+    || JSON.stringify(draft.models) !== JSON.stringify(base.original?.models)
+    || JSON.stringify(draft.modelOverrides) !== JSON.stringify(base.original?.modelOverrides)
   const runCheck = async () => {
+    if (checkBlocked !== undefined) return
+    const version = ++checkVersion.current
     if (checkModel === undefined) { app.store.setCheck(provider, { ok: false, reason: 'noModel' }); return }
     setChecking(true)
     try {
       const result = await app.ops.check(provider, checkModel)
+      if (version !== checkVersion.current) return
       app.store.setCheck(provider, { ...result, model: result.model ?? checkModel })
     } finally {
       setChecking(false)
     }
   }
-  // 检查只用已保存的密钥：密钥有改动没保存时不让点，免得用旧密钥查出误导的结果。
-  const checkBlocked = keyDirty ? app.t('keyCheckPending') : showKey && keyView.state === 'unset' ? app.t('checkNeedsKey') : undefined
+  const checkBlocked = keyDirty ? app.t('keyCheckPending') : checkChanged ? app.t('checkNeedsSave') : keyRequired && keyView.state === 'unset' ? app.t('checkNeedsKey') : undefined
 
   // ---- 自定义设置、协议、重试策略 ----
   const [customizedOpen, setCustomizedOpen] = useState(false)
@@ -242,16 +358,22 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   // 自定义的提供商：手动选了协议就只问它；自动时先问已保存的协议，问不通再按地址猜的顺序换。
   const probeOrder = protocolMode === 'manual' && protocol !== undefined ? [protocol]
     : [...new Set([...protocol === undefined ? [] : [protocol], ...protocolProbeOrder(urlNow, protocols)])]
+  // 自动探测写回的协议是本次请求的结果，只有手选协议才使它作废。
+  const discoveryInput = useMemo(() => ({}), [
+    provider, namespace.revision, urlNow, protocolMode, protocolMode === 'manual' ? protocol : undefined,
+    effectiveKeyRef, keyDraft, row.checkInput,
+  ])
   const discover = family !== 'pi-ai' ? undefined
     : !declared ? catalogDiscover(app, namespace.ns, provider, meta.name, catalogInfo?.ok === true && catalogInfo.mixed === true ? { ...catalogInfo, occupied } : undefined)
-      : endpointDiscover(app, namespace.ns, { provider, ...draft.baseURL === undefined ? {} : { baseURL: draft.baseURL }, ...keyValue.length > 0 ? { apiKey: keyValue } : {} },
+      : endpointDiscover(app, namespace.ns, { provider, baseURL: urlNow, ...keyValue.length > 0 ? { apiKey: keyValue } : {} },
         probeOrder,
         (api) => { if (protocolMode === 'auto' && api !== protocol) setField('api', api) })
   // 自定义的提供商：要清除密钥时不能拿它去问；Gemini API 没有密钥时问也是被拒。
   // 目录里的提供商由宿主端用已保存的密钥和地址去问：密钥或 API 地址有没保存的改动时，问出来的和页面上的对不上，先保存再问（和检查连接一样）。
   const savedUrlChanged = (draft.baseURL ?? '') !== (base.original?.baseURL ?? '')
   const discoverBlocked = keyDraft !== undefined && typeof keyDraft === 'object' ? app.t('keyRemovePending')
-    : !declared && (keyValue.length > 0 || savedUrlChanged) ? app.t('fetchNeedsSave')
+    : declared && !isHttpUrl(urlNow) ? app.t('customBaseUrlInvalid')
+      : !declared && (keyValue.length > 0 || savedUrlChanged) ? app.t('fetchNeedsSave')
       : geminiKeyMissing && declared ? '' : undefined
 
   // 伴随条目的显示名 = 这一家的名字接协议名，对话的模型选择器里就显示它。
@@ -318,7 +440,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   // 这一家自己的模型目录里有安装包目录没有的模型 ID（例如改了某一行的 ID）：DSH 会拒绝保存，先在页面上写明怎么改，不让保存。
   const strayIds = mixedCatalog && Array.isArray(draft.models)
     ? modelDrafts(draft.models).map(model => model.id).filter(id => typeof id === 'string' && id.length > 0 && !catalogModelIds.has(id)) : []
-  const strayFailure = strayIds.length === 0 ? undefined : app.t('modelOutsideCatalog', { ids: strayIds.join('、'), provider: meta.name })
+  const strayFailure = strayIds.length === 0 ? undefined : app.t('modelOutsideCatalog', { ids: strayIds.join(punctuation(app).list), provider: meta.name })
   // 目录外的模型里填了安装包目录本来就有的 ID：能保存，只是重复了，提示改用「获取可用模型」加进这一家的目录。
   const catalogDuplicate = mixedCatalog ? companionDraft.find(model => typeof model.id === 'string' && catalogModelIds.has(model.id)) : undefined
   // 默认模型按「条目 + 模型 ID」认；协议改了还没保存时不能设为默认（条目还没建）。
@@ -359,14 +481,27 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
 
   // ---- 保存 ----
   const [saveState, setSaveState] = useState({ busy: false })
-  const modelFailure = validateModels(draft.models) ?? (catalogIds !== undefined ? validateReasoningByRow(draft.models, ownReasoning)
-    : allLevels.length > 0 ? validateReasoningEfforts(draft.models, reasoning.levelsOnly ? reasoning.levels : undefined) : undefined)
+  const modelFailure = validateModels(rowsNow) ?? (catalogIds !== undefined ? validateReasoningByRow(rowsNow, ownReasoning)
+    : allLevels.length > 0 ? validateReasoningEfforts(rowsNow, reasoning.levelsOnly ? reasoning.levels : undefined) : undefined)
   /** 保存失败的原因：DSH 说某个模型缺协议时换成中文说明，其余照 DSH 的原话。 */
   const saveFailedText = (message) => {
     const missingApi = /model "([^"]+)" needs an api/.exec(String(message ?? ''))
     return missingApi === null ? app.t('saveFailed', { message }) : app.t('saveNeedsApi', { model: missingApi[1], provider: meta.name })
   }
+  const canClearKey = (ref, revision) => {
+    const latest = app.store.getSnapshot()
+    const fresh = latest.namespaces.get(namespace.ns)
+    if (latest.status !== 'ready' || latest.credentialError || !latest.writable || fresh?.revision !== revision) return false
+    const target = latest.rows.find(item => item.entry.provider === provider && item.configured)
+    if (!target) return false
+    const companions = companionsOf(fresh)
+    const users = credentialUsers(latest.rows.filter(item => item.configured), ref, provider)
+      .filter(route => !Object.hasOwn(companions, route))
+    const view = keyViewOf(target, users)
+    return view.canClear && view.ref === ref
+  }
   const save = async () => {
+    if (replacePending || protocolBlocked) return
     if (modelFailure !== undefined) { setSaveState({ error: app.t('modelRowFailure', { index: modelFailure.index + 1, message: app.t(modelFailure.key) }) }); return }
     if (strayFailure !== undefined) { setSaveState({ error: strayFailure }); return }
     if (companionFailure !== undefined) { setSaveState({ error: app.t('modelRowFailure', { index: companionFailure.index + 1, message: app.t(companionFailure.key) }) }); return }
@@ -378,8 +513,10 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     const clearsDerivedRef = removing && family === 'pi-ai' && !declared && row.entry.nativeAuth !== undefined && draft.apiKeyEnv === deriveKeyRef(provider)
     let next = clearsDerivedRef ? Object.fromEntries(Object.entries(draft).filter(([key]) => key !== 'apiKeyEnv')) : draft
     // 只换这一家：配置改点名另起的凭据名，新密钥存到它下面；写配置以后快照可能重读或尚未重读，成功后再记住它（feat#174）。
-    const keyTarget = replaceChoice !== undefined && replaceMode === 'only' ? onlyRef : effectiveKeyRef
+    const keyTarget = separate.replacement ?? (replaceChoice !== undefined && replaceMode === 'only' ? onlyRef : effectiveKeyRef)
     if (keyTarget !== effectiveKeyRef) next = { ...next, apiKeyEnv: keyTarget }
+    const modelProblem = family === 'pi-ai' ? modelProfileProblem(next, inheritedProfile) : undefined
+    if (modelProblem !== undefined) { setSaveState({ error: app.t(modelProblem) }); return }
     // pi-ai 的配置只在要存 key 时才点名派生的凭据名，否则保留提供商自己的认证方式。
     if (family === 'pi-ai' && keyValue.length > 0 && row.apiKeyEnv === undefined && next.apiKeyEnv === undefined) next = { ...next, apiKeyEnv: effectiveKeyRef }
     if (path.length === 0) {
@@ -388,27 +525,100 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       if (problem !== undefined) { setSaveState({ error: problem }); return }
     }
     setSaveState({ busy: true })
-    if (removing && keyDraft.removed !== true) {
-      const removed = await app.ops.removeCredential(keyView.ref)
-      if (removed !== undefined) { setSaveState({ error: app.t('saveFailed', { message: removed }) }); return }
-      setKeyDraft({ remove: true, removed: true })
+    let writeView = namespace, writeRevision = base.revision
+    if (keyValue) {
+      await app.store.load()
+      const latest = app.store.getSnapshot()
+      const fresh = latest.namespaces.get(namespace.ns)
+      const target = latest.rows.find(item => item.entry.provider === provider)
+      const companions = fresh && companionsOf(fresh)
+      const users = target && companions && credentialReplaceSharers(latest.rows, effectiveKeyRef, target)
+        .filter(route => !Object.hasOwn(companions, route)).sort()
+      if (!latest.writable || latest.status !== 'ready' || latest.credentialError || !users
+        || keyRefOf(target) !== effectiveKeyRef || target.entry.settingsNs !== namespace.ns
+        || JSON.stringify(target.entry.settingsPath) !== JSON.stringify(path)
+        || effectiveKeyRef !== (base.original?.apiKeyEnv ?? inheritedProfile.apiKeyEnv ?? deriveKeyRef(provider))
+        || (!committedKeyRef && fresh.revision !== base.revision)) {
+        setSaveState({ conflict: true })
+        return
+      }
+      if (JSON.stringify([effectiveKeyRef, ...users]) !== sharing) {
+        setReplaceMode(undefined)
+        setSaveState(committedKeyRef ? { error: app.t('conflict') } : { conflict: true })
+        return
+      }
+      if (committedKeyRef) {
+        // 可接受别家的修订，但不能把旧的本家草稿写到被改过的配置或伴随条目上。
+        if (!target.configured || JSON.stringify(userOf(fresh)) !== JSON.stringify(base.original)
+          || JSON.stringify(companions) !== JSON.stringify(companionBase)) {
+          setSaveState({ conflict: true })
+          return
+        }
+        if (keyTarget === committedKeyRef && target.credential?.configured) {
+          separate.markTaken()
+          setSaveState({ error: app.t('keyProbeFailed') })
+          return
+        }
+        writeView = fresh
+        writeRevision = fresh.revision
+      }
+    }
+    if (removing) {
+      await app.store.load()
+      if (base.revision !== keyDraft.revision || !canClearKey(keyDraft.ref, keyDraft.revision)) {
+        setSaveState({ conflict: true })
+        return
+      }
     }
     // 原提供商和伴随条目的修改在同一次写入里完成；凭据名、地址变了，伴随条目同一次跟着改。
+    let companionRef = companionKeyRef(provider, next, row.entry.nativeAuth?.env)
+    if (companionsInvolved && !next.apiKeyEnv && !removing) {
+      const refs = [...new Set([deriveKeyRef(provider), ...(row.entry.nativeAuth?.env ?? []).filter(ref => /_API_KEY$/.test(ref))])]
+      const answer = await app.ops.describeCredentials?.(refs)
+      if (answer && !answer.ok) { setSaveState({ error: app.t('keyProbeFailed') }); return }
+      companionRef = refs.find(ref => answer?.value?.[ref]?.configured === true) ?? catalogInfo?.keyRef ?? companionRef
+    }
     const companionOps = !companionsInvolved ? [] : companionPlan({
       origin: provider, current: companionBase, wanted: companionWanted(),
-      keyRef: companionKeyRef(provider, next, row.entry.nativeAuth?.env), entries: companionEntriesFor(next), nameFor: companionNameFor,
+      keyRef: companionRef, entries: companionEntriesFor(next), nameFor: companionNameFor,
       taken: Object.keys(occupied).map(api => companionRoute(provider, api)),
     })
     // 默认模型在伴随条目里、这次换了协议：写入后把默认改到新条目（DSH 不会自己跟过去，会留在已经删掉的条目上）。
     const movedDefault = savedDefault === undefined ? undefined
       : companionDraft.find(model => model.__from === savedDefault.provider && model.id === savedDefault.model && parseCompanion(model.__from)?.api !== model.__api)
-    const ops = [...pathOps(path, base.original, next), ...companionOps]
+    const ownOps = family === 'pi-ai' && !declared ? modelProfileOps(path, base.original, next, pathOps) : pathOps(path, base.original, next)
+    const ops = [...ownOps, ...companionOps]
+    const binding = {
+      provider, ns: namespace.ns, path, changed: app.t(ops.length ? 'keyWriteChanged' : 'conflict'),
+      users: JSON.stringify(keyTarget === effectiveKeyRef ? replaceSharers.slice().sort() : []),
+      usersOf: (rows, current, view) => {
+        const companions = companionsOf(view)
+        return credentialReplaceSharers(rows, keyTarget, current).filter(id => !Object.hasOwn(companions, id))
+      },
+    }
+    const newKey = keyTarget !== effectiveKeyRef ? {
+      binding,
+      ref: keyTarget, value: keyValue,
+      refresh: revision => {
+        if (revision !== undefined) setBase(current => ({ ...current, revision }))
+        separate.refresh()
+      },
+    } : undefined
+    let keyError
+    let savedRevision = writeRevision
     if (ops.length > 0) {
-      const written = await app.ops.writeSettings(namespace.ns, ops, base.revision)
+      const written = await writeProviderSettings(app, writeView, ops, writeRevision, newKey)
+      keyError = written.keyError
       if (written.kind === 'conflict') { setSaveState({ conflict: true }); return }
       if (written.kind !== 'written') {
-        setSaveState({ error: removing ? app.t('keyRemoveApplied') : saveFailedText(written.message) })
+        setSaveState({ error: saveFailedText(written.message) })
         return
+      }
+      savedRevision = written.view.revision
+      if (removing) setKeyDraft({ ...keyDraft, revision: written.view.revision, committed: true })
+      if (checkChanged) {
+        checkVersion.current++
+        app.store.setCheck(provider, undefined)
       }
       // 写进去了：页头那条「保存后写入」的提示不再属实。没写成功时草稿还带着这些改动，提示留着。
       setNotice(undefined)
@@ -428,11 +638,30 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
         await moveDefault(movedDefault.id, companionRoute(provider, movedDefault.__api))
       }
     }
+    if (removing) {
+      // 写设置和迁移默认模型期间，其他窗口可能已经改了引用。
+      if (ops.length > 0) {
+        await app.store.load()
+        if (!canClearKey(keyDraft.ref, savedRevision)) {
+          setSaveState({ conflict: true, error: app.t('keyRemoveChanged') })
+          return
+        }
+      }
+      const removed = await app.ops.removeCredential(keyDraft.ref)
+      if (removed !== undefined) {
+        const committed = ops.length > 0 || keyDraft.committed
+        setSaveState({ error: app.t(committed ? 'keyRemoveApplied' : 'saveFailed', { message: removed }) })
+        return
+      }
+    }
     if (keyValue.length > 0) {
-      const stored = await app.ops.storeCredential(keyTarget, keyValue)
+      const stored = newKey ? keyError : await app.ops.storeCredential(keyTarget, keyValue, { binding, revision: savedRevision, createOnly: replaceMode === 'only' || committedKeyRef !== undefined, unavailable: app.t('keyProbeFailed') })
       if (stored !== undefined) { setSaveState({ error: app.t('saveFailed', { message: stored }) }); return }
     }
-    if (keyDirty) app.store.setCheck(provider, undefined)
+    if (keyDirty && !checkChanged) {
+      checkVersion.current++
+      app.store.setCheck(provider, undefined)
+    }
     setKeyDraft(undefined)
     setReplaceMode(undefined)
     setCommittedKeyRef(undefined)
@@ -459,22 +688,38 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const cancel = () => {
     // 草稿丢了：页头那条说明草稿改动的提示也不再属实。
     setNotice(undefined)
-    // 凭据已经清掉、配置没写完时「取消」只丢下这一页的修改；凭据回不来，所以重新读一次让密钥框显示真实状态。
-    if (typeof keyDraft === 'object' && keyDraft?.removed === true) void app.store.load()
-    setDraft(structuredClone(base.original ?? {}))
+    if (keyDraft?.committed) void app.store.load()
+    const newer = namespace.revision > base.revision
+    const original = newer ? userOf(namespace) : base.original
+    const companions = newer ? companionsOf(namespace) : companionBase
+    if (newer) {
+      setBase({ original, revision: namespace.revision })
+      setCompanionBase(companions)
+    }
+    setDraft(structuredClone(original ?? {}))
     setKeyDraft(undefined)
     setReplaceMode(undefined)
     setCommittedKeyRef(undefined)
-    setCompanionDraft(companionRowsOf(companionBase))
+    setCompanionDraft(companionRowsOf(companions))
     setCompanionUrlChoice({})
     setSaveState({ busy: false })
   }
 
   // ---- 删除 ----
-  // 别的提供商还在读这个凭据名（点名的，或目录给的环境变量名）时只删配置，凭据留着，确认框也照这个说（TS-001）。
-  const credentialRef = row.apiKeyEnv === deriveKeyRef(provider) && row.credential?.configured === true && row.credential.writable === true
-    && otherUsers(row.apiKeyEnv).length === 0 ? row.apiKeyEnv : undefined
-  const [deleteOpen, setDeleteOpen] = useState(false)
+  // 只有凭据名由本提供商派生、已配置且可写、且没有其他提供商共用时，删配置后才顺手清凭据（TS-001）。
+  const removableCredentialRefOf = (rows, targetRow) => {
+    if (targetRow?.apiKeyEnv !== deriveKeyRef(provider)) return undefined
+    if (targetRow.credential?.configured !== true || targetRow.credential.writable !== true) return undefined
+    const sharers = credentialUsers(rows.filter(candidate => candidate.configured === true), targetRow.apiKeyEnv, provider).filter(notOwnCompanion)
+    return sharers.length === 0 ? targetRow.apiKeyEnv : undefined
+  }
+  const credentialRef = removableCredentialRefOf(snapshot.rows, row)
+  const deleteTarget = (view, candidate) => JSON.stringify([
+    candidate.entry.settingsNs, candidate.entry.settingsPath, candidate.apiKeyEnv,
+    userOf(view), schema.getPath(view.value, path), companionsOf(view),
+  ])
+  const [deletePlan, setDeletePlan] = useState()
+  const confirmed = deletePlan ?? { credentialRef, ownRoutes, target: deleteTarget(namespace, row) }
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState(undefined)
   const confirmDelete = async () => {
@@ -483,19 +728,33 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     try {
       // 连同伴随条目一起删，同一次写入。按最新的配置找（这一页有未保存的修改时，页面上的那份不随别处的修改刷新），带上它的 revision。
       await app.store.load()
-      const fresh = app.store.getSnapshot().namespaces.get(namespace.ns) ?? namespace
+      const latest = app.store.getSnapshot()
+      const fresh = latest.namespaces.get(namespace.ns)
+      if (latest.status !== 'ready' || !latest.writable || !fresh) { setDeleteError(app.t('conflict')); return }
+      const freshRows = latest.rows ?? []
+      const freshRow = freshRows.find(candidate => candidate.entry.provider === provider)
+      // 重新读配置后按最新快照复核共享者；确认框打开期间可能已有新提供商共用了同一把凭据。
+      if (!freshRow?.removable || confirmed.target !== deleteTarget(fresh, freshRow)) { setDeleteError(app.t('conflict')); return }
       const companions = Object.keys(companionsOf(fresh))
+      const sameCompanions = companions.length === confirmed.ownRoutes.size && companions.every(route => confirmed.ownRoutes.has(route))
+      const freshCredentialRef = sameCompanions && !latest.credentialError &&
+        confirmed.credentialRef === removableCredentialRefOf(freshRows, freshRow) ? confirmed.credentialRef : undefined
       // 先写配置，成功后才删凭据：写配置冲突或失败时，凭据原样留着。
       const written = await app.ops.writeSettings(namespace.ns, [{ op: 'unset', path: [...path] }, ...companions.map(route => ({ op: 'unset', path: ['providers', route] }))], fresh.revision)
       if (written.kind === 'conflict') { setDeleteError(app.t('conflict')); return }
       if (written.kind !== 'written') { setDeleteError(written.message); return }
-      if (credentialRef !== undefined) {
-        const removed = await app.ops.removeCredential(credentialRef)
+      if (freshCredentialRef !== undefined) {
+        await app.store.load()
+        const after = app.store.getSnapshot()
+        const unused = after.status === 'ready' && after.writable && !after.credentialError
+          && after.namespaces.get(namespace.ns)?.revision === written.view.revision
+          && credentialUsers(after.rows.filter(r => r.configured), freshCredentialRef).length === 0
+        const removed = unused ? await app.ops.removeCredential(freshCredentialRef) : app.t('conflict')
         // 配置已经删了，这一页的提供商可能已经不在（自定义的提供商）：回到列表页，带着这条提示，写明留下的凭据名。
         if (removed !== undefined) {
           app.store.setCheck(provider, undefined)
           await app.store.load()
-          go({ page: 'list', notice: app.t('deleteCredentialLeft', { ref: credentialRef, message: removed }) })
+          go({ page: 'list', notice: app.t('deleteCredentialLeft', { ref: freshCredentialRef, message: removed }) })
           return
         }
       }
@@ -508,7 +767,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   }
 
   const busy = saveState.busy === true || deleting
-  const blockedSave = busy || readOnly || saveState.conflict === true || urlInvalid || keyFailure !== undefined || keyTaken !== undefined || replacePending
+  const blockedSave = busy || readOnly || protocolBlocked || saveState.conflict === true || urlInvalid || keyFailure !== undefined || keyTaken !== undefined || replacePending
     || retryFailure !== undefined || modelFailure !== undefined || strayFailure !== undefined || companionFailure !== undefined || companionBlock !== undefined
   // 输入新密钥时，选项已经说了谁也在用这个凭据名，不再挂「不能在这里清除」。
   const keyError = keyFailure !== undefined ? app.t(keyFailure) : keyTaken ?? (replaceChoice === undefined ? clearBlocked : undefined)
@@ -518,40 +777,156 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   // 目录外的模型（伴随条目）也是这一家的模型，单独一组；推理档位按各行自己的协议收窄。
   const capabilityTargets = () => ({
     list: [
-      { provider, name: meta.name, meta, tags: [meta.tag, declared ? app.t('customTag') : undefined].filter(Boolean), rows: rowsNow, endpoint: urlNow, family, levelsFor: ownReasoning, own: true },
+      { provider, revision: base.revision, name: meta.name, meta, tags: [meta.tag, declared ? app.t('customTag') : undefined].filter(Boolean), rows: rowsNow, endpoint: urlNow, family, levelsFor: ownReasoning, own: true },
       ...companionDraft.length === 0 ? [] : [{
-        provider: `${provider}--outside`, name: app.t('companionModels'), meta, tags: [], rows: companionDraft, endpoint: urlNow, family: 'pi-ai', levelsFor: companionReasoning,
+        provider: `${provider}--outside`, revision: base.revision, name: app.t('companionModels'), meta, tags: [], rows: companionDraft, endpoint: urlNow, family: 'pi-ai', levelsFor: companionReasoning,
       }],
     ],
     unreadable: [],
   })
   const applyCapabilityPlan = (plan) => {
+    for (const { target, changes } of plan.groups) {
+      const current = target.own ? rowsNow : companionDraft
+      if (changes.length && (target.revision !== namespace.revision || target.endpoint !== urlNow
+        || JSON.stringify(target.rows) !== JSON.stringify(current))) return { conflict: true }
+    }
     for (const group of plan.groups) {
       if (group.changes.length === 0) continue
       const next = applyCapabilityChanges(group.target.rows, group.changes)
-      if (group.target.own === true) setDraft(current => ({ ...current, models: next }))
+      if (group.target.own === true) setDraft(current => family === 'pi-ai' && !declared && inherited !== undefined
+        ? modelProfileForRows(current, next, catalogBaseRows, fixedModels, group.target.rows)
+        : { ...current, models: next })
       else setCompanionDraft(next)
     }
     return { models: plan.models, changes: plan.changes }
   }
+  const editModels = models => {
+    if (!models.length) { setNotice({ ok: false, text: app.t('modelLastRequired') }); return }
+    const identityChanged = models.length !== rowsNow.length || models.some((model, index) => model.id !== rowsNow[index]?.id)
+    const targetIds = new Set(models.map(model => model.id))
+    const overrides = isRecordValue(draft.modelOverrides) ? draft.modelOverrides : {}
+    const catalogIds = new Set(catalogBaseRows.map(model => model.id))
+    const mergeIds = models.filter(model => !catalogIds.has(model.id) && isRecordValue(overrides[model.id])).map(model => model.id)
+    const mergeSet = new Set(mergeIds)
+    const invalid = Object.keys(overrides).filter(id => !targetIds.has(id) && !mergeSet.has(id))
+    if (identityChanged && (invalid.length > 0 || mergeIds.length > 0)) {
+      const conflicts = mergeIds.flatMap(id => Object.entries(overrides[id]).flatMap(([field, savedValue]) => {
+        const model = models.find(entry => entry.id === id)
+        return model && Object.hasOwn(model, field) && JSON.stringify(model[field]) !== JSON.stringify(savedValue)
+          ? [{ key: JSON.stringify([id, field]), model: id, field, rowValue: model[field], savedValue }]
+          : []
+      }))
+      setPendingModelEdit({ models, invalid, mergeIds, conflicts, choices: {}, revision: base.revision, modelState: JSON.stringify([draft.models, draft.modelOverrides]) })
+      return
+    }
+    const next = family === 'pi-ai' && !declared
+      ? modelProfileForRows(draft, models, catalogBaseRows, fixedModels, rowsNow) : { ...draft, models }
+    const problem = family === 'pi-ai' ? modelProfileProblem(next, inheritedProfile) : undefined
+    if (problem) { setNotice({ ok: false, text: app.t(problem) }); return }
+    setDraft(next)
+  }
+  const setPendingModelEditChoice = (key, choice) => setPendingModelEdit(current => ({ ...current, choices: { ...current.choices, [key]: choice } }))
+  const continueModelEditAfterResolvingOverrides = () => {
+    const pending = pendingModelEdit
+    if (!pending) return
+    const latest = app.store.getSnapshot().namespaces?.get(namespace.ns)
+    if (latest?.revision !== pending.revision || pending.modelState !== JSON.stringify([draft.models, draft.modelOverrides])) {
+      setPendingModelEdit(undefined)
+      setNotice({ ok: false, text: app.t('followCatalogChanged') })
+      return
+    }
+    const profile = { ...draft, modelOverrides: { ...(draft.modelOverrides ?? {}) } }
+    const models = pending.models.map(model => {
+      if (!pending.mergeIds.includes(model.id)) return model
+      const saved = profile.modelOverrides[model.id]
+      const merged = { ...model }
+      for (const [field, value] of Object.entries(saved ?? {})) {
+        const key = JSON.stringify([model.id, field])
+        if (pending.choices[key] !== 'row') merged[field] = value
+      }
+      delete profile.modelOverrides[model.id]
+      return merged
+    })
+    for (const id of pending.invalid) delete profile.modelOverrides[id]
+    if (Object.keys(profile.modelOverrides).length === 0) delete profile.modelOverrides
+    const next = family === 'pi-ai' && !declared
+      ? modelProfileForRows(profile, models, catalogBaseRows, fixedModels, rowsNow)
+      : { ...profile, models }
+    const problem = family === 'pi-ai' ? modelProfileProblem(next, inheritedProfile) : undefined
+    if (problem) { setNotice({ ok: false, text: app.t(problem) }); setPendingModelEdit(undefined); return }
+    setDraft(next)
+    setPendingModelEdit(undefined)
+  }
+  const cancelPendingModelEdit = () => setPendingModelEdit(undefined)
+  const resetModelDefaults = () => {
+    setDraft(current => {
+      const next = { ...current }
+      delete next.modelOverrides
+      if (family !== 'pi-ai') delete next.models
+      return next
+    })
+  }
+  const resetAvailable = family === 'pi-ai' && !fixedModels && Object.keys(draft.modelOverrides ?? {}).length > 0
+    && Object.keys(inheritedProfile.modelOverrides ?? {}).length === 0
+  const modelState = () => JSON.stringify([draft.models, draft.modelOverrides, companionDraft, companionBase])
+  const closeStalePreview = () => { setFollowCatalogPlan(undefined); setNotice({ ok: false, text: app.t('followCatalogChanged') }) }
+  const openFollowCatalog = () => {
+    if (!inherited?.length || !fixedModels || hasFixedModels(inheritedProfile)) return
+    const plan = planCatalogFollowing({ ...draft, models: rowsNow }, catalogBaseRows, rowsNow)
+    const available = Object.keys(catalogProtocols ?? {})
+    const api = available.includes(ownProtocol) ? ownProtocol : available.length === 1 ? available[0] : undefined
+    const moved = []
+    const blocked = []
+    for (const model of plan.outside) {
+      const key = companionDraft.some(existing => existing.id === model.id) ? 'followCatalogDuplicate'
+        : api === undefined ? 'followCatalogProtocol' : occupied[api] !== undefined || addressFor(api, draft) === undefined ? 'followCatalogDestination' : undefined
+      if (key) blocked.push({ model: model.id, key })
+      else moved.push({ ...model, __api: api, __from: provider })
+    }
+    setFollowCatalogPlan({ ...plan, moved, blocked, revision: base.revision, ns: namespace.ns, path: JSON.stringify(path), original: structuredClone(base.original ?? {}), companionBase: structuredClone(companionBase), modelState: modelState() })
+  }
+  const confirmFollowCatalog = (removeInvalid = false) => {
+    const plan = followCatalogPlan
+    const latest = app.store.getSnapshot().namespaces?.get(namespace.ns)
+    if (!plan || plan.blocked.length || (plan.invalid?.length > 0 && !removeInvalid)) return
+    if (plan.revision !== base.revision || latest?.revision !== plan.revision || namespace.revision !== plan.revision || plan.ns !== namespace.ns
+      || plan.path !== JSON.stringify(path) || plan.modelState !== modelState()) { closeStalePreview(); return }
+    setDraft(current => {
+      const next = { ...current }
+      delete next.models
+      const overrides = { ...(plan.profile.modelOverrides ?? {}) }
+      if (removeInvalid) for (const item of plan.invalid ?? []) delete overrides[item.id]
+      if (Object.keys(overrides).length === 0) delete next.modelOverrides
+      else next.modelOverrides = overrides
+      return next
+    })
+    if (plan.moved.length) setCompanionDraft(current => [...current, ...plan.moved])
+    setFollowCatalogPlan(undefined)
+  }
   // 还在读安装包目录时（这一家的模型行还没到）入口先不亮，免得列出空的清单。
   const capabilityAction = readOnly ? null : h(CapabilitiesUpdate, {
     app, targets: capabilityTargets, onApply: applyCapabilityPlan,
-    onDone: result => setNotice({ ok: true, text: app.t('capDoneDraft', result) }),
-    disabled: busy || (family === 'pi-ai' && !declared && inherited === undefined),
+    capabilities: snapshot.capabilities, comparisonKey: JSON.stringify([provider, namespace.revision, protocol, schemaLevels, urlNow, rowsNow, companionDraft]),
+    onDone: result => setNotice(result.conflict ? { ok: false, text: app.t('conflict') } : { ok: true, text: app.t('capDoneDraft', result) }),
+    disabled: busy || (family === 'pi-ai' && !declared && inherited === undefined && !catalogFailed),
   })
   return h(Fragment, null,
     h(DetailHeader, { app, snapshot, row, go, saved: savedHere && !dirty, notice, action: capabilityAction }),
     row.entry.error === undefined || row.entry.active === false ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, row.entry.error),
+    catalogFailed ? h('p', { className: 'dms-note' }, app.t('followCatalogUnavailable')) : null,
+    catalogEmpty ? h('p', { className: 'dms-note' }, app.t('followCatalogEmpty')) : null,
+    missingOverrideIds.length === 0 ? null : h('p', { className: 'dms-note' }, app.t('modelOverridesMissing', { models: missingOverrideIds.join(punctuation(app).list) })),
     showKey ? h('div', { className: 'dms-field' },
       h(ApiKeyInput, {
         app, id: `dms-key-${provider}`, view: keyView, draft: keyDraft, disabled: readOnly || busy, invalid: keyFailure !== undefined,
         hint: shownHint?.text, hintTone: shownHint?.tone,
-        onDraft: (next) => { setKeyDraft(next); setSaveState({ busy: false }); if (typeof next !== 'string' || next.trim().length === 0) setReplaceMode(undefined) },
+        onDraft: (next) => { setKeyDraft(next?.remove ? { ...next, ref: keyView.ref, revision: namespace.revision } : next); setSaveState({ busy: false }); if (typeof next !== 'string' || next.trim().length === 0) setReplaceMode(undefined) },
       }),
       replaceChoice === undefined ? null : h(Fragment, null,
         h('p', { id: `dms-key-${provider}-choice-notice`, className: 'dms-hint' }, spaced(app.t('keyReplaceNotice', { ref: effectiveKeyRef, provider: replaceWith }))),
         h(KeyChoice, { id: `dms-key-${provider}-choice`, label: app.t('keyField'), describedBy: `dms-key-${provider}-choice-notice`, value: replaceMode, options: replaceChoice, disabled: readOnly || busy, onChange: setReplaceMode })),
+      separate.control(readOnly || busy),
+      replaceMode === 'only' ? h(SeparateKeyRetry, { app, retry: separate.retry }) : null,
       meta.keyUrl === undefined ? null : h('p', { className: 'dms-hint' }, h(ExternalLink, { href: meta.keyUrl }, app.t('keyGet'))))
       : h('p', { className: 'dms-hint' }, app.t('keyNotNeeded')),
     h('div', { className: 'dms-row' },
@@ -561,15 +936,32 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
           : h(State, { status: { tone: 'ok', text: app.t('checkOk', { model: check.model, seconds: (check.ms / 1000).toFixed(1), time: formatClock(app, check.at) }) } })),
     checkBlocked === undefined && check !== undefined && !check.ok
       ? h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('checkFailedLine', { reason: reasonText(app, check, meta, false), model: check.model ?? '', time: formatClock(app, check.at) })) : null,
+    pendingModelEdit === undefined ? null : h(PendingModelEditPrompt, {
+      app, pending: pendingModelEdit, promptRef: pendingModelEditRef,
+      onCancel: cancelPendingModelEdit,
+      onChoice: setPendingModelEditChoice,
+      onContinue: continueModelEditAfterResolvingOverrides,
+    }),
     h(ModelsEditor, {
       app, family, rows: rowsNow, inherited: ownModels === undefined && !declared, overridePending: ownModels !== undefined && base.original?.models === undefined,
-      disabled: readOnly || busy,
-      onChange: models => setDraft(current => ({ ...current, models })),
-      onReset: declared ? undefined : () => setDraft((current) => { const next = { ...current }; delete next.models; return next }),
+      disabled: readOnly || busy || (family === 'pi-ai' && !declared && catalogFailed && !hasFixedModels(draft) && Object.keys(draft.modelOverrides ?? {}).length > 0),
+      onChange: editModels,
+      onReset: declared ? undefined : family === 'pi-ai' ? (resetAvailable ? resetModelDefaults : undefined) : resetModelDefaults,
+      resetLabel: family === 'pi-ai' ? 'resetLocalOverrides' : undefined,
       reasoningLevels: reasoning.levels, levelsOnly: reasoning.levelsOnly, reasoningOf: catalogIds === undefined ? undefined : ownReasoning, inputDefaults, reasoningIds, defaultModel, catalogIds, savedIds, endpoint: urlNow,
       capabilities: snapshot.capabilities,
+      catalogFollowStatus: family === 'pi-ai' && !declared && fixedModels
+        ? {
+            fixed: true,
+            available: inherited?.length > 0 && !hasFixedModels(inheritedProfile),
+            messageKey: catalogFailed ? 'fixedModelsDirectoryFailed' : inherited === undefined ? 'fixedModelsDirectoryLoading' : hasFixedModels(inheritedProfile) ? 'fixedModelsInherited' : undefined,
+            missing: catalogBaseRows.filter(model => !rowsNow.some(current => current.id === model.id)).length,
+          }
+        : undefined,
+      onFollowCatalog: openFollowCatalog,
+      resetAvailable,
       onSetDefault: readOnly ? undefined : (model) => { void setDefault(model) },
-      discover, discoverBlocked,
+      discover, discoverBlocked, discoveryInput,
       // 协议混合的提供商：手动添加的模型放到下面的「目录外的模型」里，这里只留「获取可用模型」。
       hideAdd: mixedCatalog,
       extraRows: companionDraft,
@@ -578,6 +970,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
         .map(entry => ({ ...adoptCandidate(entry.candidate, 'pi-ai', urlNow, snapshot.capabilities), __api: entry.candidate.companionApi }))]),
       onRemoveExtra: id => setCompanionDraft(current => current.filter(model => model.id !== id)),
     }),
+    followCatalogPlan === undefined ? null : h(FollowCatalogDialog, { app, plan: followCatalogPlan, onCancel: () => setFollowCatalogPlan(undefined), onConfirm: confirmFollowCatalog }),
     strayFailure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, strayFailure),
     // 协议混合的提供商：没有目录外的模型时也列出这一块，「添加模型」在这里。
     companionDraft.length === 0 && !mixedCatalog ? null : h(ModelsEditor, {
@@ -586,7 +979,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       newRow: newCompanionApi === undefined ? undefined : () => ({ id: '', __api: newCompanionApi }),
       heading: app.t('companionModels'),
       headingMeta: companionDraft.length === 0 ? app.t('companionModelsEmpty')
-        : app.t('companionModelsMeta', { count: companionDraft.length, names: companionApis.map(companionNameFor).join('、') }),
+        : app.t('companionModelsMeta', { count: companionDraft.length, names: companionApis.map(companionNameFor).join(punctuation(app).list) }),
       protocolOptions: companionOptions, catalogIds: new Set(), reasoningOf: companionReasoning,
       protocolBlocked: api => (occupied[api] === undefined ? undefined : app.t('protocolOccupied', { protocol: protocolLabel(app, api), name: occupied[api] })),
       isDefault: isCompanionDefault, defaultPendingFor: companionDefaultPending,
@@ -609,55 +1002,85 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     h('button', { type: 'button', className: 'dms-disc', 'aria-expanded': customizedOpen ? 'true' : 'false', onClick: () => setCustomizedOpen(!customizedOpen) },
       h(customizedOpen ? ui.IconChevronDownOutlineRegular : ui.IconChevronRightOutlineRegular, { size: 14, className: 'dms-disc-ico' }), app.t('customized'),
       customizedOpen ? null : h('span', { className: 'dms-meta' }, app.t('customizedSummary'))),
-    customizedOpen ? h('div', { className: 'dms-fold' },
-      declared ? h(Field, { id: `dms-name-${provider}`, label: app.t('displayName') },
-        h(TextInput, { id: `dms-name-${provider}`, value: draft.displayName ?? '', placeholder: provider, disabled: readOnly || busy, onChange: text => setField('displayName', text) })) : null,
-      h(Field, { id: `dms-url-${provider}`, label: app.t('baseUrl'), error: urlInvalid ? app.t('customBaseUrlInvalid') : undefined,
-        hint: preview === undefined ? undefined : app.t('requestPreview', { url: preview }) },
-      h(TextInput, { id: `dms-url-${provider}`, value: baseUrlShown, disabled: readOnly || busy, invalid: urlInvalid,
-        placeholder: fallback.baseURL ?? row.entry.defaultBaseURL ?? app.t('baseUrlDefault'), onChange: text => setField('baseURL', text) })),
-      declared && protocol !== undefined ? (protocolMode === 'auto'
-        ? h('div', { className: 'dms-field' }, h('div', { className: 'dms-label' }, app.t('protocol')),
-          h('div', { className: 'dms-row' }, h('span', null, protocolLabel(app, protocol)), h('span', { className: 'dms-hint' }, app.t('protocolOnFetch')),
-            h('button', { type: 'button', className: 'dms-link', disabled: readOnly || busy, onClick: () => setProtocolMode('manual') }, app.t('changeProtocol'))))
-        : h('div', { className: 'dms-field' }, h('div', { className: 'dms-label' }, app.t('protocol')),
-          h(ui.SegmentedControl, { label: app.t('protocol'), value: protocol, disabled: readOnly || busy,
-            options: protocols.map(api => ({ value: api, label: protocolLabel(app, api) })), onChange: api => setField('api', api) }))) : null,
-      retryDefaults === undefined ? null : h(RetryPolicyEditor, {
-        app, idBase: `dms-retry-${provider}`, policy: draft.retryPolicy, defaults: retryDefaults, failure: retryFailure, disabled: readOnly || busy,
-        onChange: next => setDraft((current) => {
-          const copy = { ...current }
-          if (next === undefined) delete copy.retryPolicy
-          else copy.retryPolicy = next
-          return copy
-        }),
-      }),
-      h('div', { className: 'dms-grid2' },
-        h('div', { className: 'dms-field' }, h('div', { className: 'dms-label' }, app.t('routeId')), h('span', { className: 'dms-mono dms-idle' }, provider)),
-        showKey ? h('div', { className: 'dms-field' }, h('div', { className: 'dms-label' }, app.t('credentialName')), h('span', { className: 'dms-mono dms-idle' }, effectiveKeyRef)) : null),
-      h('p', { className: 'dms-hint' }, app.t('advancedHint'))) : null,
+    customizedOpen ? h(ProviderDetailAdvancedSection, {
+      app, provider, declared, draft, setField, setDraft, readOnly, busy, urlInvalid, preview,
+      baseUrlShown, fallback, row, protocol, protocolMode, setProtocolMode, protocols,
+      retryDefaults, retryFailure, showKey, effectiveKeyRef,
+    }) : null,
     retryFailure === undefined || customizedOpen ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, retryFailure.message),
-    row.removable && !readOnly ? h('button', { type: 'button', className: 'dms-danger', style: { marginTop: '8px' }, disabled: busy, onClick: () => { setDeleteError(undefined); setDeleteOpen(true) } },
+    row.removable && !readOnly ? h('button', { type: 'button', className: 'dms-danger', style: { marginTop: '8px' }, disabled: busy, onClick: () => { setDeleteError(undefined); setDeletePlan(confirmed) } },
       app.t('deleteProvider', { provider: meta.name })) : null,
-    dirty || saveState.conflict ? h('div', { className: 'dms-foot' },
-      saveState.conflict ? h('div', { className: 'dms-banner', style: { marginRight: 'auto' } },
-        h('p', { className: 'dms-note dms-warn' }, app.t('conflict')),
-        h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void reload() } }, app.t('reload')))
-        : saveState.error !== undefined ? h('p', { className: 'dms-note dms-err', role: 'alert' }, saveState.error)
-          : replaceChoice !== undefined && replaceMode === undefined ? h('p', { className: 'dms-note' }, spaced(app.t('keyReplaceChoose', { provider: replaceWith }))) : null,
-      h(ui.Button, { variant: 'outline', disabled: busy, onClick: cancel }, typeof keyDraft === 'object' && keyDraft?.removed === true ? app.t('close') : app.t('cancel')),
-      h(ui.Button, { variant: 'primary', disabled: blockedSave, onClick: () => { void save() } }, saveState.busy ? app.t('saving') : app.t('save'))) : null,
-    h(ui.Modal, {
-      open: deleteOpen, onClose: () => { if (!deleting) setDeleteOpen(false) },
-      closeLabel: app.t('close'),
-      title: app.t('deleteTitle', { provider: meta.name }),
-      description: [credentialRef === undefined ? app.t('deleteDescription', { provider: meta.name }) : app.t('deleteDescriptionWithCredential', { provider: meta.name }),
-        ...ownRoutes.size === 0 ? [] : [app.t('deleteDescriptionWithCompanions', { names: [...ownRoutes].map(route => companionNameFor(parseCompanion(route).api)).join('、') })]].join(''),
-      footer: h(Fragment, null,
-        h(ui.Button, { variant: 'outline', disabled: deleting, onClick: () => setDeleteOpen(false) }, app.t('cancel')),
-        h(ui.Button, { variant: 'outline', className: 'dms-btn-danger', disabled: deleting, onClick: () => { void confirmDelete() } },
-          deleting ? app.t('deleting', { provider: meta.name }) : app.t('deleteProvider', { provider: meta.name }))),
-    }, deleteError === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, deleteError)))
+    dirty || saveState.conflict ? h(ProviderDetailFooter, {
+      app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, cancel, save,
+    }) : null,
+    h(ProviderDetailDeleteModal, {
+      app, open: deletePlan !== undefined, deleting, onClose: () => setDeletePlan(undefined), meta, ...confirmed, companionNameFor, confirmDelete, deleteError,
+    }))
+}
+
+/** 提供商详情页的高级配置折叠区（显示名、API 地址、协议、重试策略、只读标识）。 */
+function ProviderDetailAdvancedSection({
+  app, provider, declared, draft, setField, setDraft, readOnly, busy, urlInvalid, preview,
+  baseUrlShown, fallback, row, protocol, protocolMode, setProtocolMode, protocols,
+  retryDefaults, retryFailure, showKey, effectiveKeyRef,
+}) {
+  return h('div', { className: 'dms-fold' },
+    declared ? h(Field, { id: `dms-name-${provider}`, label: app.t('displayName') },
+      h(TextInput, { id: `dms-name-${provider}`, value: draft.displayName ?? '', placeholder: provider, disabled: readOnly || busy, onChange: text => setField('displayName', text) })) : null,
+    h(Field, { id: `dms-url-${provider}`, label: app.t('baseUrl'), error: urlInvalid ? app.t('customBaseUrlInvalid') : undefined,
+      hint: preview === undefined ? undefined : app.t('requestPreview', { url: preview }) },
+    h(TextInput, { id: `dms-url-${provider}`, value: baseUrlShown, disabled: readOnly || busy, invalid: urlInvalid,
+      placeholder: fallback.baseURL ?? row.entry.defaultBaseURL ?? app.t('baseUrlDefault'), onChange: text => setField('baseURL', text) })),
+    declared && protocol !== undefined ? (protocolMode === 'auto'
+      ? h('div', { className: 'dms-field' }, h('div', { className: 'dms-label' }, app.t('protocol')),
+        h('div', { className: 'dms-row' }, h('span', null, protocolLabel(app, protocol)), h('span', { className: 'dms-hint' }, app.t('protocolOnFetch')),
+          h('button', { type: 'button', className: 'dms-link', disabled: readOnly || busy, onClick: () => setProtocolMode('manual') }, app.t('changeProtocol'))))
+      // 协议用下拉不用分段控件（照 DSH 官方模型页的协议选择）：四种协议名排不进分段控件的轨道。
+      : h('div', { className: 'dms-field' }, h('label', { className: 'dms-label', htmlFor: `dms-protocol-${provider}` }, app.t('protocol')),
+        h('select', {
+          id: `dms-protocol-${provider}`, className: 'dms-select dms-select-wide', value: protocol, disabled: readOnly || busy, 'aria-label': app.t('protocol'),
+          onChange: event => setField('api', event.target.value),
+        }, protocols.map(api => h('option', { key: api, value: api }, protocolLabel(app, api)))))) : null,
+    retryDefaults === undefined ? null : h(RetryPolicyEditor, {
+      app, idBase: `dms-retry-${provider}`, policy: draft.retryPolicy, defaults: retryDefaults, failure: retryFailure, disabled: readOnly || busy,
+      onChange: next => setDraft((current) => {
+        const copy = { ...current }
+        if (next === undefined) delete copy.retryPolicy
+        else copy.retryPolicy = next
+        return copy
+      }),
+    }),
+    h('div', { className: 'dms-grid2' },
+      h('div', { className: 'dms-field' }, h('div', { className: 'dms-label' }, app.t('routeId')), h('span', { className: 'dms-mono dms-idle' }, provider)),
+      showKey ? h('div', { className: 'dms-field' }, h('div', { className: 'dms-label' }, app.t('credentialName')), h('span', { className: 'dms-mono dms-idle' }, effectiveKeyRef)) : null),
+    h('p', { className: 'dms-hint' }, app.t('advancedHint')))
+}
+
+/** 提供商详情页底部的吸底保存/冲突栏。 */
+function ProviderDetailFooter({ app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, cancel, save }) {
+  return h('div', { className: 'dms-foot' },
+    saveState.conflict ? h('div', { className: 'dms-banner', style: { marginRight: 'auto' } },
+      h('p', { className: 'dms-note dms-warn', role: 'alert' }, saveState.error ?? app.t('conflict')),
+      h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void reload() } }, app.t('reload')))
+      : saveState.error !== undefined ? h('p', { className: 'dms-note dms-err', role: 'alert' }, saveState.error)
+        : replaceChoice !== undefined && replaceMode === undefined ? h('p', { className: 'dms-note' }, spaced(app.t('keyReplaceChoose', { provider: replaceWith }))) : null,
+    h(ui.Button, { variant: 'outline', disabled: busy, onClick: cancel }, keyDraft?.committed ? app.t('close') : app.t('cancel')),
+    h(ui.Button, { variant: 'primary', disabled: blockedSave, onClick: () => { void save() } }, saveState.busy ? app.t('saving') : app.t('save')))
+}
+
+/** 删除提供商的确认弹窗。 */
+function ProviderDetailDeleteModal({ app, open, deleting, onClose, meta, credentialRef, ownRoutes, companionNameFor, confirmDelete, deleteError }) {
+  return h(ui.Modal, {
+    open, onClose: () => { if (!deleting) onClose() },
+    closeLabel: app.t('close'),
+    title: app.t('deleteTitle', { provider: meta.name }),
+    description: [credentialRef === undefined ? app.t('deleteDescription', { provider: meta.name }) : app.t('deleteDescriptionWithCredential', { provider: meta.name }),
+      ...ownRoutes.size === 0 ? [] : [app.t('deleteDescriptionWithCompanions', { names: [...ownRoutes].map(route => companionNameFor(parseCompanion(route).api)).join(punctuation(app).list) })]].join(punctuation(app).sentence),
+    footer: h(Fragment, null,
+      h(ui.Button, { variant: 'outline', disabled: deleting, onClick: onClose }, app.t('cancel')),
+      h(ui.Button, { variant: 'outline', className: 'dms-btn-danger', disabled: deleting, onClick: () => { void confirmDelete() } },
+        deleting ? app.t('deleting', { provider: meta.name }) : app.t('deleteProvider', { provider: meta.name }))),
+  }, deleteError === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, deleteError))
 }
 
 function DetailPage({ app, snapshot, provider, go, saved }) {

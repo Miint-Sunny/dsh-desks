@@ -1,11 +1,11 @@
 /** 工作区信任（feat#121）的信任记录和两条路由。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, win32, posix } from 'node:path'
 import { createTrustStore, TRUST_FILE } from '../lib/workspace-trust-store.js'
-import { applyWorkspaceTrustRoutes, trustRefusal } from '../lib/workspace-trust.js'
+import { applyWorkspaceTrustRoutes, createDocumentBudget, trustRefusal } from '../lib/workspace-trust.js'
 import { enabledFeatures } from '../lib/features.js'
 
 function temp(t) {
@@ -47,6 +47,31 @@ test('文件坏了或形状不对时按全部没信任处理，不写回', (t) =
     assert.equal(store.isTrusted('/'), false)
     assert.equal(readFileSync(join(dir, TRUST_FILE), 'utf8'), bad)
   }
+})
+
+test('391.1-8 一条记录损坏时拒绝新增和撤销，保留其他记录及原始字节', t => {
+  const dir = temp(t)
+  const file = join(dir, TRUST_FILE)
+  const store = createTrustStore(dir)
+  const bytes = Buffer.from(JSON.stringify({ version: 1, workspaces: [
+    { path: '/w/a', trustedAt: '2026-11-13T03:20:00.000Z' },
+    { path: '/w/b', trustedAt: 'broken' },
+  ] }))
+  writeFileSync(file, bytes)
+  assert.equal(store.isTrusted('/w/a'), false)
+  assert.throws(() => store.trust('/w/c'))
+  assert.throws(() => store.revoke('/w/a'))
+  assert.deepEqual(readFileSync(file), bytes)
+})
+
+test('W1-04：超额读取的实际字节会耗尽剩余额度，避免重复免费读取', () => {
+  const budget = createDocumentBudget({ maxResources: 8, maxBytes: 100, windowMs: 60_000 }, () => 1_000)
+  assert.equal(budget.charge('doc', 60), true)
+  assert.equal(budget.remainingBytes('doc'), 40)
+  assert.equal(budget.charge('doc', 41), false)
+  assert.equal(budget.remainingBytes('doc'), 0)
+  assert.equal(budget.charge('doc', 1), false)
+  assert.equal(budget.remainingBytes('doc'), 0)
 })
 
 test('每次判断都重读文件，别处撤销立即生效', (t) => {
@@ -97,6 +122,13 @@ async function postAs(routes, path, body) {
   return routes.get(path).fetch(new Request(`http://127.0.0.1${path}`, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', 'x-dsh-workbench-trust': await tokenOf(routes) } }))
 }
 
+async function trustRequest(routes, documentPath, sessionId = 'S1') {
+  const status = await postAs(routes, '/api/dsh-workbench.workspace-trust', { action: 'status', sessionId, documentPath })
+  const { confirmation } = await status.json()
+  assert.equal(typeof confirmation, 'string')
+  return { action: 'trust', sessionId, documentPath, confirmation }
+}
+
 /** 路由测试台：假的 connection，工作区根由 roots 回答。 */
 function harness(t, roots) {
   const base = temp(t)
@@ -124,13 +156,33 @@ function workspace(base) {
   return ws
 }
 
+test('391.1-8 保存前名单损坏时，信任和撤销路由明确返回失败，不替换名单', async t => {
+  const h = harness(t, base => ({ S1: join(base, 'proj') }))
+  t.after(h.dispose)
+  const documentPath = join(workspace(h.base), 'index.html')
+  const route = '/api/dsh-workbench.workspace-trust'
+  const { body } = await h.json(route, { action: 'status', sessionId: 'S1', documentPath })
+  mkdirSync(h.dataDir)
+  const file = join(h.dataDir, TRUST_FILE)
+  const bytes = Buffer.from('{"version":1,"workspaces":[')
+  writeFileSync(file, bytes)
+  for (const change of [
+    { action: 'trust', sessionId: 'S1', documentPath, confirmation: body.confirmation },
+    { action: 'revoke', path: '/w/a' },
+  ]) {
+    const result = await h.json(route, change)
+    assert.deepEqual(result, { status: 500, body: { ok: false, reason: 'save-failed' } })
+    assert.deepEqual(readFileSync(file), bytes)
+  }
+})
+
 test('status、trust、revoke 和列表', async (t) => {
   const h = harness(t, base => ({ S1: join(base, 'proj'), HOME: base }))
   const ws = workspace(h.base)
   const real = realpathSync(ws)
   assert.deepEqual((await h.json('/api/dsh-workbench.workspace-trust', { action: 'status', sessionId: 'S1' })).body,
     { ok: true, root: ws, realRoot: real, display: '~/proj', trusted: false, documentInside: false })
-  const trusted = await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'S1' })
+  const trusted = await h.json('/api/dsh-workbench.workspace-trust', await trustRequest(h.routes, join(ws, 'index.html')))
   assert.equal(trusted.status, 200)
   assert.deepEqual(trusted.body.workspaces.map(entry => [entry.path, entry.display]), [[real, '~/proj']])
   assert.equal((await h.json('/api/dsh-workbench.workspace-trust', { action: 'status', sessionId: 'S1' })).body.trusted, true)
@@ -148,7 +200,7 @@ test('文档状态由宿主按真实路径判断：符号链接外跳、缺失�
   mkdirSync(join(h.base, 'other'))
   writeFileSync(join(h.base, 'other', 'page.html'), '<script>globalThis.ran = true</script>')
   symlinkSync(join(h.base, 'other', 'page.html'), join(ws, 'linked.html'))
-  await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'S1' })
+  await h.json('/api/dsh-workbench.workspace-trust', await trustRequest(h.routes, join(ws, 'index.html')))
   for (const [sessionId, documentPath, expected] of [
     ['S1', join(ws, 'index.html'), true],
     ['S1', join(ws, 'linked.html'), false],
@@ -176,21 +228,23 @@ test('文档状态保留点目录 HTML、主目录缩写和工作区别名的预
   }
 })
 
-test('文档预检拒绝非路径 JSON，信任写入仍只接受会话', async (t) => {
+test('文档预检和信任写入都拒绝非路径 JSON', async (t) => {
   const h = harness(t, base => ({ S1: join(base, 'proj') }))
   t.after(h.dispose)
   workspace(h.base)
   for (const documentPath of [null, 42, {}, '', 'relative.html', '/w/a\0.html']) {
-    assert.equal((await h.json('/api/dsh-workbench.workspace-trust', { action: 'status', sessionId: 'S1', documentPath })).status, 400)
+    for (const action of ['status', 'trust']) {
+      assert.equal((await h.json('/api/dsh-workbench.workspace-trust', { action, sessionId: 'S1', documentPath })).status, 400)
+    }
   }
 })
 
-test('trust 只收会话 id，不收路径；主目录拒绝；未知会话和坏请求回 400', async (t) => {
+test('trust 不接受客户端指定工作区；主目录拒绝；未知会话和坏请求回 400', async (t) => {
   const h = harness(t, base => ({ S1: join(base, 'proj'), HOME: base }))
-  workspace(h.base)
+  const ws = workspace(h.base)
   const byPath = await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', path: '/' })
   assert.equal(byPath.status, 400)
-  const home = await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'HOME' })
+  const home = await h.json('/api/dsh-workbench.workspace-trust', await trustRequest(h.routes, join(ws, 'index.html'), 'HOME'))
   assert.deepEqual([home.status, home.body.reason], [400, 'too-broad'])
   const unknown = await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'nope' })
   assert.deepEqual([unknown.status, unknown.body.reason], [400, 'no-workspace'])
@@ -207,7 +261,7 @@ test('资源路由：没信任 403；信任后回字节和自己定的类型；�
   let response = await resource('style.css')
   assert.equal(response.status, 403)
   assert.deepEqual(await response.json(), { ok: false, reason: 'untrusted', display: 'style.css' })
-  await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'S1' })
+  await h.json('/api/dsh-workbench.workspace-trust', await trustRequest(h.routes, join(ws, 'index.html')))
   response = await resource('style.css')
   assert.equal(response.status, 200)
   assert.equal(response.headers.get('content-type'), 'text/css')
@@ -242,12 +296,75 @@ test('会话 cwd 是符号链接时，状态里显示的是会记下的真实路
   assert.equal(status.body.display, '~/proj')
 })
 
+test('391.1-1 确认只对预检的会话、文档及工作区真实根有效，换目标必须重新预检', async t => {
+  const h = harness(t, base => ({ S1: join(base, 'link'), S2: join(base, 'link') }))
+  t.after(h.dispose)
+  const route = '/api/dsh-workbench.workspace-trust'
+  const a = join(h.base, 'A'), b = join(h.base, 'B'), alias = join(h.base, 'link')
+  for (const dir of [a, b]) {
+    mkdirSync(dir)
+    writeFileSync(join(dir, 'index.html'), '<p>')
+    writeFileSync(join(dir, 'other.html'), '<p>')
+  }
+  symlinkSync(a, alias, 'junction')
+  const request = { sessionId: 'S1', documentPath: join(alias, 'index.html') }
+  const status = () => h.json(route, { ...request, action: 'status' })
+  const first = await status()
+  assert.equal(first.body.display, '~/A')
+  const trust = { ...request, action: 'trust', confirmation: first.body.confirmation }
+  unlinkSync(alias)
+  symlinkSync(b, alias, 'junction')
+  const stale = await h.json(route, trust)
+  assert.deepEqual([stale.status, stale.body.reason], [409, 'changed'])
+  const second = await status()
+  assert.equal(second.body.display, '~/B')
+  const fresh = { ...trust, confirmation: second.body.confirmation }
+  for (const change of [{ confirmation: undefined }, { sessionId: 'S2' }, { documentPath: join(alias, 'other.html') }]) {
+    assert.equal((await h.json(route, { ...fresh, ...change })).body.ok, false)
+  }
+  assert.deepEqual((await h.json(route, null, 'GET')).body.workspaces, [])
+  assert.deepEqual((await h.json(route, fresh)).body.workspaces.map(entry => entry.path), [realpathSync(b)])
+})
+
+test('391.1-1 文档链接在同一工作区内改指另一份文档也须重新确认', async t => {
+  const h = harness(t, base => ({ S1: join(base, 'proj') }))
+  t.after(h.dispose)
+  const ws = workspace(h.base)
+  const route = '/api/dsh-workbench.workspace-trust'
+  const documentPath = join(ws, 'link.html')
+  writeFileSync(join(ws, 'other.html'), '<p>')
+  symlinkSync(join(ws, 'index.html'), documentPath)
+  const { body } = await h.json(route, { action: 'status', sessionId: 'S1', documentPath })
+  unlinkSync(documentPath)
+  symlinkSync(join(ws, 'other.html'), documentPath)
+  const response = await h.json(route, { action: 'trust', sessionId: 'S1', documentPath, confirmation: body.confirmation })
+  assert.equal(response.status, 409)
+  assert.deepEqual((await h.json(route, null, 'GET')).body.workspaces, [])
+})
+
+test('391.1-1 预检后切到过宽的工作区，先刷新目标，重新确认也不能授权', async t => {
+  let current
+  const h = harness(t, base => ({ S1: current ?? join(base, 'proj') }))
+  t.after(h.dispose)
+  const documentPath = join(workspace(h.base), 'index.html')
+  const route = '/api/dsh-workbench.workspace-trust'
+  const original = await trustRequest(h.routes, documentPath)
+  current = h.base
+  const stale = await h.json(route, original)
+  assert.deepEqual([stale.status, stale.body.reason], [409, 'changed'])
+  const fresh = await h.json(route, await trustRequest(h.routes, documentPath))
+  assert.deepEqual([fresh.status, fresh.body.reason], [400, 'too-broad'])
+  assert.deepEqual((await h.json(route, null, 'GET')).body.workspaces, [])
+})
+
 test('主目录下的下载目录本身不能信任，拒绝时给出原因', async (t) => {
   const h = harness(t, base => ({ DL: join(base, 'Downloads'), SUB: join(base, 'Downloads', 'site') }))
   mkdirSync(join(h.base, 'Downloads', 'site'), { recursive: true })
-  const refused = await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'DL' })
+  const documentPath = join(h.base, 'Downloads', 'site', 'index.html')
+  writeFileSync(documentPath, '<p>')
+  const refused = await h.json('/api/dsh-workbench.workspace-trust', await trustRequest(h.routes, documentPath, 'DL'))
   assert.deepEqual([refused.status, refused.body.reason], [400, 'too-broad'])
-  const sub = await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'SUB' })
+  const sub = await h.json('/api/dsh-workbench.workspace-trust', await trustRequest(h.routes, documentPath, 'SUB'))
   assert.equal(sub.status, 200)
 })
 
@@ -255,7 +372,7 @@ test('符号链接写法的工作区根按真实路径记', async (t) => {
   const h = harness(t, base => ({ S1: join(base, 'link') }))
   const ws = workspace(h.base)
   symlinkSync(ws, join(h.base, 'link'))
-  const trusted = await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'S1' })
+  const trusted = await h.json('/api/dsh-workbench.workspace-trust', await trustRequest(h.routes, join(ws, 'index.html')))
   assert.deepEqual(trusted.body.workspaces.map(entry => entry.path), [realpathSync(ws)])
 })
 
@@ -283,7 +400,7 @@ test('宿主端每个文档有数量和字节上限，别的文档不受影响',
   const scope = { connection: { fetch: { register: (route) => { routes.set(route.path, route); return () => routes.delete(route.path) } } } }
   applyWorkspaceTrustRoutes(scope, { dataDir: join(base, 'data'), home: base, workspaceRootOf: async () => ws, limits: { maxResources: 2, maxBytes: 1000 } })
   const post = (path, body) => postAs(routes, path, body)
-  await post('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'S1' })
+  await post('/api/dsh-workbench.workspace-trust', await trustRequest(routes, join(ws, 'index.html')))
   const get = (doc, name) => post('/api/dsh-workbench.workspace-trust.resource', { document: `S1${ws}/${doc}`, resource: `S1${ws}/${name}` })
   assert.equal((await get('index.html', 'style.css')).status, 200)
   assert.equal((await get('index.html', 'style.css')).status, 200)
@@ -299,7 +416,7 @@ test('资源路由接在闸门上：同一时刻的大量请求，超出在读�
   const scope = { connection: { fetch: { register: (route) => { routes.set(route.path, route); return () => routes.delete(route.path) } } } }
   applyWorkspaceTrustRoutes(scope, { dataDir: join(base, 'data'), home: base, workspaceRootOf: async () => ws, limits: { maxActive: 2, maxQueued: 3 } })
   const post = (path, body) => postAs(routes, path, body)
-  await post('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'S1' })
+  await post('/api/dsh-workbench.workspace-trust', await trustRequest(routes, join(ws, 'index.html')))
   const answers = await Promise.all(Array.from({ length: 20 }, (_, i) => post('/api/dsh-workbench.workspace-trust.resource', { document: `S1${ws}/index.html`, resource: `S1${ws}/style.css?v=${i}`.replace('?', '%3F') })))
   const ok = answers.filter(r => r.status === 200 || r.status === 403).length
   const limited = answers.filter(r => r.status === 429).length
@@ -312,7 +429,7 @@ test('改信任记录和读资源只认顶层页面：要 JSON 正文，也要�
   const ws = workspace(h.base)
   const list = await h.json('/api/dsh-workbench.workspace-trust', null, 'GET')
   assert.match(list.body.token, /^[A-Za-z0-9_-]{40,}$/)
-  const body = JSON.stringify({ action: 'trust', sessionId: 'S1' })
+  const body = JSON.stringify(await trustRequest(h.routes, join(ws, 'index.html')))
   for (const headers of [
     { 'content-type': 'application/json' },
     { 'content-type': 'application/json', 'x-dsh-workbench-trust': 'guess' },
@@ -325,7 +442,7 @@ test('改信任记录和读资源只认顶层页面：要 JSON 正文，也要�
   const resource = await h.call('/api/dsh-workbench.workspace-trust.resource', { document: `S1${ws}/index.html`, resource: `S1${ws}/style.css` }, 'POST', { 'content-type': 'application/json' })
   assert.deepEqual([resource.status, (await resource.json()).reason], [403, 'forbidden'])
   assert.deepEqual((await h.json('/api/dsh-workbench.workspace-trust', null, 'GET')).body.workspaces, [], '被拒的请求没有改动信任记录')
-  assert.equal((await h.json('/api/dsh-workbench.workspace-trust', { action: 'trust', sessionId: 'S1' })).status, 200)
+  assert.equal((await h.json('/api/dsh-workbench.workspace-trust', body)).status, 200)
 })
 
 test('令牌每个宿主进程各不相同', async (t) => {

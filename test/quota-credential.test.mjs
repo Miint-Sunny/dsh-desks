@@ -89,14 +89,14 @@ test('readEntryConfig: settings 服务、loader、configEditor 三层，观测�
   // settings 不在：loader 的 entry 配置
   const loaderCtx = {
     get: () => undefined,
-    root: { loader: { entries: () => [
+    [Symbol.for('cordis.root')]: { loader: { entries: () => [
       { options: { id: 'llm-deepseek', name: '@deepseek-ai/dsh-llm-deepseek' }, fiber: { config: { apiKeyEnv: 'B' } } },
     ] } },
   }
   assert.deepEqual(readEntryConfig(loaderCtx, 'llm-deepseek'), { apiKeyEnv: 'B' })
   // loader 也没有：configEditor 的合并视图
   const editor = { configuration: () => [{ entry: { options: { id: 'llm-deepseek' } }, inherited: { baseURL: 'x' }, override: { apiKeyEnv: 'C' } }] }
-  const editorCtx = { get: name => name === 'configEditor' ? editor : undefined, root: {} }
+  const editorCtx = { get: name => name === 'configEditor' ? editor : undefined, [Symbol.for('cordis.root')]: {} }
   assert.deepEqual(readEntryConfig(editorCtx, 'llm-deepseek'), { baseURL: 'x', apiKeyEnv: 'C' })
   // 都没有：undefined
   assert.equal(readEntryConfig({ get: () => undefined }, 'llm-pi-ai'), undefined)

@@ -1,5 +1,5 @@
 /**
- * 工作台的工具行（新会话卡片、收尾、本地审查、项目记忆、发布页面）照 DSH 自己的工具行排：标题后面先是读屏不念的
+ * 工作台的工具行（新会话卡片、收尾、项目记忆、发布页面）照 DSH 自己的工具行排：标题后面先是读屏不念的
  * 分隔点，再接摘要；摘要为空时连分隔点也不出（没有分隔点时，工具行的名称和后面的摘要几乎连在一起）。
  */
 import { test } from 'node:test'
@@ -49,43 +49,6 @@ test('新会话卡片和收尾的工具行：标题、分隔点、摘要；还�
     ['wrap.toolRow', '·', '改好了。'], '摘要取总结的第一行')
   assert.deepEqual(rowParts(client, 'WrapUpToolRow', { app: { t }, phase: 'result', block: { args: args({ recap: '' }) } }).parts, ['wrap.toolRow'])
 })
-
-test('本地审查的工具行：分隔点后面是「打开报告」，点了在本会话的审阅标签里显示这份报告；没有报告时只有标题', (t0) => {
-  const client = loadClient(CLIENT)
-  t0.after(() => client.react.unmount())
-  const opened = []
-  const app = {
-    t,
-    ctx: { sidebarRight: { mounted: { getSnapshot: () => 's9' }, openResource: (address, options) => { opened.push([address, options]) } } },
-    store: { has: () => true, subscribe: () => () => {} },
-  }
-  const row = rowParts(client, 'ReviewFindingsCard', { app, sessionId: 's9', phase: 'result', block: { meta: { count: 2, reportId: 'r1' } } })
-  assert.deepEqual(row.parts, ['lr.found:2', '·', 'lr.openReport'])
-  client.react.fire(client.react.one(node => node.type === 'button', '打开报告按钮'), 'onClick')
-  assert.deepEqual(opened, [['dsh-resource://wbreview/session/s9', { params: { reportId: 'r1' } }]])
-  assert.deepEqual(rowParts(client, 'ReviewFindingsCard', { app, sessionId: 's9', phase: 'result', block: { meta: { count: 0 } } }).parts, ['lr.found:0'])
-})
-
-test('运行中停用改动审阅这一行，报告卡片留下条数并移除不可用的入口', async (t0) => {
-  const client = loadClient(CLIENT)
-  t0.after(() => client.react.unmount())
-  let enabled = true
-  const listeners = new Set()
-  const store = {
-    has: () => enabled,
-    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
-  }
-  const props = { app: { t, store }, sessionId: 's9', phase: 'result', block: { meta: { count: 2, reportId: 'r1' } } }
-  client.react.mount(client.react.React.createElement(client.get('ReviewFindingsCard'), props))
-  const row = () => client.react.one(node => node.type === 'ui.DisclosureRow', '工具行')
-  assert.ok(row().props.collapsedContent)
-  enabled = false
-  for (const notify of listeners) notify()
-  await client.react.settle()
-  assert.equal(row().props.title, 'lr.found:2')
-  assert.equal(row().props.collapsedContent, undefined)
-})
-
 test('项目记忆的工具行：分隔点后面是大小；失败时摘要标成出错', (t0) => {
   const client = loadClient(CLIENT)
   t0.after(() => client.react.unmount())
@@ -97,7 +60,6 @@ test('项目记忆的工具行：分隔点后面是大小；失败时摘要标�
   assert.deepEqual(failed.parts, ['memory.write', '·', 'memory.failed'])
   assert.notEqual(failed.nodes[1].props['data-error'], undefined, '失败的摘要用出错的颜色')
 })
-
 test('发布页面的工具行：分隔点后面是版本、大小和内联，再是「打开」；失败时是标成出错的原因', (t0) => {
   const client = loadClient(CLIENT)
   t0.after(() => client.react.unmount())
@@ -111,7 +73,6 @@ test('发布页面的工具行：分隔点后面是版本、大小和内联，�
   assert.deepEqual(failed.parts, ['pages.row.title', '·', 'pages.row.failed:网络断了'])
   assert.notEqual(failed.nodes[1].props['data-error'], undefined)
 })
-
 test('新写的工具行也照 DSH 排：collapsedContent 交给 toolRowSummary（MCP 页的分组行不是工具行，除外）', () => {
   const directory = new URL('../src/client/', import.meta.url)
   const NOT_TOOL_ROWS = new Set(['mcp.js'])

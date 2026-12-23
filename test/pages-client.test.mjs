@@ -7,8 +7,15 @@ import { createMemoryStorage, loadClient, textOf } from './react-harness.mjs'
 import {
   applyPages, createPagesClientStore, pagesAddress, pagesFilterPages, pagesFormatBytes, pagesFormatTime,
   pagesInlineParams, pagesLatestVersion, pagesMergeBlocked, pagesShouldOfferPublish, pagesVersionFile,
-  parsePagesAddress,
+  parsePagesAddress, pagesErrorText,
 } from '../src/client/pages.js'
+import { mkdir, symlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { MAX_HTML_BYTES, readWorkspaceAsset, readWorkspaceHtml } from '../lib/pages-read.js'
+import { publishHtml } from '../lib/pages-publish.js'
+import { createPagesStore } from '../lib/pages-store.js'
+import { applyPagesRoutes } from '../lib/pages-routes.js'
+import { tempDir } from './helpers/temp-dir.mjs'
 
 // ---------- 地址 ----------
 
@@ -20,7 +27,7 @@ test('地址：页面 id 和版本编码进去读得回来；? 参数不算', ()
 
 test('地址：别的协议、坏版本、空 id 都不认', () => {
   for (const bad of [
-    'dsh-resource://wbsplit/session/s1',
+    'dsh-resource://wbunused/session/s1',
     'dsh-resource://wbpages/other/x/1',
     'dsh-resource://wbpages/page/x/0',
     'dsh-resource://wbpages/page/x/-1',
@@ -152,7 +159,7 @@ function fakeCtx() {
     sessions: { list: { getSnapshot: () => ({ byId: {} }) } },
     layout: { selectPanel() { log.selectPanel = true } },
     sidebarRight: { openResource: (address) => { log.opened.push(address) } },
-    remote: { session: { openWorkspacePath: async () => ({ ok: true }) } },
+    remote: { desktopFiles: { open: async () => ({ ok: true }) } },
   }
   return { ctx, log }
 }
@@ -246,11 +253,12 @@ test('pagesMergeBlocked：页面能直接 postMessage，所以只收字符串、
 
 /** 打开一个有两版的页面的预览：v 版内容是 `<html>v{n}</html>`；copy 为 false 时「复制 HTML」读不到。 */
 async function openPreview(t, {
-  copy = true, onLoad, html = n => `<html>v${n}</html>`,
+  copy = true, onLoad, onDeleted, html = n => `<html>v${n}</html>`,
   browser = { localStorage: createMemoryStorage() },
-  wait, URLClass,
+  wait, URLClass, postAction = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }),
 } = {}) {
-  const fetch = async (url) => {
+  const fetch = async (url, init) => {
+    if (init?.method === 'POST') return postAction(url, init)
     const version = Number(new URL(String(url), 'http://host/').searchParams.get('v'))
     // 组件开始拉某一版时同步调用：测试在这一刻插入旧预览框的上报。
     onLoad?.(version)
@@ -262,17 +270,14 @@ async function openPreview(t, {
   }
   fetch.loaded = new Set()
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch, globalThis: browser, ...(URLClass ? { URL: URLClass } : {}) })
-  const opened = []
   client.set('pagesT', (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`))
-  client.set('designApp', { ctx: { contextMenus: { open: target => opened.push(target) } } })
   const page = { id: 'sales-1234', title: 'Sales', dir: '/pages/sales-1234', versions: [{ n: 1, createdAt: 1, assets: [] }, { n: 2, createdAt: 2, assets: [] }] }
   const react = client.react
-  react.mount(react.React.createElement(client.get('PagesPreview'), { page, version: 1 }))
+  react.mount(react.React.createElement(client.get('PagesPreview'), { page, version: 1, onDeleted }))
   t.after(() => react.unmount())
   await react.settle()
   return {
     react,
-    opened,
     async choose(n) {
       react.fire(react.one(node => node.type === 'select', '版本下拉'), 'onChange', { target: { value: String(n) } })
       await react.settle()
@@ -295,19 +300,18 @@ async function openPreview(t, {
     banner: () => react.all(node => node.props.className === 'dwb-pg-blocked').map(textOf),
     scriptsBar: () => react.all(node => node.props.className === 'dwb-pg-scripts').map(textOf),
     errors: () => react.all(node => node.props.className === 'dwb-pg-error').map(textOf),
-    root: () => react.one(node => node.props.className === 'dwb-pg-preview', '预览'),
   }
 }
 
-test('C-005 预览切到第 2 版后，右键和菜单键打开设计用的都是第 2 版', async (t) => {
+test('预览工具栏只在下拉选项中显示版本和时间，切换后保留版本的无障碍名称', async t => {
   const ui = await openPreview(t)
   await ui.choose(2)
-  ui.react.fire(ui.root(), 'onContextMenu', { clientX: 5, clientY: 6 })
-  ui.react.fire(ui.root(), 'onKeyDown', { key: 'ContextMenu' })
-  assert.deepEqual(ui.opened, [
-    { kind: 'workbench-page', value: { page: 'sales-1234', version: 2 } },
-    { kind: 'workbench-page', value: { page: 'sales-1234', version: 2 } },
-  ])
+  const toolbar = ui.react.one(node => node.props.className === 'dwb-pg-tool')
+  const select = ui.react.one(node => node.type === 'select')
+  assert.equal(select.props.value, '2')
+  assert.match(select.props['aria-label'], /pages\.version\b.*2/)
+  assert.match(textOf(select), /pages\.versionOption.*"time"/)
+  assert.doesNotMatch(textOf(toolbar), /pages\.version\b/)
 })
 
 test('C-005 换版本后，上一版的拦截提示和操作报错都不留下', async (t) => {
@@ -330,6 +334,22 @@ test('C-005 上一版点过「知道了」，新版本被拦截时照样提示',
   await ui.block('https://cdn.example/b.js')
   assert.equal(ui.banner().length, 1)
   assert.match(ui.banner()[0], /b\.js/)
+})
+
+test('C-005 删除和撤销遇网络错误时显示可重试的错误', async t => {
+  const deleted = await openPreview(t, { postAction: async () => { throw new Error('offline') } })
+  await deleted.click('pages.tab.delete')
+  assert.deepEqual(deleted.errors(), ['pages.networkError'])
+
+  let posts = 0
+  const restored = await openPreview(t, { postAction: async () => {
+    posts++
+    if (posts === 1) return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+    throw new Error('offline')
+  } })
+  await restored.click('pages.tab.delete')
+  await restored.click('pages.tab.undo')
+  assert.deepEqual(restored.errors(), ['pages.tab.undoFailed'])
 })
 
 test('C-007 发布入口：Windows 路径不分大小写，盘符根、UNC 和 / 做工作区根也认', () => {
@@ -434,4 +454,236 @@ test('fix#180 换了版本以后，上一版晚到的内容不再建预览地址
   await ui.react.settle()
   const shown = await Promise.all(made.map(blob => blob.text()))
   assert.deepEqual(shown.map(text => (text.includes('v1') ? 'v1' : 'v2')), ['v2'])
+})
+
+test('FW4-8 新版地址未在本地列表时重读，只打开地址指定版', async t => {
+  const versions = [{ n: 1 }]
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async () => Response.json({ pages: [{ id: 'p', versions }] }),
+  })
+  const store = client.get('createPagesClientStore')()
+  client.set('pagesStore', store)
+  client.set('pagesT', key => key)
+  const { react } = client
+  client.set('PagesPreview', ({ version }) => react.React.createElement('output', { version }))
+  await store.load()
+  versions.push({ n: 2 })
+  react.mount(react.React.createElement(client.get('PagesTabBody'), {
+    useTabInfo: () => ({ tab: { contentId: pagesAddress('p', 2) } }),
+  }))
+  t.after(() => react.unmount())
+  await react.settle()
+  assert.equal(react.one(n => n.type === 'output').props.version, 2)
+})
+
+test('FW4-9 页面列表较早读取最后返回也不能删除新页面', async () => {
+  const older = Promise.withResolvers()
+  let reads = 0
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: () => ++reads === 1 ? older.promise : Response.json({ pages: [{ id: 'new' }] }) })
+  const store = client.get('createPagesClientStore')()
+  const first = store.load()
+  await store.load()
+  older.resolve(Response.json({ pages: [] }))
+  await first
+  assert.deepEqual(store.get().pages, [{ id: 'new' }])
+})
+
+test('FW4-10 删除成功前离开预览也会刷新一次列表', async t => {
+  const pending = Promise.withResolvers()
+  let changes = 0
+  const ui = await openPreview(t, { postAction: () => pending.promise, onDeleted: () => changes++ })
+  await ui.click('pages.tab.delete')
+  ui.react.unmount()
+  assert.equal(changes, 0)
+  pending.resolve(Response.json({ ok: true }))
+  await ui.react.settle()
+  assert.equal(changes, 1)
+})
+
+for (const [label, raw] of [['网关 HTML', '<html>bad gateway</html>'], ['JSON null', 'null']]) {
+  test('W2-04 删除和撤销收到 HTTP 200 的' + label + '，显示错误并保留重试入口', async t => {
+    const replies = [raw, '{"ok":true}', raw, '{"ok":true}']
+    const ui = await openPreview(t, { postAction: async () => new Response(replies.shift()) })
+    const click = async name => {
+      await ui.react.one(n => n.type === 'button' && textOf(n) === name).props.onClick()
+      await ui.react.settle()
+    }
+    await click('pages.tab.delete')
+    assert.deepEqual(ui.errors(), ['pages.networkError'])
+    await click('pages.tab.delete')
+    await click('pages.tab.undo')
+    assert.deepEqual(ui.errors(), ['pages.tab.undoFailed'])
+    await click('pages.tab.undo')
+    assert.deepEqual(ui.errors(), [])
+    assert.ok(ui.frame())
+  })
+}
+
+test('W2-04 页面操作只有明确成功才算成功，优先保留非空错误说明', async () => {
+  let response
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async () => response })
+  client.set('pagesT', key => key)
+  const post = client.get('pagesPost')
+  for (const name of ['delete', 'restore', 'publish']) {
+    for (const value of [null, 'text', 1, true, [], {}, { ok: 'true' }, { ok: false }, { ok: false, message: '   ' }]) {
+      response = Response.json(value)
+      assert.deepEqual(await post(name, {}), { ok: false, message: 'pages.networkError' })
+    }
+    for (const status of [200, 400]) {
+      response = Response.json({ ok: false, message: 'invalid page' }, { status })
+      assert.deepEqual(await post(name, {}), { ok: false, message: 'invalid page' })
+    }
+    response = new Response('not json', { status: 503 })
+    assert.deepEqual(await post(name, {}), { ok: false, message: 'HTTP 503' })
+  }
+})
+
+test('W2-04 文件预览发布答复损坏或缺页面坐标时不打开标签，重试成功才打开', async t => {
+  const { ctx, log } = fakeCtx()
+  ctx.sessions.list.getSnapshot = () => ({ byId: { s: { cwd: '/workspace' } } })
+  let raw, loads = 0
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async () => new Response(raw) })
+  client.set('pagesT', (key, params) => params?.reason ?? key)
+  client.set('pagesCtx', ctx)
+  client.set('pagesStore', { load: () => { loads++ } })
+  const { react } = client
+  t.after(() => react.unmount())
+  react.mount(react.React.createElement(client.get('PublishPageAction'), { sessionId: 's', absolutePath: '/workspace/x.html' }))
+  const button = () => react.one(n => n.props.className === 'dwb-pg-publishbtn')
+  for (raw of ['<html>', 'null', '{"ok":true}', '{"ok":true,"page":{"id":"","n":1}}', '{"ok":true,"page":{"id":"p","n":0}}']) {
+    await button().props.onClick()
+    await react.settle()
+    assert.equal(textOf(react.one(n => n.props.role === 'alert')), 'pages.networkError')
+    assert.equal(button().props.disabled, false)
+    assert.deepEqual(log.opened, [])
+    assert.equal(loads, 0)
+  }
+  raw = '{"ok":true,"page":{"id":"p","n":2}}'
+  await button().props.onClick()
+  await react.settle()
+  assert.deepEqual(log.opened, [pagesAddress('p', 2)])
+  assert.equal(loads, 1)
+  assert.equal(react.all(n => n.props.role === 'alert').length, 0)
+})
+
+test('W2-04 列表异常不清掉上一份页面，真正的空列表仍有效', async () => {
+  let body = { pages: [{ id: 'p' }] }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async () => Response.json(body) })
+  const store = client.get('createPagesClientStore')()
+  await store.load()
+  const previous = store.get()
+  for (body of [null, [], {}, { pages: [null] }]) {
+    await store.load()
+    assert.equal(store.get(), previous)
+  }
+  body = { pages: [] }
+  await store.load()
+  assert.deepEqual(store.get(), { status: 'ready', pages: [] })
+})
+
+test('W2-04 发布工具行缺少可用坐标时不提供错误的打开入口', t => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const { react } = client
+  t.after(() => react.unmount())
+  client.set('pagesT', key => key)
+  client.set('toolRowSummary', (_, { suffix }) => suffix)
+  for (const meta of [null, [], { id: 'p' }, { id: 'p', n: -1 }]) {
+    react.mount(react.React.createElement(client.get('PublishRow'), { phase: 'result', block: { kind: 'result', meta } }))
+    assert.equal(react.one(n => n.type === 'ui.DisclosureRow').props.collapsedContent, undefined)
+  }
+})
+
+test('W2-04 请求尚未返回时撤下页面功能，坏响应仍按失败收尾', async () => {
+  const pending = Promise.withResolvers()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: () => pending.promise })
+  client.set('pagesT', key => key)
+  const result = client.get('pagesPost')('delete', { page: 'p' })
+  client.set('pagesT', undefined)
+  pending.resolve(new Response('<html>'))
+  assert.deepEqual(await result, { ok: false, message: 'pages.networkError' })
+})
+
+// ---- 报错、时间和字节单位跟着界面语言 ----
+
+const HAN = /\p{Script=Han}/u
+const fill = (text, params = {}) => text.replace(/\{(\w+)\}/g, (whole, name) => (name in params ? String(params[name]) : whole))
+const placeholders = text => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort()
+const panelText = dict => (key, params) => fill(dict[key], params)
+/** 词典从构建出的客户端里取。 */
+const built = loadClient(new URL('../lib/client.js', import.meta.url))
+const PAGES_ZH = built.get('PAGES_ZH')
+const PAGES_EN = built.get('PAGES_EN')
+const pagesEn = panelText(PAGES_EN)
+const pagesZh = panelText(PAGES_ZH)
+
+test('网页发布的词条：英文不带汉字，中英文插的值一样', () => {
+  const keys = Object.keys(PAGES_ZH).filter(key => /^pages\.(err|time|bytes)/.test(key))
+  assert.ok(keys.length > 0)
+  for (const key of keys) {
+    assert.doesNotMatch(PAGES_EN[key], HAN, key)
+    // 英文日期用月份缩写，其余词条两种语言插同一组值。
+    if (!key.startsWith('pages.time.date')) assert.deepEqual(placeholders(PAGES_EN[key]), placeholders(PAGES_ZH[key]), key)
+  }
+})
+
+test('网页发布的报错：中文和宿主给模型的那句一字不差，英文不带汉字', async () => {
+  const workspace = await tempDir('dwb-lang-pages-')
+  await writeFile(join(workspace, 'note.txt'), 'x')
+  await writeFile(join(workspace, 'bin.html'), 'a\u0000b')
+  await writeFile(join(workspace, 'big.html'), Buffer.alloc(MAX_HTML_BYTES + 1, 32))
+  await writeFile(join(workspace, 'big.png'), Buffer.alloc(2048))
+  await writeFile(join(workspace, 'many.html'), Array.from({ length: 65 }, (_, at) => `<img src="i${at}.png">`).join(''))
+  for (let at = 0; at < 65; at++) await writeFile(join(workspace, `i${at}.png`), 'x')
+  await mkdir(join(workspace, 'dir.html'))
+  await writeFile(join(workspace, 'ok.html'), '<p>ok</p>')
+  await symlink(join(workspace, 'ok.html'), join(workspace, 'link.html'))
+  const store = createPagesStore(await tempDir('dwb-lang-store-'))
+  const attempts = [
+    () => readWorkspaceHtml('/etc/hosts', workspace),
+    () => readWorkspaceHtml('none.html', workspace),
+    () => readWorkspaceHtml('dir.html', workspace),
+    () => readWorkspaceHtml('link.html', workspace),
+    () => readWorkspaceHtml('note.txt', workspace),
+    () => readWorkspaceHtml('bin.html', workspace),
+    () => readWorkspaceHtml('big.html', workspace),
+    () => readWorkspaceAsset('note.txt', workspace),
+    () => readWorkspaceAsset('big.png', workspace, { maxBytes: 1 }),
+    () => publishHtml(store, { sessionId: 's1', path: 'many.html', workspaceRoot: workspace }),
+    () => publishHtml(store, { sessionId: 's1', path: 'ok.html', workspaceRoot: workspace, pageId: 'gone-1' }),
+    () => publishHtml(store, { sessionId: 's1', path: 'ok.html', workspaceRoot: workspace, pageId: '../x' }),
+  ]
+  for (const attempt of attempts) {
+    const error = await attempt().then(() => assert.fail('应当报错'), failure => failure)
+    const body = { key: error.key, params: error.params, message: error.message }
+    assert.equal(pagesErrorText(pagesZh, body), error.message)
+    const text = pagesErrorText(pagesEn, body)
+    assert.doesNotMatch(text, HAN, error.key)
+    assert.doesNotMatch(text, /[{}]/, error.key)
+  }
+})
+
+test('网页发布的路由拒绝都带词典里有的键', async () => {
+  const routes = new Map()
+  const store = createPagesStore(await tempDir('dwb-lang-routes-'))
+  applyPagesRoutes({ connection: { fetch: { register: route => { routes.set(route.path, route); return () => {} } } } }, { store, workspaceRootOf: async () => undefined })
+  const cases = [
+    ['delete', '{'], ['delete', 'null'], ['delete', '{"page":"../x"}'], ['delete', '{"page":"gone-1"}'], ['restore', '{"page":"gone-1"}'],
+    ['publish', '{"other":1}'], ['publish', '{"sessionId":"../x"}'], ['publish', '{"sessionId":"s1","path":""}'],
+    ['publish', '{"sessionId":"s1","path":"a.html","page":"../x"}'], ['publish', '{"sessionId":"s1","path":"a.html"}'],
+  ]
+  for (const [action, body] of cases) {
+    const route = routes.get(`/api/dsh-workbench.pages.${action}`)
+    const answer = await (await route.fetch(new Request('http://127.0.0.1:1/', { method: 'POST', body }))).json()
+    assert.equal(answer.ok, false)
+    assert.equal(pagesErrorText(pagesZh, answer), answer.message)
+    assert.doesNotMatch(pagesErrorText(pagesEn, answer), HAN, `${action} ${body}`)
+  }
+})
+
+test('页面时间和字节单位按词典写', () => {
+  const now = new Date('2026-11-06T12:00:00').getTime()
+  for (const at of ['2026-11-06T11:59:40', '2026-11-05T23:00:00', '2026-10-31T10:00:00', '2025-12-30T10:00:00']) {
+    assert.doesNotMatch(pagesFormatTime(new Date(at).getTime(), now, pagesEn), HAN, at)
+  }
+  assert.doesNotMatch(pagesFormatBytes(512, pagesEn), HAN)
 })

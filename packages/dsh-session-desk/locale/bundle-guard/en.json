@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Install conflict check",
+    "description": "Checks for overlapping Workbench installations, such as an old version enabled alongside this plugin. On conflict, features stay unloaded and this row shows the reason."
+  }
+}

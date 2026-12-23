@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "放行规则",
-    "description": "只代答符合项目规则的人工询问；不减少自动审查请求，不改变沙箱。需要 macOS 或 Linux。"
+    "title": "审批规则",
+    "description": "符合规则的命令会自动获得授权；官方自动审查照常进行，沙箱设置保持不变。需要 macOS 或 Linux。"
   }
 }

@@ -1,20 +1,18 @@
 /**
  * 在 DSH App 自带的 Electron（ELECTRON_RUN_AS_NODE）里跑脚本：app.asar 里的官方包只有它读得了。
  * 会话迁移的测试用它造会话（dsh-app-seed.mjs）和核对（lib/workspace-move-appcheck.mjs）。
- * 机器上没有 App 时 APP_BINARY 不存在，用到它的测试应当跳过。
+ * App 或框架不可用时，依赖它的测试通过 NEEDS_APP 跳过。
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { probeDshApp } from './probe-dsh-app.mjs'
 
 const APP = process.env.DSH_APP ?? '/Applications/DeepSeek Harness.app'
 
-/** App 的可执行文件。 */
-export const APP_BINARY = join(APP, 'Contents/MacOS/DeepSeek Harness')
-
-/** 用到 App 的测试的 skip 选项。 */
-export const NEEDS_APP = existsSync(APP_BINARY) ? false : '这台机器没有 DSH App'
+export const { binary: APP_BINARY, skip: NEEDS_APP } = probeDshApp(APP)
 
 /**
  * 在 App 的 Electron 里跑一个脚本文件，返回它打到标准输出的 JSON。
@@ -23,6 +21,8 @@ export const NEEDS_APP = existsSync(APP_BINARY) ? false : '这台机器没有 DS
  * @returns {unknown} 解析后的输出。
  */
 export function runInApp(script, env) {
+  const { skip } = probeDshApp(APP)
+  if (skip) throw new Error(skip)
   const output = execFileSync(APP_BINARY, [script], {
     encoding: 'utf8',
     timeout: 60_000,
@@ -32,8 +32,8 @@ export function runInApp(script, env) {
   return JSON.parse(output)
 }
 
-const SEED = new URL('./dsh-app-seed.mjs', import.meta.url).pathname
-const APPCHECK = new URL('../../lib/workspace-move-appcheck.mjs', import.meta.url).pathname
+const SEED = fileURLToPath(new URL('./dsh-app-seed.mjs', import.meta.url))
+const APPCHECK = fileURLToPath(new URL('../../lib/workspace-move-appcheck.mjs', import.meta.url))
 
 /**
  * 用 App 的代码造一个 DSH_HOME：会话、工作区、归档、置顶，见 dsh-app-seed.mjs 的说明。

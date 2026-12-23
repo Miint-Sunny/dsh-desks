@@ -11,7 +11,7 @@
     - id: dsh-workbench-bundle-guard
       name: '@miint-sunny/dsh-workbench/bundle-guard'
       group: true
-      config: { bundle: dsh-workbench }
+      config: []
     - id: dsh-workbench-bundle-status
       name: '@miint-sunny/dsh-workbench/bundle-guard'
       inject: [dsh-workbench.bundle-state]
@@ -31,8 +31,6 @@
       name: '@miint-sunny/dsh-workbench/notify'
     - id: dsh-workbench-review
       name: '@miint-sunny/dsh-workbench/review'
-    - id: dsh-workbench-split
-      name: '@miint-sunny/dsh-workbench/split'
     - id: dsh-workbench-rerun
       name: '@miint-sunny/dsh-workbench/rerun'
     - id: dsh-workbench-reply
@@ -59,10 +57,6 @@
       name: '@miint-sunny/dsh-workbench/context'
     - id: dsh-workbench-compaction
       name: '@miint-sunny/dsh-workbench/compaction'
-    - id: dsh-workbench-local-review
-      name: '@miint-sunny/dsh-workbench/local-review'
-    - id: dsh-workbench-design
-      name: '@miint-sunny/dsh-workbench/design'
     - id: dsh-workbench-mcp
       name: '@miint-sunny/dsh-workbench/mcp'
     - id: dsh-workbench-approval-rules
@@ -71,14 +65,8 @@
       name: '@miint-sunny/dsh-workbench/command-palette'
     - id: dsh-workbench-attention
       name: '@miint-sunny/dsh-workbench/attention'
-    - id: dsh-workbench-worktrees
-      name: '@miint-sunny/dsh-workbench/worktrees'
-    - id: dsh-workbench-new-tab
-      name: '@miint-sunny/dsh-workbench/new-tab'
     - id: dsh-workbench-turn-nav
       name: '@miint-sunny/dsh-workbench/turn-nav'
-    - id: dsh-workbench-session-header
-      name: '@miint-sunny/dsh-workbench/session-header'
     - id: dsh-workbench-browser-viewport
       name: '@miint-sunny/dsh-workbench/browser-viewport'
     - id: dsh-workbench-git-commands
@@ -87,12 +75,8 @@
       name: '@miint-sunny/dsh-workbench/workspace-trust'
     - id: dsh-workbench-presets
       name: '@miint-sunny/dsh-workbench/presets'
-    - id: dsh-workbench-preset-switch
-      name: '@miint-sunny/dsh-workbench/preset-switch'
     - id: dsh-workbench-tool-discovery
       name: '@miint-sunny/dsh-workbench/tool-discovery'
-    - id: dsh-workbench-settings-icons
-      name: '@miint-sunny/dsh-workbench/settings-icons'
     - id: dsh-workbench-workspace-folders
       name: '@miint-sunny/dsh-workbench/workspace-folders'
     - id: dsh-workbench-session-cards
@@ -111,7 +95,5 @@
       name: '@miint-sunny/dsh-workbench/session-keys'
     - id: dsh-workbench-model-switch
       name: '@miint-sunny/dsh-workbench/model-switch'
-# 标题服务同时只接受一个提供方。DSH 自带的首条起名（基础包里的 session-title-llm）等工作台的许可：会话标题这一行
-# （dsh-workbench-session-title）开着时收回许可，停用后交还，DSH 自带的起名随即回来。许可由守卫提供（lib/official-rows.js）。
-- id: session-title-llm
-  inject: [dsh-workbench.session-title-llm-allowed]
+    - id: dsh-workbench-ask
+      name: '@miint-sunny/dsh-workbench/ask'

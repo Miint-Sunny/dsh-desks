@@ -1,0 +1,258 @@
+{
+  "name": "dsh-session-desk",
+  "version": "0.4.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "Session organizing and search, pending sessions, new session proposals, task lists, checkpoints, regenerate, command palette and system notifications. 会话整理与查找、待处理会话、新会话提议、任务清单、检查点、重新生成、命令面板和系统通知。",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "session",
+    "checkpoint",
+    "notification"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Miint-Sunny/dsh-desks.git",
+    "directory": "packages/dsh-session-desk"
+  },
+  "bugs": {
+    "url": "https://github.com/Miint-Sunny/dsh-desks/issues"
+  },
+  "homepage": "https://github.com/Miint-Sunny/dsh-desks#readme",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./tasks": {
+      "default": "./lib/tasks.js"
+    },
+    "./notify": {
+      "default": "./lib/notify.js"
+    },
+    "./rerun": {
+      "default": "./lib/rerun.js"
+    },
+    "./reply": {
+      "default": "./lib/reply.js"
+    },
+    "./find": {
+      "default": "./lib/find.js"
+    },
+    "./organize": {
+      "default": "./lib/organize.js"
+    },
+    "./checkpoints": {
+      "default": "./lib/checkpoints.js"
+    },
+    "./locale/en.json": "./locale/en.json",
+    "./locale/zh.json": "./locale/zh.json",
+    "./tasks/locale/en.json": "./locale/tasks/en.json",
+    "./tasks/locale/zh.json": "./locale/tasks/zh.json",
+    "./notify/locale/en.json": "./locale/notify/en.json",
+    "./notify/locale/zh.json": "./locale/notify/zh.json",
+    "./rerun/locale/en.json": "./locale/rerun/en.json",
+    "./rerun/locale/zh.json": "./locale/rerun/zh.json",
+    "./reply/locale/en.json": "./locale/reply/en.json",
+    "./reply/locale/zh.json": "./locale/reply/zh.json",
+    "./find/locale/en.json": "./locale/find/en.json",
+    "./find/locale/zh.json": "./locale/find/zh.json",
+    "./organize/locale/en.json": "./locale/organize/en.json",
+    "./organize/locale/zh.json": "./locale/organize/zh.json",
+    "./checkpoints/locale/en.json": "./locale/checkpoints/en.json",
+    "./checkpoints/locale/zh.json": "./locale/checkpoints/zh.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./keep-awake": {
+      "default": "./lib/keep-awake.js"
+    },
+    "./keep-awake/locale/zh.json": "./locale/keep-awake/zh.json",
+    "./keep-awake/locale/en.json": "./locale/keep-awake/en.json",
+    "./command-palette": {
+      "default": "./lib/command-palette.js"
+    },
+    "./command-palette/locale/zh.json": "./locale/command-palette/zh.json",
+    "./command-palette/locale/en.json": "./locale/command-palette/en.json",
+    "./attention": {
+      "default": "./lib/attention.js"
+    },
+    "./attention/locale/zh.json": "./locale/attention/zh.json",
+    "./attention/locale/en.json": "./locale/attention/en.json",
+    "./turn-nav": {
+      "default": "./lib/turn-nav.js"
+    },
+    "./turn-nav/locale/zh.json": "./locale/turn-nav/zh.json",
+    "./turn-nav/locale/en.json": "./locale/turn-nav/en.json",
+    "./bundle-guard": {
+      "default": "./lib/bundle-guard.js"
+    },
+    "./session-cards": {
+      "default": "./lib/session-cards.js"
+    },
+    "./session-cards/locale/zh.json": "./locale/session-cards/zh.json",
+    "./session-cards/locale/en.json": "./locale/session-cards/en.json",
+    "./session-title": {
+      "default": "./lib/session-title.js"
+    },
+    "./session-title/locale/zh.json": "./locale/session-title/zh.json",
+    "./session-title/locale/en.json": "./locale/session-title/en.json",
+    "./session-keys": {
+      "default": "./lib/session-keys.js"
+    },
+    "./session-keys/locale/zh.json": "./locale/session-keys/zh.json",
+    "./session-keys/locale/en.json": "./locale/session-keys/en.json",
+    "./busy": {
+      "default": "./lib/busy.js"
+    },
+    "./busy/locale/zh.json": "./locale/busy/zh.json",
+    "./busy/locale/en.json": "./locale/busy/en.json",
+    "./ask": {
+      "default": "./lib/ask.js"
+    },
+    "./ask/locale/zh.json": "./locale/ask/zh.json",
+    "./ask/locale/en.json": "./locale/ask/en.json",
+    "./bundle-guard/locale/zh.json": "./locale/bundle-guard/zh.json",
+    "./bundle-guard/locale/en.json": "./locale/bundle-guard/en.json",
+    "./collection/tasks": {
+      "default": "./lib/tasks.js"
+    },
+    "./collection/tasks/locale/en.json": "./locale/tasks/en.json",
+    "./collection/tasks/locale/zh.json": "./locale/tasks/zh.json",
+    "./collection/session-cards": {
+      "default": "./lib/session-cards.js"
+    },
+    "./collection/session-cards/locale/en.json": "./locale/session-cards/en.json",
+    "./collection/session-cards/locale/zh.json": "./locale/session-cards/zh.json",
+    "./collection/ask": {
+      "default": "./lib/ask.js"
+    },
+    "./collection/ask/locale/en.json": "./locale/ask/en.json",
+    "./collection/ask/locale/zh.json": "./locale/ask/zh.json",
+    "./collection/reply": {
+      "default": "./lib/reply.js"
+    },
+    "./collection/reply/locale/en.json": "./locale/reply/en.json",
+    "./collection/reply/locale/zh.json": "./locale/reply/zh.json",
+    "./collection/organize": {
+      "default": "./lib/organize.js"
+    },
+    "./collection/organize/locale/en.json": "./locale/organize/en.json",
+    "./collection/organize/locale/zh.json": "./locale/organize/zh.json",
+    "./collection/attention": {
+      "default": "./lib/attention.js"
+    },
+    "./collection/attention/locale/en.json": "./locale/attention/en.json",
+    "./collection/attention/locale/zh.json": "./locale/attention/zh.json",
+    "./collection/find": {
+      "default": "./lib/find.js"
+    },
+    "./collection/find/locale/en.json": "./locale/find/en.json",
+    "./collection/find/locale/zh.json": "./locale/find/zh.json",
+    "./collection/turn-nav": {
+      "default": "./lib/turn-nav.js"
+    },
+    "./collection/turn-nav/locale/en.json": "./locale/turn-nav/en.json",
+    "./collection/turn-nav/locale/zh.json": "./locale/turn-nav/zh.json",
+    "./collection/session-title": {
+      "default": "./lib/session-title.js"
+    },
+    "./collection/session-title/locale/en.json": "./locale/session-title/en.json",
+    "./collection/session-title/locale/zh.json": "./locale/session-title/zh.json",
+    "./collection/session-keys": {
+      "default": "./lib/session-keys.js"
+    },
+    "./collection/session-keys/locale/en.json": "./locale/session-keys/en.json",
+    "./collection/session-keys/locale/zh.json": "./locale/session-keys/zh.json",
+    "./collection/command-palette": {
+      "default": "./lib/command-palette.js"
+    },
+    "./collection/command-palette/locale/en.json": "./locale/command-palette/en.json",
+    "./collection/command-palette/locale/zh.json": "./locale/command-palette/zh.json",
+    "./collection/checkpoints": {
+      "default": "./lib/checkpoints.js"
+    },
+    "./collection/checkpoints/locale/en.json": "./locale/checkpoints/en.json",
+    "./collection/checkpoints/locale/zh.json": "./locale/checkpoints/zh.json",
+    "./collection/rerun": {
+      "default": "./lib/rerun.js"
+    },
+    "./collection/rerun/locale/en.json": "./locale/rerun/en.json",
+    "./collection/rerun/locale/zh.json": "./locale/rerun/zh.json",
+    "./collection/notify": {
+      "default": "./lib/notify.js"
+    },
+    "./collection/notify/locale/en.json": "./locale/notify/en.json",
+    "./collection/notify/locale/zh.json": "./locale/notify/zh.json",
+    "./collection/keep-awake": {
+      "default": "./lib/keep-awake.js"
+    },
+    "./collection/keep-awake/locale/en.json": "./locale/keep-awake/en.json",
+    "./collection/keep-awake/locale/zh.json": "./locale/keep-awake/zh.json",
+    "./collection/busy": {
+      "default": "./lib/busy.js"
+    },
+    "./collection/busy/locale/en.json": "./locale/busy/en.json",
+    "./collection/busy/locale/zh.json": "./locale/busy/zh.json",
+    "./collection/bundle-guard": {
+      "default": "./lib/bundle-guard.js"
+    },
+    "./collection/bundle-guard/locale/en.json": "./locale/bundle-guard/en.json",
+    "./collection/bundle-guard/locale/zh.json": "./locale/bundle-guard/zh.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-models",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-api-settings-controller",
+        "@deepseek-ai/dsh-api-workspace-files",
+        "@deepseek-ai/dsh-client-ui-session-status"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/schemastery": "^3.18.4",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-timeout": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-session-title": ">=0.3.0-rc.1 <0.4.0-0"
+  }
+}

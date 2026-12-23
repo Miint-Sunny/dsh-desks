@@ -2,30 +2,50 @@
  * 轮次导航（dsh-workbench/turn-nav）：行的报到，加载时查 DSH 的样式，打开对话时查轮次导航的结构，
  * 以及这一行生没生效的状态。
  */
+import { loadClient } from './react-harness.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { apply } from '../lib/turn-nav.js'
 import { enabledFeatures, FEATURE_META } from '../lib/features.js'
 import {
-  turnNavStyleMatches, turnNavPreviewPlaceMatches, turnNavCheck, createTurnNavStatus,
-  TURN_NAV_GROW, turnNavNear, turnNavGeometry, turnNavIndexAt, turnNavCount, turnNavReveal, turnNavKeyTarget, turnNavTurnMatcher,
+  turnNavStyleMatches, turnNavCheck, createTurnNavStatus, TURN_NAV_SELECTOR, TURN_NAV_DSH_STYLE, TURN_NAV_DSH_STYLE_PATH,
+  TURN_NAV_GROW, turnNavPreviewPlaceMatches, TURN_NAV_PREVIEW_CENTER, turnNavNear, turnNavGeometry, turnNavIndexAt, turnNavCount, turnNavReveal, turnNavKeyTarget, turnNavTurnMatcher,
   TURN_NAV_BOOKMARK_KEY, turnNavBookmarksFrom, turnNavToggleBookmark, createTurnNavBookmarks, turnNavBookmarkCss,
 } from '../src/client/turn-nav-model.js'
 
-/** DSH 0.2.2-rc.2 轮次导航样式表（与 rc.1 相同）里这一行要靠的两条：槽是宽度容器，槽内窄于 900 时把轨道藏起来。 */
-const DSH_STYLE = '._4if9eW_slot{z-index:7;height:0;padding-inline:calc(var(--dsh-composer-side-clearance) + 16px);pointer-events:none;position:absolute;top:0;left:0;right:0;container-type:inline-size}'
-  + '._4if9eW_frame{width:28px;position:absolute;right:12px}'
-  + '@container (width<=900px){._4if9eW_frame{display:none}}'
+/** DSH 0.3.0 left-gutter rail and width-based visibility rules. */
+const DSH_STYLE = '.slot{width:max(0px,calc((100% - var(--dsh-chat-content-width,100%))/2));container-type:inline-size}'
+  + '.frame{left:12px;width:28px}'
+  + '@container (width < 48px){.frame{display:none}}'
+  + '@container (width < 74px){.frame:is([data-conversation-variant=main]){display:none}}'
 
-/** DSH 0.2.2-rc.2 预览卡片那条规则（与 rc.1 相同）里和定位有关的几项：上边按 `--turn-preview-center` 算，高度按 100 算。 */
-const DSH_PREVIEW = '._4if9eW_preview{top:clamp(0px, calc(var(--turn-preview-center) - var(--turn-preview-height) / 2), calc(100% - var(--turn-preview-height)));max-height:var(--turn-preview-height);transition:top .14s cubic-bezier(.2,.8,.2,1);position:absolute;right:calc(100% + 10px)}'
+test('the host selector narrows to the rail inside the transcript and avoids the header breadcrumb', () => {
+  assert.equal(TURN_NAV_SELECTOR, '[data-slot="main.conversation"] [data-conversation-scroll] nav[aria-label]')
+  const matchesRail = selector => selector === TURN_NAV_SELECTOR
+  const breadcrumb = { selector: '[data-slot="main.conversation"] nav[aria-label]' }
+  const rail = { selector: '[data-slot="main.conversation"] [data-conversation-scroll] nav[aria-label]' }
+  assert.equal(matchesRail(breadcrumb.selector), false)
+  assert.equal(matchesRail(rail.selector), true)
+  assert.equal(TURN_NAV_DSH_STYLE, '@deepseek-ai/dsh-client-ui-chat')
+  assert.equal(TURN_NAV_DSH_STYLE_PATH, 'src/client/chat/TurnNavigator.module.css')
+})
 
-test('加载时：DSH 的预览卡片还按 --turn-preview-center 定上边，才改卡片的定位', () => {
-  assert.equal(turnNavPreviewPlaceMatches(DSH_STYLE + DSH_PREVIEW), true)
-  assert.equal(turnNavPreviewPlaceMatches(DSH_STYLE + DSH_PREVIEW.replaceAll('--turn-preview-center', '--turn-preview-middle')), false, '变量改了名')
-  assert.equal(turnNavPreviewPlaceMatches(DSH_STYLE + DSH_PREVIEW.replace('top:clamp(', 'translate:0 clamp(')), false, '卡片不再用上边定位')
-  assert.equal(turnNavPreviewPlaceMatches(null), false, '样式表不在了')
+test('DSH left-gutter rail is a width container with its own narrow-layout visibility gates', () => {
+  assert.equal(turnNavStyleMatches(DSH_STYLE), true)
+  assert.equal(turnNavStyleMatches(DSH_STYLE.replace('container-type:inline-size', '')), false)
+  assert.equal(turnNavStyleMatches(DSH_STYLE.replace('left:12px', 'right:12px')), false)
+  assert.equal(turnNavStyleMatches(DSH_STYLE.replace('@container (width < 74px){.frame:is([data-conversation-variant=main]){display:none}}', '')), false)
+  assert.equal(turnNavStyleMatches(null), false)
+})
+
+test('DSH preview placement guard stays tied to the shared center variable and clamped 100px height', () => {
+  const preview = '.preview{position:absolute;top:clamp(0px,calc(var(--turn-preview-center) - var(--turn-preview-height) / 2),calc(100% - var(--turn-preview-height)));max-height:var(--turn-preview-height);transition:top 140ms cubic-bezier(.2,.8,.2,1)}'
+  assert.equal(TURN_NAV_PREVIEW_CENTER, '--turn-preview-center')
+  assert.equal(turnNavPreviewPlaceMatches(preview), true)
+  assert.equal(turnNavPreviewPlaceMatches(preview.replaceAll('--turn-preview-center', '--turn-preview-middle')), false)
+  assert.equal(turnNavPreviewPlaceMatches(preview.replace('top:clamp(', 'translate:clamp(')), false)
+  assert.equal(turnNavPreviewPlaceMatches(null), false)
 })
 
 test('轮次导航行只向功能登记处报到，不用模型的服务；卸载时除名', () => {
@@ -46,10 +66,10 @@ test('插件页的行标题和说明与功能登记处一致', () => {
   assert.equal(en.title, 'Turn navigation')
 })
 
-test('加载时：DSH 的轮次导航样式还是「槽按宽度、窄了就藏」才算对得上', () => {
+test('rail compatibility fails closed when its sizing or visibility gates move to viewport media queries', () => {
   assert.equal(turnNavStyleMatches(DSH_STYLE), true)
   assert.equal(turnNavStyleMatches(DSH_STYLE.replace('container-type:inline-size', '')), false, '槽不再是宽度容器')
-  assert.equal(turnNavStyleMatches(DSH_STYLE.replace('@container (width<=900px)', '@media (width<=900px)')), false, '改成按窗口宽度藏')
+  assert.equal(turnNavStyleMatches(DSH_STYLE.replace('@container (width < 48px)', '@media (width < 48px)')), false, '改成按窗口宽度藏')
   assert.equal(turnNavStyleMatches(null), false, '样式表不在了')
 })
 
@@ -163,7 +183,7 @@ test('照 DSH 词典的刻度名字取出轮次号：「跳转到第 N 轮」认
 /** 一个够用的 localStorage：能读能写，也能模拟被禁用。 */
 const memoryStorage = () => {
   const map = new Map()
-  return { getItem: key => map.get(key) ?? null, setItem: (key, value) => { map.set(key, String(value)) } }
+  return { get length() { return map.size }, key: index => [...map.keys()][index], removeItem: key => map.delete(key), getItem: key => map.get(key) ?? null, setItem: (key, value) => { map.set(key, String(value)) } }
 }
 
 test('书签按会话记轮次号；坏的、不认识的内容读成没有书签', () => {
@@ -193,11 +213,14 @@ test('书签存进浏览器本地；存储不可用时只在这个页面里记�
   bookmarks.toggle('s1', 12)
   assert.equal(bookmarks.has('s1', 12), true)
   assert.equal(heard, 1)
-  assert.deepEqual(JSON.parse(storage.getItem(TURN_NAV_BOOKMARK_KEY)), { s1: [12] })
+  assert.deepEqual(createTurnNavBookmarks(() => storage).getSnapshot(), { s1: [12] })
   assert.equal(createTurnNavBookmarks(() => storage).has('s1', 12), true, '另一个窗口读到同一份')
+  bookmarks.toggle('s1', 12)
   storage.setItem(TURN_NAV_BOOKMARK_KEY, JSON.stringify({ s1: [5] }))
   bookmarks.reload()
   assert.deepEqual(bookmarks.getSnapshot(), { s1: [5] })
+  bookmarks.toggle('s1', 5)
+  assert.deepEqual(createTurnNavBookmarks(() => storage).getSnapshot(), {})
   const blocked = createTurnNavBookmarks(() => { throw new Error('storage disabled') })
   assert.deepEqual(blocked.getSnapshot(), {})
   blocked.toggle('s1', 2)
@@ -209,9 +232,123 @@ test('书签的样式只给加了书签的轮次写规则，按刻度名字选�
   assert.equal(turnNavBookmarkCss({}, labels), '')
   const css = turnNavBookmarkCss({ 's"1': [12] }, labels)
   assert.match(css, /\[data-conversation-session="s\\"1"\]/)
+  assert.match(css, /\[data-conversation-session="s\\"1"\] \[data-conversation-scroll\]/)
+  assert.doesNotMatch(css, /\[data-conversation-scroll\] \[data-conversation-session=/)
   assert.match(css, /button\[aria-label="跳转到第 12 轮"\]/)
   assert.match(css, /button\[aria-label="加载并跳转到第 12 轮"\]/)
   assert.doesNotMatch(css, /第 3 轮/)
+  assert.match(css, /top:50%;left:min\(calc\(20px \* var\(--dwb-len/)
+  assert.doesNotMatch(css, /right:min\(calc\(20px \* var\(--dwb-len/)
   const odd = turnNavBookmarkCss({ s1: [1] }, { loaded: () => 'a"b\\c', unloaded: () => 'x' })
   assert.match(odd, /aria-label="a\\"b\\\\c"/)
+})
+
+test('两个窗口在存储事件到达前互不覆盖各自的书签', async () => {
+  const storage = memoryStorage()
+  const first = createTurnNavBookmarks(() => storage)
+  const second = createTurnNavBookmarks(() => storage)
+  await Promise.all([first.toggle('s1', 2), second.toggle('s2', 1)])
+  await Promise.all([first.toggle('s1', 4), second.toggle('s1', 5)])
+  first.reload()
+  second.reload()
+  assert.deepEqual(first.getSnapshot(), { s1: [2, 4, 5], s2: [1] })
+  assert.deepEqual(second.getSnapshot(), first.getSnapshot())
+})
+
+test('拖到未画出的刻度后松手，下一帧画出时只跳一次', () => {
+  const frames = [], jumps = [], handlers = {}
+  class Mark {
+    constructor(index) { this.index = index }
+    closest() { return this }
+    getAttribute(name) { return name === 'data-index' ? String(this.index) : 'loaded' }
+    getBoundingClientRect() { return { top: this.index * 10 } }
+    setAttribute() {}
+    removeAttribute() {}
+    focus() {}
+    click() { jumps.push(this.index) }
+  }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { Element: Mark, requestAnimationFrame: fn => frames.push(fn) })
+  const drawn = [new Mark(0), new Mark(1)]
+  const marks = {
+    querySelectorAll: () => drawn,
+    querySelector: selector => drawn.find(mark => selector.includes('"' + mark.index + '"')) ?? null,
+    getBoundingClientRect: () => ({ top: 0, height: 200 }),
+  }
+  const nav = {
+    firstElementChild: { firstElementChild: marks, scrollTop: 0, clientHeight: 40 },
+    closest: () => null, querySelector: () => null, setPointerCapture() {}, removeAttribute() {},
+    addEventListener(name, fn) { handlers[name] = fn }, removeEventListener() {},
+  }
+  const controller = client.get('turnNavAttach')(nav, { loaded: () => true })
+  const event = { button: 0, pointerId: 1, target: drawn[0] }
+  handlers.pointerdown(event)
+  handlers.pointermove({ ...event, clientY: 55 })
+  handlers.pointerup(event)
+  drawn.push(new Mark(5))
+  for (const fn of frames) fn()
+  assert.deepEqual(jumps, [5])
+  controller.detach()
+})
+
+test('FW4-23 悬停预览收起用过的 Escape 不交给卡片，仍保留宿主默认行为', () => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const nav = { closest: () => null, querySelector: () => ({ id: 'tip' }), querySelectorAll: () => [],
+    setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {} }
+  const controller = client.get('turnNavAttach')(nav, {})
+  const event = { key: 'Escape', defaultPrevented: false }
+  controller.escape(event)
+  assert.equal(client.get('askEscOf')(event), false)
+  assert.equal(event.defaultPrevented, false)
+  const next = { key: 'Escape' }
+  controller.escape(next)
+  assert.equal(client.get('askEscOf')(next), true)
+  controller.detach()
+})
+
+function keyboardRail() {
+  const frames = [], handlers = {}, toggles = [], focused = []
+  class Mark {
+    constructor(index) { this.index = index }
+    closest() { return this }
+    getAttribute() { return String(this.index) }
+    getBoundingClientRect() { return { top: this.index * 10 } }
+    focus() { focused.push(this.index) }
+    removeAttribute() {}
+  }
+  const drawn = [new Mark(0), new Mark(1)]
+  const document = { activeElement: drawn[0] }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { Element: Mark, document, requestAnimationFrame: fn => frames.push(fn) })
+  const marks = { querySelectorAll: () => drawn,
+    querySelector: selector => drawn.find(m => selector.includes('"' + m.index + '"')) ?? null,
+    getBoundingClientRect: () => ({ top: 0, height: 200 }) }
+  const nav = { firstElementChild: { firstElementChild: marks, scrollTop: 0, clientHeight: 40 },
+    closest: () => ({ getAttribute: () => 's' }), querySelector: () => null, removeAttribute() {},
+    addEventListener(name, fn) { handlers[name] = fn }, removeEventListener() {} }
+  const controller = client.get('turnNavAttach')(nav, { turnOf: () => 1, bookmarks: { toggle: (...args) => toggles.push(args) } })
+  return { toggles, focused, controller, document,
+    key: (key, repeat = false) => handlers.keydown({ key, repeat, target: drawn[0], preventDefault() {} }),
+    paint() { drawn.push(new Mark(19)); for (const fn of frames) fn() } }
+}
+
+test('FW4-24 按住 B 只切换一次书签', () => {
+  const rail = keyboardRail()
+  rail.key('b')
+  rail.key('b', true)
+  assert.deepEqual(rail.toggles, [['s', 1]])
+  rail.key('B')
+  assert.equal(rail.toggles.length, 2)
+  rail.controller.detach()
+})
+
+test('FW4-25 撤挂、切焦点和下一次导航使待绘制的 End 失效', () => {
+  for (const reason of ['detach', 'input', 'next', 'live']) {
+    const rail = keyboardRail()
+    rail.key('End')
+    if (reason === 'detach') rail.controller.detach()
+    if (reason === 'input') rail.document.activeElement = {}
+    if (reason === 'next') rail.key('Home')
+    rail.paint()
+    assert.equal(rail.focused.includes(19), reason === 'live', reason)
+    if (reason !== 'detach') rail.controller.detach()
+  }
 })

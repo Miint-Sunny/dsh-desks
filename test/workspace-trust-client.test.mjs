@@ -4,11 +4,12 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadClient, textOf } from './react-harness.mjs'
 import { applyWorkspaceTrustRoutes } from '../lib/workspace-trust.js'
+import { createTrustStore } from '../lib/workspace-trust-store.js'
 import { previewInlines, previewInteractive, trustNoticeOf, createTrustRecord, displayOfUrl, TRUST_MAX_RESOURCES } from '../src/client/workspace-trust-model.js'
 
 const CLIENT = new URL('../lib/client.js', import.meta.url)
@@ -93,8 +94,12 @@ function host({ trusted = false, failStatus = false, documentInside = path => pa
     // 照宿主端：POST 要 JSON 正文和当前的令牌。
     if (headers.get('content-type') !== 'application/json' || headers.get('x-dsh-workbench-trust') !== server.token) return json({ ok: false, reason: 'forbidden' }, 403)
     if (String(url) === 'api/dsh-workbench.workspace-trust') {
-      if (body.action === 'status') return failStatus ? json({ ok: false }, 500) : json({ ok: true, root: '/w/proj', realRoot: '/w/proj', display: '~/proj', trusted: server.trusted, documentInside: documentInside(body.documentPath) })
-      if (body.action === 'trust') { server.trusted = true; return json({ ok: true, workspaces: [] }) }
+      if (body.action === 'status') return failStatus ? json({ ok: false }, 500) : json({ ok: true, root: '/w/proj', realRoot: '/w/proj', display: '~/proj', trusted: server.trusted, documentInside: documentInside(body.documentPath), confirmation: body.documentPath })
+      if (body.action === 'trust') {
+        if (!body.documentPath || body.confirmation !== body.documentPath) return json({ ok: false, reason: 'changed' }, 409)
+        server.trusted = true
+        return json({ ok: true, workspaces: [] })
+      }
       if (body.action === 'revoke') { server.trusted = false; return json({ ok: true, workspaces: [] }) }
     }
     if (String(url) === 'api/dsh-workbench.workspace-trust.resource') {
@@ -305,7 +310,7 @@ test('设置页列出已信任的工作区，撤销后发 revoke', async () => {
 test('说明条写明信任的后果：页面脚本能读到这些文件并发到外部；拒绝时写明哪些目录不能信任', () => {
   const { client, dispose } = setup(host())
   const zh = client.get('WORKSPACE_TRUST_ZH'), en = client.get('WORKSPACE_TRUST_EN')
-  assert.match(zh['trust.notice.untrusted'], /页面里的脚本能读到这些文件的内容，也能把它们发到外部/)
+  assert.match(zh['trust.notice.untrusted'], /页面中的脚本可读取这些文件的内容，也可将其发送到外部/)
   assert.match(en['trust.notice.untrusted'], /scripts on the page can read these files and send them elsewhere/)
   for (const dict of [zh, en]) assert.match(dict['trust.error.tooBroad'], /Downloads.*Desktop.*Documents/)
   dispose()
@@ -472,15 +477,17 @@ test('撤销信任覆盖首次预检仍在途的文档，旧的已信任响应�
 })
 
 /** 真实文件与宿主路由；只把浏览器 fetch 接到 connection 的请求处理器。latency 给每个请求多拖几毫秒，模拟宿主忙。 */
-function filesystemHost(t, { latency = 0 } = {}) {
+function filesystemHost(t, { latency = 0, alias = false } = {}) {
   const base = mkdtempSync(join(tmpdir(), 'dwb-trust-reopen-'))
   const ws = join(base, 'ws'), outside = join(base, 'outside.html'), a = join(ws, 'a.html'), b = join(ws, 'b.html')
+  const root = alias ? join(base, 'link') : ws
   mkdirSync(ws)
+  if (alias) symlinkSync(ws, root, 'junction')
   for (const path of [a, b, outside]) writeFileSync(path, '<script>globalThis.ran = true</script>')
   writeFileSync(join(ws, 'style.css'), 'body{}')
   const routes = new Map()
   const dispose = applyWorkspaceTrustRoutes({ connection: { fetch: { register: route => { routes.set(route.path, route); return () => routes.delete(route.path) } } } }, {
-    dataDir: join(base, 'data'), home: base, workspaceRootOf: async id => id === 'S1' ? ws : undefined,
+    dataDir: join(base, 'data'), home: base, workspaceRootOf: async id => id === 'S1' ? root : undefined,
   })
   t.after(() => { dispose(); rmSync(base, { recursive: true, force: true }) })
   const requests = []
@@ -488,7 +495,7 @@ function filesystemHost(t, { latency = 0 } = {}) {
   let inflight = 0
   const waiters = []
   return {
-    a, b, requests,
+    a, b, requests, base, root,
     src: path => `dsh-app://app/sidebar/html/S1/${path.split('/').filter(Boolean).map(encodeURIComponent).join('/')}`,
     replaceA: () => { unlinkSync(a); symlinkSync(outside, a) },
     get inflight() { return inflight },
@@ -512,11 +519,53 @@ function filesystemHost(t, { latency = 0 } = {}) {
   }
 }
 
+/** 用 B 的预检确认信任，保留 A 的检查次数供下列重开测试断言。 */
+async function trustFixture(client, server) {
+  const trust = client.get('workspaceTrustClient')
+  const ref = { sessionId: 'S1', path: server.b }
+  const release = trust.retain(ref)
+  try {
+    const status = await trust.load(ref)
+    assert.equal((await trust.trust(status)).ok, true)
+  } finally { release() }
+}
+
+for (const known of [false, true]) {
+  test(`391.1-1 预检显示 A，别名改指${known ? '已信任' : '未信任'}的 B，预览保持静态直到用户确认 B`, async t => {
+    const server = filesystemHost(t, { alias: true })
+    const other = join(server.base, 'other')
+    mkdirSync(other)
+    writeFileSync(join(other, 'a.html'), '<p>B</p>')
+    const store = createTrustStore(join(server.base, 'data'))
+    if (known) store.trust(realpathSync(other))
+    const before = store.list()
+    const { react, render, dispose } = setup(server)
+    t.after(() => { react.unmount(); dispose() })
+    const confirm = () => react.fire(react.one(node => node.type === 'ui.Button' && textOf(node) === 'trust.action.trust', '信任按钮'), 'onClick')
+    render({ src: server.src(join(server.root, 'a.html')), sandboxed: true, baseUrl: BASE })
+    await react.settle()
+    assert.match(textOf(notice(react)[0]), /~\/ws/)
+    unlinkSync(server.root)
+    symlinkSync(other, server.root, 'junction')
+    confirm()
+    await react.settle()
+    assert.deepEqual(store.list(), before)
+    assert.notEqual(iframe(react).props.dshInteractive, true)
+    assert.match(textOf(notice(react)[0]), /trust\.notice\.changed.*~\/other/)
+    assert.equal(await iframe(react).props.fetchInlineResource(server.src(join(server.root, 'style.css'))), undefined)
+    assert.ok(!server.requests.some(body => body?.resource))
+    confirm()
+    await react.settle()
+    assert.equal(iframe(react).props.dshInteractive, true)
+    assert.deepEqual(store.list().map(item => item.path), [realpathSync(other)])
+  })
+}
+
 test('第二轮：A → B → A，A 被换成外跳符号链接后只显示静态内容和不在工作区内', async t => {
   const server = filesystemHost(t)
   const { client, react, render, element, dispose } = setup(server)
   t.after(dispose)
-  await client.get('workspaceTrustClient').trust('S1')
+  await trustFixture(client, server)
   const props = path => ({ src: server.src(path), sandboxed: true, baseUrl: BASE })
   render(props(server.a))
   await react.settle()
@@ -546,7 +595,7 @@ for (const opening of ['切回', '关闭后重开']) {
     }
     const { client, react, render, element, dispose } = setup(server)
     try {
-      await client.get('workspaceTrustClient').trust('S1')
+      await trustFixture(client, server)
       const props = path => ({ src: server.src(path), sandboxed: true, baseUrl: BASE })
       render(props(server.a))
       await react.settle()
@@ -570,7 +619,7 @@ test('第二轮：资源报告 document-outside 时刷新文档状态，切走�
   const { client, react, render, element, dispose } = setup(server)
   t.after(dispose)
   const trust = client.get('workspaceTrustClient')
-  await trust.trust('S1')
+  await trustFixture(client, server)
   const props = path => ({ src: server.src(path), sandboxed: true, baseUrl: BASE })
   render(props(server.a))
   await react.settle()
@@ -600,7 +649,7 @@ test('第二轮：宿主响应慢（每个请求多等 4 毫秒）时，settle �
   }
   const { client, react, render, element, dispose } = setup(server)
   try {
-    await client.get('workspaceTrustClient').trust('S1')
+    await trustFixture(client, server)
     const props = path => ({ src: server.src(path), sandboxed: true, baseUrl: BASE })
     render(props(server.a))
     await react.settle()
@@ -616,4 +665,28 @@ test('第二轮：宿主响应慢（每个请求多等 4 毫秒）时，settle �
     assert.equal(iframe(react).props.dshInteractive, true, '放行后本次预检落定，正常运行脚本')
     assert.equal(server.requests.filter(body => body?.action === 'status' && body.documentPath === server.a).length, 2)
   } finally { release(); dispose() }
+})
+
+test('FW4-40 只刷新仍有预览的文档，最后一个预览关闭后淘汰', async t => {
+  const server = host({ documentInside: () => true })
+  const { client, react, render, element, dispose } = setup(server)
+  t.after(() => { react.unmount(); dispose() })
+  const trust = client.get('workspaceTrustClient')
+  const props = { src: SRC, sandboxed: true, baseUrl: BASE }
+  render(props)
+  await react.settle()
+  for (let i = 1; i < 5; i++) {
+    react.update(element({ ...props, src: SRC.replace('index.html', i + '.html') }))
+    await react.settle()
+  }
+  const count = () => server.requests.filter(item => item.body?.action === 'status').length
+  const before = count()
+  assert.equal(before, 5)
+  react.fire(react.one(node => node.type === 'ui.Button' && textOf(node) === 'trust.action.trust', '信任按钮'), 'onClick')
+  await react.settle()
+  assert.equal(count(), before + 1)
+  react.update(null)
+  await react.settle()
+  await trust.revoke('/w/proj')
+  assert.equal(count(), before + 1)
 })

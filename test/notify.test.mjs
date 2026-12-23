@@ -5,9 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   DEFAULT_EXCLUDED_PRESETS, applyNotifyRoutes, defaultNotifyConfig,
-  parseNotifyConfig, readNotifyConfig, writeNotifyConfig,
+  parseNotifyConfig,
 } from '../lib/notify-state.js'
-import { workbenchDataDir } from '../lib/data-dir.js'
+import { readJsonConfig, workbenchDataDir, writeJsonConfig } from '../lib/data-dir.js'
+
+const readNotify = dir => readJsonConfig(dir, 'notify.json', parseNotifyConfig, defaultNotifyConfig)
+const writeNotify = (dir, config) => writeJsonConfig(dir, 'notify.json', config)
 import { notificationsBetween } from '../src/client/notify.js'
 
 /** 一个会话的状态。 */
@@ -91,12 +94,12 @@ test('notify config parse: canonical values in, malformed ones out', () => {
 test('notify config storage: missing or corrupt file falls back to defaults, save round-trips', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dwb-notify-'))
   try {
-    assert.deepEqual(readNotifyConfig(dir), defaultNotifyConfig())
+    assert.deepEqual(readNotify(dir), defaultNotifyConfig())
     writeFileSync(join(dir, 'notify.json'), '{broken')
-    assert.deepEqual(readNotifyConfig(dir), defaultNotifyConfig())
+    assert.deepEqual(readNotify(dir), defaultNotifyConfig())
     const changed = { ...defaultNotifyConfig(), notifyForeground: true, excludedPresets: ['whale'] }
-    writeNotifyConfig(dir, changed)
-    assert.deepEqual(readNotifyConfig(dir), changed)
+    writeNotify(dir, changed)
+    assert.deepEqual(readNotify(dir), changed)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -124,7 +127,7 @@ test('notify routes: GET serves stored config, POST validates and saves, bad bod
     const post = await route.fetch(new Request('http://dsh/api', { method: 'POST', body: JSON.stringify(saved) }))
     assert.equal(post.status, 200)
     assert.deepEqual((await post.json()), { ok: true, config: saved })
-    assert.deepEqual(readNotifyConfig(dir), saved)
+    assert.deepEqual(readNotify(dir), saved)
     const bad = await route.fetch(new Request('http://dsh/api', { method: 'POST', body: '{nope' }))
     assert.equal(bad.status, 400)
     const invalid = await route.fetch(new Request('http://dsh/api', { method: 'POST', body: JSON.stringify({ ...saved, showFirstLine: 'x' }) }))
@@ -138,7 +141,7 @@ test('notify routes: GET serves stored config, POST validates and saves, bad bod
 // ---------- 网页端：配置页保存后，正在跑的监听马上用新配置（替身 React 里跑构建好的 lib/client.js） ----------
 
 /** 挂上通知功能、打开配置页；change 在配置页上改设置，之后保存，再让会话 s1 跑完一轮。 */
-async function notifyAfterSaving(t, change) {
+async function notifyAfterSaving(t, change, lang) {
   const { loadClient } = await import('./react-harness.mjs')
   let stored = { ...defaultNotifyConfig(), excludedPresets: [], notifyForeground: true, showFirstLine: true }
   const fetch = async (url, init = {}) => {
@@ -155,8 +158,9 @@ async function notifyAfterSaving(t, change) {
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch, Notification, document: { hasFocus: () => false } })
   const listeners = new Set()
   let status = new Map([[s1, statusOf(true)]])
+  const dictionary = lang === undefined ? undefined : client.get(lang)
   const app = {
-    t: key => key,
+    t: (key, params) => dictionary === undefined ? key : dictionary[key].replace(/\{(\w+)\}/g, (_, name) => params[name]),
     ctx: {
       effect: (open) => { const close = open(); return () => { if (typeof close === 'function') close() } },
       slots: { inject: (_, register) => { register(); return () => {} }, register: () => () => {} },
@@ -193,6 +197,13 @@ test('TC-005 关掉「显示回复的第一句」并保存后，下一条完成�
   const { shown, stored } = await notifyAfterSaving(t, toggle => toggle('notify.page.showFirstLine'))
   assert.equal(stored.showFirstLine, false)
   assert.deepEqual(shown, [{ title: '会话一', body: 'notify.state.completed' }])
+})
+
+test('带回复第一句的完成通知按界面语言拼接，英文界面不带全角冒号', async (t) => {
+  const english = await notifyAfterSaving(t, () => {}, 'en')
+  assert.deepEqual(english.shown, [{ title: '会话一', body: 'Completed: 改好了。' }])
+  const chinese = await notifyAfterSaving(t, () => {}, 'zh')
+  assert.deepEqual(chinese.shown, [{ title: '会话一', body: '已完成：改好了。' }])
 })
 
 test('TC-005 关掉「完成」事件并保存后，会话跑完不再通知', async (t) => {
@@ -270,4 +281,52 @@ test('fix#223 配置页写到操作系统的三句按平台显示：Mac 照原�
       assert.deepEqual(await notifyPageTexts(platform, lang), { ...expected, row: expected.summary }, `${platform} 上的${lang === 'zh' ? '中文' : '英文'}`)
     }
   }
+})
+
+test('FW4-1 读取失败时配置页只给重试，成功后才允许保存', async t => {
+  const { loadClient } = await import('./react-harness.mjs')
+  let online = false
+  const config = configOf({ excludedPresets: ['custom'] })
+  config.events.completed = false
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async () => online ? Response.json(config) : new Response(null, { status: 503 }),
+  })
+  const { react } = client
+  const app = { ctx: { remote: {} }, t: key => key }
+  app.notifyConfig = client.get('createNotifyConfig')(app)
+  react.mount(react.React.createElement(client.get('NotifyConfigPage'), { app }))
+  t.after(() => react.unmount())
+  await react.settle()
+  assert.equal(react.all(n => n.type === 'ui.SettingsForm' && n.props.state.writable).length, 0)
+  online = true
+  react.fire(react.one(n => n.type === 'ui.Button'), 'onClick')
+  await react.settle()
+  assert.equal(react.one(n => n.type === 'ui.SettingsForm').props.state.writable, true)
+  assert.deepEqual(app.notifyConfig.get(), config)
+})
+
+test('FW4-2 通知预设补读晚到时不关闭较新的完成提醒', async () => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const shown = [], pending = Promise.withResolvers()
+  let status = new Map(), change, preset
+  const ctx = {
+    effect: fn => fn(), uiSession: { sessionStatus: { getSnapshot: () => status, subscribe(fn) { change = fn; return () => {} } } },
+    sessions: { list: { getSnapshot: () => ({ byId: { s: { projectionValues: { agentPreset: preset } } } }) },
+      refreshProjections: () => pending.promise },
+  }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document: { hasFocus: () => false, visibilityState: 'hidden' },
+    Notification: class { constructor(_, { body }) { shown.push(body) } close() { shown.push('close') } },
+  })
+  const stop = client.get('startWatcher')({ ctx, t: key => key }, { get: () => configOf() })
+  const emit = value => { status = new Map([['s', value]]); change() }
+  emit(statusOf(true))
+  emit(statusOf(true, { kind: 'question', key: 'A' }))
+  preset = 'normal'
+  emit(statusOf(false))
+  await client.react.settle()
+  pending.resolve()
+  await client.react.settle()
+  stop()
+  assert.deepEqual(shown, ['notify.state.completed'])
 })

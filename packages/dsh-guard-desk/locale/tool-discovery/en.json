@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "On-demand tool loading",
+    "description": "Applies to Code mode by default. The first request offers only the common tools and workbench_discover_tools; the model searches for other tools and loads them when needed."
+  }
+}

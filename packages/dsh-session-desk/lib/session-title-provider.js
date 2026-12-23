@@ -1,0 +1,307 @@
+/**
+ * 会话标题这一行沿用官方的首条起名提供方，不再登记第二个提供方；
+ * `/retitle`、侧栏会话菜单的「重新生成标题」和可选的轮末重算（`refreshEveryPrompts`）另取最近的对话（用户和助手的文字）。
+ * 标题请求选模型声明的最安静的思考档位（`titleEfforts`），会思考的模型也只交回标题。
+ * 每次发给模型的内容先记成 DSH 的 `session/title-llm-request` 事件，再发请求，和 DSH 自带的标题插件一样。
+ *
+ * 本模块不 import DSH 的包：消息构造、流累积、超时和标题服务的两个函数由 session-title.js 传进来，`node --test` 直接可跑。
+ * 写法照独立插件 dsh-session-title-headtail 的 lib/index.js（它照 DSH 0.2.0-rc.2 的 @deepseek-ai/dsh-session-title-llm）。
+ */
+import { presetLocale } from './preset-locale.js'
+import { conversationOf, frameSample, humanSeqsOf, isHumanMessage, promptsSince, selectSample, systemPrompt, textOf, titleEffortOf } from './session-title-sample.js'
+import { assertWritableSource } from './writable-source.js'
+
+/** 标题提供方的 id，会话日志 `session/title-llm-request` 的 `titleProvider` 记的就是它：沿用独立插件的，前后的日志一致。 */
+export const PROVIDER_ID = 'dsh-session-title-headtail'
+
+/** 与 rc.4 基础包的 maxTitleBytes 一致，独立写入前仍执行官方的控制字符清理和 UTF-8 截断。 */
+const MAX_TITLE_BYTES = 80
+
+const TIMEOUT_CODE = 'SESSION_TITLE_TIMEOUT'
+
+/** `/retitle` 的说明和执行结果，按界面语言取。失败原因 reason 是标题请求抛出的原文。 */
+const COMMAND_COPY = {
+  zh: {
+    description: '用开头和最近的对话重新生成本会话标题（会替换手动改过的标题）',
+    usage: '用法：/retitle（不带参数）',
+    empty: '这个会话还没有可用来起标题的消息。',
+    done: title => `会话标题：${title}`,
+    cancelled: '已取消。',
+    failed: reason => `重新生成标题失败：${reason}`,
+  },
+  en: {
+    description: 'Regenerate this session’s title from its opening and recent messages (replaces a title you edited)',
+    usage: 'Usage: /retitle (no arguments)',
+    empty: 'This session has no messages to create a title from.',
+    done: title => `Session title: ${title}`,
+    cancelled: 'Cancelled.',
+    failed: reason => `Could not regenerate the title: ${reason}`,
+  },
+}
+
+/** 配置的默认值。补丁不写显式 config，Config 的默认值从这里取；等于独立插件补丁里写的 10 个值。 */
+export const DEFAULTS = Object.freeze({
+  tailMessages: 6,
+  refreshEveryPrompts: 0,
+  headMaxChars: 2000,
+  messageMaxChars: 1500,
+  maxInputChars: 8000,
+  targetWords: 6,
+  targetCjkCharacters: 12,
+  maxOutputTokens: 2048,
+  titleEfforts: Object.freeze(['off', 'none', 'minimal', 'low']),
+  timeoutMs: 60000,
+})
+
+/** 把流的结束原因换成标题请求的失败。 */
+function finishError(finish) {
+  switch (finish.kind) {
+    case 'stop':
+      return undefined
+    case 'error':
+    case 'aborted': {
+      const error = new Error(finish.failure.message)
+      error.code = finish.failure.code
+      return error
+    }
+    case 'max-tokens':
+      return new Error('session-title-headtail: title output reached maxOutputTokens')
+    case 'tool-calls':
+      return new Error('session-title-headtail: title model unexpectedly requested a tool')
+    default:
+      return new Error(`session-title-headtail: unsupported finish reason "${String(finish.kind)}"`)
+  }
+}
+
+/** 配置里固定了 provider 和 model 就用它们，否则用会话日志里最近一次主请求的路由。 */
+function resolveRoute(config, request) {
+  if (config.provider && config.model) return { provider: config.provider, model: config.model }
+  if (request.route === undefined) throw new Error('session-title-headtail: no logged request route; set provider and model together')
+  return request.route
+}
+
+/**
+ * 按首条（和最近的对话）起一个标题。
+ * @param {object} ctx 插件上下文（要有 llm）。
+ * @param {object} config 校验过的配置。
+ * @param {object} dsh DSH 的构造：BlockAssembler、createUserMessage、deadline、normalizeSessionTitle。
+ * @param {string} providerId 打上标题服务品牌的提供方 id。
+ * @param {object} request 标题服务给的一次请求。
+ * @param {boolean} withContext 除了首条，是否也取最近的对话。
+ * @returns {Promise<{title: string, messageSeqs: number[], model: {provider: string, model: string}}>} 标题、用到的用户消息序号和模型路由。
+ */
+async function generate(ctx, config, dsh, providerId, request, withContext) {
+  request.signal.throwIfAborted()
+  const first = request.messages[0]
+  if (first === undefined) throw new Error('session-title-headtail: no eligible human message')
+  const sample = selectSample(conversationOf(request.session.snapshotEvents()), first, config, withContext)
+  const messageSeqs = humanSeqsOf(sample, request.messages)
+  const route = resolveRoute(config, request)
+  const system = systemPrompt(config, withContext)
+  // 这些消息随 session/title-llm-request 写进会话日志，读日志时和 followup 交的消息一样查来源。
+  const messages = [
+    assertWritableSource(dsh.createUserMessage({
+      content: [{ type: 'text', text: frameSample(sample) }],
+      source: { kind: 'dsh-session-title-llm' },
+    })),
+  ]
+  const call = dsh.deadline(request.signal, config.timeoutMs, TIMEOUT_CODE)
+  try {
+    const effort = titleEffortOf(await ctx.llm.resolveModelInfo(route.provider, route.model, call.signal), config.titleEfforts)
+    call.signal.throwIfAborted()
+    request.session.append('session/title-llm-request', {
+      titleProvider: providerId,
+      messageSeqs,
+      route,
+      system,
+      messages,
+      maxTokens: config.maxOutputTokens,
+    })
+    call.signal.throwIfAborted()
+    const assembler = new dsh.BlockAssembler()
+    const options = Object.freeze({
+      provider: route.provider,
+      model: route.model,
+      messages,
+      system,
+      maxTokens: config.maxOutputTokens,
+      sessionId: request.session.id,
+      purpose: 'session-title',
+      signal: call.signal,
+      ...(effort === undefined ? {} : { reasoningEffort: effort }),
+    })
+    for await (const chunk of ctx.llm.stream(options)) {
+      call.signal.throwIfAborted()
+      assembler.push(chunk)
+    }
+    call.signal.throwIfAborted()
+    const failure = finishError(assembler.finish)
+    if (failure !== undefined) throw failure
+    const blocks = assembler.blocks()
+    if (blocks.some((block) => block.type === 'tool-call')) throw new Error('session-title-headtail: title output must contain text only')
+    const title = dsh.normalizeSessionTitle(
+      blocks.filter((block) => block.type === 'text').map((block) => block.text).join(' '),
+      MAX_TITLE_BYTES,
+    )
+    if (title.length === 0) throw new Error('session-title-headtail: title model produced no text')
+    return { title, messageSeqs, model: route }
+  } finally {
+    call[Symbol.dispose]()
+  }
+}
+
+/** 会话是不是子智能体的（不是人发起的对话）。 */
+function isSubagent(session) {
+  return session.header.origin !== undefined || (session.header.delegationDepth ?? 0) > 0
+}
+
+/**
+ * 保留官方首条起名，只登记轮末重算和 `/retitle`。头尾取样的标题通过公开会话事件写入，
+ * 不读取标题服务的注册表或配置。已有临时标题时先用公开 refresh 收尾首条起名，避免它稍后覆盖重算结果。
+ * @param {object} ctx 插件上下文（要有 sessionTitle、sessions、llm；界面语言从它的 loader 读）。
+ * @param {object} config 校验过的配置。
+ * @param {{BlockAssembler: new () => object, createUserMessage: Function, deadline: Function, SessionTitleProviderId: (id: string) => string, normalizeSessionTitle: Function}} dsh DSH 的构造。
+ * @throws {Error} provider 和 model 没有同时设置时。
+ */
+export function registerSessionTitle(ctx, config, dsh) {
+  if (Boolean(config.provider) !== Boolean(config.model)) throw new Error('session-title-headtail: provider and model must be set together')
+  const providerId = dsh.SessionTitleProviderId(PROVIDER_ID)
+  const lifetime = new AbortController()
+  const active = new Set()
+  const revisions = new WeakMap()
+  const processed = new WeakMap()
+  const assertLive = session => {
+    lifetime.signal.throwIfAborted()
+    if (ctx.sessions.get(session.id) !== session) throw new Error('session-title-headtail: session is no longer live')
+  }
+  const refreshWithContext = (session, upstream, events = session.snapshotEvents()) => {
+    revisions.get(session)?.abort(new Error('session-title-headtail: newer title refresh superseded this request'))
+    const controller = new AbortController()
+    revisions.set(session, controller)
+    const signal = AbortSignal.any([lifetime.signal, controller.signal, ...(upstream === undefined ? [] : [upstream])])
+    const operation = (async () => {
+      signal.throwIfAborted()
+      assertLive(session)
+      let messages = events.filter(isHumanMessage).map(event => ({ seq: event.seq, text: textOf(event.data.content) }))
+      if (messages.length === 0) return undefined
+      let current = ctx.sessionTitle.get(session)
+      if (current === undefined || current.source.kind === 'fallback') {
+        // refresh 通过官方的版本和取消机制收回初始 pending/active，再等待新版本完成。
+        await ctx.sessionTitle.refresh(session, signal)
+        signal.throwIfAborted()
+        assertLive(session)
+        current = ctx.sessionTitle.get(session)
+        if (current?.source.kind === 'user') throw new Error('session-title-headtail: title was changed by the user')
+        events = session.snapshotEvents()
+        messages = events.filter(isHumanMessage).map(event => ({ seq: event.seq, text: textOf(event.data.content) }))
+      }
+      const conversationEvents = events.filter(event => isHumanMessage(event) || event.type === 'assistant/message')
+      const lastConversationSeq = conversationEvents.at(-1)?.seq
+      const header = session.requestHeader()?.config
+      const result = await generate(ctx, config, dsh, providerId, {
+        session, messages, signal,
+        ...(header === undefined ? {} : { route: { provider: header.provider, model: header.model } }),
+      }, true)
+      signal.throwIfAborted()
+      assertLive(session)
+      const latest = ctx.sessionTitle.get(session)
+      if (latest?.eventSeq !== current?.eventSeq) throw new Error('session-title-headtail: title changed during generation')
+      const currentConversationSeq = session.snapshotEvents().filter(event => isHumanMessage(event) || event.type === 'assistant/message').at(-1)?.seq
+      if (currentConversationSeq !== lastConversationSeq) throw new Error('session-title-headtail: conversation changed during generation')
+      session.append('session/title', {
+        title: result.title,
+        messageSeqs: result.messageSeqs,
+        source: { kind: 'provider', provider: providerId, model: result.model },
+      })
+      processed.set(session, messages.at(-1).seq)
+      return ctx.sessionTitle.get(session)
+    })()
+    active.add(operation)
+    const retire = () => {
+      active.delete(operation)
+      if (revisions.get(session) === controller) revisions.delete(session)
+    }
+    operation.then(retire, retire)
+    return operation
+  }
+
+  // 自动更新仍跳过用户改名、子会话和本会话的在途操作；临时标题每次启动只重试一次。
+  const inFlight = new Set()
+  const retried = new Set()
+  const track = (session, operation, what) => {
+    inFlight.add(session.id)
+    active.add(operation)
+    operation
+      .catch((error) => ctx.logger.warn(`session "${session.id}": ${what} failed: ${String(error)}`))
+      .finally(() => { inFlight.delete(session.id); active.delete(operation) })
+  }
+  ctx.on('session/disposed', session => revisions.get(session)?.abort(new Error('session-title-headtail: session disposed')))
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'turn/end' || isSubagent(session) || inFlight.has(session.id) || revisions.has(session)) return
+    const current = ctx.sessionTitle.get(session)
+    if (current === undefined || current.source.kind === 'user') return
+    if (current.source.kind === 'fallback') {
+      if (retried.has(session.id)) return
+    } else if (config.refreshEveryPrompts === 0) {
+      return
+    }
+    const events = session.snapshotEvents()
+    const since = promptsSince(events, [...current.messageSeqs, processed.get(session) ?? -1])
+    if (current.source.kind === 'fallback') {
+      if (since < 1) return
+      retried.add(session.id)
+      track(session, refreshWithContext(session, lifetime.signal, events), 'first-prompt title retry')
+      return
+    }
+    if (since < config.refreshEveryPrompts) return
+    track(session, refreshWithContext(session, undefined, events), 'head+tail title refresh')
+  })
+
+  ctx.inject(['commands'], (commandsCtx) => {
+    const activeCommands = new Set()
+    let locale, unregister
+    // 命令的说明在注册时定下，改界面语言后要重新注册。
+    const register = () => {
+      locale = presetLocale(ctx)
+      unregister = commandsCtx.commands.register({
+        name: 'retitle',
+        description: COMMAND_COPY[locale].description,
+        handler: invocation => {
+          const operation = retitle(refreshWithContext, invocation, COMMAND_COPY[presetLocale(ctx)])
+          activeCommands.add(operation)
+          const retire = () => activeCommands.delete(operation)
+          operation.then(retire, retire)
+          return operation
+        },
+      })
+    }
+    commandsCtx.effect(function* () {
+      yield async () => { await Promise.allSettled(activeCommands) }
+      register()
+      yield () => unregister()
+    }, '@miint-sunny/dsh-workbench/session-title: retitle command')
+    commandsCtx.on('settings/document-updated', namespace => {
+      if (namespace !== 'locale' || presetLocale(ctx) === locale) return
+      unregister()
+      register()
+    })
+  })
+  ctx.effect(() => async () => {
+    lifetime.abort(new Error('session-title-headtail: plugin disposed'))
+    await Promise.allSettled(active)
+  }, '@miint-sunny/dsh-workbench/session-title: active title requests')
+}
+
+/** 对发起命令的会话执行一次 `/retitle`，带最近的对话。 */
+async function retitle(refreshWithContext, invocation, copy) {
+  if (invocation.rawInput.trim().length > 0) return { kind: 'error', text: copy.usage }
+  try {
+    const snapshot = await refreshWithContext(invocation.agent.session, invocation.signal)
+    return snapshot === undefined
+      ? { kind: 'error', text: copy.empty }
+      : { kind: 'success', text: copy.done(snapshot.title) }
+  } catch (error) {
+    if (invocation.signal.aborted) return { kind: 'error', text: copy.cancelled }
+    return { kind: 'error', text: copy.failed(error instanceof Error ? error.message : String(error)) }
+  }
+}

@@ -1,9 +1,14 @@
-/** Export the git-tracked files of the manifest that owns npm file lists as a standalone source tree. */
+/**
+ * Export the git-tracked files of the manifest that owns npm file lists as a standalone source tree. A manifest with
+ * `generatedPackages` also gets `packages/<name>/`: the five npm packages built from the exported source, unpacked,
+ * plus each desk's screenshots, which are in the repository but not in the npm package.
+ */
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, renameSync, rmSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { listTarball } from './build-packs.mjs'
 import { privacyFindings } from './privacy.mjs'
 
 const scriptRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -17,7 +22,7 @@ function safePath(path) {
 /** Read the single manifest and check each package.json against its npm file selection. */
 export function readPublicManifest(root, { sync = false } = {}) {
   const manifest = json(join(root, 'public-files.json'))
-  if (manifest.version !== 1 || !/^[a-z0-9][a-z0-9-]*$/.test(manifest.directory) || !Array.isArray(manifest.sourceFiles) || !manifest.packageFiles || !Object.keys(manifest.packageFiles).length) throw new Error('Invalid public-files.json')
+  if (manifest.version !== 1 || !/^[a-z0-9][a-z0-9-]*$/.test(manifest.directory) || !Array.isArray(manifest.sourceFiles) || !manifest.packageFiles || !Object.keys(manifest.packageFiles).length || ![undefined, true].includes(manifest.generatedPackages)) throw new Error('Invalid public-files.json')
   for (const [directory, files] of Object.entries(manifest.packageFiles)) {
     safePath(directory)
     if (!Array.isArray(files) || !files.length) throw new Error(`No npm files for ${directory}`)
@@ -80,11 +85,80 @@ export function publicFiles(root, manifest = readPublicManifest(root)) {
 }
 
 /** Inspect selected bytes; a missing file is an error, never a skipped check. */
-export function scanPublic(root, files = publicFiles(root)) {
+export function scanPublic(root, files = publicFiles(root), options) {
   return files.flatMap(file => [
-    ...privacyFindings(Buffer.from(file), file),
-    ...privacyFindings(readFileSync(join(root, file)), file),
+    ...privacyFindings(Buffer.from(file), file, options),
+    ...privacyFindings(readFileSync(join(root, file)), file, options),
   ])
+}
+
+/** Every file under directory as sorted posix paths relative to it; Finder metadata is never part of a package. */
+function filesUnder(directory) {
+  if (!existsSync(directory)) return []
+  return readdirSync(directory, { recursive: true }).map(path => path.split(sep).join('/'))
+    .filter(path => posix.basename(path) !== '.DS_Store' && !statSync(join(directory, path)).isDirectory()).sort()
+}
+
+function writeFile(path, data) {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, data)
+}
+
+/**
+ * Build the five packages with the source tree's own release script and unpack each into output/<name>/, then add the
+ * desk screenshots from packs/<name>/. The build writes lib/client.js into the source tree; it is removed again when
+ * the tree did not have it.
+ * @returns {string[]} one line per desk whose screenshots are not there yet.
+ */
+function writePackages(source, output) {
+  const temp = mkdtempSync(join(tmpdir(), 'desks-packages-'))
+  const client = join(source, 'lib/client.js'), hadClient = existsSync(client)
+  try {
+    const assets = join(temp, 'assets')
+    const built = spawnSync(process.execPath, [join(source, 'scripts/release-assets.mjs'), assets], { encoding: 'utf8' })
+    if (built.status !== 0) throw new Error(`Package build failed: ${built.error?.message ?? built.stderr.trim()}`)
+    for (const archive of readdirSync(assets).filter(file => file.endsWith('.tgz'))) {
+      const entries = listTarball(readFileSync(join(assets, archive)))
+      const { name } = JSON.parse(entries.find(entry => entry.path === 'package/package.json').data)
+      for (const { path, data } of entries) writeFile(join(output, safePath(name), safePath(path.slice('package/'.length))), data)
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+    if (!hadClient) rmSync(client, { force: true })
+  }
+  const missing = []
+  for (const { package: name } of Object.values(json(join(source, 'scripts/packs.json')).packs)) {
+    const desk = join(source, 'packs', name), absent = []
+    const index = join(desk, 'screenshots.json')
+    if (existsSync(index)) writeFile(join(output, name, 'screenshots.json'), readFileSync(index))
+    else absent.push('screenshots.json')
+    const shots = filesUnder(join(desk, 'screenshots'))
+    for (const file of shots) writeFile(join(output, name, 'screenshots', file), readFileSync(join(desk, 'screenshots', file)))
+    if (!shots.length) absent.push('screenshots/')
+    if (absent.length) missing.push(`${name}: no ${absent.join(' and ')} yet, skipped`)
+  }
+  return missing
+}
+
+/**
+ * Compare packages/ with what the source tree builds now, so that an edit made on only one side stops a release.
+ * @returns {string[]} one line per file that is missing, extra or different under packages/.
+ */
+export function verifyPackages(root = scriptRoot) {
+  const temp = mkdtempSync(join(tmpdir(), 'desks-verify-'))
+  try {
+    writePackages(resolve(root), temp)
+    const committed = join(resolve(root), 'packages')
+    const built = filesUnder(temp), present = filesUnder(committed)
+    return [
+      ...built.filter(file => !present.includes(file)).map(file => `packages/${file}: missing`),
+      ...present.filter(file => !built.includes(file)).map(file => `packages/${file}: not produced by the source`),
+      ...built.filter(file => present.includes(file) && !readFileSync(join(temp, file)).equals(readFileSync(join(committed, file))))
+        .map(file => `packages/${file}: differs from the source`),
+    ]
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
 }
 
 /** Copy a privacy-checked selection into a new directory; existing exports are preserved. */
@@ -96,19 +170,44 @@ export function exportPublic({ root = scriptRoot, destination } = {}) {
   if (existsSync(destination)) throw new Error('Export destination already exists; move it aside before exporting again')
   const files = publicFiles(root, manifest), findings = scanPublic(root, files)
   if (findings.length) throw new Error(findings.map(item => `${item.file}:${item.line}: ${item.rule}`).join('\n'))
-  mkdirSync(destination, { recursive: true })
-  for (const file of files) {
-    const output = join(destination, file)
-    mkdirSync(dirname(output), { recursive: true })
-    copyFileSync(join(root, file), output)
+  mkdirSync(dirname(destination), { recursive: true })
+  const staged = mkdtempSync(join(dirname(destination), '.export-'))
+  let notices = [], generated = []
+  try {
+    for (const file of files) {
+      const output = join(staged, file)
+      mkdirSync(dirname(output), { recursive: true })
+      copyFileSync(join(root, file), output)
+    }
+    if (manifest.generatedPackages) {
+      notices = writePackages(staged, join(staged, 'packages'))
+      generated = filesUnder(join(staged, 'packages')).map(file => `packages/${file}`)
+      // Generated files are what npm users receive, so the stricter archive rule on home paths applies to them.
+      const leaks = scanPublic(staged, generated, { strictHomePaths: true })
+      if (leaks.length) throw new Error(leaks.map(item => `${item.file}:${item.line}: ${item.rule}`).join('\n'))
+    }
+    if (existsSync(destination)) throw new Error('Export destination already exists; move it aside before exporting again')
+    renameSync(staged, destination)
+  } catch (error) {
+    rmSync(staged, { recursive: true, force: true })
+    throw error
   }
-  return { destination, files: files.length, findings: 0 }
+  return { destination, files: files.length, generated: generated.length, findings: 0, notices }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const [command = 'export', target] = process.argv.slice(2)
-    if (command === 'export') console.log(JSON.stringify(exportPublic({ destination: target })))
+    if (command === 'export') {
+      const { notices, ...result } = exportPublic({ destination: target })
+      for (const notice of notices) console.error(notice)
+      console.log(JSON.stringify(result))
+    } else if (command === 'verify-packages') {
+      const differences = verifyPackages(target)
+      for (const line of differences) console.error(line)
+      console.log(JSON.stringify({ differences: differences.length }))
+      if (differences.length) process.exitCode = 1
+    }
     else if (command === 'sync') { readPublicManifest(scriptRoot, { sync: true }); console.log('npm files match public-files.json') }
     else if (command === 'check' || command === 'privacy') {
       const root = target ? resolve(target) : scriptRoot
@@ -116,7 +215,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       for (const item of findings) console.error(`${item.file}:${item.line}: ${item.rule}`)
       console.log(JSON.stringify({ files: files.length, findings: findings.length }))
       if (findings.length) process.exitCode = 1
-    } else throw new Error('Usage: public-release.mjs export [destination] | check [source] | privacy [source] | sync')
+    } else throw new Error('Usage: public-release.mjs export [destination] | check [source] | privacy [source] | verify-packages [source] | sync')
   } catch (error) {
     console.error(error.message)
     process.exitCode = 1

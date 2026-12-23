@@ -1,0 +1,171 @@
+{
+  "upstreamVersion": "0.3.0-rc.1",
+  "renderer": "packages/core/tool-registry-ptc/src/ts-types.ts#renderToolsSdk",
+  "cases": [
+    {
+      "id": "nested-literal",
+      "schemas": [
+        {
+          "name": "aaa",
+          "description": "scalar",
+          "parameters": {
+            "type": "string",
+            "const": "x\u2028  wrap_up:y"
+          },
+          "output": {}
+        },
+        {
+          "name": "mcp__nested__run",
+          "description": "nested",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "wrap_up": {
+                "type": "string"
+              },
+              "memory_view": {
+                "type": "string"
+              },
+              "memory_write": {
+                "type": "string"
+              }
+            }
+          },
+          "output": {}
+        }
+      ],
+      "expectedBindings": [
+        "aaa",
+        "mcp__nested__run"
+      ],
+      "sdk": "## Writing code for run_code\n\n`run_code` takes two required arguments: `code`, the body of an async TypeScript function (erasable syntax only — no `enum` or namespaces; type annotations are advisory, the code runs type-stripped), and `description`, a short summary of what the program does. The declarations below are SDK bindings for this program. A declaration does not make its name a directly callable tool; only names supplied as separate tool schemas may be called directly.\n\nInside the program:\n\n- Call tools as `await tools.name(args)` — quoted access for exotic names: `tools[\"my-tool\"](args)`. Every call resolves to its declared value, which may be an Image. Tool arguments must be lossless JSON.\n- A FAILED tool call rejects with `ToolCallError`, whose `toolName` identifies the failed tool and whose `message` is human-readable — `try/catch` it to handle and continue.\n- Independent read-only calls MAY overlap under `Promise.all` (safe calls run concurrently; mutating calls run alone, in submission order). Sequence dependent work with `await`.\n- Show selected values and images with `inspect(...values)`; every other intermediate result stays out of the conversation, so extract just what you need.\n- Inspecting a tool result directly shows the text that tool call returns; for example, `inspect(await tools.read({ file_path: 'README.md' }))` prints its line-numbered content.\n\nProgram-only SDK bindings:\n\n```ts\ntype JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }\n\ndeclare class Image { private constructor(); readonly attachmentId: string; readonly path: string; readonly width: number; readonly height: number; }\n\ndeclare function inspect(...values: unknown[]): void;\n\ninterface ToolArgsMap {\n  /** scalar */\n  aaa: \"x\u2028  wrap_up:y\";\n  /** nested */\n  mcp__nested__run: {\n    wrap_up?: string;\n    memory_view?: string;\n    memory_write?: string;\n  } & Record<string, JsonValue>;\n}\n\ninterface ToolOutputMap {\n  aaa: JsonValue;\n  mcp__nested__run: JsonValue;\n}\n\ntype ToolName = keyof ToolOutputMap\n\ndeclare class ToolCallError extends Error {\n  readonly name: \"ToolCallError\";\n  readonly toolName: ToolName;\n}\n\ndeclare const tools: {\n  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;\n}\n```"
+    },
+    {
+      "id": "empty",
+      "schemas": [],
+      "expectedBindings": [],
+      "sdk": "## Writing code for run_code\n\n`run_code` takes two required arguments: `code`, the body of an async TypeScript function (erasable syntax only — no `enum` or namespaces; type annotations are advisory, the code runs type-stripped), and `description`, a short summary of what the program does. The declarations below are SDK bindings for this program. A declaration does not make its name a directly callable tool; only names supplied as separate tool schemas may be called directly.\n\nInside the program:\n\n- Call tools as `await tools.name(args)` — quoted access for exotic names: `tools[\"my-tool\"](args)`. Every call resolves to its declared value, which may be an Image. Tool arguments must be lossless JSON.\n- A FAILED tool call rejects with `ToolCallError`, whose `toolName` identifies the failed tool and whose `message` is human-readable — `try/catch` it to handle and continue.\n- Independent read-only calls MAY overlap under `Promise.all` (safe calls run concurrently; mutating calls run alone, in submission order). Sequence dependent work with `await`.\n- Show selected values and images with `inspect(...values)`; every other intermediate result stays out of the conversation, so extract just what you need.\n- Inspecting a tool result directly shows the text that tool call returns; for example, `inspect(await tools.read({ file_path: 'README.md' }))` prints its line-numbered content.\n\nProgram-only SDK bindings:\n\n```ts\ntype JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }\n\ndeclare class Image { private constructor(); readonly attachmentId: string; readonly path: string; readonly width: number; readonly height: number; }\n\ndeclare function inspect(...values: unknown[]): void;\n\ninterface ToolArgsMap {}\n\ninterface ToolOutputMap {}\n\ntype ToolName = keyof ToolOutputMap\n\ndeclare class ToolCallError extends Error {\n  readonly name: \"ToolCallError\";\n  readonly toolName: ToolName;\n}\n\ndeclare const tools: {\n  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;\n}\n```"
+    },
+    {
+      "id": "quoted-literals",
+      "schemas": [
+        {
+          "name": "aaa",
+          "description": "Literal separators",
+          "parameters": {
+            "type": "string",
+            "const": "x\u2028}\u2029  phantom:y"
+          },
+          "output": {}
+        },
+        {
+          "name": "mcp__everything__get-sum",
+          "description": "mcp__everything__get-sum",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "output": {}
+        },
+        {
+          "name": "mcp__my-server__read_file",
+          "description": "mcp__my-server__read_file",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "output": {}
+        },
+        {
+          "name": "wrap_up",
+          "description": "wrap_up",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "output": {}
+        },
+        {
+          "name": "memory_view",
+          "description": "memory_view",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "output": {}
+        },
+        {
+          "name": "memory_write",
+          "description": "memory_write",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "output": {}
+        }
+      ],
+      "expectedBindings": [
+        "aaa",
+        "mcp__everything__get-sum",
+        "mcp__my-server__read_file",
+        "memory_view",
+        "memory_write",
+        "wrap_up"
+      ],
+      "sdk": "## Writing code for run_code\n\n`run_code` takes two required arguments: `code`, the body of an async TypeScript function (erasable syntax only — no `enum` or namespaces; type annotations are advisory, the code runs type-stripped), and `description`, a short summary of what the program does. The declarations below are SDK bindings for this program. A declaration does not make its name a directly callable tool; only names supplied as separate tool schemas may be called directly.\n\nInside the program:\n\n- Call tools as `await tools.name(args)` — quoted access for exotic names: `tools[\"my-tool\"](args)`. Every call resolves to its declared value, which may be an Image. Tool arguments must be lossless JSON.\n- A FAILED tool call rejects with `ToolCallError`, whose `toolName` identifies the failed tool and whose `message` is human-readable — `try/catch` it to handle and continue.\n- Independent read-only calls MAY overlap under `Promise.all` (safe calls run concurrently; mutating calls run alone, in submission order). Sequence dependent work with `await`.\n- Show selected values and images with `inspect(...values)`; every other intermediate result stays out of the conversation, so extract just what you need.\n- Inspecting a tool result directly shows the text that tool call returns; for example, `inspect(await tools.read({ file_path: 'README.md' }))` prints its line-numbered content.\n\nProgram-only SDK bindings:\n\n```ts\ntype JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }\n\ndeclare class Image { private constructor(); readonly attachmentId: string; readonly path: string; readonly width: number; readonly height: number; }\n\ndeclare function inspect(...values: unknown[]): void;\n\ninterface ToolArgsMap {\n  /** Literal separators */\n  aaa: \"x\u2028}\u2029  phantom:y\";\n  /** mcp__everything__get-sum */\n  \"mcp__everything__get-sum\": Record<string, never>;\n  /** mcp__my-server__read_file */\n  \"mcp__my-server__read_file\": Record<string, never>;\n  /** memory_view */\n  memory_view: Record<string, never>;\n  /** memory_write */\n  memory_write: Record<string, never>;\n  /** wrap_up */\n  wrap_up: Record<string, never>;\n}\n\ninterface ToolOutputMap {\n  aaa: JsonValue;\n  \"mcp__everything__get-sum\": JsonValue;\n  \"mcp__my-server__read_file\": JsonValue;\n  memory_view: JsonValue;\n  memory_write: JsonValue;\n  wrap_up: JsonValue;\n}\n\ntype ToolName = keyof ToolOutputMap\n\ndeclare class ToolCallError extends Error {\n  readonly name: \"ToolCallError\";\n  readonly toolName: ToolName;\n}\n\ndeclare const tools: {\n  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;\n}\n```"
+    },
+    {
+      "id": "mcp-preset",
+      "schemas": [
+        {
+          "name": "mcp__global__read",
+          "description": "mcp__global__read",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "output": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "mcp__everything__get-sum",
+          "description": "mcp__everything__get-sum",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "output": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "mcp__my-server__read_file",
+          "description": "mcp__my-server__read_file",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          },
+          "output": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        }
+      ],
+      "expectedBindings": [
+        "mcp__everything__get-sum",
+        "mcp__global__read",
+        "mcp__my-server__read_file"
+      ],
+      "sdk": "## Writing code for run_code\n\n`run_code` takes two required arguments: `code`, the body of an async TypeScript function (erasable syntax only — no `enum` or namespaces; type annotations are advisory, the code runs type-stripped), and `description`, a short summary of what the program does. The declarations below are SDK bindings for this program. A declaration does not make its name a directly callable tool; only names supplied as separate tool schemas may be called directly.\n\nInside the program:\n\n- Call tools as `await tools.name(args)` — quoted access for exotic names: `tools[\"my-tool\"](args)`. Every call resolves to its declared value, which may be an Image. Tool arguments must be lossless JSON.\n- A FAILED tool call rejects with `ToolCallError`, whose `toolName` identifies the failed tool and whose `message` is human-readable — `try/catch` it to handle and continue.\n- Independent read-only calls MAY overlap under `Promise.all` (safe calls run concurrently; mutating calls run alone, in submission order). Sequence dependent work with `await`.\n- Show selected values and images with `inspect(...values)`; every other intermediate result stays out of the conversation, so extract just what you need.\n- Inspecting a tool result directly shows the text that tool call returns; for example, `inspect(await tools.read({ file_path: 'README.md' }))` prints its line-numbered content.\n\nProgram-only SDK bindings:\n\n```ts\ntype JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }\n\ndeclare class Image { private constructor(); readonly attachmentId: string; readonly path: string; readonly width: number; readonly height: number; }\n\ndeclare function inspect(...values: unknown[]): void;\n\ninterface ToolArgsMap {\n  /** mcp__everything__get-sum */\n  \"mcp__everything__get-sum\": Record<string, never>;\n  /** mcp__global__read */\n  mcp__global__read: Record<string, never>;\n  /** mcp__my-server__read_file */\n  \"mcp__my-server__read_file\": Record<string, never>;\n}\n\ninterface ToolOutputMap {\n  \"mcp__everything__get-sum\": Record<string, never>;\n  mcp__global__read: Record<string, never>;\n  \"mcp__my-server__read_file\": Record<string, never>;\n}\n\ntype ToolName = keyof ToolOutputMap\n\ndeclare class ToolCallError extends Error {\n  readonly name: \"ToolCallError\";\n  readonly toolName: ToolName;\n}\n\ndeclare const tools: {\n  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;\n}\n```"
+    }
+  ]
+}

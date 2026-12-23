@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Task list and wrap-up box",
-    "description": "Expands the task list above the composer while a turn runs; shows the model's summary and next-step buttons when the turn ends. Adds the wrap_up tool for the model."
+    "title": "Task list and next-step options",
+    "description": "Shows the task list at the end of the conversation while a turn runs and collapses it to one line when the turn ends. When a decision is needed, a question with next-step options appears at the end of the turn. Adds the wrap_up tool for the model."
   }
 }

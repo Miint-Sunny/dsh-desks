@@ -16,6 +16,7 @@ function openCustom(t, { name, stored }) {
   const client = loadClient(CLIENT)
   const calls = []
   const goes = []
+  let current
   const app = {
     t: (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`),
     // 协议选项从 schema 的 union 读；推理档位读不到时为空。
@@ -31,12 +32,12 @@ function openCustom(t, { name, stored }) {
       },
       async discoverModels() { return { kind: 'refused', message: 'offline' } },
     },
-    store: { async load() { calls.push(['load']) } },
+    store: { async load() { calls.push(['load']) }, getSnapshot: () => current },
     ctx: {},
   }
   const react = client.react
   const CustomStep = client.get('CustomStep')
-  const render = providers => react.React.createElement(CustomStep, { app, snapshot: snapshot(providers), initialName: name, back() {}, go: next => goes.push(next) })
+  const render = providers => react.React.createElement(CustomStep, { app, snapshot: (current = snapshot(providers)), initialName: name, back() {}, go: next => goes.push(next) })
   react.mount(render(['deepseek']))
   t.after(() => react.unmount())
   const input = id => react.one(node => node.type === 'input' && node.props.id === id, `输入框 ${id}`)
@@ -76,6 +77,7 @@ test('S-005 写好配置、存密钥失败后页面重读，按钮仍能点，�
   assert.deepEqual(ui.calls, [
     ['write', 'llm-pi-ai', 'providers.my-relay', 7],
     ['store', 'MY_RELAY_API_KEY', 'sk-test'],
+    ['load'],
     ['store', 'MY_RELAY_API_KEY', 'sk-test'],
     ['load'],
   ])

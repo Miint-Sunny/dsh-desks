@@ -1,4 +1,4 @@
-/** 页面数据：提供商目录、设置命名空间、凭据状态和模型目录拼成一份快照，再加上这次打开设置后的检查结果。读取顺序照 DSH 内置模型页（MIT，见 NOTICE 和 README「第三方来源」）。 */
+/** 页面数据：提供商目录、设置命名空间、凭据状态和模型目录拼成一份快照，再加上这次打开设置后的检查结果。读取顺序照 DSH 内置模型页（MIT，见 NOTICE）。 */
 
 /**
  * 建一份页面数据。所有读写都走 DSH 自己的接口，插件不另存任何东西。
@@ -15,6 +15,8 @@ function createModelsStore(ctx) {
     for (const listener of listeners) listener()
   }
   let generation = 0
+  let credentialVersion = 0
+  let capabilityVersion = 0
   let pending = []
 
   const fail = message => publish({ status: 'error', error: message })
@@ -54,7 +56,7 @@ function createModelsStore(ctx) {
     // 协议混合的提供商的伴随条目：列表上并进原提供商，凭据名的判断视同原提供商。
     const piAi = namespaces.get('llm-pi-ai')
     rows = markCompanions(rows, route => (piAi === undefined ? undefined : schema.getPath(piAi.value, ['providers', route])))
-    const catalogAnswer = await ctx.remote.session.modelCatalog()
+    const catalogAnswer = await ctx.remote.models.catalog()
     if (current !== generation) return
     const catalog = catalogAnswer.ok ? catalogAnswer.value : undefined
     const accountAvailable = catalog !== undefined && catalog.groups.some(group => group.id === 'deepseek-account' && group.models.length > 0)
@@ -81,7 +83,23 @@ function createModelsStore(ctx) {
         ...credentialError === null ? { credentialChecks: Object.fromEntries(checked.flatMap(ref => credentials[ref] === undefined ? [] : [[ref, credentials[ref]]])) } : {},
       }
     })
-    publish({ status: 'ready', error: null, credentialError, writable: mirrored.view.writable, rows, namespaces, catalog })
+    // 只比对检查所用的配置与凭据描述。密钥变更推送不一定能从打码预览看出。
+    const checks = new Map()
+    for (const row of rows) {
+      const { provider, settingsNs, settingsPath, defaultBaseURL } = row.entry
+      const ns = namespaces.get(settingsNs)
+      const profile = ns && schema.getPath(ns.value, settingsPath)
+      const group = catalog?.groups.find(item => item.id === provider)
+      row.checkInput = JSON.stringify([
+        profile?.baseURL ?? defaultBaseURL, row.api, row.apiKeyEnv, row.entry.nativeAuth?.env,
+        Array.isArray(profile?.models) ? profile.models.map(model => [model?.id, model?.api]) : [],
+        group?.models.map(model => model.id), catalog?.default?.provider === provider ? catalog.default.model : undefined,
+        credentialVersion, row.credential, row.derivedCredential, row.credentialChecks,
+      ])
+      const previous = state.checks.get(provider)
+      if (previous && previous.input === row.checkInput && !credentialError) checks.set(provider, previous)
+    }
+    publish({ status: 'ready', error: null, credentialError, writable: mirrored.view.writable, rows, namespaces, catalog, checks })
   }
 
   /** 刷新一次；同时在等的调用都在最新一次读完后结束。 */
@@ -114,9 +132,9 @@ function createModelsStore(ctx) {
    * @param {'GET' | 'POST'} method 请求方法。
    * @returns {Promise<{ ok: true, data: object } | { ok: false, message: string }>} 能力数据或失败原因。
    */
-  const capabilitiesCall = async (path, method) => {
+  const capabilitiesCall = async (path, method, body = {}) => {
     try {
-      const response = await fetch(path, { method, credentials: 'same-origin', ...method === 'GET' ? {} : { headers: { 'content-type': 'application/json' }, body: '{}' } })
+      const response = await fetch(path, { method, credentials: 'same-origin', ...method === 'GET' ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } })
       const answer = await response.json().catch(() => undefined)
       if (response.ok && typeof answer === 'object' && answer !== null) return { ok: true, data: answer }
       return { ok: false, message: typeof answer?.error === 'string' && answer.error.length > 0 ? answer.error : `HTTP ${response.status}` }
@@ -124,6 +142,7 @@ function createModelsStore(ctx) {
   }
   const operations = {
     capabilities: () => capabilitiesCall('api/dsh-workbench.model-capabilities', 'GET'),
+    openCapabilities: () => capabilitiesCall('api/dsh-workbench.model-capabilities/open', 'POST'),
     refreshCapabilities: () => capabilitiesCall('api/dsh-workbench.model-capabilities/refresh', 'POST'),
     async describeCredentials(refs) {
       if (refs.length === 0) return { ok: true, value: {} }
@@ -132,10 +151,28 @@ function createModelsStore(ctx) {
         return response.ok ? { ok: true, value: response.value } : { ok: false, message: response.error.message }
       } catch (error) { return { ok: false, message: message(error) } }
     },
-    async storeCredential(ref, value) {
-      try {
+    async storeCredential(ref, value, { createOnly, unavailable, locked = false, binding, revision } = {}) {
+      const write = async () => {
+        if (createOnly) {
+          const answer = await operations.describeCredentials([ref])
+          if (!answer.ok || answer.value?.[ref]?.configured !== false) return unavailable
+        }
+        // 等锁、发布设置、迁移默认模型期间，其他入口都可能改过引用。
+        if (binding) {
+          await load()
+          const ns = state.namespaces.get(binding.ns)
+          const row = state.rows.find(item => item.entry.provider === binding.provider)
+          if (!state.writable || state.status !== 'ready' || state.credentialError || !ns || !row?.configured
+            || ns.revision !== revision || row.entry.settingsNs !== ns.ns || keyRefOf(row) !== ref
+            || JSON.stringify(row.entry.settingsPath) !== JSON.stringify(binding.path)
+            || JSON.stringify(binding.usersOf(state.rows, row, ns).sort()) !== binding.users
+            || (createOnly && credentialInfoOf(state.rows, ref)?.configured !== false)) return binding.changed
+        }
         const response = await ctx.remote.credentials.set(ref, value)
         return response.ok ? undefined : response.error.message
+      }
+      try {
+        return await (locked ? write() : withCredentialLock(ref, write))
       } catch (error) { return message(error) }
     },
     async removeCredential(ref) {
@@ -179,21 +216,70 @@ function createModelsStore(ctx) {
     load,
     /** 页面打开时读一次当前生效的能力数据（不联网）：「获取可用模型」新加的行按它预填。读不到时快照里没有，照随包的那一份。 */
     async loadCapabilities() {
+      const mine = ++capabilityVersion
       const answer = await operations.capabilities()
-      if (answer.ok) publish({ capabilities: answer.data })
+      if (mine === capabilityVersion && answer.ok) publish({ capabilities: answer.data })
       return answer
     },
+    /** 每次打开页面通知宿主一次；是否过期、是否抓取由宿主决定，失败继续用已有数据。 */
+    async openCapabilities() {
+      const mine = ++capabilityVersion
+      const current = await operations.capabilities()
+      if (mine === capabilityVersion && current.ok) publish({ capabilities: current.data })
+      const fresh = await operations.openCapabilities()
+      if (mine === capabilityVersion && fresh.ok) publish({ capabilities: fresh.data })
+    },
     /** 现抓成功后换成新数据。 */
-    setCapabilities(capabilities) { publish({ capabilities }) },
+    setCapabilities(capabilities) { capabilityVersion++; publish({ capabilities }) },
     /** 这次打开设置后再刷新时才读；还没打开过的页面不因为后台变动去读。 */
-    refreshIfLoaded() {
+    refreshIfLoaded(credentialsChanged = false) {
+      if (credentialsChanged) credentialVersion++
       if (state.status !== 'idle') void load()
     },
     setCheck(provider, result) {
       const checks = new Map(state.checks)
       if (result === undefined) checks.delete(provider)
-      else checks.set(provider, { ...result, at: Date.now() })
+      else checks.set(provider, { ...result, at: Date.now(), input: state.rows.find(row => row.entry.provider === provider)?.checkInput })
       publish({ checks })
     },
+  }
+}
+
+function withCredentialLock(ref, write) {
+  const locks = globalThis.navigator?.locks
+  return locks ? locks.request('dsh-workbench.credential.' + ref, write) : write()
+}
+
+/** 单独存密钥时，在同一把锁下核对新名字、发布引用、再查一次并保存。 */
+async function writeProviderSettings(app, namespace, ops, revision, separate) {
+  const write = () => app.ops.writeSettings(namespace.ns, ops, revision)
+  if (!separate) return write()
+  const { ref, value, refresh } = separate
+  try {
+    return await withCredentialLock(ref, async () => {
+      const available = await app.ops.describeCredentials([ref])
+      if (!available.ok || available.value?.[ref]?.configured !== false) {
+        refresh()
+        return { kind: 'refused', message: app.t('keyProbeFailed') }
+      }
+      // 仅在本次写入的版本上撤回改动，其他窗口写过以后不能覆盖。
+      const undo = ops.map(({ path }) => {
+        const old = app.schema.getPath(namespace.user, path)
+        return old === undefined ? { op: 'unset', path } : { op: 'set', path, value: old }
+      })
+      const written = await write()
+      if (written.kind !== 'written') return written
+      const unavailable = Symbol()
+      const keyError = await app.ops.storeCredential(ref, value, { createOnly: true, unavailable, locked: true,
+        binding: separate.binding, revision: written.view.revision })
+      if (keyError !== unavailable) return { ...written, keyError }
+      const restored = await app.ops.writeSettings(namespace.ns, undo, written.view.revision)
+      if (restored.kind !== 'written') return { kind: 'refused', message: app.t('keyRollbackFailed', { ref }) }
+      refresh(restored.view.revision)
+      await app.store.load()
+      return { kind: 'refused', message: app.t('keyProbeFailed') }
+    })
+  } catch (error) {
+    return { kind: 'refused', message: error instanceof Error ? error.message : String(error) }
   }
 }

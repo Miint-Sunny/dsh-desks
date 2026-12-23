@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Approval rules",
+    "description": "Commands that match a rule are automatically allowed. Official automatic review still runs, and the sandbox setting is unchanged. Requires macOS or Linux."
+  }
+}

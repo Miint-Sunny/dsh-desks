@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import {
   DISCOVERY_TOOL, discoveryConfig, discoveryDescription, discoveryResult, foldDiscovery,
-  parseDiscoveryState, previewDiscoverySchemas, visibleDefinitions,
+  discoveryCatalog, parseDiscoveryState, previewDiscoverySchemas, registerDiscoveryPreview, visibleDefinitions,
 } from '../lib/tool-discovery-state.js'
 
 const tools = [
@@ -39,11 +39,11 @@ test('only resident and discovery schemas are visible until a successful selecti
 test('the default list keeps what coding uses in front and leaves MCP and rarely used tools on demand', () => {
   const defaults = discoveryConfig()
   const resident = [
-    'ask_user_question', 'bash', 'create_goal', 'create_worktree', 'edit', 'exit_plan_mode', 'get_goal', 'glob', 'grep',
-    'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'load_workspace_dependencies', 'look',
-    'look_fetch', 'look_find', 'look_zoom', 'lsp', 'memory_view', 'memory_write', 'office_convert', 'office_recalculate',
-    'office_render', 'present', 'publish_page', 'pwsh', 'read', 'read_image', 'send_message', 'skill', 'subagent',
-    'subagent_fork', 'todo_write', 'update_goal', 'wait_agent', 'web_fetch', 'web_search', 'workflow', 'working_directory',
+    'ask_user_question', 'bash', 'create_goal', 'document_convert', 'document_recalculate', 'document_render', 'edit',
+    'enter_worktree', 'exit_plan_mode', 'exit_worktree', 'get_goal', 'glob', 'grep', 'job_kill', 'job_list', 'job_output',
+    'list_agents', 'list_subagent_models', 'load_workspace_dependencies', 'look', 'look_fetch', 'look_find', 'look_zoom',
+    'lsp', 'memory_view', 'memory_write', 'present', 'publish_page', 'pwsh', 'read', 'read_image', 'send_message',
+    'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'wait_agent', 'web_fetch', 'web_search', 'workflow',
     'wrap_up', 'write',
   ]
   const onDemand = [
@@ -192,10 +192,11 @@ test('invalid modes, bounds and row settings are rejected', () => {
 
 // rc.3 的无 MCP/LSP 样本。两组分别是代码模式常驻的 31 项和标准模式额外提供的 5 项。
 const resident = [
-  'ask_user_question', 'bash', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'job_kill', 'job_list',
-  'job_output', 'list_agents', 'list_subagent_models', 'memory_view', 'memory_write', 'present', 'publish_page',
-  'read', 'read_image', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal',
-  'wait_agent', 'web_fetch', 'web_search', 'workflow', 'working_directory', 'wrap_up', 'write',
+  'ask_user_question', 'bash', 'create_goal', 'document_convert', 'document_recalculate', 'document_render', 'edit',
+  'enter_worktree', 'exit_plan_mode', 'exit_worktree', 'get_goal', 'glob', 'grep', 'job_kill', 'job_list', 'job_output',
+  'list_agents', 'list_subagent_models', 'memory_view', 'memory_write', 'present', 'publish_page', 'read', 'read_image',
+  'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'wait_agent', 'web_fetch', 'web_search',
+  'workflow', 'wrap_up', 'write',
 ]
 const onDemand = ['plugin_manager', 'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view']
 const standard = [...resident, ...onDemand].sort()
@@ -203,19 +204,32 @@ const coding = [...resident, DISCOVERY_TOOL].sort()
 const codePreset = 'dsh-workbench-coding'
 const fullPreset = 'dsh-workbench-full'
 
-// apply 的 SDK 依赖由宿主提供。只替代边界，把真实行的注册、过滤和撤销作用到同一份工具表。
+// Apply uses the new per-Agent registry API; the fixture models its public getAll/restrict/include contract.
 const sdk = {
   '@deepseek-ai/dsh-tools': `
     export const defineTool = spec => ({ ...spec, parameters: { type: 'object', properties: spec.parameters } })
     export const projectToolSchema = ({ name, description, parameters, deferLoading }) =>
       ({ name, description, parameters, ...(deferLoading === true ? { deferLoading } : {}) })
   `,
-  '@deepseek-ai/dsh-tools/pipeline': 'export class ToolExecutionPipeline {}\nexport function executeToolBatch() {}',
+  '@deepseek-ai/dsh-tools/pipeline': `
+    export class AgentToolRegistry {
+      constructor() { this.tools = new Map(); this.agents = new WeakMap() }
+      register(tool) { this.tools.set(tool.name, tool); return () => this.tools.delete(tool.name) }
+      set(agent, names) {
+        if (names.some(name => !this.tools.has(name))) throw new Error('unregistered Agent tool')
+        this.agents.set(agent, new Set(names))
+      }
+      getAll(agent) {
+        const names = this.agents.get(agent)
+        return names === undefined ? [] : [...names].map(name => this.tools.get(name))
+      }
+    }
+  `,
 }
 const sdkHooks = registerHooks({
   resolve(name, context, next) {
     return Object.hasOwn(sdk, name)
-      ? { url: 'data:text/javascript,' + encodeURIComponent(sdk[name]), shortCircuit: true }
+      ? { url: 'data:text/javascript,' + encodeURIComponent(sdk[name]), format: 'module', shortCircuit: true }
       : next(name, context)
   },
 })
@@ -224,40 +238,92 @@ try { discoveryRow = await import('../lib/tool-discovery.js') } finally { sdkHoo
 
 async function discoveryHost({ preset = 'standard', completedTurns = 0, header = {}, modules = [],
   options, state = initial } = {}) {
-  const listeners = new Map(), cleanup = [], localTools = new Map()
+  const listeners = new Map(), cleanup = [], providers = new Set(), agentListeners = []
   const definitions = standard.map(name => ({ name, description: name, parameters: { type: 'object' } }))
   const session = { id: 'session', header: { agentPreset: 'standard', ...header } }
-  let executor
-  const agent = { id: session.id, session, ctx: { modules, tools: {
-    setExecutor(value) { executor = value },
-    register(tool) {
-      if (localTools.has(tool.name)) throw new Error('duplicate tool ' + tool.name)
-      localTools.set(tool.name, tool)
-      return () => localTools.delete(tool.name)
+  let currentState = structuredClone(state)
+  let currentPreset = preset
+  let closed = false
+  const masks = new WeakMap()
+  const agent = { id: session.id, session }
+  const emitHost = (name, ...args) => {
+    for (const listener of listeners.get(name) ?? []) listener(...args)
+  }
+  const notifyTools = () => emitHost('tools/change')
+  const definitionsFor = subject => {
+    const denied = masks.get(subject) ?? new Set()
+    return [
+      ...definitions.filter(tool => !denied.has(tool.name)),
+      ...[...providers].flatMap(registry => registry.getAll(subject)),
+    ]
+  }
+  agent.ctx = {
+    modules,
+    tools: {
+      include(registry) {
+        providers.add(registry)
+        notifyTools()
+        return () => { providers.delete(registry); notifyTools() }
+      },
+      restrict({ deny }) {
+        const previous = masks.get(agent) ?? new Set()
+        masks.set(agent, new Set([...previous, ...deny]))
+        notifyTools()
+        return () => { masks.set(agent, previous); notifyTools() }
+      },
     },
-  } } }
+    on(name, listener) {
+      const entry = { name, listener }
+      agentListeners.push(entry)
+      return () => agentListeners.splice(agentListeners.indexOf(entry), 1)
+    },
+  }
   const ctx = {
-    root: {},
-    agents: { get: id => id === agent.id ? agent : undefined,
-      turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: completedTurns }) },
-    agentPresets: { presetForSession: () => preset, inspectCompositions: scope => [{ modules: scope.modules }] },
-    sessionProjections: { register: async () => ({ stateOf: () => state }) },
-    on(name, listener) { listeners.set(name, listener); cleanup.push(() => listeners.delete(name)) },
+    [Symbol.for('cordis.root')]: {},
+    tools: {
+      getAll: subject => definitionsFor(subject),
+      get: (toolName, subject) => definitionsFor(subject).find(tool => tool.name === toolName),
+    },
+    agents: {
+      get: id => id === agent.id ? agent : undefined,
+      list: () => [agent],
+      turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: completedTurns }),
+    },
+    agentPresets: {
+      presetForSession: () => currentPreset,
+      inspectCompositions: scope => [{ modules: scope.modules }],
+    },
+    sessionProjections: { async register() { return { stateOf: () => currentState } } },
+    on(name, listener) {
+      const entries = listeners.get(name) ?? []
+      entries.push(listener)
+      listeners.set(name, entries)
+      cleanup.push(() => entries.splice(entries.indexOf(listener), 1))
+    },
     effect(register) { cleanup.push(register()) },
   }
-  const event = (type, data, owner = session) => listeners.get('session/event')?.(owner, { type, data })
-  const enable = () => discoveryRow.apply(ctx, options)
-  const schemas = () => {
-    const all = [...definitions, ...localTools.values()]
-    return executor ? executor.describe(all).schemas : all
+  const event = (type, data, owner = session) => {
+    if (type === 'tool/result') currentState = foldDiscovery(currentState, { type, data })
+    emitHost('session/event', owner, { type, data })
   }
+  const enable = async () => { closed = false; await discoveryRow.apply(ctx, options) }
+  const schemas = () => definitionsFor(agent)
   await enable()
-  listeners.get('agent/created')({ agent })
+  emitHost('agent/created', { agent })
   return {
     ctx, agent, definitions, schemas, event, enable, names: () => schemas().map(tool => tool.name).sort(),
-    selected(value) { preset = value; return event('agent-preset/selected', { agentPreset: value }) },
-    turn() { return event('turn/start', { turn: ++completedTurns }) },
-    async disable() { for (const dispose of cleanup.splice(0).reverse()) await dispose() },
+    selected(value) { currentPreset = value; return event('agent-preset/selected', { agentPreset: value }) },
+    turn() { completedTurns++; return event('turn/start', { turn: completedTurns }) },
+    addDefinition(tool) { definitions.push(tool); notifyTools() },
+    result(meta, isError = false) { return event('tool/result', { meta, message: { isError } }) },
+    disposeAgent() { emitHost('agent/disposed', { agent }) },
+    async preStep() {
+      for (const entry of [...agentListeners]) if (entry.name === 'agent/pre-step') await entry.listener({}, async () => undefined)
+    },
+    async disable() {
+      closed = true
+      for (const dispose of cleanup.splice(0).reverse()) await dispose()
+    },
   }
 }
 
@@ -294,6 +360,51 @@ test('a resumed agent uses the recorded preset and selection, and the row can be
   }
 })
 
+test('the discovery tool selects definitions for the next request and refreshes when the root registry changes', async () => {
+  const host = await discoveryHost({ preset: codePreset, completedTurns: 1 })
+  let discovery = host.schemas().find(tool => tool.name === DISCOVERY_TOOL)
+  const result = discovery.execute({ select: ['schedule_list'] }, { agent: host.agent })
+  assert.deepEqual(result.selected, ['schedule_list'])
+  host.result({ workbenchToolDiscovery: result.selected })
+  await host.preStep()
+  assert.deepEqual(host.names(), [...coding, 'schedule_list'].sort())
+
+  host.addDefinition({ name: 'late_plugin_tool', description: 'Late plugin capability.' })
+  assert.ok(!host.names().includes('late_plugin_tool'))
+  discovery = host.schemas().find(tool => tool.name === DISCOVERY_TOOL)
+  assert.deepEqual(discovery.execute({ query: 'late capability' }, { agent: host.agent }).matches,
+    ['late_plugin_tool — Late plugin capability.'])
+  await host.disable()
+  assert.deepEqual(host.names(), [...standard, 'late_plugin_tool'].sort())
+})
+
+test('the captured discovery definition remains the same object through pre-step and registry refresh', async () => {
+  const host = await discoveryHost({ preset: codePreset, completedTurns: 1 })
+  const captured = host.schemas().find(tool => tool.name === DISCOVERY_TOOL)
+
+  await host.preStep()
+  assert.equal(host.schemas().find(tool => tool.name === DISCOVERY_TOOL), captured)
+
+  host.addDefinition({ name: 'late_plugin_tool', description: 'Late plugin capability.' })
+  assert.equal(host.schemas().find(tool => tool.name === DISCOVERY_TOOL), captured)
+  assert.deepEqual(captured.execute({ query: 'late capability' }, { agent: host.agent }).matches,
+    ['late_plugin_tool — Late plugin capability.'])
+  await host.disable()
+})
+
+test('disposing the Agent removes its discovery entry and filter', async () => {
+  const host = await discoveryHost({ preset: codePreset, completedTurns: 1 })
+  assert.ok(host.names().includes(DISCOVERY_TOOL))
+
+  host.disposeAgent()
+
+  assert.deepEqual(host.names(), standard)
+  host.addDefinition({ name: 'late_plugin_tool', description: 'Late plugin capability.' })
+  assert.ok(!host.names().includes(DISCOVERY_TOOL))
+  assert.ok(host.names().includes('late_plugin_tool'))
+  await host.disable()
+})
+
 test('preview reads the active row and restored selections without changing the live tool table', async () => {
   const host = await discoveryHost({
     options: { residentTools: ['read'], presets: [fullPreset] },
@@ -312,7 +423,9 @@ test('preview reads the active row and restored selections without changing the 
   assert.deepEqual(host.names(), standard)
   host.selected(fullPreset)
   host.turn()
-  assert.deepEqual(host.schemas().find(tool => tool.name === DISCOVERY_TOOL), discovery)
+  const liveDiscovery = host.schemas().find(tool => tool.name === DISCOVERY_TOOL)
+  assert.equal(liveDiscovery.description, discovery.description)
+  assert.deepEqual(liveDiscovery.parameters, discovery.parameters)
   assert.deepEqual(host.names(), result.map(tool => tool.name).sort())
   await host.disable()
   assert.equal(preview(), schemas)
@@ -323,32 +436,41 @@ test('a preview respects the target composition and session type and reports una
   const { ctx, agent: { session }, definitions } = host
   const native = { modules: [] }
   const preview = (owner, scope) => previewDiscoverySchemas(ctx, codePreset, owner, definitions, scope)
-  assert.equal(preview(session, { modules: [{ moduleName: '@deepseek-ai/dsh-tool-executor-ptc' }] }), definitions)
+  assert.equal(preview(session, { modules: [{ moduleName: '@deepseek-ai/dsh-tool-registry-ptc' }] }), definitions)
   const topLevel = preview(session, native)
-  for (const header of [{ origin: 'subagent' }, { parentSession: 'parent' }]) {
+  for (const header of [{ origin: 'subagent' }, { origin: 'side', parentSession: 'parent' }]) {
+    assert.deepEqual(preview({ header }, native), topLevel)
+  }
+  for (const header of [{ origin: 'rewind', parentSession: 'parent' }, { parentSession: 'historical-source' }]) {
     assert.deepEqual(preview({ header }, native), topLevel)
   }
   const off = await discoveryHost({ options: { subagents: false } })
-  for (const header of [{ origin: 'subagent' }, { parentSession: 'parent' }]) {
-    assert.equal(previewDiscoverySchemas(off.ctx, codePreset, { header }, off.definitions, native), off.definitions)
+  assert.equal(previewDiscoverySchemas(off.ctx, codePreset, { header: { origin: 'subagent' } }, off.definitions, native), off.definitions)
+  for (const header of [{ origin: 'side', parentSession: 'parent' }, { origin: 'rewind', parentSession: 'parent' }, { parentSession: 'historical-source' }]) {
+    assert.deepEqual(previewDiscoverySchemas(off.ctx, codePreset, { header }, off.definitions, native), topLevel)
   }
   assert.equal(preview(session, undefined), null)
-  assert.equal(previewDiscoverySchemas({ root: {} }, codePreset, session, definitions, native), definitions)
+  assert.equal(previewDiscoverySchemas({ [Symbol.for('cordis.root')]: {} }, codePreset, session, definitions, native), definitions)
   const unavailable = await discoveryHost({ state: null })
   assert.equal(previewDiscoverySchemas(unavailable.ctx, codePreset, unavailable.agent.session, definitions, native), null)
   const result = preview(session, native)
   assert.match(result.find(tool => tool.name === DISCOVERY_TOOL).description, /Other hidden groups: Plugins, Schedules/)
 })
 
-test('subagents run the preset recorded at creation and get discovery unless subagents is off', async () => {
-  for (const header of [{ origin: 'subagent', parentSession: 'parent' }, { parentSession: 'parent' }]) {
+test('subagent sessions follow the subagents option; side conversations keep the tools of their source, rewind and historical forks remain ordinary', async () => {
+  for (const [header, child] of [
+    [{ origin: 'subagent', parentSession: 'parent' }, true],
+    [{ origin: 'side', parentSession: 'parent' }, false],
+    [{ origin: 'rewind', parentSession: 'parent' }, false],
+    [{ parentSession: 'historical-source' }, false],
+  ]) {
     const host = await discoveryHost({ preset: codePreset, header })
     host.turn()
     assert.deepEqual(host.names(), coding)
     await host.disable()
     const off = await discoveryHost({ preset: codePreset, header, options: { subagents: false } })
     off.turn()
-    assert.deepEqual(off.names(), standard)
+    assert.deepEqual(off.names(), child ? standard : coding)
     await off.disable()
   }
   const standardChild = await discoveryHost({ preset: 'standard', header: { origin: 'subagent', parentSession: 'parent' } })
@@ -360,4 +482,14 @@ test('subagents must be a boolean', () => {
   assert.throws(() => discoveryConfig({ subagents: 'yes' }), /subagents must be a boolean/)
   assert.equal(discoveryConfig({}).subagents, true)
   assert.equal(discoveryConfig({ subagents: false }).subagents, false)
+})
+
+test('preview retains the registered Agent catalog independently of the registry mask', () => {
+  const root = {}, agent = {}, catalog = [{ name: 'hidden_plugin_tool', description: 'A provider entry.' }]
+  const ctx = { [Symbol.for('cordis.root')]: root }
+  const dispose = registerDiscoveryPreview(ctx, () => [], subject => subject === agent ? catalog : undefined)
+  assert.equal(discoveryCatalog(ctx, agent), catalog)
+  assert.equal(discoveryCatalog(ctx, {}), undefined)
+  dispose()
+  assert.equal(discoveryCatalog(ctx, agent), undefined)
 })

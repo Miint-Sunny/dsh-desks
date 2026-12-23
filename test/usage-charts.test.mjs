@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   usageIsSmallRange, usageShiftDay, usageMonthSpans, usageHeatDayGrid, usageHeatWeekGrid, usageHeatGridOf, usageHeatCuts, usageHeatMove,
-  usageRangeDays, usageRangeTotals, usageRangeStats, usageBarSlots, usageBaseline, usageNiceMax, usageBarView, usageViewStats, usageHourStats, usagePickStats,
-  usageBarMove, usageHeatTracks, usageBarAxis, usageBarGeometry, usageSigned,
+  usageRangeDays, usageRangeTotals, usageRangeStats, usageBarSlots, usageSumUse, usageBaseline, usageNiceMax, usageBarView, usageViewStats, usageHourStats, usagePickStats,
+  usageBarMove, usageHeatTracks, usageBarAxis, usageBarGeometry, usageSigned, usageHitRate,
 } from '../src/client/usage-charts.js'
 import { usageHeatLevel } from '../src/client/usage-model.js'
 
@@ -14,8 +14,8 @@ function sample({ first = '2026-10-20', days = 19, nowH = 18 } = {}) {
   for (let i = 0; i < days; i += 1) {
     const day = usageShiftDay(first, i)
     const scale = i + 1
-    recentHours[day] = { 0: { tokens: 100 * scale, c: 1, n: 1 }, 12: { tokens: 300 * scale, c: 2, n: 3 } }
-    year[day] = { tokens: 400 * scale, c: 3, n: 4 }
+    recentHours[day] = { 0: { tokens: 100 * scale, money: { CNY: 1 }, n: 1, pricedRequests: 1 }, 12: { tokens: 300 * scale, money: { CNY: 2 }, n: 3, pricedRequests: 3 } }
+    year[day] = { tokens: 400 * scale, money: { CNY: 3 }, n: 4 }
   }
   return {
     today: '2026-11-07', nowH, baselineDays: 14, year, recentHours,
@@ -36,7 +36,7 @@ test('30 天：一列一天，今天在最右边，还没到的时段和第一�
   assert.equal(grid.cells.filter(cell => cell.day === '2026-11-07').length, 7)
   assert.equal(grid.cells.some(cell => cell.day < '2026-10-20'), false)
   const zero = grid.cells.find(cell => cell.day === '2026-10-20' && cell.from === 0)
-  assert.deepEqual(zero.use, { tokens: 100, c: 1, n: 1 }, '3 小时加起来')
+  assert.deepEqual(zero.use, { tokens: 100, money: { CNY: 1 }, n: 1, pricedRequests: 1, unpricedRequests: 0 }, '3 小时加起来')
   assert.deepEqual(grid.rowLabels.map(label => label.hour), [0, 6, 12, 18])
 })
 
@@ -189,12 +189,101 @@ test('高轴最大值取整到好读的数，并且不小于实际值', () => {
   assert.ok(usageNiceMax(0.79) >= 0.79)
 })
 
-test('数字一律按 token 算：切指标时图变，数字不变', () => {
+test('C11 切换指标时，累计、占比、峰值和对比中位数都按选中的指标计算', () => {
   const data = sample()
+  data.recentHours[data.today][0].money.CNY = 7
+  data.year[data.today].money.CNY = 9
   const tokens = usageBarView(data, 'today', '2026-11-07', 'tokens')
-  const cost = usageBarView(data, 'today', '2026-11-07', 'c')
-  assert.notEqual(tokens.top, cost.top)
-  assert.deepEqual(usageViewStats(cost), usageViewStats(tokens))
+  const cost = usageBarView(data, 'today', '2026-11-07', 'c:CNY')
+  assert.equal(usageViewStats(tokens).peak.hour, 12)
+  assert.equal(usageViewStats(cost).peak.hour, 0)
+  assert.equal(usageViewStats(cost).vsMedian, 2)
+  assert.equal(usageHourStats(cost, 0).share, 7 / 9)
+  assert.equal(usageHourStats(cost, 0).cum, 7)
+  assert.equal(usageViewStats(usageBarView(data, '7d', data.today, 'n')).medianHour, 2)
+  const cell = usageHeatDayGrid(data).cells.find(item => item.day === data.today && item.from === 0)
+  assert.equal(usagePickStats(data, cell, '30', 'c:CNY').shareOfDay, 7 / 9)
+  const day = usageHeatGridOf(data, 'all').cells.at(-1)
+  assert.equal(usagePickStats(data, day, 'all', 'c:CNY').vsActiveMedian, 2)
+})
+
+test('A07 C11 零 Token 的请求进入范围合计和请求峰值，连续日仍按历史天数', () => {
+  const data = sample()
+  data.year[data.today] = { tokens: 0, n: 7, money: {} }
+  data.recentHours[data.today] = { 9: data.year[data.today] }
+  data.life.byHour = [{ wd: 5, hour: 9, ...data.year[data.today] }]
+  assert.equal(usageRangeTotals(data, '30').n, 18 * 4 + 7)
+  const stats = usageRangeStats(data, 'all', 'n')
+  assert.equal(stats.median, 4)
+  assert.equal(stats.peakDay, data.today)
+  assert.equal(stats.busyHour, 9)
+  assert.equal(stats.streak, data.life.streak)
+})
+
+test('C11 折算费用和单币种分别找峰值，最活跃时段随指标变化', () => {
+  const data = sample()
+  data.year['2026-11-06'].money.USD = 5
+  data.recentHours['2026-11-06'][0].money.USD = 5
+  const stats = usageRangeStats(data, '30', 'c', 7)
+  assert.equal(stats.median, 3)
+  assert.equal(stats.peakDay, '2026-11-06')
+  assert.equal(stats.busyHour, 0)
+  assert.equal(usageRangeStats(data, '30', 'c:USD').median, 5)
+})
+
+test('A12 春季少一小时，滚动窗口从前一天的同一小时开始，日图没有空造的 2 时', () => {
+  const data = sample({ nowH: 5 })
+  data.recentHours['2026-11-06'][5] = { tokens: 17, money: {}, n: 1 }
+  data.hourlyOverrides = { [data.today]: usageBarSlots(data, 'day', data.today).filter(slot => slot.hour !== 2) }
+  const view = usageBarView(data, '24h', data.today, 'tokens')
+  assert.equal(view.slots.length, 24)
+  assert.equal(view.slots[0].hour, 5)
+  assert.equal(view.slots[0].use.tokens, 17)
+  const daily = usageBarView(data, 'today', data.today, 'tokens')
+  assert.equal(daily.slots.length, 23)
+  assert.equal(daily.base.length, 23)
+  assert.equal(daily.slots.some(slot => slot.hour === 2), false)
+})
+
+test('A12 秋季两次 1 时分别保留，两次用量都计入 24 小时且不重复', () => {
+  const data = sample({ nowH: 1 })
+  const day = data.today
+  const slots = usageBarSlots(data, 'day', day)
+  const hour = (tokens, now) => ({ day, hour: 1, now, future: false, use: { tokens, money: {}, n: 1 } })
+  slots.splice(1, 1, hour(11, false), hour(23, true))
+  data.hourlyOverrides = { [day]: slots }
+  const view = usageBarView(data, '24h', day, 'tokens')
+  assert.deepEqual(view.slots.slice(-2).map(slot => slot.use.tokens), [11, 23])
+  assert.equal(view.slots[0].hour, 3)
+  assert.equal(view.total.tokens, 18 * 300 + 19 * 100 + 11 + 23)
+  assert.equal(usageBarView(data, 'today', day, 'tokens').base.length, 25)
+  assert.equal(usageBarView(data, '7d', day, 'tokens').slots.length, 169)
+})
+
+test('A14 A58 只有时段完整的存档进入基线，缺失的历史不补零', () => {
+  const data = sample()
+  data.hoursSince = '2026-11-06'
+  for (const day of Object.keys(data.recentHours)) if (day < data.hoursSince) delete data.recentHours[day]
+  assert.equal(usageBaseline(data, 'day', data.today, 'tokens')[12].m, 7200)
+  assert.equal(usageBaseline(data, '24h', data.today, 'tokens'), null)
+  assert.equal(usageBaseline(data, 'day', data.hoursSince, 'tokens'), null)
+})
+
+test('feat#338 补充 估算费用的指标：金额是各币种自己的数，分币种时每个币种一条（c:CNY、c:USD）；点了「按人民币合计」带着汇率时合成一条（c），美元乘汇率', () => {
+  const data = sample()
+  // 第 19 天（今天）的 0 时另有一笔美元费用。
+  data.recentHours['2026-11-07'][0] = { tokens: 100 * 19, money: { CNY: 1, USD: 0.5 }, n: 1, pricedRequests: 1 }
+  assert.deepEqual(usageSumUse([data.recentHours['2026-11-07'][0], data.recentHours['2026-11-07'][12]]), { tokens: 7600, money: { CNY: 3, USD: 0.5 }, n: 4, pricedRequests: 4, unpricedRequests: 0 })
+  const usd = usageBarView(data, 'today', '2026-11-07', 'c:USD')
+  assert.equal(usd.total.money.USD, 0.5)
+  assert.equal(usd.cum[0], 0.5, '0 时那根柱子是 0.5 美元')
+  assert.equal(usd.base, null, '无美元样本时不能把其他币种费用当作零美元')
+  const rmb = usageBarView(data, 'today', '2026-11-07', 'c', 7)
+  assert.equal(rmb.rate, 7)
+  assert.equal(rmb.cum[0], 1 + 0.5 * 7)
+  assert.equal(rmb.cum[12], 3 + 0.5 * 7)
+  assert.equal(rmb.base[12].m, 3, '前 14 天每天 12 时的累计都是 3 元，人民币不乘汇率')
+  assert.equal(usageBaseline(data, 'day', '2026-11-07', 'c:USD'), null, '没有汇率时只比较有美元记录的样本')
 })
 
 test('今日的数字：累计和比中位数', () => {
@@ -242,7 +331,7 @@ test('选中一天的格子：活跃小时、单小时最高、比活跃日中�
   assert.equal(stats.activeHours, 2)
   assert.equal(stats.peak.hour, 12)
   assert.ok(stats.vsActiveMedian > 0)
-  const empty = usagePickStats(data, { day: '2026-01-01', size: 24, use: { tokens: 0, c: 0, n: 0 } }, 'all')
+  const empty = usagePickStats(data, { day: '2026-01-01', size: 24, use: { tokens: 0, money: {}, n: 0 } }, 'all')
   assert.deepEqual([empty.activeHours, empty.peak, empty.vsActiveMedian], [0, null, null], '没有用量的那天不报错')
 })
 
@@ -252,7 +341,7 @@ test('超过一年没有小时数据时，第二张图是空的，活跃小时�
   assert.equal(view.total.tokens, 0)
   assert.equal(view.empty, true)
   assert.equal(usageViewStats(view).peak, null)
-  const old = usagePickStats(data, { day: '2025-01-01', size: 24, use: { tokens: 500, c: 1, n: 2 } }, 'all')
+  const old = usagePickStats(data, { day: '2025-01-01', size: 24, use: { tokens: 500, money: { CNY: 1 }, n: 2 } }, 'all')
   assert.deepEqual([old.tokens, old.activeHours, old.peak], [500, null, null])
 })
 
@@ -316,4 +405,56 @@ test('带符号的百分比：高带加号，低带减号，没有值是破折�
   assert.equal(usageSigned(-0.5), '-50%')
   assert.equal(usageSigned(null), '—')
   assert.equal(usageSigned(Infinity), '—')
+})
+
+test('缓存命中率：缓存读取除以提示 Token，没有请求的小时没有值', () => {
+  assert.equal(usageHitRate({ rd: 30, prompt: 40 }), 0.75)
+  assert.equal(usageHitRate({ rd: 0, prompt: 40 }), 0)
+  assert.equal(usageHitRate({ rd: 0, prompt: 0 }), null)
+  assert.equal(usageHitRate({ tokens: 5, money: {}, n: 0 }), null, '旧数据没有这两个字段')
+})
+
+test('缓存命中：每个有请求的小时一个点，只有相邻两小时都有请求才连线，空的小时什么都不画', () => {
+  const data = sample()
+  const today = data.recentHours['2026-11-07']
+  today[1] = { tokens: 10, money: {}, n: 1, rd: 50, prompt: 100 }
+  today[2] = { tokens: 10, money: {}, n: 1, rd: 100, prompt: 100 }
+  today[5] = { tokens: 10, money: {}, n: 1, rd: 0, prompt: 100 }
+  const view = usageBarView(data, 'today', '2026-11-07', 'n')
+  const hit = usageBarGeometry(view).hit
+  assert.deepEqual(hit.dots.map(dot => dot.index), [1, 2, 5], '没有请求的小时没有点')
+  assert.deepEqual(hit.dots.map(dot => [dot.left.toFixed(3), dot.top.toFixed(2)]), [['6.250', '50.00'], ['10.417', '0.00'], ['22.917', '100.00']], 'x 是（小时 + 0.5）/ 24，y 是 100 减命中率')
+  assert.equal(hit.line, 'M6.250 50.00L10.417 0.00', '1、2 点相邻连线；5 点单独，只有点')
+  assert.equal(view.hitAny, true)
+  const lone = sample()
+  lone.recentHours['2026-11-07'][9] = { tokens: 10, money: {}, n: 1, rd: 1, prompt: 2 }
+  const single = usageBarGeometry(usageBarView(lone, '24h', '2026-11-07', 'tokens')).hit
+  assert.equal(single.dots.length, 1)
+  assert.equal(single.line, null, '单独的小时没有线')
+  const none = usageBarView(sample(), 'today', '2026-11-07', 'tokens')
+  assert.equal(none.hitAny, false)
+  assert.equal(usageBarGeometry(none).hit, null)
+})
+
+test('缓存命中：7 天也有，不管指标是什么；跨零点相邻的小时连线', () => {
+  const data = sample()
+  data.recentHours['2026-11-06'][23] = { tokens: 10, money: {}, n: 1, rd: 1, prompt: 4 }
+  data.recentHours['2026-11-07'][0] = { tokens: 10, money: {}, n: 1, rd: 2, prompt: 4 }
+  for (const metric of ['tokens', 'n', 'c:CNY']) {
+    const view = usageBarView(data, '7d', '2026-11-07', metric)
+    assert.equal(view.lines, false)
+    const hit = usageBarGeometry(view).hit
+    assert.equal(hit.dots.length, 2)
+    assert.match(hit.line, /^M[\d.]+ 75\.00L[\d.]+ 50\.00$/)
+  }
+})
+
+test('选中一个小时：说明里带缓存命中，没有请求的小时是 null', () => {
+  const data = sample()
+  data.recentHours['2026-11-07'][3] = { tokens: 10, money: {}, n: 1, rd: 3, prompt: 4 }
+  const view = usageBarView(data, 'today', '2026-11-07', 'tokens')
+  assert.equal(usageHourStats(view, 3).hit, 0.75)
+  assert.equal(usageHourStats(view, 4).hit, null)
+  const slot = view.slots[3]
+  assert.equal(usagePickStats(data, { day: slot.day, from: 3, size: 1, use: slot.use }, 'today').hit, 0.75)
 })

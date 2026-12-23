@@ -137,3 +137,17 @@ test('添加到输入框：先取选区再插入（rc.5 的 insertText 要第二
   assert.equal(insertIntoDraft({ captureInsertion: () => ({ rev: 1 }), insertText: () => false }, '评论消息'), false)
   assert.equal(insertIntoDraft(undefined, '评论消息'), false)
 })
+
+test('FW4-19 发送已保存评论后切走的编辑内容仍能从原行继续', async () => {
+  const { updateRoundCommentState, updateRoundCommentDraft, roundCommentDraft } = await import('../src/client/review.js')
+  const key = 'FW4-19', target = { fileIndex: 0, line: 1, display: 'a', snippet: 'x' }
+  addRoundComment(key, { ...target, text: 'sent' })
+  const [comment] = roundComments(key)
+  updateRoundCommentState(key, { composer: comment }, comment.text)
+  updateRoundCommentDraft(key, comment, 'new draft')
+  updateRoundCommentState(key, { composer: { ...target, line: 2 } })
+  clearSentRoundComments(key, [comment])
+  assert.deepEqual(roundComments(key), [])
+  updateRoundCommentState(key, { composer: target })
+  assert.equal(roundCommentDraft(key), 'new draft')
+})

@@ -9,8 +9,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   PLAN_ZH, PLAN_EN, planViewState, planRollupState, planOutcomeOf, applyPlan, submittedPlanOf, planDefinition,
+  hasInlinePlan, plansAfterReviewDeduplication,
 } from '../src/client/plan.js'
-import { replyMessageText, sendReply, pendingPlanReview } from '../src/client/reply.js'
+import { sendReply, pendingPlanReview } from '../src/client/reply.js'
+import { replyMessageText } from '../lib/reply-text.js'
 
 const planOf = (over = {}) => ({
   callId: 'call-1', title: '茶室计划', markdown: '# 茶室计划\n\n一、现状\n平整地面。', ...over,
@@ -28,15 +30,16 @@ const settled = (callId, text, isError = false) => ({
   kind: 'tool-call',
   data: { root: { kind: 'tool-result', callId, isError, content: [{ type: 'text', text }] } },
 })
-const APPROVED = 'Plan approved — plan mode exited; carry out the plan starting with your next step.'
-const DISMISSED = 'The user dismissed the plan review to reply in their own words; plan mode remains active.'
+const APPROVED = 'Plan approved'
+const DISMISSED = 'Revision requested'
 
-test('planOutcomeOf：还没有结果是 open，同意是 approved', () => {
+test('planOutcomeOf：按调用号区分未结束和已结束，不解析结果里的英文文案', () => {
   assert.equal(planOutcomeOf(chatOf(3, [called('c1')]), 3, 'c1'), 'open')
-  assert.equal(planOutcomeOf(chatOf(3, [settled('c1', APPROVED)]), 3, 'c1'), 'approved')
+  assert.equal(planOutcomeOf(chatOf(3, [settled('c1', APPROVED)]), 3, 'c1'), 'closed')
+  assert.equal(planOutcomeOf(chatOf(3, [settled('c1', '本地化的成功消息')]), 3, 'c1'), 'closed')
 })
 
-test('planOutcomeOf：要求修改、继续计划、出错、被打断都不算同意，不能显示已批准', () => {
+test('planOutcomeOf：要求修改、继续计划、出错和被打断均按结束状态处理', () => {
   assert.equal(planOutcomeOf(chatOf(3, [settled('c1', DISMISSED)]), 3, 'c1'), 'closed')
   assert.equal(planOutcomeOf(chatOf(3, [settled('c1', 'The user chose to keep planning; revise the plan and present it again.', true)]), 3, 'c1'), 'closed')
   assert.equal(planOutcomeOf(chatOf(3, [settled('c1', 'Error: unknown tool "exit_plan_mode"', true)]), 3, 'c1'), 'closed')
@@ -55,12 +58,51 @@ test('planOutcomeOf：这一轮找不到调用时不说待审也不说已批准'
   assert.equal(planOutcomeOf(chatOf(3, [called('c1')]), 4, 'c1'), 'closed')
 })
 
-test('planViewState：待审和已批准有状态，其余没有状态词', () => {
-  assert.deepEqual(planViewState('open', true), { key: 'plan.state.pending', tone: 'pending' })
-  assert.deepEqual(planViewState('approved', false), { key: 'plan.state.approved', tone: 'approved' })
-  assert.equal(planViewState('open', false), undefined, '没在等审阅的未结束调用（比如还在往后走）不写状态')
-  assert.equal(planViewState('closed', true), undefined, '上一份被要求修改的计划，新计划待审时也不能跟着显示待审')
-  assert.equal(planViewState('closed', false), undefined)
+test('有对应全文才折叠待审计划的右侧栏 opener，调用号必须完全相同', () => {
+  const snapshot = {
+    nodes: {
+      values: () => [{ kind: 'dsh-workbench-plan', id: 'c1', location: { kind: 'turn', turn: { turn: 3 } } }],
+      turnDataSource: (turn, kind) => ({ getSnapshot: () => turn === 3 && kind === 'submitted-plan' ? [planOf({ callId: 'c1' })] : [] }),
+    },
+  }
+  assert.equal(hasInlinePlan(snapshot, 'c1'), true)
+  assert.equal(hasInlinePlan(snapshot, 'c0'), false)
+  assert.equal(hasInlinePlan(snapshot, undefined), false)
+})
+
+test('全文、日志或轮次尚不可用时保留官方 opener', () => {
+  const withoutNode = { nodes: { values: () => [], turnDataSource: () => ({ getSnapshot: () => [planOf()] }) } }
+  const withoutSource = {
+    nodes: {
+      values: () => [{ kind: 'dsh-workbench-plan', id: 'call-1', location: { kind: 'turn', turn: { turn: 3 } } }],
+      turnDataSource: () => ({ getSnapshot: () => [] }),
+    },
+  }
+  const unknownLocation = {
+    nodes: {
+      values: () => [{ kind: 'dsh-workbench-plan', id: 'call-1', location: { kind: 'unknown' } }],
+      turnDataSource: () => ({ getSnapshot: () => [planOf()] }),
+    },
+  }
+  assert.equal(hasInlinePlan(withoutNode, 'call-1'), false)
+  assert.equal(hasInlinePlan(withoutSource, 'call-1'), false)
+  assert.equal(hasInlinePlan(unknownLocation, 'call-1'), false)
+  assert.equal(hasInlinePlan(undefined, 'call-1'), false)
+})
+
+test('待审时仅隐藏已有全文的同一调用，其他计划与缺失全文的官方卡片保留', () => {
+  const plans = [planOf({ callId: 'c1' }), planOf({ callId: 'c2' })]
+  assert.deepEqual(plansAfterReviewDeduplication(plans, 'c1', true), [plans[1]])
+  assert.deepEqual(plansAfterReviewDeduplication(plans, 'c1', false), plans)
+  assert.deepEqual(plansAfterReviewDeduplication(plans, undefined, true), plans)
+})
+
+test('planViewState：只有同一调用正在待审时才显示状态', () => {
+  assert.deepEqual(planViewState('open', 'c1', 'c1'), { key: 'plan.state.pending', tone: 'pending' })
+  assert.equal(planViewState('open', 'c0', 'c1'), undefined, '别的计划待审时不标记这份计划')
+  assert.equal(planViewState('open', undefined, 'c1'), undefined, '未待审的开放调用不写状态')
+  assert.equal(planViewState('closed', 'c1', 'c1'), undefined, '已经结束的调用不写待审状态')
+  assert.equal(planViewState('closed', undefined, 'c1'), undefined)
 })
 
 test('planRollupState：短计划不收起也没有按钮；长计划先收起，展开后按钮还在', () => {
@@ -211,10 +253,18 @@ test('buildViewNode：还没有 start 时不给节点', () => {
  * 假的 cordis 客户端上下文：收下 inject 的注册和事件定义，登记能查回；effect 收注销函数，
  * disposeAll 全部执行对应这一行在插件页里关掉。
  */
-function fakeClientContext() {
+function fakeClientContext(officialEntries = []) {
   const disposers = []
   const registered = []
   const definitions = []
+  const slotEntries = new Map()
+  const slotListeners = new Map()
+  for (const entry of officialEntries) {
+    const rows = slotEntries.get(entry.name) ?? []
+    rows.push(entry)
+    slotEntries.set(entry.name, rows)
+  }
+  const notifySlot = name => { for (const listener of slotListeners.get(name) ?? []) listener() }
   return {
     effect(body) {
       const dispose = body()
@@ -226,10 +276,39 @@ function fakeClientContext() {
       inject(name, mount) {
         const registration = { name, value: mount() }
         registered.push(registration)
-        return () => { const at = registered.indexOf(registration); if (at >= 0) registered.splice(at, 1) }
+        return () => {
+          registration.value?.()
+          const at = registered.indexOf(registration)
+          if (at >= 0) registered.splice(at, 1)
+        }
       },
-      register(entry, component) {
-        return { entry, component }
+      register(options, component) {
+        const stored = {
+          component,
+          options: Object.fromEntries(['key', 'id', 'order', 'label', 'priority'].flatMap(key =>
+            options[key] === undefined ? [] : [[key, options[key]]])),
+          module: '@miint-sunny/dsh-workbench',
+          ...(options.locale === undefined ? {} : { locale: options.locale }),
+          ...(options.inject === undefined ? {} : { inject: options.inject }),
+          ...(options.store === undefined ? {} : { store: options.store }),
+        }
+        const rows = slotEntries.get(options.name) ?? []
+        rows.push(stored)
+        slotEntries.set(options.name, rows)
+        notifySlot(options.name)
+        const dispose = () => {
+          const index = rows.indexOf(stored)
+          if (index >= 0) rows.splice(index, 1)
+          notifySlot(options.name)
+        }
+        return Object.assign(dispose, { entry: options, component })
+      },
+      entries: name => slotEntries.get(name) ?? [],
+      subscribe(name, listener) {
+        const listeners = slotListeners.get(name) ?? new Set()
+        listeners.add(listener)
+        slotListeners.set(name, listeners)
+        return () => { listeners.delete(listener) }
       },
     },
     uiConversation: {
@@ -249,20 +328,52 @@ function fakeClientContext() {
   }
 }
 
-test('挂载：事件定义一项、conversation.chat.node 一项（key 和 kind 相同），不再注册 turnTail；撤销后全部撤掉', () => {
+test('挂载：事件定义、全文节点和两项官方去重监听均可撤销', () => {
   const ctx = fakeClientContext()
   const app = { ctx, t: key => key }
   const dispose = applyPlan(app)
   assert.deepEqual(ctx.definitions, [planDefinition])
   const registrations = ctx.registered.filter(item => item.name === 'conversation.chat.node')
   assert.equal(registrations.length, 1)
-  assert.equal(ctx.registered.filter(item => item.name === 'conversation.chat.turnTail').length, 0, 'turnTail 那一项返工时删掉了')
+  assert.equal(ctx.registered.filter(item => item.name === 'conversation.chat.turnTail').length, 1, '监听官方轮尾卡片但不自建另一项轮尾卡片')
+  assert.equal(ctx.registered.filter(item => item.name === 'conversation.plan-review.actions').length, 1, '监听官方审阅 opener 并保留手动打开链接')
   const { inject, ...entry } = registrations[0].value.entry
   assert.deepEqual(entry, { name: 'conversation.chat.node', key: 'dsh-workbench-plan', locale: '@miint-sunny/dsh-workbench' })
   assert.equal(typeof inject, 'function')
   dispose()
   assert.deepEqual(ctx.registered, [])
   assert.deepEqual(ctx.definitions, [])
+})
+
+test('公开列表插槽的同 ID 影子保留官方组件能力，并在卸载时交还', () => {
+  const officialComponent = () => null
+  const officialInject = () => ({ openPlan: () => {} })
+  const officialStore = { marker: true }
+  const tail = {
+    name: 'conversation.chat.turnTail',
+    module: '@deepseek-ai/dsh-client-ui-plan',
+    component: officialComponent,
+    options: { id: '@deepseek-ai/dsh-client-ui-plan', order: 20, priority: 3 },
+    locale: 'plan', inject: officialInject, store: officialStore,
+  }
+  const actions = {
+    ...tail,
+    name: 'conversation.plan-review.actions',
+    component: () => null,
+  }
+  const ctx = fakeClientContext([tail, actions])
+  const dispose = applyPlan({ ctx, t: key => key })
+  for (const name of [tail.name, actions.name]) {
+    const shadow = ctx.slots.entries(name).find(entry => entry.module === '@miint-sunny/dsh-workbench')
+    assert.ok(shadow)
+    assert.equal(shadow.options.priority, 2)
+    assert.equal(shadow.locale, 'plan')
+    assert.equal(shadow.inject, officialInject)
+    assert.equal(shadow.store, officialStore)
+  }
+  dispose()
+  assert.deepEqual(ctx.slots.entries(tail.name), [tail])
+  assert.deepEqual(ctx.slots.entries(actions.name), [actions])
 })
 
 test('keyedHooks.plans 和官方计划卡片同一个数据源：turnDataSource(轮次号, submitted-plan)；sessionId 也跟着进来', () => {
@@ -289,4 +400,16 @@ test('keyedHooks.plans：聊天快照还没有时不抛错（返回 undefined，
   applyPlan({ ctx, t: key => key })
   const { inject } = ctx.registered.find(item => item.name === 'conversation.chat.node').value.entry
   assert.equal(inject('s1').keyedHooks.plans('1'), undefined)
+})
+
+test('FW4-11 已排队重试绑定会话与审阅标识，不取消后来计划', async () => {
+  const calls = [], first = { ...reviewOf(calls), key: 'A' }
+  const queuedFor = { sessionId: 's', key: 'A' }
+  const retry = (sessionId, review) => sendReply({ sessionId, review, alreadyQueued: true, queuedFor, queue: queueOf(calls) })
+  assert.equal((await retry('s', { ...first, key: 'B' })).state, 'changed')
+  assert.equal((await retry('other', first)).state, 'changed')
+  assert.equal((await retry('s', undefined)).state, 'changed')
+  assert.deepEqual(calls, [])
+  assert.equal((await retry('s', first)).state, 'sent')
+  assert.equal(calls.length, 1)
 })

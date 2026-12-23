@@ -9,9 +9,8 @@ import { mkdtempSync } from 'node:fs'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCheckpointsService } from '../lib/checkpoints.js'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
 
 const write = (path, text) => writeFile(path, text, 'utf8')
 
@@ -32,7 +31,7 @@ async function eolScenario(options = {}) {
   }
   const home = join(work, 'dsh-home')
   writeCheckpointsConfig(join(home, 'dsh-workbench'), { keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 5, maxFileMB: 2 })
-  const service = createCheckpointsService({
+  const service = createLocalCheckpointsService({
     subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
     agents: { get: () => undefined },
     dataRoot: join(home, 'dsh-workbench', 'checkpoints'),

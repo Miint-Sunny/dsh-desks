@@ -1,0 +1,167 @@
+{
+  "name": "dsh-usage-desk",
+  "version": "0.4.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "Model settings, usage statistics, balances and quotas, context breakdown and automatic compaction. 模型设置、用量统计、余额与额度、上下文分析和空闲自动压缩。",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "usage",
+    "token-usage",
+    "model-settings"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Miint-Sunny/dsh-desks.git",
+    "directory": "packages/dsh-usage-desk"
+  },
+  "bugs": {
+    "url": "https://github.com/Miint-Sunny/dsh-desks/issues"
+  },
+  "homepage": "https://github.com/Miint-Sunny/dsh-desks#readme",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./quota": {
+      "default": "./lib/quota.js"
+    },
+    "./locale/en.json": "./locale/en.json",
+    "./locale/zh.json": "./locale/zh.json",
+    "./quota/locale/en.json": "./locale/quota/en.json",
+    "./quota/locale/zh.json": "./locale/quota/zh.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./usage": {
+      "default": "./lib/usage.js"
+    },
+    "./usage/locale/zh.json": "./locale/usage/zh.json",
+    "./usage/locale/en.json": "./locale/usage/en.json",
+    "./context": {
+      "default": "./lib/context.js"
+    },
+    "./compaction": {
+      "default": "./lib/compaction.js"
+    },
+    "./context/locale/zh.json": "./locale/context/zh.json",
+    "./context/locale/en.json": "./locale/context/en.json",
+    "./compaction/locale/zh.json": "./locale/compaction/zh.json",
+    "./compaction/locale/en.json": "./locale/compaction/en.json",
+    "./bundle-guard": {
+      "default": "./lib/bundle-guard.js"
+    },
+    "./model-settings": {
+      "default": "./lib/model-settings/index.js"
+    },
+    "./model-settings/locale/zh.json": "./locale/model-settings/zh.json",
+    "./model-settings/locale/en.json": "./locale/model-settings/en.json",
+    "./opencode-session": {
+      "default": "./lib/model-settings/opencode-session.js"
+    },
+    "./opencode-session/locale/zh.json": "./locale/opencode-session/zh.json",
+    "./opencode-session/locale/en.json": "./locale/opencode-session/en.json",
+    "./model-switch": {
+      "default": "./lib/model-switch.js"
+    },
+    "./model-switch/locale/zh.json": "./locale/model-switch/zh.json",
+    "./model-switch/locale/en.json": "./locale/model-switch/en.json",
+    "./bundle-guard/locale/zh.json": "./locale/bundle-guard/zh.json",
+    "./bundle-guard/locale/en.json": "./locale/bundle-guard/en.json",
+    "./collection/model-settings": {
+      "default": "./lib/model-settings/index.js"
+    },
+    "./collection/model-settings/locale/en.json": "./locale/model-settings/en.json",
+    "./collection/model-settings/locale/zh.json": "./locale/model-settings/zh.json",
+    "./collection/model-switch": {
+      "default": "./lib/model-switch.js"
+    },
+    "./collection/model-switch/locale/en.json": "./locale/model-switch/en.json",
+    "./collection/model-switch/locale/zh.json": "./locale/model-switch/zh.json",
+    "./collection/opencode-session": {
+      "default": "./lib/model-settings/opencode-session.js"
+    },
+    "./collection/opencode-session/locale/en.json": "./locale/opencode-session/en.json",
+    "./collection/opencode-session/locale/zh.json": "./locale/opencode-session/zh.json",
+    "./collection/usage": {
+      "default": "./lib/usage.js"
+    },
+    "./collection/usage/locale/en.json": "./locale/usage/en.json",
+    "./collection/usage/locale/zh.json": "./locale/usage/zh.json",
+    "./collection/quota": {
+      "default": "./lib/quota.js"
+    },
+    "./collection/quota/locale/en.json": "./locale/quota/en.json",
+    "./collection/quota/locale/zh.json": "./locale/quota/zh.json",
+    "./collection/context": {
+      "default": "./lib/context.js"
+    },
+    "./collection/context/locale/en.json": "./locale/context/en.json",
+    "./collection/context/locale/zh.json": "./locale/context/zh.json",
+    "./collection/compaction": {
+      "default": "./lib/compaction.js"
+    },
+    "./collection/compaction/locale/en.json": "./locale/compaction/en.json",
+    "./collection/compaction/locale/zh.json": "./locale/compaction/zh.json",
+    "./collection/bundle-guard": {
+      "default": "./lib/bundle-guard.js"
+    },
+    "./collection/bundle-guard/locale/en.json": "./locale/bundle-guard/en.json",
+    "./collection/bundle-guard/locale/zh.json": "./locale/bundle-guard/zh.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "NOTICE",
+    "LICENSES"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-models",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-api-settings-controller",
+        "@deepseek-ai/dsh-api-workspace-files",
+        "@deepseek-ai/dsh-client-ui-session-status"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-session-data": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0"
+  }
+}

@@ -1,14 +1,15 @@
 /** 工作区信任的界面文字。用语查过 dsh-terms：工作区、信任、撤销（Revoke）、未找到、重试、查看、收起都是 DSH 的词。 */
 const WORKSPACE_TRUST_ZH = {
   'trust.notice.static': '未运行脚本，未加载本地和网络资源',
-  'trust.notice.untrusted': '工作区 {path} 未被信任，预览只显示页面本身的静态内容。信任后会运行页面脚本，读取工作区内的样式、脚本、图片、字体、音视频和字幕，页面里的脚本能读到这些文件的内容，也能把它们发到外部；点文件和工作区之外的文件仍不读取。',
+  'trust.notice.changed': '工作区或预览文件已变化，请重新确认是否信任工作区 {path}。确认后，页面脚本可读取工作区中允许的资源，也可将其发送到外部。',
+  'trust.notice.untrusted': '工作区 {path} 未被信任，预览仅显示页面本身的静态内容。信任后将运行页面脚本，读取工作区中的样式、脚本、图片、字体、音视频和字幕；页面中的脚本可读取这些文件的内容，也可将其发送到外部。点文件和工作区之外的文件仍不读取。',
   'trust.notice.outside': '此文件不在工作区 {path} 内，预览只显示静态内容。',
   'trust.notice.error': '无法读取工作区信任状态，预览只显示静态内容。',
   'trust.notice.blocked': '已拦下 {count} 个本地资源',
   'trust.notice.missing': '{count} 个本地资源未找到',
   'trust.action.trust': '信任此工作区',
   'trust.action.retry': '重试',
-  'trust.action.show': '查看',
+  'trust.action.show': '展开',
   'trust.action.hide': '收起',
   'trust.error.tooBroad': '根目录、主目录，以及主目录下的 Downloads、Desktop、Documents 本身不能设为信任；它们下面的子目录可以。',
   'trust.error.failed': '无法信任此工作区，请重试。',
@@ -36,6 +37,7 @@ const WORKSPACE_TRUST_ZH = {
 
 const WORKSPACE_TRUST_EN = {
   'trust.notice.static': 'Scripts not run; local and network resources not loaded',
+  'trust.notice.changed': 'The workspace or preview file changed. Confirm whether you trust workspace {path}. After confirmation, scripts on the page can read permitted workspace resources and send them elsewhere.',
   'trust.notice.untrusted': 'Workspace {path} is not trusted, so the preview shows only the page’s static content. Once trusted, the preview runs page scripts and reads styles, scripts, images, fonts, audio, video and subtitles inside the workspace, and scripts on the page can read these files and send them elsewhere; dotfiles and files outside it stay unread.',
   'trust.notice.outside': 'This file is not inside workspace {path}, so the preview shows only static content.',
   'trust.notice.error': 'Could not read the workspace trust state, so the preview shows only static content.',
@@ -43,7 +45,7 @@ const WORKSPACE_TRUST_EN = {
   'trust.notice.missing': '{count} local resources not found',
   'trust.action.trust': 'Trust this workspace',
   'trust.action.retry': 'Retry',
-  'trust.action.show': 'View',
+  'trust.action.show': 'Show',
   'trust.action.hide': 'Collapse',
   'trust.error.tooBroad': 'Root folders, the home folder, and Downloads, Desktop and Documents in it cannot be trusted; folders inside them can.',
   'trust.error.failed': 'Could not trust this workspace. Try again.',

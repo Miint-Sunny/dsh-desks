@@ -6,14 +6,15 @@ import { test } from 'node:test'
 import { createMemoryStore } from '../lib/memory-store.js'
 import { projectKey } from '../lib/workspace-move-log.js'
 import { applyWorkspaceMove, pendingWorkspaceMoves, planWorkspaceMove, recoverWorkspaceMove, undoWorkspaceMove, workspaceMoveUndoCheck } from '../lib/workspace-move.js'
+import { previousWorkspaceMove } from './helpers/workspace-move-empty.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 const stopped = () => false
 const log = 'session.v4.jsonl'
 const tail = '{"type":"session/end-seed","seq":0,"time":3,"data":{}}\n'
-const moduleUrl = new URL('../lib/workspace-move.js', import.meta.url).href
+const currentModule = new URL('../lib/workspace-move.js', import.meta.url).href
 
-async function fixture({ nested = false } = {}) {
+async function fixture({ nested = false, producer = { planWorkspaceMove, applyWorkspaceMove } } = {}) {
   const home = await realpath(await tempDir('dwb-rollback-'))
   const targetPath = join(home, 'new'), source = join(nested ? targetPath : home, 'old')
   const before = join(home, 'sessions', projectKey(source), 'session-a')
@@ -28,23 +29,24 @@ async function fixture({ nested = false } = {}) {
     tables: { workspaces: { w: { id: 'w', title: 'old', path: source, sessionIds: ['session-a'] } } },
   }))
   const root = join(home, 'dsh-workbench', 'memory')
-  await createMemoryStore({ root, maxBytes: 16384 }).write(source, { content: 'remember me', revision: 'empty' })
+  const memory = createMemoryStore({ root, maxBytes: 16384 })
+  await memory.write(source, { content: 'remember me', revision: (await memory.view(source)).revision })
   if (nested) {
     const dir = join(home, 'dsh-workbench', 'checkpoints', 'session-a')
     await mkdir(dir, { recursive: true })
     await writeFile(join(dir, 'checkpoints.jsonl'), JSON.stringify({ root: source }) + '\n')
   }
-  const plan = await planWorkspaceMove({ home, workspaceId: 'w', targetPath, appRunning: stopped })
+  const plan = await producer.planWorkspaceMove({ home, workspaceId: 'w', targetPath, appRunning: stopped })
   assert.deepEqual(plan.blockers, [])
   assert.equal(plan.sessions.length, 1)
   return {
     home, plan, before, after, registry, header, memory: join(root, plan.workbench.memory.to),
-    move: io => applyWorkspaceMove({ home, plan, appRunning: stopped, io }),
+    move: io => producer.applyWorkspaceMove({ home, plan, appRunning: stopped, io }),
   }
 }
 
 // 在真实改名返回后结束临时 Node 进程，模拟进程在两次写盘之间被终止。
-function interrupt({ op, from, to, beforeRenameFrom, beforeRenameTo, options }) {
+function interrupt({ op, from, to, beforeRenameFrom, beforeRenameTo, options, moduleUrl = currentModule }) {
   const script = `
     import fs from 'node:fs/promises'
     import { syncBuiltinESMExports } from 'node:module'
@@ -68,6 +70,30 @@ async function interruptedApply(f) {
   interrupt({ op: 'applyWorkspaceMove', to: f.registry, options: { home: f.home, plan: f.plan } })
   const [pending] = await pendingWorkspaceMoves(f.home)
   return pending.moveId
+}
+
+for (const stage of ['暂存', '改写会话头', '放回原目录', '写回登记表']) {
+  test(`391.1-R3 空白会话随撤销返回，${stage}后中断能恢复且只登记一次`, async () => {
+    const f = await fixture()
+    const { moveId } = await f.move()
+    const options = { home: f.home, moveId }
+    const from = join(dirname(f.after), 'blank'), to = join(dirname(f.before), 'blank')
+    const header = { type: 'session', id: 'blank', version: 4, createdAt: 2, cwd: f.plan.result.path }
+    await mkdir(from)
+    await writeFile(join(from, log), JSON.stringify(header) + '\n' + tail)
+    const reg = JSON.parse(await readFile(f.registry))
+    reg.tables.workspaces.w.sessionIds.unshift('blank')
+    await writeFile(f.registry, JSON.stringify(reg))
+    const point = { 暂存: { from }, 改写会话头: { beforeRenameTo: to }, 放回原目录: { to }, 写回登记表: { to: f.registry } }
+    interrupt({ op: 'undoWorkspaceMove', options, ...point[stage] })
+    assert.deepEqual(await recoverWorkspaceMove({ ...options, appRunning: stopped }), { status: 'undone' })
+    const restored = JSON.parse(await readFile(f.registry)).tables.workspaces.w
+    assert.equal(restored.path, f.plan.source.path)
+    assert.deepEqual(restored.sessionIds, ['blank', 'session-a'])
+    assert.equal(await readFile(join(to, log), 'utf8'), JSON.stringify({ ...header, cwd: restored.path }) + '\n' + tail)
+    await assert.rejects(lstat(from), { code: 'ENOENT' })
+    assert.deepEqual(await pendingWorkspaceMoves(f.home), [])
+  })
 }
 
 for (const action of ['undo', 'recover']) {
@@ -272,8 +298,30 @@ test('recovery reports a second change to the folder after undo has restored the
   assert.deepEqual(JSON.parse(await readFile(f.registry)), reg)
 })
 
-test('recovery of a published checkpoint rewrite keeps restored rows when the old folder is under the new one', async () => {
-  const f = await fixture({ nested: true })
+test('481693c 迁移写入登记表后中断，恢复时还原检查点并保留新写的 v2 记录', async t => {
+  const producer = await previousWorkspaceMove(t)
+  if (!producer) return
+  const f = await fixture({ nested: true, producer })
+  const dir = join(f.home, 'dsh-workbench', 'checkpoints', 'session-a')
+  const file = join(dir, 'checkpoints.jsonl')
+  const before = await readFile(file)
+  interrupt({ op: 'applyWorkspaceMove', moduleUrl: producer.moduleUrl, to: f.registry, options: { home: f.home, plan: f.plan } })
+  assert.equal(JSON.parse(await readFile(file)).root, f.plan.result.path)
+  const later = join(dir, 'checkpoints-v2.jsonl')
+  const row = JSON.stringify({ cwd: f.plan.result.path, root: f.plan.result.path }) + '\n'
+  await writeFile(later, row)
+  const [pending] = await pendingWorkspaceMoves(f.home)
+  await recoverWorkspaceMove({ home: f.home, moveId: pending.moveId, appRunning: stopped })
+  assert.deepEqual(await readFile(file), before)
+  assert.equal(await readFile(later, 'utf8'), row)
+  assert.equal(JSON.parse(await readFile(f.registry)).tables.workspaces.w.path, f.plan.source.path)
+  assert.deepEqual(await pendingWorkspaceMoves(f.home), [])
+})
+
+test('481693c: recovery of a published checkpoint rewrite keeps restored rows when the old folder is under the new one', async t => {
+  const producer = await previousWorkspaceMove(t)
+  if (!producer) return
+  const f = await fixture({ nested: true, producer })
   const { moveId } = await f.move()
   const file = join(f.home, 'dsh-workbench', 'checkpoints', 'session-a', 'checkpoints.jsonl')
   const line = root => JSON.stringify({ root }) + '\n'

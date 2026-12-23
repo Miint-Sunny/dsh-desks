@@ -23,7 +23,7 @@ const { apply: applyRoot } = await import('../lib/index.js')
 const { enabledFeatures } = await import('../lib/features.js')
 
 const ROUTES = ['catalog-protocols', 'check', 'default-model', 'discover']
-const CAPABILITY_ROUTES = ['/api/dsh-workbench.model-capabilities', '/api/dsh-workbench.model-capabilities/refresh']
+const CAPABILITY_ROUTES = ['/api/dsh-workbench.model-capabilities', '/api/dsh-workbench.model-capabilities/refresh', '/api/dsh-workbench.model-capabilities/open']
 
 /** 假的插件上下文：effect 收下注销函数，inject 直接给出带 connection 的作用域；disposeAll 对应插件页关掉这一行。 */
 function fakeContext(services = {}) {
@@ -74,6 +74,7 @@ test('模型设置的接口挂在 /api/dsh-workbench.model-settings.* 与 /api/d
   for (const name of ROUTES) assert.deepEqual(routes.get(`/api/dsh-workbench.model-settings.${name}`).methods, ['POST'])
   assert.deepEqual(routes.get('/api/dsh-workbench.model-capabilities').methods, ['GET'])
   assert.deepEqual(routes.get('/api/dsh-workbench.model-capabilities/refresh').methods, ['POST'])
+  assert.deepEqual(routes.get('/api/dsh-workbench.model-capabilities/open').methods, ['POST'])
   // DSH 的模型服务不在时照样回答 JSON，说明原因。
   const answer = await routes.get('/api/dsh-workbench.model-settings.check').fetch(new Request('http://x/api', { method: 'POST', body: JSON.stringify({ provider: 'google', model: 'm' }) }))
   assert.equal(answer.status, 503)

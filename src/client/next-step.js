@@ -1,7 +1,7 @@
 /**
- * 推荐的下一步和 ⌘↵（feat#166 收尾框、feat#160 新会话卡片共用）。收尾框的第一个按钮、
- * 新会话卡片的「开始」登记成所在会话「推荐的下一步」；⌘↵（Ctrl+↵）执行其中一个，只有
- * 会被执行的那个按钮标出键位。
+ * 推荐的下一步和 ⌘↵（feat#166 收尾框、feat#160 新会话卡片共用）。收尾框和新会话卡片把推荐项
+ * （选项行、按钮）登记成所在会话「推荐的下一步」（选择卡片模块 choice.js 用这里的 useOfferNextStep）；
+ * ⌘↵（Ctrl+↵）执行其中一个，只有会被执行的那一项标出键位。
  *
  * DSH 里 ⌘↵ 原来的用途（App 0.2.2-rc.3 源码核实，ui-conversation 的 keymap 和
  * view-binding）：输入框里是「加速回车」——空闲时和回车一样发送草稿；运行中用和回车
@@ -15,7 +15,7 @@
  * - 别的输入框（编辑重发、评论框、查找条、任何 contenteditable，含 plaintext-only）、终端、
  *   弹窗里一概不管；页面上开着菜单、候选列表或弹层（输入框的「+」候选、下拉菜单、右键菜单、
  *   锚在按钮上的面板，工作台自己的视口尺寸面板等）时也不管，按键留给它们；
- * - 收尾框有按钮时执行它的推荐项，没有就执行最新一轮第一张待处理的新会话卡片的「开始」。
+ * - 收尾框有按钮时执行它的推荐项，没有就执行最新一轮第一张待处理的新会话卡片的「新建会话」。
  * 监听挂在 window 的捕获阶段：要在输入框（Lexical）处理回车之前看草稿是不是空的——
  * 它发送以后草稿就清空了，冒泡阶段分不出来。执行时拦下这个按键，输入框不再收到。
  */
@@ -26,7 +26,7 @@ const EDITABLE = 'input, textarea, select, [contenteditable="true"], [contentedi
 /**
  * 开着时 ⌘↵ 留给它们的菜单、候选列表和弹层（rc.3 核对）：DSH 的下拉菜单、右键菜单（role=menu，
  * ui.modalSelector 也算它）；输入框的「+」候选、命令参数候选、时间选择（role=listbox，不在
- * ui.modalSelector 里）；锚在按钮上的面板（role=dialog 而不 aria-modal，比如本轮用量、上下文
+ * ui.modalSelector 里）；锚在按钮上的面板（role=dialog 而不 aria-modal，比如上下文
  * 用量、子智能体树、审批的风险说明）；DSH 菜单的外层（data-menu-material），命令参数菜单正在读取或读取失败、
  * 只有提示和「重试」按钮时靠它认出；工作台自己的弹层：视口尺寸面板、重新运行的编辑框、回复卡片。
  */
@@ -161,7 +161,7 @@ export function runNextStep(sessionId) {
 }
 
 /** 组件里登记推荐项：step 是 undefined 时不登记（按钮不能点）。run 总是调最新一次渲染给的。 */
-function useOfferNextStep(sessionId, key, step) {
+export function useOfferNextStep(sessionId, key, step) {
   const runRef = useRef(undefined)
   runRef.current = step?.run
   const live = step !== undefined
@@ -174,7 +174,7 @@ function useOfferNextStep(sessionId, key, step) {
 }
 
 /** 组件里看：⌘↵ 现在会不会执行这个 key（会就在按钮上标出键位）。 */
-function useIsNextStep(sessionId, key) {
+export function useIsNextStep(sessionId, key) {
   const [current, setCurrent] = useState(() => nextStepOf(sessionId))
   useEffect(() => {
     const update = () => { setCurrent(nextStepOf(sessionId)) }
@@ -196,9 +196,9 @@ function nextStepKeys(shortcuts) {
   return ['⌘', '↵']
 }
 
-/** 推荐按钮里的键位标识（DSH 的 ShortcutKeys）。 */
-function NextStepKeys({ app }) {
-  return h(ui.ShortcutKeys, { keys: nextStepKeys(app.ctx.shortcuts), className: 'dwb-next-keys' })
+/** 推荐项里的键位标识（DSH 的 ShortcutKeys）；className 跟着所在的行换。 */
+export function NextStepKeys({ app, className = 'dwb-next-keys' }) {
+  return h(ui.ShortcutKeys, { keys: nextStepKeys(app.ctx.shortcuts), className })
 }
 
 /** 主对话区的会话（面板页没有对话时没有）。 */

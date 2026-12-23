@@ -6,7 +6,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { loadClient, textOf } from './react-harness.mjs'
-import { FAMILIES, PRESETS, entriesIn, pickerEntries, presetFamilyOf, presetMatching, routeMeta, searchEntries } from '../src/client/model-settings/catalog.js'
+import { FAMILIES, PRESETS, entriesIn, pickerEntries, presetFamilyOf, presetMatching, routeMeta, searchEntries } from '../lib/provider-catalog.js'
 
 const familyOf = id => FAMILIES.find(family => family.id === id)
 const ids = entries => entries.map(entry => entry.family.id)
@@ -135,16 +135,16 @@ test('feat#277 MiniMax 的填写页：站点下面是订阅 Key 的说明，获�
   const entry = client.get('pickerEntries')(client.get('catalogRows')(snapshot)).find(item => item.family.id === 'minimax')
   const { react, calls, goes } = mount(t0, 'FillStep', { snapshot, entry, route: 'minimax-cn' })
   await react.settle()
-  const sites = () => react.one(node => node.type === 'ui.SegmentedControl', '站点')
+  const sites = () => react.one(node => node.type === 'select' && node.props.id === 'dms-variant', '站点')
   const keyLink = () => react.one(node => node.type === 'a' && node.props.className === 'dms-link', '获取 API 密钥')
   assert.equal(sites().props.value, 'minimax-cn')
   assert.equal(react.all(node => node.props?.className === 'dms-hint' && textOf(node) === MINIMAX_NOTE).length, 1)
   assert.equal(keyLink().props.href, CN_PLAN_PAGE)
   assert.equal(textOf(keyLink()), 'keyGet')
-  sites().props.onChange('minimax')
+  react.fire(sites(), 'onChange', { target: { value: 'minimax' } })
   await react.settle()
   assert.equal(keyLink().props.href, INTL_PLAN_PAGE)
-  sites().props.onChange('minimax-cn')
+  react.fire(sites(), 'onChange', { target: { value: 'minimax-cn' } })
   await react.settle()
   react.fire(react.one(node => node.type === 'input' && node.props.className === 'dms-keyinput', '密钥输入'), 'onChange', { target: { value: 'sk-cp-test' } })
   await react.settle()

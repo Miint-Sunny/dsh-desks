@@ -5,8 +5,20 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, symlin
 import { devNull, homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { privacyFindings } from '../scripts/privacy.mjs'
-import { exportPublic, publicFiles, scanPublic } from '../scripts/public-release.mjs'
+import { exportPublic, publicFiles, scanPublic, verifyPackages } from '../scripts/public-release.mjs'
 import { fileURLToPath } from 'node:url'
+
+test('公开的源码里不能出现内部称呼和本机路径；测试和文档不查这两条', () => {
+  const who = '\u9700\u6c42\u65b9', home = '~' + '/code/dsh-plugins/README.md', launcher = '~' + '/.dsh\u002dlauncher/x'
+  for (const file of ['lib/a.js', 'src/client/a.js', 'scripts/a.mjs']) {
+    assert.ok(privacyFindings(Buffer.from('// ' + who + '定'), file).some(item => item.rule === 'private-quotation'), file)
+    assert.ok(privacyFindings(Buffer.from('// 见 ' + home), file).some(item => item.rule === 'private-directory'), file)
+    assert.ok(privacyFindings(Buffer.from('// ' + launcher), file).some(item => item.rule === 'private-directory'), file)
+  }
+  assert.deepEqual(privacyFindings(Buffer.from('const shown = "~/codex"'), 'lib/a.js'), [])
+  assert.deepEqual(privacyFindings(Buffer.from(who + ' ' + home), 'test/a.test.mjs'), [])
+  assert.ok(privacyFindings(Buffer.from('// ' + who), 'npm archive', { strictHomePaths: true }).length > 0)
+})
 
 test('公开源码带有发布页面的脚本授权回归测试', () => {
   const files = publicFiles(join(import.meta.dirname, '..'))
@@ -53,6 +65,14 @@ test('the conventional git SSH user is not an email, while personal addresses st
   assert.deepEqual(privacyFindings(Buffer.from('git@' + 'github.com:team/repo.git\nssh://git@' + 'github.com/team/repo.git'), 'README.md'), [])
   assert.ok(privacyFindings(Buffer.from('person@' + 'github.com'), 'README.md').some(item => item.rule === 'email'))
   assert.ok(privacyFindings(Buffer.from('https://person@' + 'github.com/team/repo.git'), 'README.md').some(item => item.rule === 'email'))
+})
+
+test('图片里压缩数据拼出的短地址不算邮箱，元数据里的邮箱仍然报出', () => {
+  const address = 'person@' + 'github.com'
+  const noise = Buffer.concat([Buffer.from([0, 255]), Buffer.from('ek@' + 'Huh.oHD'), Buffer.from([1, 254])])
+  assert.deepEqual(privacyFindings(noise, 'a.webp'), [])
+  assert.ok(privacyFindings(noise, 'a.md').some(item => item.rule === 'email'))
+  assert.ok(privacyFindings(Buffer.from('<dc:creator>' + address + '</dc:creator>'), 'a.webp').some(item => item.rule === 'email'))
 })
 
 test('public URLs, model identifiers and a fictional protagonist are not private data', () => {
@@ -292,4 +312,75 @@ test('the published files carry no owner quotations, private directories, addres
   const portable = new Set(['private-quotation', 'private-directory', 'email', 'token-like'])
   const findings = scanPublic(root).filter(item => portable.has(item.rule))
   assert.deepEqual(findings.map(item => `${item.file}:${item.line} ${item.rule}`), [])
+})
+
+test('FW2-38 中途复制失败不留下半份导出，同一路径能重试', async t => {
+  const { root, destination } = fixture(t)
+  const { default: fs } = await import('node:fs')
+  const { syncBuiltinESMExports } = await import('node:module')
+  const copy = fs.copyFileSync
+  let calls = 0
+  try {
+    fs.copyFileSync = (...args) => {
+      if (++calls === 2) throw new Error('ENOSPC')
+      return copy(...args)
+    }
+    syncBuiltinESMExports()
+    assert.throws(() => exportPublic({ root, destination }), /ENOSPC/)
+  } finally {
+    fs.copyFileSync = copy
+    syncBuiltinESMExports()
+  }
+  assert.equal(existsSync(destination), false)
+  assert.equal(exportPublic({ root, destination }).files, fixtureFiles.length)
+  assert.throws(() => exportPublic({ root, destination }), /already exists/)
+})
+
+// 导出时的隐私检查按本机账号名查，只在导出用的机器上运行；GitHub 托管机器的账号名 runner 是代码里的常用词。
+const hosted = process.env.RUNNER_ENVIRONMENT === 'github-hosted'
+
+test('导出结果带四个台和合集的包目录与截图，只改了源码或包目录一边时检查不通过', { skip: hosted && '导出只在本机做' }, t => {
+  const temp = mkdtempSync(join(tmpdir(), 'desks-export-'))
+  t.after(() => rmSync(temp, { recursive: true, force: true }))
+  // 从本检出导出一份源码，给一个台放上截图后提交，再从它导出：截图的有无不依赖仓库里现有的文件。
+  const source = join(temp, 'source'), destination = join(temp, 'public')
+  exportPublic({ destination: source })
+  rmSync(join(source, 'packages'), { recursive: true, force: true })
+  rmSync(join(source, 'packs/dsh-session-desk/screenshots'), { recursive: true, force: true })
+  rmSync(join(source, 'packs/dsh-session-desk/screenshots.json'), { force: true })
+  mkdirSync(join(source, 'packs/dsh-guard-desk/screenshots'), { recursive: true })
+  writeFileSync(join(source, 'packs/dsh-guard-desk/screenshots/guard-1.zh.webp'), 'picture')
+  writeFileSync(join(source, 'packs/dsh-guard-desk/screenshots.json'), '[]\n')
+  git(source, 'init', '-q')
+  git(source, 'add', '-A')
+
+  const result = exportPublic({ root: source, destination })
+  const names = ['dsh-desks', 'dsh-guard-desk', 'dsh-review-desk', 'dsh-session-desk', 'dsh-usage-desk']
+  assert.deepEqual(readdirSync(join(destination, 'packages')).sort(), names)
+  for (const name of names) {
+    assert.equal(JSON.parse(readFileSync(join(destination, 'packages', name, 'package.json'))).name, name)
+  }
+  assert.equal(readFileSync(join(destination, 'packages/dsh-guard-desk/screenshots/guard-1.zh.webp'), 'utf8'), 'picture')
+  assert.ok(existsSync(join(destination, 'packages/dsh-guard-desk/screenshots.json')))
+  assert.ok(result.notices.some(line => line.startsWith('dsh-session-desk:')))
+  assert.ok(!result.notices.some(line => line.startsWith('dsh-guard-desk:') || line.startsWith('dsh-desks:')))
+  assert.equal(existsSync(join(destination, 'lib/client.js')), false, '导出目录不留构建产物')
+
+  assert.deepEqual(verifyPackages(destination), [])
+  writeFileSync(join(destination, 'packages/dsh-usage-desk/README.md'), 'edited by hand\n')
+  writeFileSync(join(destination, 'packages/dsh-usage-desk/extra.txt'), 'stray\n')
+  rmSync(join(destination, 'packages/dsh-desks/LICENSE'))
+  writeFileSync(join(destination, 'packs/dsh-guard-desk/screenshots/guard-1.zh.webp'), 'new picture')
+  assert.deepEqual(verifyPackages(destination).map(line => line.split(':')[0]).sort(), [
+    'packages/dsh-desks/LICENSE',
+    'packages/dsh-guard-desk/screenshots/guard-1.zh.webp',
+    'packages/dsh-usage-desk/README.md',
+    'packages/dsh-usage-desk/extra.txt',
+  ])
+})
+
+test('更新说明进了仓库就要登记进公开清单，发版流程读它', t => {
+  const root = join(import.meta.dirname, '..')
+  if (!git(root, 'ls-files', '--', 'CHANGELOG.md').trim()) return t.skip('本检出还没有 CHANGELOG.md')
+  assert.ok(publicFiles(root).includes('CHANGELOG.md'))
 })

@@ -95,20 +95,20 @@ test('list：列一轮已回退的坐标，按文件下标排好（整文件在�
   assert.deepEqual(await store.list('没有记录的会话', 3), [])
 })
 
-test('prune：按存下的时间删旧记录，新留下的不动；解析不了的和缺时间戳的也删', async () => {
+test('prune：按存下的时间删旧记录，新留下的不动；解析不了的和缺时间戳的保留', async () => {
   const root = await tempDir('dsh-workbench-store-')
   // 两个时间点各存一条：31 天前的旧记录和现在的新记录。
   await createRevertStore(root, { clock: () => NOW }).save(record({ fileIndex: 0, hunkIndex: 0 }))
   await createRevertStore(root, { clock: () => LATER }).save(record({ fileIndex: 1, hunkIndex: null, hunk: undefined, appliedAt: undefined }))
   await createRevertStore(root, { clock: () => LATER }).save(record({ sessionId: 's2', fileIndex: 0, hunkIndex: 0, path: '/tmp/x/b.ts', display: 'b.ts' }))
-  // 手工放两条收垃圾的：缺时间戳的、JSON 坏的。
+  // 手工放两条不能证明过期的：缺时间戳的、JSON 坏的。
   await writeFile(join(root, 's1', '3.2.0.json'), JSON.stringify(record({ fileIndex: 2, hunkIndex: 0 })), 'utf8')
   await writeFile(join(root, 's1', '3.3.0.json'), '{oops', 'utf8')
 
   // 今天算 31 天那个时间点，保留 30 天：31 天前存的删，今天存的留。
   await createRevertStore(root).prune(LATER - 30 * DAY_MS)
 
-  assert.deepEqual((await readdir(join(root, 's1'))).sort(), ['3.1.json'])
+  assert.deepEqual((await readdir(join(root, 's1'))).sort(), ['3.1.json', '3.2.0.json', '3.3.0.json'])
   assert.equal(await createRevertStore(root).load({ sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 0 }), undefined)
   assert.notEqual(await createRevertStore(root).load({ sessionId: 's1', seq: 3, fileIndex: 1, hunkIndex: null }), undefined)
   assert.notEqual(await createRevertStore(root).load({ sessionId: 's2', seq: 3, fileIndex: 0, hunkIndex: 0 }), undefined)
@@ -117,4 +117,37 @@ test('prune：按存下的时间删旧记录，新留下的不动；解析不了
 test('prune：记录目录还不存在（从空状态起步）也不报错', async () => {
   const root = await tempDir('dsh-workbench-store-')
   await createRevertStore(join(root, '还没有的子目录')).prune(NOW)
+})
+
+test('FW2-23 清理保留共享目录中其他用途的 JSON 及错位的记录', async () => {
+  const root = await tempDir('review-prune-')
+  const store = createRevertStore(root, { clock: () => 1 })
+  await store.save(record({}))
+  for (const name of ['index.json', '4.0.json', '4.1.json']) {
+    await writeFile(join(root, 's1', name), JSON.stringify(name === '4.1.json' ? { ...record({}), savedAt: 1 } : { version: 1 }))
+  }
+  await store.prune(2)
+  assert.deepEqual((await readdir(join(root, 's1'))).sort(), ['4.0.json', '4.1.json', 'index.json'])
+})
+
+test('FW2-25 并发发布只有一份完整记录且不遗留临时正文', async () => {
+  const root = await tempDir('review-race-')
+  const payload = ['x'.repeat(2_000_000), 'abc']
+  const results = await Promise.allSettled(payload.map(text => createRevertStore(root).save(record({ before: { kind: 'file', text } }))))
+  const winner = results.findIndex(result => result.status === 'fulfilled')
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1)
+  assert.equal((await createRevertStore(root).load(record({}))).before.text.length, payload[winner].length)
+  await assert.rejects(createRevertStore(root).save(record({})))
+  assert.deepEqual(await readdir(join(root, 's1')), ['3.0.1.json'])
+})
+
+test('FW2-23 补 相邻数字文件不能证明 BOM、截断文件或形状残缺的文件属于回退存储', async () => {
+  const { mkdir } = await import('node:fs/promises')
+  const root = await tempDir('review-ownership-'), dir = join(root, 'notes')
+  await mkdir(dir)
+  const texts = ['\ufeff{"version":1}', '{"version":2}', '{"version":', '{"kind":"revert","sessionId":"notes","seq":1,"fileIndex":4,"hunkIndex":null,"savedAt":0}']
+  for (const [i, text] of texts.entries()) await writeFile(join(dir, '1.' + (i + 1) + '.json'), text)
+  await createRevertStore(root).prune(1)
+  assert.deepEqual((await readdir(dir)).sort(), ['1.1.json', '1.2.json', '1.3.json', '1.4.json'])
+  for (const [i, text] of texts.entries()) assert.equal(await readFile(join(dir, '1.' + (i + 1) + '.json'), 'utf8'), text)
 })

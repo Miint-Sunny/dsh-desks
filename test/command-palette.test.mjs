@@ -19,6 +19,7 @@ const sessions = [
   { id: 'a', displayTitle: '当前项目', cwd: '/work/a', origin: 'user' },
   { id: 'b', displayTitle: '已归档', origin: 'user' },
   { id: 'child', displayTitle: '子智能体', origin: 'subagent' },
+  { id: 'side', displayTitle: '侧边对话', origin: 'side' },
 ]
 const commands = [{ name: 'model', label: '模型' }, { name: 'compact' }, { name: 'push' }, { name: 'delete' }, { name: 'unreviewed-plugin-command' }]
 

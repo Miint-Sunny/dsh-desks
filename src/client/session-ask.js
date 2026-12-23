@@ -1,31 +1,30 @@
 /**
  * 卡片 A（feat#160 的另一半，dsh-workbench/session-cards 行的网页部分）：模型调 propose_session 并填
  * ask: true 时，宿主在这一轮末尾出一张待处理的卡片 A（投影 workbenchSessionCards 里 kind 是 ask），
- * 这一轮照常结束。卡片和卡片 B 一样挂在这一轮末尾（session-cards.js 的 SessionCards），输入框一直能用。
+ * 这一轮照常结束，输入框一直能用。卡片本身和卡片 B 是同一个组件（session-cards.js 的 SessionCard）；这里是
+ * 只有卡片 A 才有的：「不再询问」菜单、Esc、工具行的状态，以及插件页那一行的设置。
  *
- * 卡片：问句占顶上一条；题目；「选项」后面是「不再询问」下拉菜单，菜单里是「总是新建会话」「总是在
- * 当前会话处理」和「设置」（打开插件页的工作台）；按钮靠右：「在当前会话处理」（Esc）、「新建会话」
- * （⌘↵，推荐）。动作走宿主的 /api/dsh-workbench.session-cards.act：新建会话是 start，宿主用当前会话的
- * 设置，网页不传选项；在当前会话处理是 here，和卡片 B 一样以用户的名义发一句；「总是……」带上 remember。
+ * 菜单里是「总是新建会话」「总是在当前会话处理」和「设置」（打开插件页里装着本功能的包）；「总是……」带上 remember。
  *
- * 键：⌘↵ 走下一步框的推荐动作（next-step.js），和卡片 B 的「开始」一样。Esc 只认最新一轮的待处理卡片 A：
- * 焦点在页面上（不在输入框和别的可编辑区域里）、没有弹窗菜单弹层、会话没在运行、没有待处理的交互。
- * DSH 在会话运行时连按两下 Esc 停止这一轮（rc.3 dsh-client-ui-conversation 的 stop-shortcut.ts），焦点多半在
- * 输入框里；输入框里的 Esc 不算，这一轮刚好停下时，停止的那一下就不会替用户选「在当前会话处理」。按钮上的
- * Esc 也只在焦点在页面上时标出。Esc 挂在冒泡阶段，轮次预览、查找条这些上层收起了东西（defaultPrevented）
- * 的那一下不算。
+ * Esc 只认最新一轮的待处理卡片 A：焦点在页面上（不在输入框和别的可编辑区域里）、没有弹窗菜单弹层、会话没在
+ * 运行、没有待处理的交互。DSH 在会话运行时连按两下 Esc 停止这一轮（rc.3 dsh-client-ui-conversation 的
+ * stop-shortcut.ts），焦点多半在输入框里；输入框里的 Esc 不算，这一轮刚好停下时，停止的那一下就不会替用户选
+ * 「在当前会话处理」。按钮上的 Esc 也只在焦点在页面上时标出。Esc 挂在冒泡阶段，轮次预览、查找条这些上层收起了
+ * 东西（defaultPrevented）的那一下不算。
  *
- * 处理以后：开了会话的、用户在卡片上选了在当前会话处理的，显示同卡片 B 的已处理卡；按设置处理的不出卡。
+ * 处理以后：开了会话的、用户在卡片上选了在当前会话处理的，显示已处理卡；按设置处理的不出卡。
  * 插件页那一行的设置（plugins.row.config）读写宿主的 /api/dsh-workbench.session-cards.prefs。
  */
+import { dismissedPreviewEvents } from './features.js'
+import { mountChoiceStyle } from './choice.js'
 
 /**
- * 这一行在插件页里的键（包名#行 id）。要写成一整个字面量：单装包构建（scripts/build-packs.mjs 的
- * clientBundle）只替换引号里的「整包名#」，拼出来的键换不到。
+ * 这一行在插件页里的键（包名#行 id）：单独装时是本包名，装合集时是 dsh-desks。要写成一整个字面量：拆包构建
+ * （scripts/build-packs.mjs 的 clientBundle）只替换引号里的「整包名#」，拼出来的键换不到。
  */
-const SESSION_CARDS_ROW = '@miint-sunny/dsh-workbench#dsh-workbench-session-cards'
-/** 工作台在插件页里的包名（「设置」打开它）：取自上面的键，单装包里跟着换成小包名。 */
-const WORKBENCH_PACKAGE = SESSION_CARDS_ROW.slice(0, SESSION_CARDS_ROW.indexOf('#'))
+const SESSION_CARDS_ROWS = ['@miint-sunny/dsh-workbench#dsh-workbench-session-cards', 'dsh-desks#dsh-workbench-session-cards']
+/** 本包名和合集名（「设置」打开其中装着的那个）：取自上面的键。 */
+const ASK_PACKAGES = SESSION_CARDS_ROWS.map(key => key.slice(0, key.indexOf('#')))
 /** 设置的路由。 */
 const ASK_PREFS_PATH = 'api/dsh-workbench.session-cards.prefs'
 /** 新建会话带不过去时宿主给的原因（scard 的 notStartedReasons 同名）。 */
@@ -48,7 +47,7 @@ export function askCardShown(card) {
  * @returns {boolean} 是不是。
  */
 export function askEscOf(event) {
-  if (event?.key !== 'Escape') return false
+  if (event?.key !== 'Escape' || dismissedPreviewEvents.has(event)) return false
   return !(event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.repeat || event.isComposing)
 }
 
@@ -120,134 +119,80 @@ function escKeys(shortcuts) {
   return ['Esc']
 }
 
-/** 打开插件页里的工作台（「设置」）。打不开返回 false。 */
-function openWorkbenchSettings(app) {
+/**
+ * 插件页只列 profile 直接装的包：装合集时四个台是它的依赖，不单独列出。先取启用着的，本包在前；
+ * 读不到列表时按单装处理。
+ */
+async function settingsPackage(app) {
+  const [own] = ASK_PACKAGES
+  try {
+    const result = await app.ctx.get?.('remote.pluginManager')?.listBundles({ names: ASK_PACKAGES })
+    if (!result?.ok) return own
+    const installed = ASK_PACKAGES.map(name => result.value.find(bundle => bundle.name === name && bundle.installed)).filter(Boolean)
+    return (installed.find(bundle => bundle.enabled) ?? installed[0])?.name ?? own
+  } catch {
+    // 插件管理的接口不可用（例如没有权限）时，和读到空列表一样处理。
+    return own
+  }
+}
+
+/** 打开插件页里装着本功能的包（「设置」）。打不开返回 false。 */
+async function openWorkbenchSettings(app) {
   const navigation = app.ctx.get?.('pluginNavigation')
   if (typeof navigation?.openBundle !== 'function') return false
-  navigation.openBundle(WORKBENCH_PACKAGE)
+  navigation.openBundle(await settingsPackage(app))
   return true
 }
 
 /**
- * 卡片 A 的动作（宿主的 /act）。
- * @param {object} app 入口准备的上下文。
- * @param {{sessionId: string, cardId: string, verb: 'start' | 'here', text?: string, remember?: 'always-new' | 'always-here'}} body 请求体。
- * @returns {Promise<{reason?: string, notSaved?: boolean}>} reason 是失败时给人看的原因；notSaved 是「总是……」的设置没存上。
+ * 最新一轮的待处理卡片 A 接 Esc（installAskKeys）。
+ * @param {string | undefined} sessionId 会话。
+ * @param {boolean} offered 这张卡接不接。
+ * @param {() => void} run 选「在当前会话处理」；每次都用最新的一份。
  */
-async function askCardAct(app, body) {
-  const t = app.t
-  try {
-    const response = await fetch('api/dsh-workbench.session-cards.act', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-    const result = await response.json()
-    if (result?.ok) return { notSaved: result.notSaved === true }
-    const code = result?.error?.code
-    if (code === 'ask-not-inheritable') {
-      const reason = ASK_REASONS.includes(result.error.reason) ? result.error.reason : 'options'
-      return { reason: t('ask.error.notInheritable', { reason: t(`ask.reason.${reason}`) }) }
-    }
-    if (code === 'start-failed' && typeof result.error.worktree === 'string') return { reason: t('scard.error.worktreeLeft', { path: result.error.worktree }) }
-    return { reason: cardErrorText(t, code) }
-  } catch {
-    return { reason: t('scard.error.unknown') }
-  }
-}
-
-/**
- * 这一轮末尾的卡片 A。待处理时是问句、题目、「不再询问」菜单和两个按钮；处理以后同卡片 B 的已处理卡
- * （SessionCard），「总是……」的设置没存上时在下面写一句。属性同 SessionCard。
- */
-function AskTurnCard(props) {
-  const { app, card, sessionId, latestTurn } = props
-  const t = app.t
-  const pending = card.state === 'pending'
-  // 正在做的动作：'start' 或 'here'；没在做是 undefined。「开始创建…」只给 start。
-  const [busy, setBusy] = useState(undefined)
-  const [failure, setFailure] = useState(undefined)
-  const [note, setNote] = useState(undefined)
-  const [menuOpen, setMenuOpen] = useState(false)
-  const live = useRef(true)
-  useEffect(() => () => { live.current = false }, [])
-  const act = async (choice) => {
-    if (busy !== undefined || !pending) return
-    const verb = choice === 'new' || choice === 'always-new' ? 'start' : 'here'
-    const remember = choice === 'always-new' || choice === 'always-here' ? choice : undefined
-    setBusy(verb)
-    setFailure(undefined)
-    setNote(undefined)
-    const result = await askCardAct(app, {
-      sessionId, cardId: card.id, verb,
-      ...(verb === 'start' ? {} : { text: t('scard.hereMessage', { title: card.title }) }),
-      ...(remember === undefined ? {} : { remember }),
-    })
-    if (!live.current) return
-    setBusy(undefined)
-    if (result.reason !== undefined) setFailure(result.reason)
-    else if (result.notSaved) setNote(t('ask.notSaved'))
-  }
-  const actRef = useRef(act)
-  actRef.current = act
-  // 键只给最新一轮的待处理卡：⌘↵ 走下一步框的推荐动作，Esc 走 installAskKeys。
-  const offered = pending && card.turn === latestTurn
+function useAskEsc(sessionId, offered, run) {
+  const latest = useRef(run)
+  latest.current = run
   useEffect(() => {
     if (!offered || sessionId === undefined) return undefined
-    const run = () => { void actRef.current('here') }
-    askCards.set(sessionId, [...askCards.get(sessionId) ?? [], run])
+    const answer = () => { latest.current() }
+    askCards.set(sessionId, [...askCards.get(sessionId) ?? [], answer])
     return () => {
-      const rest = (askCards.get(sessionId) ?? []).filter(item => item !== run)
+      const rest = (askCards.get(sessionId) ?? []).filter(item => item !== answer)
       if (rest.length === 0) askCards.delete(sessionId)
       else askCards.set(sessionId, rest)
     }
   }, [sessionId, offered])
-  const idle = busy === undefined
-  const nextKey = `card:${card.id}`
-  useOfferNextStep(sessionId, nextKey, offered && idle ? { kind: 'card', order: card.order, run: () => { void actRef.current('new') } } : undefined)
-  const isNext = useIsNextStep(sessionId, nextKey)
-  const escShown = usePageFocus(offered)
-  if (!pending) {
-    return h(Fragment, null, h(SessionCard, props), note === undefined ? null : h('p', { className: 'dwb-wrapup-note', role: 'status' }, note))
-  }
-  const items = [
-    { id: 'always-new', label: t('ask.alwaysNew') },
-    { id: 'always-here', label: t('ask.alwaysHere') },
-    { id: 'settings', label: t('ask.settings'), separatorBefore: true },
-  ]
-  const onMenu = (id) => {
-    setMenuOpen(false)
-    if (id !== 'settings') void act(id)
-    else if (!openWorkbenchSettings(app)) setFailure(t('ask.settingsUnavailable'))
-  }
-  const open = menuOpen && idle
-  return h('section', { className: 'dwb-ask', 'data-testid': 'dwb-ask-card', 'data-state': 'pending', 'aria-label': t('ask.question') },
-    h('div', { className: 'dwb-ask-q' }, t('ask.question')),
-    h('div', { className: 'dwb-ask-body' },
-      h('p', { className: 'dwb-ask-title' }, card.title),
-      h('div', { className: 'dwb-ask-opts' },
-        h('span', null, t('scard.options')),
-        h(ui.Menu, {
-          open,
-          onClose: () => setMenuOpen(false),
-          items,
-          onSelect: onMenu,
-          align: 'start',
-          portal: true,
-          autoFocus: true,
-          anchor: h('button', {
-            type: 'button',
-            className: 'dwb-ask-select',
-            'aria-haspopup': 'menu',
-            'aria-expanded': open,
-            disabled: !idle,
-            onClick: () => setMenuOpen(current => !current),
-          },
-          h('span', null, t('ask.dontAsk')),
-          open ? h(ui.IconChevronUpOutlineRegular, { size: 14 }) : h(ui.IconChevronDownOutlineRegular, { size: 14 })),
-        })),
-      h('div', { className: 'dwb-ask-btns' },
-        h(ui.Button, { variant: 'ghost', className: 'dwb-wrapup-btn', 'data-tone': 'secondary', disabled: !idle, onClick: () => { void act('here') } },
-          h('span', null, t('scard.here')), escShown && idle ? h(ui.ShortcutKeys, { keys: escKeys(app.ctx.shortcuts), className: 'dwb-next-keys' }) : null),
-        h(ui.Button, { variant: 'primary', className: 'dwb-wrapup-btn', disabled: !idle, onClick: () => { void act('new') } },
-          h('span', null, t(busy === 'start' ? 'scard.starting' : 'ask.new')), isNext && idle ? h(NextStepKeys, { app }) : null)),
-      failure === undefined ? null : h('p', { className: 'dwb-wrapup-note', 'data-tone': 'error', role: 'alert' }, failure)))
+}
+
+/** 卡片 A 右上角的「不再询问」菜单；选了哪一项交给 onPick。 */
+function AskMenu({ app, disabled, onPick }) {
+  const t = app.t
+  const [menuOpen, setMenuOpen] = useState(false)
+  const open = menuOpen && !disabled
+  return h(ui.Menu, {
+    open,
+    onClose: () => setMenuOpen(false),
+    items: [
+      { id: 'always-new', label: t('ask.alwaysNew') },
+      { id: 'always-here', label: t('ask.alwaysHere') },
+      { id: 'settings', label: t('ask.settings'), separatorBefore: true },
+    ],
+    onSelect: (id) => { setMenuOpen(false); onPick(id) },
+    align: 'start',
+    portal: true,
+    autoFocus: true,
+    anchor: h('button', {
+      type: 'button',
+      className: 'dwb-ask-select',
+      'aria-haspopup': 'menu',
+      'aria-expanded': open,
+      disabled,
+      onClick: () => setMenuOpen(current => !current),
+    },
+    h('span', null, t('ask.dontAsk')),
+    open ? h(ui.IconChevronUpOutlineRegular, { size: 14 }) : h(ui.IconChevronDownOutlineRegular, { size: 14 })),
+  })
 }
 
 /** 装上 Esc 的监听（冒泡阶段，见文件开头）；返回撤销函数。 */
@@ -337,20 +282,14 @@ function AskPrefsEntry(props) {
 }
 
 /**
- * 卡片 A 的样式：外框同卡片 B（.dwb-scard），宽度跟着这一轮末尾的卡片区（.dwb-scards）；问句一条用
- * 第二层底色，按钮靠右、换行时也靠右。
+ * 卡片 A 的样式：卡片的外壳和按钮都在 choice.js 和 session-cards.js；这里只有「不再询问」的下拉
+ * 按钮和插件页那一行的设置。
  */
 const SESSION_ASK_CSS = `
-.dwb-ask{box-sizing:border-box;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-1);min-width:0;overflow:visible}
-.dwb-ask-q{padding:9px 16px;border-radius:var(--dsw-radius-lg) var(--dsw-radius-lg) 0 0;background:var(--dsw-alias-bg-layer-2);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
-.dwb-ask-body{display:grid;gap:12px;padding:12px 16px 14px;min-width:0}
-.dwb-ask-title{margin:0;font-size:14px;line-height:22px;font-weight:500;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
-.dwb-ask-opts{display:flex;align-items:center;gap:10px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
-.dwb-ask-select{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 8px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer}
+.dwb-ask-select{display:inline-flex;flex:none;align-items:center;gap:6px;height:28px;padding:0 8px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
 .dwb-ask-select>svg{display:block;flex:none}
 .dwb-ask-select:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-ask-select:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
-.dwb-ask-btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
 .dwb-ask-prefs{display:grid;gap:8px;min-width:0}
 `
 
@@ -364,10 +303,11 @@ function applySessionAsk(app) {
   const { ctx } = app
   const disposers = [
     mountModuleStyle('dsh-workbench-session-ask', SESSION_ASK_CSS),
+    mountChoiceStyle(),
     installAskKeys(app),
-    ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-      { name: 'plugins.row.config', key: SESSION_CARDS_ROW, locale: '@miint-sunny/dsh-workbench' },
-      (props) => h(AskPrefsEntry, { app, ...props }))),
+    ...SESSION_CARDS_ROWS.map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+      { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
+      (props) => h(AskPrefsEntry, { app, ...props })))),
   ]
   return () => {
     askCards.clear()

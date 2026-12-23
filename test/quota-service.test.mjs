@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createQuotaService } from '../lib/quota.js'
+import { createQuotaService, QUOTA_RESPONSE_MAX_BYTES } from '../lib/quota.js'
 import { QUOTA_ADAPTERS } from '../lib/quota-adapters.js'
 
 /** 三家的成功响应体。 */
@@ -37,6 +37,7 @@ function makeQuota(options = {}) {
   }
   let t = 1_000_000
   const service = createQuotaService({
+    adapters: options.adapters ?? QUOTA_ADAPTERS,
     dir,
     fetcher,
     resolveKey: options.resolveKey ?? (adapter => `fake-${adapter.id}`),
@@ -186,6 +187,31 @@ test('quota service: 401、429、超时、坏 JSON、5xx、302 的 state；失�
   } finally { q.cleanup() }
 })
 
+test('quota service: 响应体超过上限时取消流并按 unexpected 处理', async () => {
+  let consumed = 0
+  let canceled = false
+  const total = 1024 * 1024
+  const q = makeQuota({
+    adapters: [QUOTA_ADAPTERS[0]],
+    behavior: () => new Response(new ReadableStream({
+      pull(controller) {
+        if (consumed >= total) { controller.close(); return }
+        const chunk = new Uint8Array(4096)
+        consumed += chunk.byteLength
+        controller.enqueue(chunk)
+      },
+      cancel() { canceled = true },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+  })
+  try {
+    const response = await q.service.overview({ refresh: true })
+    assert.equal(response.providers[0].state, 'unexpected')
+    assert.ok(consumed <= QUOTA_RESPONSE_MAX_BYTES + 2 * 4096)
+    assert.ok(consumed < total)
+    assert.equal(canceled, true)
+  } finally { q.cleanup() }
+})
+
 test('quota service: spend 只累计 CNY 的下降，上升算充值，失败不动', async () => {
   let cny = '100.00'
   let fail = false
@@ -239,7 +265,7 @@ test('quota service: 状态文件 0600、不含密钥，重启后靠它答上次
     const restarted = createQuotaService({
       dir: q.dir,
       fetcher: () => jsonResponse(500, {}),
-      resolveKey: () => 'sk-test',
+      resolveKey: adapter => `fake-${adapter.id}`,
       getConfig: () => ({ timeoutSeconds: 10, cacheSeconds: 300 }),
       now: () => 2_000_000,
       logger: { warn: () => {}, info: () => {} },
@@ -258,7 +284,7 @@ test('quota service: 状态文件 0600、不含密钥，重启后靠它答上次
       fetcher: url => url.includes('deepseek')
         ? jsonResponse(200, { balance_infos: [{ currency: 'CNY', total_balance: '90.00' }] })
         : jsonResponse(200, okBodies[url]),
-      resolveKey: () => 'sk-test',
+      resolveKey: adapter => `fake-${adapter.id}`,
       getConfig: () => ({ timeoutSeconds: 10, cacheSeconds: 300 }),
       now: () => 2_100_000,
       logger: { warn: () => {}, info: () => {} },
@@ -311,4 +337,104 @@ test('quota service: adapters 依赖可注入（测试用假适配器）', async
     assert.deepEqual(response.providers, [{ id: 'fake', name: 'Fake', state: 'ok', balances: [{ currency: 'CNY', total: '5.00' }], queriedAt: 4_000_000, stale: false }])
     assert.deepEqual(response.spend, { cny: 0, since: 4_000_000, lastCny: 5 })
   } finally { q.cleanup() }
+})
+
+test('FW1-31 同一路由换账号不复用余额、在途请求或累计基线', async t => {
+  let key = 'fake-first', hold, started
+  const ready = new Promise(resolve => { started = resolve })
+  const balance = value => jsonResponse(200, { balance_infos: [{ currency: 'CNY', total_balance: String(value) }] })
+  const q = makeQuota({ adapters: QUOTA_ADAPTERS.filter(a => a.kind === 'balance'), resolveKey: () => key,
+    behavior: (_, n) => n === 2 ? new Promise(resolve => { hold = resolve; started() }) : balance(n === 1 ? 100 : 27) })
+  t.after(q.cleanup)
+  await q.service.overview()
+  const early = q.service.overview({ refresh: true })
+  await ready
+  key = 'fake-second'
+  const next = await q.service.overview()
+  assert.equal(next.spend.lastCny, 27)
+  assert.equal(next.spend.cny, 0)
+  hold(balance(90))
+  await early
+  assert.equal((await q.service.overview({ refresh: true })).spend.cny, 0)
+  assert.doesNotMatch(readFileSync(join(q.dir, 'quota-state.json'), 'utf8'), /fake-/)
+})
+
+test('FW1-32 落盘串行，失败后缓存命中仍会补写且不留临时文件', async t => {
+  const { default: fs } = await import('node:fs/promises')
+  const { syncBuiltinESMExports } = await import('node:module')
+  const rename = fs.rename
+  const q = makeQuota({ adapters: QUOTA_ADAPTERS.filter(a => a.kind === 'balance'),
+    behavior: (_, n) => jsonResponse(200, { balance_infos: [{ currency: 'CNY', total_balance: ['100','24','22','20'][n-1] }] }) })
+  t.after(q.cleanup)
+  const file = join(q.dir, 'quota-state.json')
+  await q.service.overview()
+  let release, begin, n = 0
+  const start = new Promise(resolve => { begin = resolve })
+  fs.rename = async (from, to) => {
+    if (to === file && ++n === 1) await new Promise(resolve => { release = resolve; begin() })
+    if (n === 3) throw new Error('busy')
+    return rename(from, to)
+  }
+  syncBuiltinESMExports()
+  t.after(() => { fs.rename = rename; syncBuiltinESMExports() })
+  const a = q.service.overview({ refresh: true })
+  await start
+  const b = q.service.overview({ refresh: true })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  release()
+  await Promise.all([a, b])
+  const saved = () => JSON.parse(readFileSync(file, 'utf8')).spend.cny
+  assert.equal(saved(), 78)
+  await q.service.overview({ refresh: true })
+  await q.service.overview()
+  assert.equal(saved(), 80)
+  assert.deepEqual(await fs.readdir(q.dir), ['quota-state.json'])
+})
+
+test('A21 强刷失败后，同一份缓存跨普通读取和重启仍标旧，成功后解除', async t => {
+  let failing = false
+  const adapters = QUOTA_ADAPTERS.slice(0, 1)
+  const q = makeQuota({ adapters, behavior: url => failing ? jsonResponse(503, {}) : jsonResponse(200, okBodies[url]) })
+  t.after(q.cleanup)
+  const first = deepseekProvider(await q.service.overview())
+  failing = true
+  q.advance(100)
+  const failed = deepseekProvider(await q.service.overview({ refresh: true }))
+  assert.equal(failed.stale, true)
+  assert.equal(failed.queriedAt, first.queriedAt)
+  assert.deepEqual(deepseekProvider(await q.service.overview()), failed)
+  const restarted = createQuotaService({ dir: q.dir, adapters, now: q.time, getConfig: () => ({ timeoutSeconds: 10, cacheSeconds: 300 }),
+    resolveKey: adapter => `fake-${adapter.id}`, fetcher: () => jsonResponse(503, {}) })
+  assert.deepEqual(deepseekProvider(await restarted.overview()), failed)
+  failing = false
+  assert.equal(deepseekProvider(await q.service.overview({ refresh: true })).state, 'ok')
+  assert.equal(deepseekProvider(await q.service.overview()).stale, false)
+})
+
+test('A30 非金额不能替换上次余额快照或改变累计支出', async t => {
+  let total = '100'
+  const q = makeQuota({ adapters: QUOTA_ADAPTERS.slice(0, 1), behavior: () => jsonResponse(200, { balance_infos: [{ currency: 'CNY', total_balance: total }] }) })
+  t.after(q.cleanup)
+  const first = await q.service.overview()
+  for (total of ['not-a-number', '0x10', '1e4', '9'.repeat(500)]) {
+    const stale = await q.service.overview({ refresh: true })
+    assert.equal(deepseekProvider(stale).state, 'unexpected')
+    assert.deepEqual(deepseekProvider(stale).balances, deepseekProvider(first).balances)
+    assert.deepEqual(stale.spend, first.spend)
+  }
+  for (total of ['0', '-1.25']) assert.equal(deepseekProvider(await q.service.overview({ refresh: true })).balances[0].total, total)
+})
+
+test('A30 旧文件中不可解析的余额不复用', async t => {
+  const adapters = QUOTA_ADAPTERS.slice(0, 1)
+  const q = makeQuota({ adapters })
+  t.after(q.cleanup)
+  await q.service.overview()
+  const file = join(q.dir, 'quota-state.json')
+  const saved = JSON.parse(readFileSync(file))
+  saved.providers[adapters[0].id].facts.balances[0].total = '0x11'
+  writeFileSync(file, JSON.stringify(saved))
+  const restarted = createQuotaService({ dir: q.dir, adapters, now: q.time, getConfig: () => ({ timeoutSeconds: 10, cacheSeconds: 300 }),
+    resolveKey: adapter => `fake-${adapter.id}`, fetcher: () => jsonResponse(503, {}) })
+  assert.equal(deepseekProvider(await restarted.overview()).balances, undefined)
 })

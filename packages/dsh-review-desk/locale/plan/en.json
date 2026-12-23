@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Full plan",
+    "description": "Shows the full plan in the conversation. Replying to selected text needs “Reply to selected text” from Session Desk; sending a reply during review requests changes. Turn off to restore the stock plan card and sidebar preview."
+  }
+}

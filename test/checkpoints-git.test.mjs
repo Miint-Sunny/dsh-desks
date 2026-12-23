@@ -15,10 +15,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   createGitRunner, diffNumstat, diffRaw, hasContentFilters, hasFilterAttributes, ignoredPaths,
-  locateWorkspace, parseDiffRaw, parseNumstat, resolveGitExecutable, restoreTree, snapshotTree,
-  treeExists,
+  locateWorkspace, parseDiffRaw, parseNumstat, resolveGitExecutable, snapshotTree,
 } from '../lib/checkpoints-git.js'
-import { COMMIT_IDENTITY, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { COMMIT_IDENTITY, createLocalSubprocess, restoreTree, runGit } from './checkpoints-spawn.mjs'
 
 const write = (path, text) => writeFile(path, text, 'utf8')
 
@@ -310,8 +309,6 @@ test('git 层：目标路径现在是装着被忽略文件的目录，跳过并�
     assert.equal(await readFile(join(scene.repo, 'b', 'keep.log'), 'utf8'), '被忽略的\n')
     assert.deepEqual(result.skipped, [
       { path: 'b', reason: 'ignored-inside' },
-      // 恢复删掉了新加的 .gitignore，keep.log 不再被忽略、出现在核对差异里，如实报出来。
-      { path: 'b/keep.log', reason: 'changed-after' },
     ])
     assert.equal(result.restored, 1) // 只有新加的 .gitignore 被删掉这一件。
     assert.equal(await dirHash(join(scene.repo, '.git')), before)
@@ -382,30 +379,6 @@ test('git 层：大小写不敏感卷上仅大小写不同的改名（未跟踪�
     const trackedResult = await restoreTree(scene.runner, workspace, tracked)
     assert.equal(trackedResult.restored, 0)
     assert.deepEqual((await readdir(scene.repo)).filter(name => name !== '.git'), ['README.md'])
-  } finally {
-    await rm(scene.work, { recursive: true, force: true })
-  }
-})
-
-test('git 层：检查点对象被 git gc --prune=now 清掉后 treeExists 报失效', async () => {
-  const scene = await scenario()
-  try {
-    await write(join(scene.repo, 'a.txt'), '要提交的\n')
-    const added = await runGit(scene.repo, [...COMMIT_IDENTITY, 'add', '-A'])
-    assert.equal(added.exitCode, 0, added.stderr)
-    const committed = await runGit(scene.repo, [...COMMIT_IDENTITY, 'commit', '-m', 'one'])
-    assert.equal(committed.exitCode, 0, committed.stderr)
-    const workspace = await scene.openWorkspace()
-    const target = await snapshotTree(scene.runner, workspace)
-    // 快照复用提交里已有的树，对象在仓库里；把历史改掉再 gc，树就没了。
-    assert.equal(await treeExists(scene.runner, workspace, target), true)
-    await write(join(scene.repo, 'a.txt'), '改过的\n')
-    await runGit(scene.repo, [...COMMIT_IDENTITY, 'add', '-A'])
-    await runGit(scene.repo, [...COMMIT_IDENTITY, 'commit', '--amend', '-m', 'two'])
-    await runGit(scene.repo, ['reflog', 'expire', '--expire=now', '--all'])
-    const gc = await runGit(scene.repo, ['gc', '--prune=now'])
-    assert.equal(gc.exitCode, 0, gc.stderr)
-    assert.equal(await treeExists(scene.runner, workspace, target), false)
   } finally {
     await rm(scene.work, { recursive: true, force: true })
   }
@@ -657,29 +630,7 @@ test('git 层：xcode-select 卡住时 resolveGitExecutable 最多等 10 秒（�
 
 // ---- fix#253：出错时带上已经动过的路径 ----
 
-/**
- * 包一层运行器注入失败：跑过 checkout-index 之后的 write-tree（核对时的快照）答失败；failCheckout
- * 时 checkout-index 本身也不真跑、直接答失败；failHash 时之后的 hash-object（逐个路径比内容）也答失败。
- * @param {object} runner 真的运行器。
- * @param {{ failCheckout?: boolean, failHash?: boolean }} [options] 要不要让 checkout-index、hash-object 失败。
- * @returns {object} 运行器。
- */
-function faultyRunner(runner, { failCheckout = false, failHash = false } = {}) {
-  let checkedOut = false
-  return {
-    async run(args, options) {
-      if (args[0] === 'checkout-index') {
-        checkedOut = true
-        if (failCheckout) return { exitCode: 1, stdout: '', stderr: 'error: injected checkout-index failure', truncated: false }
-      }
-      if (checkedOut && args[0] === 'write-tree') return { exitCode: 128, stdout: '', stderr: 'fatal: injected write-tree failure', truncated: false }
-      if (checkedOut && failHash && args[0] === 'hash-object') return { exitCode: 128, stdout: '', stderr: 'fatal: injected hash-object failure', truncated: false }
-      return runner.run(args, options)
-    },
-  }
-}
-
-test('fix#253 git 层：checkout-index 写到一半失败，报错带上删掉的和它真写了的路径', { skip: process.getuid?.() === 0 }, async t => {
+test('fix#253 git 层：逐项写回遇到只读目录，报错带上删掉的和它真写了的路径', { skip: process.getuid?.() === 0 }, async t => {
   const scene = await scenario()
   t.after(async () => {
     await chmod(join(scene.repo, 'locked'), 0o755)
@@ -695,42 +646,15 @@ test('fix#253 git 层：checkout-index 写到一半失败，报错带上删掉�
   await write(join(scene.repo, 'locked', 'b.txt'), 'b2\n')
   await write(join(scene.repo, 'z.txt'), 'z2\n')
   await write(join(scene.repo, 'later.txt'), '检查点之后新建\n')
-  // locked 目录只读：checkout-index 删不掉旧的 b.txt，跳过它接着写 z.txt，最后才报错。
+  // locked 目录只读：跳过其中的 b.txt，继续写 z.txt。
   await chmod(join(scene.repo, 'locked'), 0o555)
-  const error = await restoreTree(scene.runner, workspace, target).then(() => assert.fail('应该抛错'), caught => caught)
+  const result = await restoreTree(scene.runner, workspace, target)
   await chmod(join(scene.repo, 'locked'), 0o755)
-  assert.match(error.message, /checkout-index/)
-  assert.deepEqual(error.changedPaths, ['later.txt', 'a.txt', 'z.txt'])
+  assert.deepEqual(result.skipped, [{ path: 'locked/b.txt', reason: 'permission-denied' }])
+  assert.deepEqual(result.changed, ['later.txt', 'a.txt', 'z.txt'])
   assert.equal(await readFile(join(scene.repo, 'a.txt'), 'utf8'), 'a1\n')
   assert.equal(await readFile(join(scene.repo, 'locked', 'b.txt'), 'utf8'), 'b2\n')
   assert.equal(await readFile(join(scene.repo, 'z.txt'), 'utf8'), 'z1\n')
-})
-
-test('fix#253 git 层：写完之后核对时快照出错，报错带上删掉和写回的全部路径', async t => {
-  const scene = await scenario()
-  t.after(() => rm(scene.work, { recursive: true, force: true }))
-  const workspace = await scene.openWorkspace()
-  await write(join(scene.repo, 'a.txt'), 'a1\n')
-  const target = await snapshotTree(scene.runner, workspace)
-  await write(join(scene.repo, 'a.txt'), 'a2\n')
-  await write(join(scene.repo, 'later.txt'), '检查点之后新建\n')
-  const error = await restoreTree(faultyRunner(scene.runner), workspace, target).then(() => assert.fail('应该抛错'), caught => caught)
-  assert.match(error.message, /injected write-tree failure/)
-  assert.deepEqual(error.changedPaths, ['later.txt', 'a.txt'])
-  assert.equal(await readFile(join(scene.repo, 'a.txt'), 'utf8'), 'a1\n', '核对之前已经写回')
-})
-
-test('fix#253 git 层：checkout-index 失败、逐个比内容也出错时不知道写了哪些，报错不带 changedPaths', async t => {
-  const scene = await scenario()
-  t.after(() => rm(scene.work, { recursive: true, force: true }))
-  const workspace = await scene.openWorkspace()
-  await write(join(scene.repo, 'a.txt'), 'a1\n')
-  const target = await snapshotTree(scene.runner, workspace)
-  await write(join(scene.repo, 'a.txt'), 'a2\n')
-  await write(join(scene.repo, 'later.txt'), '检查点之后新建\n')
-  const error = await restoreTree(faultyRunner(scene.runner, { failCheckout: true, failHash: true }), workspace, target).then(() => assert.fail('应该抛错'), caught => caught)
-  assert.match(error.message, /injected checkout-index failure/)
-  assert.equal(Object.hasOwn(error, 'changedPaths'), false)
 })
 
 test('fix#255 第二轮 git 层：前面某一级目录现在是符号链接的写入目标不问忽略规则（git check-ignore 会整条报错），照常写回', async t => {
@@ -767,4 +691,79 @@ test('fix#255 复核 git 层：ignoredPaths 照字面问名字像 pathspec 魔�
   assert.equal((await runGit(pkg, [...COMMIT_IDENTITY, 'commit', '-m', 'sub'])).exitCode, 0)
   assert.equal((await runGit(scene.repo, ['add', 'pkg'])).exitCode, 0)
   assert.deepEqual([...await ignoredPaths(scene.runner, workspace, ['a.log', 'pkg/x.log', 'c.txt'])], ['a.log'])
+})
+
+test('FW1-1 私有快照不接纳被跳过的不可读文件', { skip: process.getuid?.() === 0 }, async t => {
+  const s = await scenario()
+  const file = join(s.repo, 'existing')
+  t.after(async () => { await chmod(file, 0o600).catch(() => {}); await rm(s.work, { recursive: true, force: true }) })
+  const ws = await s.openWorkspace()
+  await write(file, 'before')
+  const tree = await snapshotTree(s.runner, ws)
+  await write(file, 'later-important')
+  await chmod(file, 0)
+  await assert.rejects(snapshotTree(s.runner, ws))
+  await assert.rejects(restoreTree(s.runner, ws, tree))
+  await chmod(file, 0o600)
+  assert.equal(await readFile(file, 'utf8'), 'later-important')
+})
+
+test('FW1-6 文件位置上的多层空目录按计划移除', async t => {
+  const s = await scenario()
+  t.after(() => rm(s.work, { recursive: true, force: true }))
+  const item = join(s.repo, 'item'), ws = await s.openWorkspace()
+  await write(item, 'before')
+  const tree = await snapshotTree(s.runner, ws)
+  await rm(item)
+  await mkdir(join(item, 'empty', 'inner'), { recursive: true })
+  await write(join(s.repo, 'new'), 'new')
+  await restoreTree(s.runner, ws, tree)
+  assert.equal(await readFile(item, 'utf8'), 'before')
+  assert.equal(existsSync(join(s.repo, 'new')), false)
+})
+
+test('FW1-1 补 目录不可枚举但 Git 退出零，建点和撤销快照都必须失败', { skip: process.getuid?.() === 0 }, async t => {
+  const s = await scenario(), sub = join(s.repo, 'sub'), file = join(sub, 'existing')
+  t.after(async () => { await chmod(sub, 0o700).catch(() => {}); await rm(s.work, { recursive: true, force: true }) })
+  await mkdir(sub)
+  await write(file, 'kept')
+  const ws = await s.openWorkspace()
+  const tree = await snapshotTree(s.runner, ws)
+  const diagnostics = []
+  const runner = { async run(args, opts) {
+    const result = await s.runner.run(args, opts)
+    if (args[0] === 'add') diagnostics.push(result)
+    return result
+  } }
+  await chmod(sub, 0)
+  const results = await Promise.allSettled([snapshotTree(runner, ws), restoreTree(runner, ws, tree)])
+  await chmod(sub, 0o700)
+  assert.ok(diagnostics.some(item => item.exitCode === 0 && item.stderr.includes('Permission denied')))
+  assert.deepEqual(results.map(r => r.status), ['rejected', 'rejected'])
+  assert.equal(await readFile(file, 'utf8'), 'kept')
+})
+
+test('新工作树检出后同一时间戳内的等长改动也要进入快照和撤销备份', async t => {
+  const scene = await scenario()
+  t.after(() => rm(scene.work, { recursive: true, force: true }))
+  const { utimes } = await import('node:fs/promises')
+  const file = join(scene.repo, 'note')
+  const index = join(scene.repo, '.git', 'index')
+  // 固定相同时间，模拟 Git 在低精度时间戳下仍应核对文件内容的情形。
+  const time = 1_600_000_000
+  await write(file, 'old')
+  await utimes(file, time, time)
+  for (const args of [['config', 'core.trustctime', 'false'], ['add', 'note']]) {
+    const result = await runGit(scene.repo, args)
+    assert.equal(result.exitCode, 0, result.stderr)
+  }
+  await utimes(index, time, time)
+  const workspace = await scene.openWorkspace()
+  const before = await snapshotTree(scene.runner, workspace)
+  await write(file, 'new')
+  await utimes(file, time, time)
+  const edited = await snapshotTree(scene.runner, workspace)
+  assert.notEqual(edited, before)
+  assert.equal((await stat(index)).mtimeMs, time * 1000)
+  assert.equal((await scene.runner.run(['show', edited + ':note'], { cwd: scene.repo, env: workspace.env })).stdout, 'new')
 })

@@ -1,4 +1,4 @@
-/** 模型目录的草稿、校验和路径操作；规则照 DSH 0.2.1-rc.5 内置模型页（MIT，见 NOTICE 和 README「第三方来源」）。 */
+/** 模型目录的草稿、校验和路径操作；规则照 DSH 0.2.1-rc.5 内置模型页（MIT，见 NOTICE）。 */
 import { withKnownCapabilities } from '../../../lib/model-settings/capabilities.js'
 
 const CAPACITY_PATTERN = /^(\d+(?:\.\d+)?)([km])?$/i

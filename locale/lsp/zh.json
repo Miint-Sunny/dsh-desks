@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "编码 LSP",
-    "description": "只在编码预设的隔离组中启用 TypeScript 和 JavaScript 代码导航；子智能体继承。"
+    "title": "代码导航（LSP）",
+    "description": "在代码模式和全开模式中启用 TypeScript 和 JavaScript 代码导航，子智能体继承。需要安装 DSH 的 LSP 组件包并配置语言服务器。"
   }
 }

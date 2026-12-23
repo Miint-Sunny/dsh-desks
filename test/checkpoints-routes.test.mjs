@@ -1,3 +1,4 @@
+import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 /**
  * 检查点的路由和整条链路（lib/checkpoints.js 的 createCheckpointsService + 路由注册）：
  * 真 git 临时仓库里 turn/start 存档 → 改文件 → preview 列差异 → restore 恢复 → undo 撤销，
@@ -10,9 +11,9 @@ import { mkdtempSync } from 'node:fs'
 import { readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCheckpointsService, registerCheckpointsRoutes } from '../lib/checkpoints.js'
+import { registerCheckpointsRoutes } from '../lib/checkpoints.js'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { COMMIT_IDENTITY, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { COMMIT_IDENTITY, createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
 
 const write = (path, text) => writeFile(path, text, 'utf8')
 
@@ -32,7 +33,7 @@ async function serviceScenario(options = {}) {
   const configDir = join(home, 'dsh-workbench')
   writeCheckpointsConfig(configDir, { keepDays: 14, maxStoreMB: 2048, skipPresets: ['whale'], waitSeconds: 5, maxFileMB: 2 })
   const running = new Set(options.runningIds ?? [])
-  const service = createCheckpointsService({
+  const service = createLocalCheckpointsService({
     subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
     agents: { get: id => (running.has(id) ? { status: 'running' } : undefined) },
     sessionPersistence: options.persistence === undefined ? undefined : { list: async () => options.persistence },
@@ -94,18 +95,25 @@ test('routes：整条链路 turn/start 存档、preview 列差异、restore 恢�
     assert.equal(byPath['base.txt'].deleted, 1)
 
     // restore 第 1 轮：文件回到第 1 轮开始前，list 的 undo 有了。
-    let restored = await (await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1 })).json()
+    let restored = await (await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1, version: preview.version })).json()
     assert.equal(restored.ok, true)
     assert.equal(restored.restored, 2)
     assert.deepEqual(restored.skipped, [])
     assert.equal(await readFile(join(scene.repo, 'base.txt'), 'utf8'), '底稿\n')
     await assert.rejects(stat(join(scene.repo, 'notes.md')), /ENOENT/)
     answered = await (await scene.routes.get('/api/dsh-workbench.checkpoints.list').fetch(new Request('http://dsh/api?sessionId=s1'))).json()
-    assert.deepEqual(answered.undo, { time: answered.undo.time, turn: 1 })
+    assert.deepEqual(answered.undo, { time: answered.undo.time, turn: 1, undoId: restored.undoId })
     assert.ok(Number.isSafeInteger(answered.undo.time))
 
     // 撤销：文件回到恢复前（第 2 轮开始）的样子。
-    let undone = await post(scene.routes.get('/api/dsh-workbench.checkpoints.undo'), { sessionId: 's1' })
+    const stale = await post(scene.routes.get('/api/dsh-workbench.checkpoints.undo'), { sessionId: 's1', undoId: 'another-point' })
+    assert.equal(stale.status, 409)
+    assert.ok(restored.undoId)
+    const legacy = await post(scene.routes.get('/api/dsh-workbench.checkpoints.undo'), { sessionId: 's1' })
+    assert.equal(legacy.status, 409)
+    assert.equal((await legacy.json()).reason, 'undo-stale')
+    assert.equal(await readFile(join(scene.repo, 'base.txt'), 'utf8'), '底稿\n')
+    let undone = await post(scene.routes.get('/api/dsh-workbench.checkpoints.undo'), { sessionId: 's1', undoId: restored.undoId })
     assert.equal(undone.ok, true)
     assert.equal(await readFile(join(scene.repo, 'base.txt'), 'utf8'), '改过的底稿\n')
     assert.equal(await readFile(join(scene.repo, 'notes.md'), 'utf8'), '这一轮写的\n')
@@ -146,6 +154,7 @@ test('routes：bad-request、no-checkpoint、not-eligible、running、busy 按�
     await startTurn(scene.service, 's1', 1, scene.repo)
     await scene.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => undefined)
 
+    const { version } = await (await scene.service.preview('s1', 1)).json()
     // bad-request：会话 ID 不合法、轮次号不合法、请求体不是 JSON。
     let response = await scene.routes.get('/api/dsh-workbench.checkpoints.list').fetch(new Request('http://dsh/api?sessionId=../etc'))
     assert.equal(response.status, 400)
@@ -160,7 +169,7 @@ test('routes：bad-request、no-checkpoint、not-eligible、running、busy 按�
     assert.equal(response.status, 404)
     assert.equal((await response.json()).reason, 'no-checkpoint')
     // 什么都没有的会话也是 no-checkpoint。
-    response = await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's2', turn: 1 })
+    response = await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's2', turn: 1, version })
     assert.equal(response.status, 404)
     assert.equal((await response.json()).reason, 'no-checkpoint')
 
@@ -172,7 +181,7 @@ test('routes：bad-request、no-checkpoint、not-eligible、running、busy 按�
 
     // running：会话运行中拒绝恢复和撤销。
     scene.running.add('s1')
-    response = await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1 })
+    response = await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1, version })
     assert.equal(response.status, 409)
     assert.equal((await response.json()).reason, 'running')
     response = await post(scene.routes.get('/api/dsh-workbench.checkpoints.undo'), { sessionId: 's1' })
@@ -181,8 +190,8 @@ test('routes：bad-request、no-checkpoint、not-eligible、running、busy 按�
     scene.running.delete('s1')
 
     // busy：同一个会话并发两次恢复，第二次 409。
-    const first = post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1 })
-    const second = await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1 })
+    const first = post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1, version })
+    const second = await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1, version })
     assert.equal(second.status, 409)
     assert.equal((await second.json()).reason, 'busy')
     assert.equal((await first).status, 200)
@@ -199,13 +208,14 @@ test('routes：检查点对象被 gc 清掉后 restore 答 410 expired', async (
     await runGit(scene.repo, [...COMMIT_IDENTITY, 'commit', '-m', 'one'])
     await startTurn(scene.service, 's1', 1, scene.repo)
     await scene.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => undefined)
+    const { version } = await (await scene.service.preview('s1', 1)).json()
     // 树在仓库对象库里：改历史再 gc，检查点就失效了。
     await write(join(scene.repo, 'a.txt'), '第二版\n')
     await runGit(scene.repo, [...COMMIT_IDENTITY, 'add', '-A'])
     await runGit(scene.repo, [...COMMIT_IDENTITY, 'commit', '--amend', '-m', 'two'])
     await runGit(scene.repo, ['reflog', 'expire', '--expire=now', '--all'])
     await runGit(scene.repo, ['gc', '--prune=now'])
-    const response = await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1 })
+    const response = await post(scene.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1, version })
     assert.equal(response.status, 410)
     assert.equal((await response.json()).reason, 'expired')
   } finally {
@@ -265,8 +275,10 @@ test('routes：config 读写（GET 默认、POST 校验保存、坏体 400）', 
     assert.equal(bad.status, 400)
     const badBody = await bad.json()
     assert.equal(badBody.reason, 'bad-request')
-    // 校验的原文放进 detail，网页端附在「请求无效：」后面（chore#106）。
-    assert.equal(badBody.detail, 'checkpoints config keepDays must be a positive integer')
+    // 只给错误码和参数，句子由网页端按界面语言写。
+    assert.equal(badBody.errorCode, 'config-invalid')
+    assert.deepEqual(badBody.errorParams, { field: 'keepDays' })
+    assert.equal(badBody.detail, undefined)
     const notJson = await route.fetch(new Request('http://dsh/api', { method: 'POST', body: 'nope' }))
     assert.equal(notJson.status, 400)
   } finally {
@@ -274,19 +286,147 @@ test('routes：config 读写（GET 默认、POST 校验保存、坏体 400）', 
   }
 })
 
-test('chore#106 routes：处理函数抛错时答 500 failed，detail 是原始报错，不带宿主拼的句子', async () => {
+test('chore#106 routes：处理函数抛错时答 500 failed 加错误码，原始报错只进日志', async () => {
   const routes = new Map()
   const scope = {
     effect: fn => { const dispose = fn(); return () => dispose() },
     connection: { fetch: { register: route => { routes.set(route.path, route); return () => routes.delete(route.path) } } },
   }
-  const boom = async () => { throw new Error('EIO: i/o error, read') }
+  const boom = async () => { throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' }) }
+  const warned = []
+  scope.logger = { warn: message => warned.push(message) }
   registerCheckpointsRoutes(scope, { list: boom, preview: boom, restore: boom, undo: boom, configFetch: boom })
   for (const suffix of ['preview', 'restore', 'undo']) {
-    const response = await post(routes.get(`/api/dsh-workbench.checkpoints.${suffix}`), { sessionId: 's1', turn: 1 })
+    const response = await post(routes.get(`/api/dsh-workbench.checkpoints.${suffix}`), { sessionId: 's1', turn: 1, version: '0'.repeat(64) })
     assert.equal(response.status, 500, suffix)
     const body = await response.json()
     assert.equal(body.reason, 'failed', suffix)
-    assert.equal(body.detail, 'EIO: i/o error, read', suffix)
+    assert.equal(body.errorCode, 'system-error', suffix)
+    assert.deepEqual(body.errorParams, { code: 'EIO' }, suffix)
+    assert.doesNotMatch(JSON.stringify(body), /i\/o error/u, suffix)
+    assert.match(warned.at(-1), /EIO: i\/o error, read/u, suffix)
   }
+})
+
+test('预览后 Git 工作区变化不覆盖，重新预览后可恢复', async t => {
+  const s = await serviceScenario()
+  t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
+  const file = join(s.repo, 'a')
+  await write(file, '0')
+  await startTurn(s.service, 's1', 1, s.repo)
+  await s.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => {})
+  await write(file, '1')
+  const call = (name, version) => post(s.routes.get('/api/dsh-workbench.checkpoints.' + name), { sessionId: 's1', turn: 1, version })
+  const first = await (await call('preview')).json()
+  await write(file, '2')
+  assert.equal((await call('restore', first.version)).status, 409)
+  assert.equal(await readFile(file, 'utf8'), '2')
+  const next = await (await call('preview')).json()
+  assert.equal((await call('restore', next.version)).status, 200)
+  assert.equal(await readFile(file, 'utf8'), '0')
+})
+
+test('FW3-11 两页分别保存保留天数和文件上限，冲突时不覆盖', async t => {
+  const s = await serviceScenario()
+  t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
+  const route = s.routes.get('/api/dsh-workbench.checkpoints.config')
+  const { createCheckpointsApi } = await import('../src/client/checkpoints.js')
+  const open = () => createCheckpointsApi((url, init) => route.fetch(new Request('http://localhost/' + url, init))).config
+  const a = open(), b = open()
+  const { config: first } = await a.read(), { config: second } = await b.read()
+  assert.ok((await a.write({ ...first, keepDays: 90 }, first)).ok)
+  assert.ok((await b.write({ ...second, maxFileMB: 3 }, second)).ok)
+  const saved = (await a.read()).config
+  assert.deepEqual([saved.keepDays, saved.maxFileMB], [90, 3])
+  assert.equal((await b.write({ ...second, keepDays: 5 }, second)).ok, false)
+})
+
+test('FW1-2 原工作目录变成独立仓库后不回放父仓库的树', async t => {
+  const s = await serviceScenario()
+  t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
+  const { mkdir } = await import('node:fs/promises')
+  const cwd = join(s.repo, 'module'), file = join(cwd, 'a')
+  await mkdir(cwd)
+  await write(file, 'before')
+  await write(join(s.repo, 'top'), 'top')
+  const turn = async n => {
+    startTurn(s.service, 's1', n, cwd)
+    await s.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => {})
+  }
+  await turn(1)
+  await write(file, 'after')
+  const restored = await (await s.service.restore('s1', 1)).json()
+  assert.ok(restored.ok)
+  assert.equal((await runGit(cwd, ['init'])).exitCode, 0)
+  assert.equal((await s.service.preview('s1', 1)).status, 409)
+  assert.equal((await s.service.undo('s1', restored.undoId)).status, 409)
+  await turn(2)
+  assert.equal((await s.service.restore('s1', 1)).status, 409)
+  assert.equal(await readFile(file, 'utf8'), 'before')
+  assert.equal((await s.service.preview('s1', 2)).status, 200)
+})
+
+test('FW3-2 补 Git 旧请求漏传版本不能覆盖预览后新改动的第二个文件', async t => {
+  const s = await serviceScenario()
+  t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
+  const a = join(s.repo, 'a'), b = join(s.repo, 'b')
+  for (const f of [a, b]) await write(f, '0')
+  await startTurn(s.service, 's1', 1, s.repo)
+  await s.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => {})
+  await write(a, '1')
+  const before = await (await s.service.preview('s1', 1)).json()
+  assert.deepEqual(before.files.map(f => f.path), ['a'])
+  await write(b, 'later')
+  for (const version of [undefined, null, '', {}, 'bad', before.version]) {
+    const reply = await post(s.routes.get('/api/dsh-workbench.checkpoints.restore'), { sessionId: 's1', turn: 1, version })
+    assert.equal((await reply.json()).reason, 'preview-changed')
+    assert.equal(reply.status, 409)
+    assert.equal(await readFile(a, 'utf8'), '1')
+    assert.equal(await readFile(b, 'utf8'), 'later')
+  }
+})
+
+test('FW1-2 补 缺根目录的旧树不借用子仓库下一轮的元信息', async t => {
+  const s = await serviceScenario()
+  t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
+  const { mkdir } = await import('node:fs/promises')
+  const cwd = join(s.repo, 'module'), file = join(cwd, 'a')
+  await mkdir(cwd)
+  await write(file, 'before')
+  await write(join(s.repo, 'top'), 'top')
+  const turn = async n => {
+    await startTurn(s.service, 's1', n, cwd)
+    await s.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => {})
+  }
+  await turn(1)
+  const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  const first = JSON.parse(await readFile(log, 'utf8'))
+  delete first.root
+  await write(log, JSON.stringify(first) + '\n')
+  assert.equal((await runGit(cwd, ['init'])).exitCode, 0)
+  await write(file, 'latest')
+  await turn(2)
+  const preview = await s.service.preview('s1', 1)
+  assert.equal(preview.status, 409)
+  assert.equal((await s.service.restore('s1', 1, '0'.repeat(64))).status, 409)
+  assert.equal(await readFile(file, 'utf8'), 'latest')
+  assert.equal((await s.service.preview('s1', 2)).status, 200)
+})
+
+test('FW1-2 补 无法确认归属的旧撤销树不能使用会话元信息补根', async t => {
+  const s = await serviceScenario()
+  t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
+  const file = join(s.repo, 'a')
+  await write(file, 'before')
+  await startTurn(s.service, 's1', 1, s.repo)
+  await s.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => {})
+  await write(file, 'later')
+  const result = await (await s.service.restore('s1', 1)).json()
+  const path = join(s.dataRoot, 's1', 'restore-v2.jsonl')
+  const point = await createCheckpointsStore(s.dataRoot).readRestore('s1')
+  delete point.root
+  await write(path, JSON.stringify(point))
+  assert.equal((await s.service.undo('s1', result.undoId)).status, 409)
+  assert.equal((await (await s.service.list('s1')).json()).undo, null)
+  assert.equal(await readFile(file, 'utf8'), 'before')
 })

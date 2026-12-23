@@ -5,12 +5,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { GENERATED_CAPABILITIES } from '../lib/model-settings/capabilities-generated.js'
+import { guardCapabilityUpdate } from '../lib/model-settings/capabilities-guard.js'
+import { officialPriceFor } from '../lib/model-settings/capabilities.js'
 import {
   CAPABILITY_SOURCES,
+  MAKER_PLATFORMS,
   TRACKED_PROVIDERS,
   buildCapabilityData,
   curatedConflicts,
@@ -18,18 +21,25 @@ import {
   endpointNarrowings,
   fetchJsonBounded,
   fetchLiveCapabilities,
+  isValidCapabilityDataset,
   modelsDevCapabilities,
   normalizeModel,
   normalizeOpenRouterModel,
+  officialPrice,
+  officialPrices,
   openRouterCapabilities,
+  priceTuple,
 } from '../lib/model-settings/capabilities-source.js'
 import {
+  CAPABILITIES_CACHE_FILE,
+  CAPABILITIES_REFRESH_FILE,
   DEFAULT_MODEL_SETTINGS_CONFIG,
-  capabilitiesCachePath,
   createCapabilitiesStore,
   isCacheNewer,
   parseModelSettingsConfig,
+  readActiveCapabilities,
 } from '../lib/model-settings/capabilities-store.js'
+import { workbenchDataDir } from '../lib/data-dir.js'
 import { registerRoutes } from '../lib/model-settings/routes.js'
 import * as scriptModule from '../scripts/model-capabilities.mjs'
 
@@ -105,6 +115,10 @@ test('一份实现：生成脚本与运行时模块共用同一份归一、合�
   assert.equal(scriptModule.endpointNarrowings, endpointNarrowings)
   assert.equal(scriptModule.diffCapabilities, diffCapabilities)
   assert.equal(scriptModule.curatedConflicts, curatedConflicts)
+  assert.equal(scriptModule.MAKER_PLATFORMS, MAKER_PLATFORMS)
+  assert.equal(scriptModule.priceTuple, priceTuple)
+  assert.equal(scriptModule.officialPrice, officialPrice)
+  assert.equal(scriptModule.officialPrices, officialPrices)
 })
 
 test('现抓 URL 白名单：默认只允许 models.dev 和 OpenRouter 两个固定地址，拒绝其他地址且不发起请求', async () => {
@@ -317,7 +331,7 @@ test('现抓校验：非 2xx、非法 JSON、空壳响应或低于 minModels 都
   )
   await assert.rejects(
     () => fetchLiveCapabilities({ sources: { modelsDev: `${baseUrl}/ok-md`, openRouter: `${baseUrl}/ok-or` }, timeoutMs: 2000, maxBytes: 1024 * 1024, minModels: 2 }),
-    /min|models/i,
+    /\b1 tracked model\b/,
   )
   assert.throws(
     () => buildCapabilityData(null, SAMPLE_OPENROUTER, { generated: '2026-12-11' }),
@@ -362,7 +376,7 @@ test('行配置校验：默认超时、大小上限和模型数下限可配置�
   assert.deepEqual(parseModelSettingsConfig({}), DEFAULT_MODEL_SETTINGS_CONFIG)
   assert.deepEqual(
     parseModelSettingsConfig({ capabilitiesTimeoutMs: 5000, capabilitiesMaxBytes: 4096, capabilitiesMinModels: 3 }),
-    { capabilitiesTimeoutMs: 5000, capabilitiesMaxBytes: 4096, capabilitiesMinModels: 3 },
+    { capabilitiesRefreshDays: 7, capabilitiesTimeoutMs: 5000, capabilitiesMaxBytes: 4096, capabilitiesMinModels: 3, capabilitiesMaxModelDropPercent: 30, capabilitiesMaxPriceRatio: 10, capabilitiesMaxContextRatio: 4 },
   )
   assert.throws(() => parseModelSettingsConfig(null), /object/)
   assert.throws(() => parseModelSettingsConfig([]), /object/)
@@ -376,7 +390,7 @@ test('行配置校验：默认超时、大小上限和模型数下限可配置�
 test('缓存路径与新旧判断：落在 $DSH_HOME/dsh-workbench/model-capabilities.json，仅严格晚于随包日期时用缓存', (t) => {
   const fakeHome = makeTempDir(t)
   assert.equal(
-    capabilitiesCachePath({ DSH_HOME: fakeHome }),
+    join(workbenchDataDir({ DSH_HOME: fakeHome }), CAPABILITIES_CACHE_FILE),
     join(fakeHome, 'dsh-workbench', 'model-capabilities.json'),
   )
   // 随包日期是 YYYY-MM-DD（UTC 零点）：同一天之后的时间更新，早于或等于零点均以随包为准。
@@ -415,6 +429,7 @@ test('缓存存储：启动和只读不联网；缓存更新用 live、旧于随
   const store = createCapabilitiesStore({
     dir,
     bundled,
+    config: { capabilitiesMaxModelDropPercent: 100 },
     sources: { modelsDev: `${baseUrl}/md`, openRouter: `${baseUrl}/or` },
     now: () => nowMs,
   })
@@ -452,8 +467,9 @@ test('缓存存储：启动和只读不联网；缓存更新用 live、旧于随
   assert.equal(refreshed.source, 'live')
   assert.equal(refreshed.generated, '2026-12-11T02:00:00.000Z')
   assert.ok(Object.hasOwn(refreshed.modelsDev.models, 'deepseek-live-x'))
-  assert.deepEqual(readdirSync(dir), ['model-capabilities.json'], '原子写后不残留临时文件')
+  assert.deepEqual(readdirSync(dir).sort(), [CAPABILITIES_REFRESH_FILE, CAPABILITIES_CACHE_FILE].sort(), '只有能力缓存和独立刷新状态，原子写后不残留临时文件')
   const onDiskBeforeFail = readFileSync(cacheFile, 'utf8')
+  assert.equal(onDiskBeforeFail, JSON.stringify(refreshed) + '\n')
   const active = store.get()
   assert.equal(requestCount, 2, 'GET 读缓存不联网')
   assert.equal(active.source, 'live')
@@ -489,6 +505,7 @@ test('缓存存储：并发刷新合并为一次抓取，不重复请求两个�
   const store = createCapabilitiesStore({
     dir,
     bundled: { ...GENERATED_CAPABILITIES, generated: '2026-12-10' },
+    config: { capabilitiesMaxModelDropPercent: 100 },
     sources: { modelsDev: `${baseUrl}/md`, openRouter: `${baseUrl}/or` },
     now: () => Date.parse('2026-12-11T03:00:00.000Z'),
   })
@@ -529,7 +546,7 @@ test('HTTP 接口：GET 返回当前生效数据，POST /refresh 现抓写缓存
 
   const { ctx, routes } = fakeRouteContext()
   registerRoutes(ctx, {}, {
-    config: { capabilitiesTimeoutMs: 120, capabilitiesMaxBytes: 1024, capabilitiesMinModels: 1 },
+    config: { capabilitiesTimeoutMs: 120, capabilitiesMaxBytes: 1024, capabilitiesMinModels: 1, capabilitiesMaxModelDropPercent: 100 },
     capabilitiesOptions: {
       dir,
       bundled: { ...GENERATED_CAPABILITIES, generated: '2026-12-10' },
@@ -639,6 +656,7 @@ test('端到端串联：POST /refresh 返回的数据可直接传给 knownCapabi
   })
   const { ctx, routes } = fakeRouteContext()
   registerRoutes(ctx, {}, {
+    config: { capabilitiesMaxModelDropPercent: 100 },
     capabilitiesOptions: {
       dir,
       bundled: { ...GENERATED_CAPABILITIES, generated: '2026-12-10' },
@@ -721,4 +739,258 @@ test('现抓防重定向绕过白名单：302 重定向到其他地址时立即�
     /redirect|disallowed/i,
   )
   assert.equal(capturedOptions?.redirect, 'error')
+})
+
+test('feat#338 第一步：现抓结果带原厂价并写入同一份缓存，readActiveCapabilities 只读最新缓存且不联网，损坏价格被校验拒绝', async (t) => {
+  const dir = makeTempDir(t)
+  const pricedModelsDev = {
+    deepseek: {
+      api: 'https://api.deepseek.com/v1',
+      models: {
+        a: {
+          id: 'deepseek-live-x',
+          canonical_model_id: 'deepseek/deepseek-live-x',
+          limit: { context: 1000000, output: 131072 },
+          modalities: { input: ['text', 'image'] },
+          cost: {
+            input: 0.15, output: 0.6, cache_read: 0.003,
+            tiers: [{ input: 0.3, output: 1.2, cache_read: 0.006, tier: { type: 'context', size: 200000 } }],
+          },
+        },
+      },
+    },
+    relay: {
+      api: 'https://relay.example/v1',
+      models: {
+        a: { id: 'deepseek-live-x', limit: { context: 256000 }, modalities: { input: ['text'] }, cost: { input: 99, output: 99 } },
+      },
+    },
+  }
+  let requests = 0
+  const { baseUrl } = await startFakeServer(t, (req, res) => {
+    requests++
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(req.url === '/md' ? pricedModelsDev : SAMPLE_OPENROUTER))
+  })
+  const bundled = { ...GENERATED_CAPABILITIES, generated: '2026-12-10' }
+
+  // 尚无缓存时返回 bundled 且不联网。
+  const before = readActiveCapabilities(dir, bundled)
+  assert.equal(before.source, 'bundled')
+  assert.equal(requests, 0)
+
+  const store = createCapabilitiesStore({
+    dir,
+    bundled,
+    config: { capabilitiesMaxModelDropPercent: 100 },
+    sources: { modelsDev: `${baseUrl}/md`, openRouter: `${baseUrl}/or` },
+    now: () => Date.parse('2026-12-12T08:00:00.000Z'),
+  })
+  t.after(() => store.dispose())
+  const live = await store.refresh()
+  assert.equal(requests, 2)
+  assert.deepEqual(live.modelsDev.models['deepseek-live-x'].price, {
+    cur: 'USD',
+    rates: [0.15, 0.003, 0.6],
+    tiers: [[200000, [0.3, 0.006, 1.2]]],
+    from: 'deepseek',
+  })
+
+  // readActiveCapabilities 读同一份缓存，拿到 live 价格且不触发网络请求。
+  const active = readActiveCapabilities(dir, bundled)
+  assert.equal(requests, 2)
+  assert.equal(active.source, 'live')
+  assert.deepEqual(active.modelsDev.models['deepseek-live-x'].price, live.modelsDev.models['deepseek-live-x'].price)
+
+  // isValidCapabilityDataset 校验 price 结构：合法通过，非法全部拒绝。
+  assert.equal(isValidCapabilityDataset(active), true)
+  const withPrice = price => ({
+    generated: '2026-12-12T08:00:00.000Z',
+    source: 'live',
+    modelsDev: { source: CAPABILITY_SOURCES.modelsDev, models: { 'm-x': { contextWindow: 1000, price } } },
+    openRouter: { source: CAPABILITY_SOURCES.openRouter, models: {} },
+    endpoints: { source: CAPABILITY_SOURCES.modelsDev, narrowed: {} },
+  })
+  assert.equal(isValidCapabilityDataset(withPrice({ cur: 'CNY', rates: [1, 0.02, 4], from: 'deepseek' })), true)
+  assert.equal(isValidCapabilityDataset(withPrice({ cur: 'USD', rates: [4, 0.2, 20, 5], from: 'anthropic', freeUntil: '2026-12-15' })), true)
+  for (const bad of [
+    null,
+    { cur: 'EUR', rates: [1, 1, 2], from: 'x' },
+    { cur: 'USD', rates: [1, 2], from: 'x' },
+    { cur: 'USD', rates: [1, -0.1, 2], from: 'x' },
+    { cur: 'USD', rates: [1, 1, 2], from: '' },
+    { cur: 'USD', rates: [1, 1, 2], from: 'x', tiers: [[200000, [2, 2, 4]], [100000, [3, 3, 6]]] },
+    { cur: 'USD', rates: [1, 1, 2], from: 'x', tiers: [[200000, [2, 2, 4]], [200000, [3, 3, 6]]] },
+    { cur: 'USD', rates: [1, 1, 2], from: 'x', freeUntil: '2026-02-30' },
+    { cur: 'USD', rates: [1, 1, 2], from: 'x', extra: 1 },
+  ]) {
+    assert.equal(isValidCapabilityDataset(withPrice(bad)), false, JSON.stringify(bad))
+  }
+  // 写入带损坏价格的缓存文件 -> readActiveCapabilities 自动回退 bundled。
+  writeFileSync(join(dir, 'model-capabilities.json'), JSON.stringify(withPrice({ cur: 'USD', rates: [-1, 0, 1], from: 'bad' })))
+  assert.equal(readActiveCapabilities(dir, bundled).source, 'bundled')
+})
+
+test('返工4 把新随包行并入旧缓存来源快照后，刷新缺报仍保留原厂值', t => {
+  const dir = makeTempDir(t), generated = '2026-12-18', modelId = 'gpt-6.3-astra'
+  const url = CAPABILITY_SOURCES.modelsDev
+  const oldModels = Object.fromEntries(['alpha', 'beta', 'gamma', 'delta'].map(id => [id, {
+    contextWindow: 128000, price: { cur: 'USD', rates: [2, .2, 8], from: 'openai' },
+  }]))
+  const dataset = (day, models) => ({
+    generated: day,
+    source: 'live',
+    modelsDev: { source: url, models },
+    openRouter: { source: CAPABILITY_SOURCES.openRouter, models: {} },
+    endpoints: { source: url, narrowed: {} },
+    sourceCounts: { modelsDev: Object.keys(models).length, openRouter: 0 },
+    sourceSnapshots: {
+      modelsDev: { source: url, generated: day, count: Object.keys(models).length, models, narrowed: {} },
+      openRouter: { source: CAPABILITY_SOURCES.openRouter, generated: day, count: 0, models: {} },
+    },
+  })
+  const cached = { ...dataset('2026-12-17', oldModels), refreshedAt: '2026-12-19T00:00:00.000Z' }
+  const packagedModels = {
+    ...oldModels,
+    [modelId]: { contextWindow: 500000, price: { cur: 'USD', rates: [6, .6, 30], from: 'openai' } },
+  }
+  const bundled = { ...dataset(generated, packagedModels), source: 'bundled' }
+  writeFileSync(join(dir, CAPABILITIES_CACHE_FILE), JSON.stringify(cached))
+
+  const active = readActiveCapabilities(dir, bundled)
+  assert.deepEqual(active.modelsDev.models[modelId], packagedModels[modelId])
+  assert.deepEqual(active.sourceSnapshots.modelsDev.models[modelId], packagedModels[modelId])
+  assert.equal(active.sourceSnapshots.modelsDev.count, 4)
+
+  const refreshed = guardCapabilityUpdate(active, dataset('2026-12-20', oldModels), DEFAULT_MODEL_SETTINGS_CONFIG).data
+  assert.equal(refreshed.modelsDev.models[modelId].contextWindow, 500000)
+  assert.equal(officialPriceFor(modelId, refreshed).rates[0], 6)
+  assert.deepEqual(refreshed.sourceSnapshots.modelsDev.models[modelId], packagedModels[modelId])
+})
+
+test('返工4 刷新采用新包快照时补存用此前缓存与随包合成的活动表', async t => {
+  const dir = makeTempDir(t), modelId = 'gpt-6.3-astra', url = CAPABILITY_SOURCES.modelsDev
+  const rows = Object.fromEntries(['alpha', 'beta', 'gamma', 'delta'].map(id => [id, {
+    contextWindow: 128000, price: { cur: 'USD', rates: [2, .2, 8], from: 'openai' },
+  }]))
+  const source = { generated: '2026-12-17', count: 4, source: url, models: rows, narrowed: {} }
+  const cached = {
+    generated: '2026-12-17', source: 'live', refreshedAt: '2026-12-19T00:00:00.000Z',
+    modelsDev: { source: url, models: rows },
+    openRouter: { source: CAPABILITY_SOURCES.openRouter, models: {} },
+    endpoints: { source: url, narrowed: {} },
+    sourceCounts: { modelsDev: 4, openRouter: 0 },
+    sourceSnapshots: {
+      modelsDev: source,
+      openRouter: { source: CAPABILITY_SOURCES.openRouter, generated: '2026-12-17', count: 0, models: {} },
+    },
+  }
+  writeFileSync(join(dir, CAPABILITIES_CACHE_FILE), JSON.stringify(cached))
+  const bundled = {
+    generated: '2026-12-18', source: 'bundled',
+    modelsDev: { source: url, models: { ...rows, [modelId]: { contextWindow: 500000, price: { cur: 'USD', rates: [6, .6, 30], from: 'openai' } } } },
+    openRouter: { source: CAPABILITY_SOURCES.openRouter, models: {} },
+    endpoints: { source: url, narrowed: {} },
+    sourceCounts: { modelsDev: 5, openRouter: 0 },
+    sourceSnapshots: {
+      modelsDev: { ...source, generated: '2026-12-18', count: 5, models: { ...rows, [modelId]: { contextWindow: 500000, price: { cur: 'USD', rates: [6, .6, 30], from: 'openai' } } } },
+      openRouter: cached.sourceSnapshots.openRouter,
+    },
+  }
+  let beforeAdopt
+  const store = createCapabilitiesStore({
+    dir, bundled, config: { capabilitiesMaxModelDropPercent: 100 },
+    fetchImpl: async url => Response.json(String(url).includes('models.dev') ? SAMPLE_MODELS_DEV : SAMPLE_OPENROUTER),
+    beforeAdopt: previous => { beforeAdopt = previous },
+  })
+  t.after(() => store.dispose())
+  await store.refresh()
+  assert.equal(beforeAdopt.modelsDev.models[modelId].contextWindow, 500000)
+  assert.equal(officialPriceFor(modelId, beforeAdopt).rates[0], 6)
+})
+
+test('返工4 实际列出数与保留旧模型集合分开，重复更新只和来源实际数量比', t => {
+  const limits = { capabilitiesMaxModelDropPercent: 30, capabilitiesMaxPriceRatio: 10, capabilitiesMaxContextRatio: 4 }
+  const snapshot = (ids, day, value = 1) => buildCapabilityData({
+    openai: { api: 'https://api.openai.com/v1', models: Object.fromEntries(ids.map(id => [id, {
+      id, limit: { context: 128000 }, modalities: { input: ['text', 'image'] },
+      cost: { input: value, output: value * 2, cache_read: value / 10 },
+    }])) },
+  }, { data: ['router-a', 'router-b'].map(id => ({ id, context_length: 100000, architecture: { input_modalities: ['text'] } })) }, { generated: day })
+  const bundled = snapshot(['a', 'b', 'c', 'd'], '2026-12-01')
+  const firstListed = snapshot(['a', 'b', 'e', 'f'], '2026-12-02')
+  const first = { ...guardCapabilityUpdate(bundled, firstListed, limits).data, source: 'live', refreshedAt: '2026-12-03T00:00:00.000Z' }
+  const dir = makeTempDir(t)
+  writeFileSync(join(dir, CAPABILITIES_CACHE_FILE), JSON.stringify(first))
+  const active = readActiveCapabilities(dir, bundled)
+  assert.equal(active.sourceSnapshots.modelsDev.count, 4)
+  assert.deepEqual(Object.keys(active.sourceSnapshots.modelsDev.models).sort(), ['a', 'b', 'c', 'd', 'e', 'f'])
+
+  const repriced = snapshot(['a', 'b', 'e', 'f'], '2026-12-03', 2)
+  const second = guardCapabilityUpdate(active, repriced, limits).data
+  assert.equal(second.incompleteRefresh, undefined)
+  assert.equal(officialPriceFor('a', second).rates[0], 2)
+  assert.equal(second.sourceSnapshots.modelsDev.count, 4)
+
+  const churnDir = makeTempDir(t)
+  const churnBundle = snapshot(['a', 'b', 'c', 'd', 'e'], '2026-12-01')
+  let churn = { ...churnBundle, source: 'bundled' }
+  let listed = ['a', 'b', 'c', 'd', 'e']
+  for (let round = 1; round <= 10; round++) {
+    listed = [...listed.slice(1), 'new-' + round]
+    const monthDay = '2026-12-' + ('0' + (round + 1)).slice(-2)
+    const refreshed = {
+      ...guardCapabilityUpdate(churn, snapshot(listed, monthDay), limits).data,
+      source: 'live',
+      refreshedAt: '2026-12-20T00:00:00.000Z',
+    }
+    assert.equal(refreshed.incompleteRefresh, undefined, '第 ' + round + ' 轮不应拒绝来源')
+    writeFileSync(join(churnDir, CAPABILITIES_CACHE_FILE), JSON.stringify(refreshed))
+    churn = readActiveCapabilities(churnDir, churnBundle)
+    assert.equal(churn.sourceSnapshots.modelsDev.count, 5)
+    assert.equal(Object.keys(churn.sourceSnapshots.modelsDev.models).length, 5 + round)
+  }
+})
+
+test('能力缓存建目录和新建临时文件保留系统错误，替换失败报 storage 并清理', async t => {
+  const root = makeTempDir(t)
+  const refresh = dir => {
+    const store = createCapabilitiesStore({
+      dir, fetchImpl: async url => Response.json(String(url).includes('models.dev') ? SAMPLE_MODELS_DEV : SAMPLE_OPENROUTER),
+    })
+    t.after(() => store.dispose())
+    return store.refresh()
+  }
+  const file = join(root, 'file')
+  writeFileSync(file, 'x')
+  await assert.rejects(refresh(join(file, 'cache')), { code: 'ENOTDIR' })
+  if (process.platform !== 'win32' && process.getuid() !== 0) {
+    chmodSync(root, 0o500)
+    try { await assert.rejects(refresh(root), { code: 'EACCES' }) }
+    finally { chmodSync(root, 0o700) }
+  }
+  mkdirSync(join(root, CAPABILITIES_CACHE_FILE))
+  await assert.rejects(refresh(root), { code: 'storage' })
+  assert.deepEqual(readdirSync(root).sort(), ['file', CAPABILITIES_REFRESH_FILE, CAPABILITIES_CACHE_FILE].sort())
+})
+
+test('FW2-13 畸形推理档位不能覆盖可用缓存', async t => {
+  const dir = makeTempDir(t)
+  const source = structuredClone(SAMPLE_MODELS_DEV)
+  const store = createCapabilitiesStore({ dir, now: () => Date.parse('2099-01-01'),
+    fetchImpl: async url => Response.json(String(url).includes('models.dev') ? source : SAMPLE_OPENROUTER) })
+  t.after(() => store.dispose())
+  await store.refresh()
+  const file = join(dir, CAPABILITIES_CACHE_FILE), before = readFileSync(file)
+  source.deepseek.models.a.reasoning_options[0].values = [['low']]
+  await assert.rejects(store.refresh(), { code: 'validation' })
+  assert.deepEqual(readFileSync(file), before)
+  assert.equal(store.get().source, 'live')
+})
+
+test('FW2-39 目录来源至少有一个可收录的非空模型标识', () => {
+  for (const id of ['', ' ', ':suffix']) {
+    assert.throws(() => buildCapabilityData(SAMPLE_MODELS_DEV, { data: [{ id, context_length: 1000 }] },
+      { generated: '2026-12-10', minModels: 1 }), { code: 'validation' })
+  }
 })

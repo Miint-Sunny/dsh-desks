@@ -381,20 +381,19 @@ export async function modelSwitchRunCompact(execute, sessionId) {
 
 /**
  * 模型菜单里显示的名字：按提供商和模型从目录里找，找不到就用模型 ID。
- * @param {unknown} catalog remote.session.modelCatalog() 的 `value`。
+ * @param {unknown} catalog remote.models.catalog() 的 `value`。
  * @param {{provider: string, model: string} | null | undefined} selection 一次模型选择。
- * @returns {string} 显示名；没有选择时是空串。
+ * @param {{hideMissing?: boolean}} options 「换回」只在目录读到后才排除已下架的模型。
+ * @returns {string} 显示名；没有选择或要隐藏时是空串。
  */
-export function modelSwitchCatalogName(catalog, selection) {
+export function modelSwitchCatalogName(catalog, selection, { hideMissing = false } = {}) {
   if (selection === null || selection === undefined) return ''
-  const groups = catalog !== null && typeof catalog === 'object' && Array.isArray(catalog.groups) ? catalog.groups : []
-  for (const group of groups) {
-    if (group === null || typeof group !== 'object' || group.id !== selection.provider) continue
-    const models = Array.isArray(group.models) ? group.models : []
-    const found = models.find(model => model !== null && typeof model === 'object' && model.id === selection.model)
-    return modelSwitchText(found?.name) ?? selection.model
-  }
-  return selection.model
+  if (!Array.isArray(catalog?.groups)) return selection.model
+  if (Array.isArray(catalog.failures) && catalog.failures.some(item => item?.id === selection.provider)) return selection.model
+  const group = catalog.groups.find(item => item?.id === selection.provider)
+  const found = Array.isArray(group?.models) && group.models.find(item => item?.id === selection.model)
+  if (!found && hideMissing) return ''
+  return modelSwitchText(found?.name) ?? selection.model
 }
 
 /**
@@ -418,7 +417,8 @@ export function modelSwitchHintOff(storage) {
  */
 export function modelSwitchWriteHintOff(storage, off) {
   try {
-    storage?.setItem(MODEL_SWITCH_HINT_KEY, off ? '1' : '0')
+    if (typeof storage?.setItem !== 'function') return false
+    storage.setItem(MODEL_SWITCH_HINT_KEY, off ? '1' : '0')
     return true
   } catch {
     return false

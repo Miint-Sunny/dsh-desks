@@ -12,7 +12,7 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from '
 import { join } from 'node:path'
 import { BUSY_JOB_KIND, createBusy, markerLive, parseBusyConfig, processIdentity } from '../lib/busy-state.js'
 import { apply, busyDir } from '../lib/busy.js'
-import { enabledFeatures } from '../lib/features.js'
+import { FEATURE_META, enabledFeatures } from '../lib/features.js'
 import { tempDirSync } from './helpers/temp-dir.mjs'
 
 const MINUTE = 60_000
@@ -116,13 +116,13 @@ const desktopActive = jobs => jobs.list(undefined).some(job => job.status === 'r
 /** 等结算和移除这些微任务、定时器都跑完。 */
 const settleAll = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function rig({ locale = 'zh', maxTtlMs = 30 * MINUTE, limit, identity = () => ({ alive: true, startedAt: 'Tue Dec  1 04:00:00 2026' }), dir } = {}) {
+function rig({ pid = 4242, locale = 'zh', maxTtlMs = 30 * MINUTE, limit, identity = () => ({ alive: true, startedAt: 'Tue Dec  1 04:00:00 2026' }), dir } = {}) {
   const jobs = fakeJobs({ limit })
   const timers = new Set(), warnings = []
   let clock = Date.parse('2026-12-01T04:00:00Z')
   const markers = dir ?? tempDirSync('dwb-busy-')
   const busy = createBusy({
-    jobs, dir: markers, maxTtlMs, locale: () => locale, pid: 4242, identity,
+    jobs, dir: markers, maxTtlMs, locale: () => locale, pid, identity,
     attach: () => jobs.attachController('dsh-workbench/busy'),
     warn: message => warnings.push(message),
     now: () => clock,
@@ -142,7 +142,7 @@ function rig({ locale = 'zh', maxTtlMs = 30 * MINUTE, limit, identity = () => ({
       }
     },
     marker(holder = WHALE.holder) {
-      const file = join(markers, `${holder}.json`)
+      const file = join(markers, readdirSync(markers).find(name => name.startsWith(holder + '.') && name.endsWith('.json')) ?? 'missing')
       return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined
     },
   }
@@ -204,7 +204,7 @@ test('合并：同一个使用方的几次登记是一个任务，原因都写�
 test('释放：最后一次登记释放后任务结束、记录移除、记号删掉；重复释放无效', async () => {
   const r = rig()
   const release = r.busy.service.begin({ ...WHALE, reason: SENDING, ttlMs: 5 * MINUTE })
-  assert.ok(existsSync(join(r.dir, 'one-whale.json')))
+  assert.ok(r.marker() !== undefined)
   release()
   release()
   assert.equal(r.marker(), undefined)
@@ -312,8 +312,9 @@ test('记号文件：谁、为什么、到期时间、Host 的 pid 和启动时�
     since: '2026-12-01T04:00:00.000Z', expiresAt: '2026-12-01T04:05:00.000Z',
     pid: 4242, processStartedAt: 'Tue Dec  1 04:00:00 2026',
   })
-  assert.equal(statSync(join(r.dir, 'one-whale.json')).mode & 0o777, 0o600)
-  assert.deepEqual(readdirSync(r.dir), ['one-whale.json'], '没有留下临时文件')
+  assert.equal(statSync(join(r.dir, readdirSync(r.dir)[0])).mode & 0o777, 0o600)
+  assert.equal(readdirSync(r.dir).length, 1, '没有留下临时文件')
+  assert.match(readdirSync(r.dir)[0], /^one-whale\.[a-f0-9-]+\.json$/)
   release()
   await settleAll()
 })
@@ -437,10 +438,10 @@ test('行装卸：报到功能清单，有 jobs 服务才提供 workbenchBusy，
   try {
     const ctx = { effect(fn) { effects.push(fn()) }, inject(names, callback) { assert.deepEqual(names, ['jobs']); callback(scope) } }
     apply(ctx, { locale: 'zh' })
-    assert.ok(enabledFeatures().some(feature => feature.id === 'busy' && feature.title === '插件正在忙'))
+    assert.ok(enabledFeatures().some(feature => feature.id === 'busy' && feature.title === FEATURE_META.busy.title))
     const release = provided.get('workbenchBusy').begin({ ...WHALE, reason: SENDING, ttlMs: MINUTE })
     assert.equal(jobs.list()[0].label, '小鲸鱼')
-    assert.ok(existsSync(join(busyDir(), 'one-whale.json')))
+    assert.ok(readdirSync(busyDir()).some(name => name.startsWith('one-whale.')))
     assert.equal(busyDir(), join(dsh, 'dsh-workbench', 'busy'))
     for (const dispose of effects.splice(0).reverse()) await dispose?.()
     assert.equal(provided.size, 0)
@@ -453,4 +454,17 @@ test('行装卸：报到功能清单，有 jobs 服务才提供 workbenchBusy，
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
   }
+})
+
+test('共享目录的两个宿主登记同一使用方时分别保留和释放记号', async () => {
+  const a = rig(), b = rig({ pid: 4243, dir: a.dir })
+  const begin = r => r.busy.service.begin({ ...WHALE, reason: SENDING, ttlMs: MINUTE })
+  const releaseA = begin(a), releaseB = begin(b)
+  const pids = () => readdirSync(a.dir).map(file => JSON.parse(readFileSync(join(a.dir, file))).pid).sort()
+  assert.deepEqual(pids(), [4242, 4243])
+  releaseA()
+  assert.deepEqual(pids(), [4243])
+  releaseB()
+  await settleAll()
+  assert.deepEqual(pids(), [])
 })

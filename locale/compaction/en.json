@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Idle compact",
-    "description": "Compacts automatically after an idle period above a threshold, sets the compaction line per session and selects the compaction prompt. Off by default, same as the built-in behavior. Presets outside the list are not affected."
+    "title": "Auto-compact when idle",
+    "description": "Compacts a session automatically once its context is above the set threshold and it has been idle for the set time, with a choice of compaction prompt. Off by default. Set the prompt and new-session defaults in Settings → Compaction, and a single session on its Context page. By default applies only to Standard mode, Code mode and Full mode."
   }
 }

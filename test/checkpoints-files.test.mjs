@@ -6,9 +6,10 @@ import { chmod, mkdir, readdir, readFile, rm, writeFile, symlink } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  captureFile, captureNow, lineCounts, planFilesRestore, previewFiles, relativeInside, restoreFiles,
-  restoreTargets, safeRelative, sameCapture,
+  captureFile, captureNow, lineCounts, planFilesRestore, previewFiles, relativeInside,
+  restoreTargets, safeRelative,
 } from '../lib/checkpoints-files.js'
+import { restoreFiles } from './checkpoints-spawn.mjs'
 
 test('W-003: capture skips live and dangling links without following targets', async t => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-link-'))
@@ -86,12 +87,6 @@ test('files：captureFile 记 file（SHA-1、权限位、副本只写一次）�
     assert.equal((await captureFile(join(work, 'edge.bin'), captures, 1024)).kind, 'file')
     await mkdir(join(work, 'dir'))
     assert.equal(await captureFile(join(work, 'dir'), captures, 1024), undefined)
-    assert.equal(sameCapture({ kind: 'absent' }, { kind: 'absent' }), true)
-    // 内容一样但权限位不同不算同一份（恢复时权限位也要写回）。
-    assert.equal(sameCapture(first, second), false)
-    assert.equal(sameCapture(first, { ...second, mode: first.mode }), true)
-    assert.equal(sameCapture({ kind: 'oversized' }, { kind: 'oversized' }), false)
-    assert.equal(sameCapture(first, { kind: 'absent' }), false)
   } finally {
     await rm(work, { recursive: true, force: true })
   }
@@ -148,7 +143,7 @@ test('files：previewFiles 列会变的、跳过没变的；restoreFiles 写回�
   }
 })
 
-test('files：写不回去的路径记 changed-after，不算进 restored', async () => {
+test('文件父目录被普通文件替换，保留该文件并报告冲突', async () => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-files-'))
   try {
     const root = join(work, 'root')
@@ -156,12 +151,14 @@ test('files：写不回去的路径记 changed-after，不算进 restored', asyn
     await mkdir(join(root, 'sub'), { recursive: true })
     await writeFile(join(root, 'sub', 'a.txt'), '原来\n')
     const targets = new Map(Object.entries(await captureNow(root, captures, ['sub/a.txt'], 1024)))
+    await writeFile(join(root, 'sub', 'a.txt'), '后来\n')
+    const plan = await planFilesRestore(root, captures, targets, 1024)
     // 之后 sub 整个变成了文件：sub/a.txt 的父路径不是目录，写不回。
     await rm(join(root, 'sub'), { recursive: true })
     await writeFile(join(root, 'sub'), '挡路的文件\n')
-    const result = await restoreFiles(root, captures, targets, 1024)
+    const result = await restoreFiles(root, captures, targets, 1024, plan)
     assert.equal(result.restored, 0)
-    assert.deepEqual(result.skipped, [{ path: 'sub/a.txt', reason: 'changed-after' }])
+    assert.deepEqual(result.skipped, [{ path: 'sub/a.txt', reason: 'changed-since-preview' }])
     assert.equal(await readFile(join(root, 'sub'), 'utf8'), '挡路的文件\n')
   } finally {
     await rm(work, { recursive: true, force: true })
@@ -236,22 +233,24 @@ test('files：写回失败不在工作目录里留 *.dwb-restore-* 文件', asyn
     await mkdir(root, { recursive: true })
     await writeFile(join(root, 'x'), 'content of x\n')
     const targets = new Map(Object.entries(await captureNow(root, captures, ['x'], 1 << 20)))
-    // 目标路径变成了删不掉的目录：rename 失败。
+    await writeFile(join(root, 'x'), 'edited')
+    const plan = await planFilesRestore(root, captures, targets, 1 << 20)
+    // 有独立编辑的目录不能被当成发布目标。
     await rm(join(root, 'x'))
     await mkdir(join(root, 'x'))
-    const result = await restoreFiles(root, captures, targets, 1 << 20)
+    await writeFile(join(root, 'x', 'new'), 'new')
+    const result = await restoreFiles(root, captures, targets, 1 << 20, plan)
     assert.equal(result.restored, 0)
     const litter = (await readdir(root)).filter(name => name.includes('dwb-restore'))
     assert.deepEqual(litter, [], '失败后没有临时文件留下')
-    assert.deepEqual(result.skipped, [{ path: 'x', reason: 'changed-after' }])
+    assert.deepEqual(result.skipped, [{ path: 'x', reason: 'changed-since-preview' }])
+    assert.equal(await readFile(join(root, 'x', 'new'), 'utf8'), 'new')
   } finally {
     await rm(work, { recursive: true, force: true })
   }
 })
 
-// ---- fix#253：抛错时带上已经写回、删掉的路径 ----
-
-test('fix#253 restoreFiles：写回之后核对时读文件出错，报错带上已经写回、删掉的路径', { skip: process.getuid?.() === 0 }, async t => {
+test('预览后文件变得不可读，跳过该项并照常恢复和删除其余项', { skip: process.getuid?.() === 0 }, async t => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-files-'))
   t.after(() => rm(work, { recursive: true, force: true }))
   const root = join(work, 'root')
@@ -260,19 +259,21 @@ test('fix#253 restoreFiles：写回之后核对时读文件出错，报错带上
   await writeFile(join(root, 'a.txt'), 'a 原来\n')
   await writeFile(join(root, 'locked.txt'), 'locked 原来\n')
   const targets = new Map(Object.entries(await captureNow(root, captures, ['a.txt', 'locked.txt', 'new.txt'], 1024)))
-  // 记录里 locked.txt 的权限位只有写：写回之后读不回来，核对时 open 报 EACCES。
-  targets.set('locked.txt', { ...targets.get('locked.txt'), mode: 0o200 })
   await writeFile(join(root, 'a.txt'), 'a 后来\n')
   await writeFile(join(root, 'locked.txt'), 'locked 后来\n')
   await writeFile(join(root, 'new.txt'), '检查点之后新建\n')
-  const error = await restoreFiles(root, captures, targets, 1024).then(() => assert.fail('核对时应该抛错'), caught => caught)
-  assert.equal(error.code, 'EACCES')
-  assert.deepEqual(error.changedPaths, ['a.txt', 'locked.txt', 'new.txt'])
-  assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'a 原来\n', '核对之前已经写回')
+  const plan = await planFilesRestore(root, captures, targets, 1024)
+  await chmod(join(root, 'locked.txt'), 0o200)
+  const result = await restoreFiles(root, captures, targets, 1024, plan)
+  assert.equal(result.restored, 2)
+  assert.deepEqual(result.skipped, [{ path: 'locked.txt', reason: 'permission-denied' }])
+  await chmod(join(root, 'locked.txt'), 0o644)
+  assert.equal(await readFile(join(root, 'locked.txt'), 'utf8'), 'locked 后来\n')
+  assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'a 原来\n')
   await assert.rejects(readFile(join(root, 'new.txt')), /ENOENT/)
 })
 
-test('fix#253 restoreFiles：自己算计划时就出错，一个文件都没写，报错带空的 changedPaths', { skip: process.getuid?.() === 0 }, async t => {
+test('计算计划时文件不可读，计划中的其他文件也不能提前写回', { skip: process.getuid?.() === 0 }, async t => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-files-'))
   const root = join(work, 'root')
   t.after(async () => {
@@ -282,13 +283,27 @@ test('fix#253 restoreFiles：自己算计划时就出错，一个文件都没写
   const captures = join(work, 'captures')
   await mkdir(root, { recursive: true })
   await writeFile(join(root, 'a.txt'), 'a 原来\n')
-  const targets = new Map(Object.entries(await captureNow(root, captures, ['a.txt'], 1024)))
+  const targets = new Map(Object.entries(await captureNow(root, captures, ['new.txt', 'a.txt'], 1024)))
   await writeFile(join(root, 'a.txt'), 'a 后来\n')
+  await writeFile(join(root, 'new.txt'), '独立新建')
   // 现在的 a.txt 读不了：算计划时 open 报 EACCES。
   await chmod(join(root, 'a.txt'), 0o200)
-  const error = await restoreFiles(root, captures, targets, 1024).then(() => assert.fail('算计划时应该抛错'), caught => caught)
-  assert.equal(error.code, 'EACCES')
-  assert.deepEqual(error.changedPaths, [])
+  await assert.rejects(restoreFiles(root, captures, targets, 1024), { code: 'EACCES' })
   await chmod(join(root, 'a.txt'), 0o644)
   assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'a 后来\n', '一个文件都没写')
+  assert.equal(await readFile(join(root, 'new.txt'), 'utf8'), '独立新建')
+})
+
+test('降低上限后已存的大副本在预览和恢复时均跳过，保留现有文件', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dwb-limit-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const captures = join(root, 'copies'), file = join(root, 'data')
+  await writeFile(file, 'earlier content')
+  const targets = new Map([['data', await captureFile(file, captures, 32)]])
+  await writeFile(file, 'new')
+  const preview = await previewFiles(root, captures, targets, 8)
+  const result = await restoreFiles(root, captures, targets, 8)
+  assert.equal(await readFile(file, 'utf8'), 'new')
+  assert.equal(preview[0].reason, 'oversized')
+  assert.deepEqual(result.skipped, [{ path: 'data', reason: 'oversized' }])
 })

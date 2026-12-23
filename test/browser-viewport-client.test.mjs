@@ -334,3 +334,111 @@ test('挂载和撤销：样式、监听整页变化、界面插槽；撤销时�
   assert.equal(log.entryDisposed, true)
   assert.equal(log.slotDisposed, 1)
 })
+
+test('applyBrowserViewport 跳过聊天区无关流式变动并合帧扫描工具栏变动', async t0 => {
+  let queries = 0
+  let callback
+  const frames = []
+  globalThis.document = {
+    createElement: () => ({ dataset: {}, set textContent(_) {}, remove() {} }),
+    head: { appendChild() {} },
+    body: { id: 'body' },
+    querySelectorAll: () => { queries += 1; return [] },
+  }
+  globalThis.MutationObserver = class {
+    constructor(fn) { callback = fn }
+    observe() {}
+    disconnect() {}
+  }
+  const origRaf = globalThis.requestAnimationFrame
+  const origCancel = globalThis.cancelAnimationFrame
+  globalThis.requestAnimationFrame = fn => { frames.push(fn); return frames.length }
+  globalThis.cancelAnimationFrame = () => {}
+  t0.after(() => {
+    delete globalThis.document
+    delete globalThis.MutationObserver
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = origRaf
+    if (origCancel === undefined) delete globalThis.cancelAnimationFrame; else globalThis.cancelAnimationFrame = origCancel
+  })
+  const ctx = {
+    effect: fn => { const d = fn(); return () => d?.() },
+    slots: { inject: (_name, factory) => { factory(); return () => {} }, register: (options, component) => ({ options, component }) },
+  }
+  const dispose = applyBrowserViewport({ ctx, t: key => key })
+  assert.equal(queries, 1, '挂载时初扫一次')
+  const chatNode = { nodeType: 1, childElementCount: 0, matches: () => false, closest: () => null, querySelector: () => null }
+  for (let i = 0; i < 100; i++) {
+    callback([{ target: chatNode, addedNodes: [{ nodeType: 3 }, chatNode], removedNodes: [] }])
+  }
+  assert.equal(frames.length, 0, '无关流式文本和叶子节点不安排扫描')
+  assert.equal(queries, 1)
+  const toolbarNode = { nodeType: 1, childElementCount: 1, matches: () => true, closest: () => null, querySelector: () => null }
+  for (let i = 0; i < 5; i++) {
+    callback([{ target: chatNode, addedNodes: [toolbarNode], removedNodes: [] }])
+  }
+  assert.equal(frames.length, 1, '同帧多次工具栏相关变动只合帧扫一次')
+  frames.pop()()
+  assert.equal(queries, 2)
+  dispose()
+})
+
+test('没有 occurrence 的工具栏也能在同级网页框迟到时挂载，移除后清理', async t => {
+  let observe, viewport, button
+  const root = { nodeType: 1, closest: () => null, querySelector: () => viewport ?? null }
+  const address = { after(node) { button = node } }
+  const form = { parentElement: root, querySelector: () => address, closest: () => null, after() {} }
+  globalThis.document = {
+    head: { appendChild() {} }, body: {},
+    createElement: () => ({ dataset: {}, remove() { if (this === button) button = undefined } }),
+    querySelectorAll: () => [form],
+  }
+  globalThis.MutationObserver = class {
+    constructor(callback) { observe ??= callback }
+    observe() {}
+    disconnect() {}
+  }
+  t.after(() => { delete globalThis.document; delete globalThis.MutationObserver })
+  const dispose = applyBrowserViewport({ ctx: { effect() {} } })
+  t.after(dispose)
+  assert.equal(button, undefined)
+  viewport = { dataset: {}, style: { removeProperty() {} }, querySelector: () => null }
+  const content = { nodeType: 1, childElementCount: 1, matches: () => false,
+    querySelector: selector => selector.includes('_viewport') ? viewport : null }
+  observe([{ target: root, addedNodes: [content] }])
+  await Promise.resolve()
+  assert.equal(button?.dataset.dwbBv, 'host')
+  viewport = undefined
+  observe([{ target: root, removedNodes: [{ nodeType: 1, childElementCount: 0, matches: s => s.includes('_viewport') }] }])
+  await Promise.resolve()
+  assert.equal(button, undefined)
+})
+
+test('FW3-35 保留工具栏换容器时重绑固定尺寸与观察器', async t => {
+  const { browserViewportDom } = await import('../src/client/browser-viewport.js')
+  const style = () => ({ setProperty() {}, removeProperty() {} })
+  const box = () => {
+    const frame = { style: style() }
+    return { frame, style: style(), dataset: {}, clientWidth: 600, clientHeight: 800, querySelector: () => frame }
+  }
+  let viewport = box()
+  const seen = new Set()
+  globalThis.MutationObserver = class {
+    observe(el) { this.el = el; seen.add(el) }
+    disconnect() { seen.delete(this.el) }
+  }
+  t.after(() => { delete globalThis.MutationObserver })
+  const form = { parentElement: { querySelector: () => viewport }, after() {},
+    closest: () => ({ dataset: { sidebarRightOccurrence: 'q' } }), querySelector: () => ({ after() {} }) }
+  const ctl = createBrowserViewportController(browserViewportDom({
+    querySelectorAll: () => [form], createElement: () => ({ dataset: {}, remove() {} }),
+  }))
+  ctl.scan()
+  ctl.setState('occurrence:q', browserViewportPreset('phone'))
+  const expected = viewport.frame.style.width
+  assert.ok(expected)
+  viewport = box()
+  ctl.scan()
+  assert.equal(viewport.frame.style.width, expected)
+  assert.deepEqual([...seen], [viewport])
+  ctl.dispose()
+})

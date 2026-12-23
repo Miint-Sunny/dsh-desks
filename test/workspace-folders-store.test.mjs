@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createFoldersStore, FOLDERS_FILE } from '../lib/workspace-folders-store.js'
@@ -66,4 +66,33 @@ test('清理：只留还登记着的工作区，和指向它们的「可写」',
   store.addExternal('w-gone', '/ext/g')
   store.prune(['w-main', 'w-sub'])
   assert.deepEqual(store.read(), { 'w-main': { externals: ['/ext/a'], writableSubfolders: ['w-sub'] } })
+})
+
+test('审-6 清理写盘失败后内存里的设置不变：权限还原后同一个 store 读到的仍和磁盘一致', { skip: process.getuid?.() === 0 }, (t) => {
+  const path = dir(t)
+  const store = createFoldersStore(path)
+  store.addExternal('w-main', '/ext/a')
+  store.setWritable('w-main', 'w-sub', true)
+  assert.deepEqual(store.read(), { 'w-main': { externals: ['/ext/a'], writableSubfolders: ['w-sub'] } })
+  chmodSync(path, 0o555)
+  assert.throws(() => store.prune([]), /EACCES/)
+  chmodSync(path, 0o755)
+  const onDisk = createFoldersStore(path).read()
+  assert.deepEqual(onDisk, { 'w-main': { externals: ['/ext/a'], writableSubfolders: ['w-sub'] } }, '写盘失败，磁盘上的设置不变')
+  assert.deepEqual(store.read(), onDisk, '同一个 store 读到的和磁盘一致，不把没写成的清理当成已成')
+})
+
+test('FW1-42 原设置读错时不能编辑其他工作区或清理覆盖', t => {
+  const path = dir(t), store = createFoldersStore(path), file = join(path, FOLDERS_FILE)
+  store.addExternal('a', '/saved')
+  const saved = readFileSync(file, 'utf8')
+  chmodSync(file, 0)
+  try {
+    assert.throws(() => store.addExternal('b', '/b'), { code: 'EACCES' })
+  } finally { chmodSync(file, 0o600) }
+  assert.equal(readFileSync(file, 'utf8'), saved)
+  writeFileSync(file, '{')
+  assert.throws(() => store.prune([]))
+  assert.throws(() => store.setWritable('b', 'a', true))
+  assert.equal(readFileSync(file, 'utf8'), '{')
 })

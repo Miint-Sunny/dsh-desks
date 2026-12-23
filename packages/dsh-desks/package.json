@@ -1,0 +1,55 @@
+{
+  "name": "dsh-desks",
+  "version": "0.4.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "Installs Session Desk, Review Desk, Usage Desk and Guard Desk together. 一次安装会话台、评审台、用量台和权限台。",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "session",
+    "code-review",
+    "usage"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Miint-Sunny/dsh-desks.git",
+    "directory": "packages/dsh-desks"
+  },
+  "bugs": {
+    "url": "https://github.com/Miint-Sunny/dsh-desks/issues"
+  },
+  "homepage": "https://github.com/Miint-Sunny/dsh-desks#readme",
+  "type": "module",
+  "exports": {
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/en.json": "./locale/en.json",
+    "./locale/zh.json": "./locale/zh.json"
+  },
+  "files": [
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "dsh-session-desk": "0.4.0",
+    "dsh-review-desk": "0.4.0",
+    "dsh-usage-desk": "0.4.0",
+    "dsh-guard-desk": "0.4.0"
+  }
+}

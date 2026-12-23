@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, readFile, writeFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { createMemoryStore, memoryProject, parseMemoryConfig, memoryEligible } from '../lib/memory-store.js'
 
@@ -39,6 +39,31 @@ test('memory file symlink is refused instead of reading another project',async t
  await assert.rejects(store.view(a),/链接|ELOOP/)
  assert.equal(await readFile(outside,'utf8'),'其他项目')
 })
+
+test('记忆根是目录链接时，不读取外部目录中即使项目头匹配的文件', async t => {
+  const { root, a, b } = await fixture(t)
+  const outside = createMemoryStore({ root: b, maxBytes: 1024 })
+  await outside.write(a, { revision: (await outside.view(a)).revision, content: '外部正文' })
+  const memory = join(root, 'memory')
+  await symlink(b, memory, 'junction')
+  const store = createMemoryStore({ root: memory, maxBytes: 1024 })
+  await assert.rejects(store.view(a), /项目记忆目录不能是链接或文件/)
+})
+
+for (const level of ['数据目录', '记忆根', '项目键目录']) {
+  test(`读取空修订后${level}变为链接，保存不会在目标目录创建任何文件`, async t => {
+    const { root, a, b } = await fixture(t)
+    const data = join(root, 'dsh-workbench'), memory = join(data, 'memory')
+    const store = createMemoryStore({ root: memory, maxBytes: 1024 })
+    const { file, revision } = await store.view(a)
+    const link = { 数据目录: data, 记忆根: memory, 项目键目录: dirname(file) }[level]
+    await mkdir(dirname(link), { recursive: true })
+    await symlink(b, link, 'junction')
+    await assert.rejects(store.write(a, { revision, content: '越界写入' }), /项目记忆目录不能是链接或文件/)
+    assert.deepEqual(await readdir(b), [])
+  })
+}
+
 test('preset exclusions and configuration are explicit',()=>{
  const config=parseMemoryConfig();assert.equal(config.maxBytes,16384)
  for(const agentPreset of ['whale','whale-dream','whale-custom'])assert.equal(memoryEligible({cwd:'/project',agentPreset},config),false)
@@ -47,12 +72,23 @@ test('preset exclusions and configuration are explicit',()=>{
  for(const x of [{maxBytes:0},{maxBytes:1.2},{skipPresets:['']},{skipPresets:'whale'}])assert.throws(()=>parseMemoryConfig(x))
 })
 
-test('子智能体来源或正委派深度排除记忆，普通会话保留', () => {
+test('子智能体或正委派深度排除记忆；侧边对话、rewind 与普通会话保留', () => {
   const config = parseMemoryConfig(), base = { cwd: '/project', agentPreset: 'coding' }
   assert.equal(memoryEligible({ ...base, origin: 'subagent' }, config), false)
   assert.equal(memoryEligible({ ...base, origin: 'subagent', delegationDepth: 0 }, config), false)
+  // 侧边对话继承主对话的前缀：工具清单要和主对话一致，否则前缀缓存全部作废。
+  assert.equal(memoryEligible({ ...base, origin: 'side', delegationDepth: 0 }, config), true)
+  assert.equal(memoryEligible({ ...base, origin: 'rewind', parentSession: 'source', delegationDepth: 0 }, config), true)
   assert.equal(memoryEligible({ ...base, delegationDepth: 1 }, config), false)
   assert.equal(memoryEligible({ ...base, delegationDepth: 3 }, config), false)
   assert.equal(memoryEligible({ ...base, delegationDepth: 0 }, config), true)
   assert.equal(memoryEligible(base, config), true)
+})
+
+test('FW1-18 空项目的初始记忆修订不可跨项目使用', async t => {
+  const { a, b, store } = await fixture(t)
+  const { revision } = await store.view(a)
+  await assert.rejects(store.write(b, { revision, content: 'for-a' }), /已变化/)
+  assert.equal((await store.view(b)).exists, false)
+  assert.equal((await store.write(a, { revision, content: 'for-a' })).exists, true)
 })

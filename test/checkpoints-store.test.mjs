@@ -14,10 +14,10 @@ test('store：meta 读写、损坏答 undefined', async () => {
     const meta = { cwd: '/tmp/repo', root: '/tmp/repo', kind: 'git' }
     await store.writeMeta('s1', meta)
     assert.deepEqual(await store.readMeta('s1'), meta)
-    writeFileSync(join(root, 's1', 'meta.json'), 'not json')
+    writeFileSync(join(root, 's1', 'meta-v2.json'), 'not json')
     assert.equal(await store.readMeta('s1'), undefined)
     // 不完整的 meta 也当没有。
-    writeFileSync(join(root, 's1', 'meta.json'), JSON.stringify({ cwd: '/x' }))
+    writeFileSync(join(root, 's1', 'meta-v2.json'), JSON.stringify({ cwd: '/x' }))
     assert.equal(await store.readMeta('s1'), undefined)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -39,7 +39,7 @@ test('store：jsonl 追加、按 turn 升序取最后一条、坏行跳过并回
     ])
     // 坏行和形状不对的行跳过，各回调一次，好行照常读出。
     writeFileSync(
-      join(root, 's1', 'checkpoints.jsonl'),
+      join(root, 's1', 'checkpoints-v2.jsonl'),
       '{broken\n'
       + JSON.stringify({ turn: 3, seq: 33, time: 3000, kind: 'git', tree: 'b3' }) + '\n'
       + JSON.stringify({ turn: 4, seq: 44, time: 4000, kind: 'git' }) + '\n'
@@ -101,11 +101,11 @@ test('store：restore 写读清、archived 读写、目录列表和删除、obje
     mkdirSync(join(root, 's2', 'objects', 'ab'), { recursive: true })
     writeFileSync(join(root, 's2', 'objects', 'ab', 'blob1'), '12345')
     writeFileSync(join(root, 's2', 'objects', 'info'), '12')
-    assert.equal(await store.sizeBytes('s2'), 7 + statSync(join(root, 's2', 'checkpoints.jsonl')).size)
+    assert.equal(await store.sizeBytes('s2'), 7 + statSync(join(root, 's2', 'checkpoints-v2.jsonl')).size)
     // files 种类的副本也算进占用。
     mkdirSync(join(root, 's2', 'captures'), { recursive: true })
     writeFileSync(join(root, 's2', 'captures', 'c'.repeat(40)), '123')
-    assert.equal(await store.sizeBytes('s2'), 10 + statSync(join(root, 's2', 'checkpoints.jsonl')).size)
+    assert.equal(await store.sizeBytes('s2'), 10 + statSync(join(root, 's2', 'checkpoints-v2.jsonl')).size)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -124,7 +124,7 @@ test('store：同一个会话的写排队，20 条并发追加不交错', async 
     const entries = await store.readEntries('s1')
     assert.equal(entries.length, 20)
     assert.deepEqual(entries.map(entry => entry.turn), [...Array(20).keys()])
-    const raw = readFileSync(join(root, 's1', 'checkpoints.jsonl'), 'utf8')
+    const raw = readFileSync(join(root, 's1', 'checkpoints-v2.jsonl'), 'utf8')
     const lines = raw.split('\n').filter(line => line !== '')
     assert.equal(lines.length, 20)
     for (const line of lines) assert.doesNotThrow(() => JSON.parse(line))
@@ -152,12 +152,12 @@ test('store：files 种类同一轮增量追加，读时合并成一条（不再
     assert.equal(entries[0].turn, 1)
     assert.equal(Object.keys(entries[0].captures).length, 400, '增量合起来是整张表')
     // 每行只带自己那一个捕获，整份 jsonl 远小于「每文件重复整张表」的写法。
-    const lines = readFileSync(join(root, 's1', 'checkpoints.jsonl'), 'utf8').split('\n').filter(line => line !== '')
+    const lines = readFileSync(join(root, 's1', 'checkpoints-v2.jsonl'), 'utf8').split('\n').filter(line => line !== '')
     assert.equal(lines.length, 401)
     for (const line of lines.slice(1)) {
       assert.equal(Object.keys(JSON.parse(line).captures).length, 1)
     }
-    assert.ok(statSync(join(root, 's1', 'checkpoints.jsonl')).size < 120_000, '400 个文件的记录不再是 7.6 MB 级别')
+    assert.ok(statSync(join(root, 's1', 'checkpoints-v2.jsonl')).size < 120_000, '400 个文件的记录不再是 7.6 MB 级别')
     // 后一条同路径的捕获把先一条顶掉（同一轮里重复碰到的路径取最后那次）。
     await store.appendEntry('s1', { turn: 1, seq: 10, time: 1000, kind: 'files', captures: { 'src/module-0.js': { kind: 'absent' } } })
     const merged = await store.readEntries('s1')
@@ -175,9 +175,9 @@ test('store：sizeBytes 把会话目录整个算进去（jsonl、meta、restore 
     await store.appendEntry('s1', { turn: 1, seq: 10, time: 1000, kind: 'files', captures: { 'a.txt': { kind: 'absent' } } })
     await store.writeMeta('s1', { cwd: '/x', root: '/x', kind: 'files' })
     await store.writeRestore('s1', { time: 1, turn: 1, captures: {} })
-    const jsonlSize = statSync(join(root, 's1', 'checkpoints.jsonl')).size
+    const jsonlSize = statSync(join(root, 's1', 'checkpoints-v2.jsonl')).size
     const total = await store.sizeBytes('s1')
-    assert.ok(total >= jsonlSize + statSync(join(root, 's1', 'meta.json')).size, 'jsonl 和 meta 都算进占用')
+    assert.ok(total >= jsonlSize + statSync(join(root, 's1', 'meta-v2.json')).size, 'jsonl 和 meta 都算进占用')
     // 会话目录的修改时间能读出来（清理的过期判断用）。
     assert.ok(Number.isSafeInteger(await store.sessionMtime('s1')))
     assert.equal(await store.sessionMtime('nope'), undefined)

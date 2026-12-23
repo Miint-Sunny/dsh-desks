@@ -74,3 +74,14 @@ test('今日总量为零不标明细异常，概览判断不受新配置影响',
  const {breakdown:b,...newOverview}=buildOverview([d],{...config,anomalyMinShare:1},{now})
  assert.deepEqual(newOverview,oldOverview)
 })
+
+test('只有重试或结束记录的同分项按完整日志首次出现排序，只统计窗口内记录', () => {
+  for (const key of ['retryLog', 'turnEnds']) {
+    const records = ['A', 'B', 'A'].map((s, i) => ({ s, p: s, kind: 'error', day: i ? '2026-11-06' : '2026-01-01' }))
+    const data = usageBreakdown({ rows: [], tools: [], sessions: [], retryLog: [], turnEnds: [],
+      [key]: records, today: '2026-11-06', hour: 11, config })
+    assert.deepEqual(data.sessions.map(s => s.id), ['A', 'B'])
+    assert.deepEqual(data.providers.map(p => p.name), ['A', 'B'])
+    assert.deepEqual(data.providers.map(p => key === 'retryLog' ? p.retries : p.errors), [1, 1])
+  }
+})

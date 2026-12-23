@@ -19,6 +19,7 @@ function setup({ config = {} } = {}) {
   const calls = []
   const logged = []
   const host = {
+    parent: a => a.parent,
     roots: () => [...agents.values()].filter(a => a.root),
     get: id => agents.get(id),
     allowed: a => a.preset !== 'whale',
@@ -31,7 +32,6 @@ function setup({ config = {} } = {}) {
     measure: a => ({ total: a.used, compactable: a.compactable, nodes: a.nodes, firstIndex: 0, balancedBefore: () => true, window: 1_000_000, output: 384_000, official: 550_464 }),
     prune: a => { calls.push({ op: 'prune', id: a.id }); if (a.afterPrune !== undefined) a.used = a.afterPrune },
     compactNow: (a, signal) => { calls.push({ op: 'now', id: a.id, signal }); return a.onCompact ? a.onCompact(signal) : Promise.resolve({ shadowedTokenCount: 100_000 }) },
-    compactRegion: (start, end, a, signal) => { calls.push({ op: 'region', id: a.id, start, end, signal }); return a.onRegion ? a.onRegion() : Promise.resolve({ shadowedTokenCount: 50_000 }) },
   }
   const service = createCompactionService({
     host,
@@ -303,83 +303,6 @@ test('恢复默认时定时器取消', t => {
   assert.equal(s.service.view('a').settings.overridden, false)
 })
 
-test('空闲时选了比用量低的工作线：马上压，不等', async t => {
-  const s = setup(); t.after(s.cleanup)
-  s.add('a')
-  s.service.setSession('a', { work: 300_000 })
-  await s.settle()
-  assert.equal(nowCalls(s).length, 1)
-})
-
-test('工作线比用量高时选了不压', async t => {
-  const s = setup(); t.after(s.cleanup)
-  s.add('a')
-  s.service.setSession('a', { work: 400_000 })
-  await s.settle()
-  assert.equal(nowCalls(s).length, 0)
-})
-
-test('运行中选了比用量低的工作线：下一步开始前压，留尾部', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running', used: 350_000 })
-  s.service.setSession('a', { work: 300_000 })
-  await s.settle()
-  assert.equal(nowCalls(s).length, 0)
-  await s.service.preStep(a, new AbortController().signal)
-  const region = s.calls.find(c => c.op === 'region')
-  assert.deepEqual([region.start, region.end], [0, 1])
-})
-
-test('工作线：修剪后已经低于线就不压', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running', afterPrune: 250_000 })
-  s.service.setSession('a', { work: 300_000 })
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.some(c => c.op === 'prune'), true)
-  assert.equal(s.calls.some(c => c.op === 'region'), false)
-})
-
-test('工作线默认关闭时每步只查一下，不量不压', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running', measure: () => assert.fail('不该量') })
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.length, 0)
-})
-
-test('工作线：这一轮失败一次就不再试，下一轮再说，也不打断这一轮', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running' })
-  s.service.setSession('a', { work: 300_000 })
-  a.onRegion = async () => { throw new Error('boom') }
-  await s.service.preStep(a, new AbortController().signal)
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.filter(c => c.op === 'region').length, 1)
-  assert.equal(s.logged.length, 1)
-  await s.advance(MIN)
-  a.status = 'idle'; a.used = 100_000; a.lastTurn = { kind: 'completed', at: s.clock.now }; s.service.status(a, 'idle')
-  a.status = 'running'; a.used = 350_000; s.service.status(a, 'running'); a.onRegion = undefined
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.filter(c => c.op === 'region').length, 2)
-})
-
-test('工作线：高于官方线的不管，交给官方', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running', used: 620_000 })
-  s.service.setSession('a', { work: 600_000 })
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.some(c => c.op === 'region'), false)
-})
-
-test('工作线：示例助手和子代理不管', async t => {
-  const s = setup(); t.after(s.cleanup)
-  s.service.setDefaults({ work: 100_000 })
-  const whale = s.add('whale-main', { preset: 'whale', status: 'running' })
-  const child = s.add('child', { root: false, status: 'running' })
-  await s.service.preStep(whale, new AbortController().signal)
-  await s.service.preStep(child, new AbortController().signal)
-  assert.equal(s.calls.length, 0)
-})
-
 test('卸载时定时器清掉，压到一半的中止', async t => {
   const s = setup(); t.after(s.cleanup)
   const a = s.add('a'); s.add('b')
@@ -408,6 +331,18 @@ function promptSetup(prompt, allowed = true) {
   return { swap, sent, official, request }
 }
 
+test('提示词：选了替换却认不出官方说明时提醒一次，选官方原文时不提醒', () => {
+  const warned = []
+  const make = selection => createPromptSwap({ prompt: () => ({ selection, custom: '' }), allowed: () => true, extra: () => undefined, warn: text => warned.push(text) })
+  const request = { purpose: 'compaction', sessionId: 's', messages: [{ role: 'user', content: [{ type: 'text', text: 'A new official instruction.' }] }] }
+  const seven = make('seven')
+  assert.equal(seven(request), undefined)
+  assert.equal(seven(request), undefined)
+  assert.equal(warned.length, 1)
+  assert.equal(make('official')(request), undefined)
+  assert.equal(warned.length, 1)
+})
+
 test('提示词：名单外的预设保持官方原文', () => {
   const p = promptSetup({ selection: 'seven', custom: '' }, false)
   assert.equal(p.swap(p.request()), undefined)
@@ -422,40 +357,11 @@ test('提示词：自定义文字以官方开头时不会反复替换', () => {
 })
 
 test('配置拒绝未知键和不合法的值', () => {
-  for (const bad of [{ nope: 1 }, { dir: '' }, { dir: 1 }, { presets: 'standard' }, { presets: [''] }, { minCompactable: 0 }, { timeoutMs: -1 }, { retainRatio: 1 }, { idleChoices: [] }, { idleChoices: [0.5] }, { cacheNotes: { x: 1 } }, null, []]) {
+  for (const bad of [{ nope: 1 }, { dir: '' }, { dir: 1 }, { presets: 'standard' }, { presets: [''] }, { minCompactable: 0 }, { timeoutMs: -1 }, { retainRatio: 1 }, { retainDivisor: 5 }, { idleChoices: [] }, { idleChoices: [0.5] }, { cacheNotes: { x: 1 } }, null, []]) {
     assert.throws(() => parseCompactionConfig(bad), /compaction config/, JSON.stringify(bad))
   }
   assert.deepEqual(parseCompactionConfig().presets, ['standard', 'dsh-workbench-coding', 'dsh-workbench-full'])
   assert.deepEqual(parseCompactionConfig({ idleChoices: [1] }).idleChoices, [1])
-})
-
-test('工作线：能压的太少时不花这次钱，这一轮不再试', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running', used: 350_000, nodes: [{ seq: 0, tokens: 1_000 }, { seq: 1, tokens: 1_000 }, { seq: 2, tokens: 348_000 }] })
-  s.service.setSession('a', { work: 300_000 })
-  await s.service.preStep(a, new AbortController().signal)
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.some(c => c.op === 'region'), false)
-})
-
-test('工作线：单条消息比线还大、压完还在线上时，这一轮不再反复压', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running', used: 350_000 })
-  s.service.setSession('a', { work: 300_000 })
-  await s.service.preStep(a, new AbortController().signal)
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.filter(c => c.op === 'region').length, 1)
-})
-
-test('工作线：压完回到线下时，同一轮后面再到线还能压', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running', used: 350_000 })
-  a.onRegion = async () => { a.used = 100_000; return { shadowedTokenCount: 250_000 } }
-  s.service.setSession('a', { work: 300_000 })
-  await s.service.preStep(a, new AbortController().signal)
-  a.used = 350_000
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.filter(c => c.op === 'region').length, 2)
 })
 
 test('同一段空闲只试一次：官方又发 idle 事件时不重复压，压完的说明还在', async t => {
@@ -481,36 +387,6 @@ test('同一段空闲里用户改了设置，按新设置再算', async t => {
   assert.equal(s.service.view('a').runtime.state, 'done')
   s.service.setSession('a', { idle: null })
   assert.equal(s.service.view('a').runtime.state, 'off')
-})
-
-test('工作线：失败标记跟着轮次走，下一轮开始时 idle 事件还没到也能再试', async t => {
-  const s = setup(); t.after(s.cleanup)
-  const a = s.add('a', { status: 'running' })
-  s.service.setSession('a', { work: 300_000 })
-  a.onRegion = async () => { throw new Error('boom') }
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.filter(c => c.op === 'region').length, 1)
-  a.onRegion = undefined
-  a.lastTurn = { kind: 'completed', at: T0 + MIN }
-  await s.service.preStep(a, new AbortController().signal)
-  assert.equal(s.calls.filter(c => c.op === 'region').length, 2)
-})
-
-test('W-012 immediate work compaction clears the idle deadline and timer before cancellation', async t => {
-  const s = setup(); t.after(s.cleanup); t.after(() => s.service.dispose())
-  const a = s.add('a')
-  a.onCompact = signal => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
-  s.service.setSession('a', { idle: 100_000, work: 300_000 })
-  assert.equal(s.service.view('a').runtime.state, 'compacting')
-  assert.equal(s.service.view('a').runtime.dueAt, undefined)
-  assert.equal(s.clock.timers.size, 1, 'only the operation timeout remains')
-  s.service.cancel('a')
-  await s.settle()
-  assert.equal(s.service.view('a').runtime.state, 'cancelled')
-  assert.equal(s.service.view('a').runtime.dueAt, undefined)
-  assert.equal(s.clock.timers.size, 0)
-  await s.advance(60 * MIN)
-  assert.equal(nowCalls(s).length, 1)
 })
 
 test('W-012 cancelling a queued session removes its deadline and pending request', async t => {
@@ -549,3 +425,70 @@ for (const reason of ['cooldown', 'below']) {
     assert.equal(s.clock.timers.size, 0)
   })
 }
+
+test('等待和排队期间改预设或替换实例后，原定时器不能压缩', async t => {
+  for (const change of ['preset', 'instance', 'queued']) {
+    const s = setup()
+    t.after(s.cleanup)
+    const block = Promise.withResolvers()
+    if (change === 'queued') {
+      s.add('first', { onCompact: () => block.promise })
+      s.service.setSession('first', { idle: 300_000 })
+    }
+    const agent = s.add('target')
+    s.service.setSession('target', { idle: 300_000 })
+    if (change === 'queued') {
+      await s.advance(30 * MIN)
+      assert.equal(s.service.view('target').runtime.state, 'queued')
+    }
+    if (change === 'instance') s.add('target')
+    else agent.preset = 'whale'
+    if (change === 'queued') {
+      block.resolve(null)
+      await s.settle()
+    } else await s.advance(30 * MIN)
+    assert.ok(!nowCalls(s).some(call => call.id === 'target'), change)
+  }
+})
+
+test('闲时设置仍继承父会话的分钟值，重置后重新跟随', async t => {
+  const s = setup()
+  t.after(s.cleanup)
+  s.add('a')
+  s.add('b', { parent: 'a' })
+  s.service.setSession('a', { idle: 100000, idleMinutes: 15 })
+  s.service.setSession('b', { idle: null })
+  assert.deepEqual(s.service.view('b').settings, { idle: null, idleMinutes: 15, overridden: true })
+  s.service.setDefaults({ idle: null })
+  assert.equal(s.service.view('b').settings.idle, null)
+  s.service.resetSession('b')
+  assert.equal(s.service.view('b').settings.idle, 100000)
+})
+
+test('FW1-8 调整父会话后继承的分叉重新排定，旧定时器不压缩', async t => {
+  const s = setup()
+  t.after(s.cleanup)
+  s.add('a')
+  const b = s.add('b', { parent: 'a' })
+  s.service.setSession('a', { idle: 100000, idleMinutes: 15 })
+  s.service.status(b, 'idle')
+  s.service.setSession('a', { idleMinutes: 120 })
+  assert.equal(s.service.view('b').runtime.dueAt, T0 + 120 * MIN)
+  await s.advance(15 * MIN)
+  assert.equal(s.calls.length, 0)
+  s.service.resetSession('a')
+  assert.equal(s.service.view('b').runtime.state, 'off')
+})
+
+test('FW1-9 读取活动失败终止当前计划并记录错误', async t => {
+  const s = setup()
+  t.after(s.cleanup)
+  const a = s.add('a')
+  Object.defineProperty(a, 'activity', { get() { throw new Error('activity failed') } })
+  s.service.setSession('a', { idle: 100000 })
+  s.clock.now += 30 * MIN
+  await [...s.clock.timers][0].fn()
+  assert.equal(s.service.view('a').runtime.state, 'failed')
+  assert.ok(s.logged.some(m => m.includes('activity failed')))
+  assert.equal(nowCalls(s).length, 0)
+})

@@ -29,12 +29,31 @@ function Icon({ meta, size }) {
 }
 
 /**
+ * 提供商目录里的名字按哪种语言取：跟着词典，界面上的字是哪种语言就用哪种。
+ * @param {object} app 插件的共享对象。
+ * @returns {'zh' | 'en'} 语言。
+ */
+function catalogLang(app) {
+  return app.t('catalogLang') === 'en' ? 'en' : 'zh'
+}
+
+/**
+ * 拼接几项文字用的标点：list 并列的几项，clause 并列的分句，sentence 两句之间，colon 名称和值之间。
+ * @param {object} app 插件的共享对象。
+ * @returns {{ list: string, clause: string, sentence: string, colon: string }} 标点。
+ */
+function punctuation(app) {
+  return catalogLang(app) === 'en' ? { list: ', ', clause: '; ', sentence: ' ', colon: ': ' } : { list: '、', clause: '；', sentence: '', colon: '：' }
+}
+
+/**
  * 一行在界面上的名字、标签、域名和图标。
+ * @param {object} app 插件的共享对象。
  * @param {object} row 拼好的行。
  * @returns {object} routeMeta 的结果。
  */
-function metaOf(row) {
-  return routeMeta(row.entry.provider, row.entry)
+function metaOf(app, row) {
+  return routeMeta(row.entry.provider, row.entry, catalogLang(app))
 }
 
 /**
@@ -68,9 +87,21 @@ function statusOf(app, snapshot, row) {
   const facts = catalogFactsOf(row.entry.provider, snapshot.catalog)
   const status = rowStatus(row, { check, catalogFailure: facts.failure })
   const text = status.key === 'statusCheckFailed'
-    ? app.t('statusCheckFailed', { reason: reasonText(app, check, metaOf(row), true) })
+    ? app.t('statusCheckFailed', { reason: reasonText(app, check, metaOf(app, row), true) })
     : app.t(status.key, status.vars)
   return { key: status.key, tone: status.tone, text }
+}
+
+/**
+ * 列表行上用的状态：目录报错的原文太长，行上只写一句短文案，完整报错留在详情页。
+ * @param {object} app 插件的共享对象。
+ * @param {object} snapshot 页面快照。
+ * @param {object} row 拼好的行。
+ * @returns {{ key: string, tone: string, text: string }} 状态。
+ */
+function rowStatusOf(app, snapshot, row) {
+  const status = statusOf(app, snapshot, row)
+  return status.key === 'statusCatalogError' ? { ...status, text: app.t('statusCatalogErrorShort') } : status
 }
 
 function State({ status }) {
@@ -129,21 +160,6 @@ function formatClock(app, at) {
 }
 
 /**
- * 详情页密钥框的状态：已配置、已检测到环境变量或未配置。
- * @param {object} row 拼好的行。
- * @returns {{ state: 'configured' | 'env' | 'unset', envName?: string }} 状态。
- */
-function keyStateOf(row) {
-  const info = row.apiKeyEnv !== undefined ? row.credential : row.derivedCredential
-  if (info?.configured === true) return info.source === 'env' ? { state: 'env', envName: keyRefOf(row) } : { state: 'configured' }
-  if (row.apiKeyEnv === undefined) {
-    const detected = Object.entries(row.credentialChecks ?? {}).find(([, check]) => check.configured)
-    if (detected !== undefined) return { state: 'env', envName: detected[0] }
-  }
-  return { state: 'unset' }
-}
-
-/**
  * 这一家要不要 API 密钥：配置里点名了凭据，或者目录说它读环境变量里的 key。
  * @param {object} row 拼好的行。
  * @returns {boolean} 需要时为 true。
@@ -164,7 +180,7 @@ function sharersLabel(app, snapshot, users) {
   const names = [...new Set(users.map((user) => {
     const named = snapshot.rows.find(candidate => candidate.entry.provider === user)
     const row = named?.companionOf === undefined ? named : snapshot.rows.find(candidate => candidate.entry.provider === named.companionOf.origin) ?? named
-    return row === undefined ? user : metaOf(row).name
+    return row === undefined ? user : metaOf(app, row).name
   }))]
   return names.length === 1 ? names[0] : spaced(app.t('keySharers', { provider: names[0], count: names.length, more: names.length - 1 }))
 }
@@ -185,12 +201,12 @@ function keyRefTakenText(app, snapshot, ref, users, key) {
 
 /**
  * 中文和英文、数字之间留一个空格（DESIGN.md 的排版规矩）。提供商的名字可能是中文也可能是英文，
- * 所以带名字的句子在占位符两边不写空格，填好名字以后再按两边的字补。
+ * 词条里的占位符两边都写空格，填好名字以后按两边的字处理：两边都是中文时去掉，中英文相接处补上。
  * @param {string} text 填好占位符的句子。
- * @returns {string} 补好空格的句子。
+ * @returns {string} 空格处理好的句子。
  */
 function spaced(text) {
-  return text.replace(/(\p{Script=Han})([A-Za-z0-9])/gu, '$1 $2').replace(/([A-Za-z0-9])(\p{Script=Han})/gu, '$1 $2')
+  return text.replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, '').replace(/(\p{Script=Han})([A-Za-z0-9])/gu, '$1 $2').replace(/([A-Za-z0-9])(\p{Script=Han})/gu, '$1 $2')
 }
 
 /**
@@ -247,11 +263,11 @@ function shareNoteOf(app, info, ref, provider) {
 
 /**
  * 顺次用 `credentials.describe` 跳过凭据库/环境里已经存在的名字（没人引用的旧凭据或环境变量，feat#174）。
- * 每批最多查 16 个候选（远低于服务端 64 的单批上限），找到第一个 `configured !== true` 的即停；查询失败时回退到只按当前行躲开的名字。
+ * 每批最多查 16 个候选（远低于服务端 64 的单批上限），找到第一个 `configured === false` 的即停，查不到可用的名字时停下。
  * @param {(refs: string[]) => Promise<{ ok: boolean, value?: Record<string, { configured?: boolean }> }>} describeCredentials 查询接口。
  * @param {readonly object[]} rows 拼好的行。
  * @param {string} ref 被占用的凭据名。
- * @returns {Promise<string>} 可用的新凭据名。
+ * @returns {Promise<string | undefined>} 确认可用的新凭据名。
  */
 async function probeSeparateKeyRef(describeCredentials, rows, ref) {
   const taken = []
@@ -259,13 +275,13 @@ async function probeSeparateKeyRef(describeCredentials, rows, ref) {
     const candidates = []
     for (let index = 0; index < 16; index += 1) candidates.push(separateKeyRef(rows, ref, [...taken, ...candidates]))
     const answer = await describeCredentials(candidates)
-    if (!answer?.ok) return separateKeyRef(rows, ref, taken)
+    if (!answer?.ok) return undefined
     for (const candidate of candidates) {
-      if (answer.value?.[candidate]?.configured !== true) return candidate
+      if (answer.value?.[candidate]?.configured === false) return candidate
       taken.push(candidate)
     }
   }
-  return separateKeyRef(rows, ref, taken)
+  return undefined
 }
 
 /**
@@ -274,25 +290,52 @@ async function probeSeparateKeyRef(describeCredentials, rows, ref) {
  * @param {readonly object[]} rows 拼好的行。
  * @param {string} ref 原凭据名。
  * @param {boolean} active 当前是否存在凭据名冲突。
- * @param {string | undefined} fixed 已写进配置的凭据名（不再变动、不重查）。
- * @returns {{ ref: string, pending: boolean }} 新凭据名，以及是否还在等 `describeCredentials` 返回。
+ * @returns {{ ref: string, pending: boolean, retry?: Function }} 新凭据名，以及是否还在等 `describeCredentials` 返回。
  */
-function useSeparateKeyRef(app, rows, ref, active, fixed) {
+function useSeparateKeyRef(app, rows, ref, active) {
   const fallback = separateKeyRef(rows, ref)
   const describe = app.ops?.describeCredentials
   const [resolved, setResolved] = useState(undefined)
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
-    if (!active || fixed !== undefined || describe === undefined) return undefined
+    if (!active) return undefined
     let live = true
-    void probeSeparateKeyRef(describe, rows, ref).then((next) => {
-      if (live) setResolved({ ref, rows, value: next })
+    void probeSeparateKeyRef(describe, rows, ref).catch(() => undefined).then((next) => {
+      if (live) setResolved({ ref, rows, attempt, value: next })
     })
     return () => { live = false }
-  }, [active, fixed, ref, rows, describe])
-  if (fixed !== undefined) return { ref: fixed, pending: false }
-  if (!active || describe === undefined) return { ref: fallback, pending: false }
-  if (resolved !== undefined && resolved.ref === ref && resolved.rows === rows) return { ref: resolved.value, pending: false }
+  }, [active, ref, rows, describe, attempt])
+  if (!active) return { ref: fallback, pending: false }
+  if (resolved?.ref === ref && resolved?.rows === rows && resolved?.attempt === attempt) {
+    if (resolved.value !== undefined) return { ref: resolved.value, pending: false, refresh: () => setAttempt(n => n + 1) }
+    return { ref: fallback, pending: true, retry: () => setAttempt(n => n + 1) }
+  }
   return { ref: fallback, pending: true }
+}
+
+/** 已经写入引用但密钥未写成。只有仍然空闲的名字可以原地补存。 */
+function useKeyDestination(app, rows, ref, shared, committed) {
+  const [taken, setTaken] = useState()
+  const [selected, select] = useState()
+  const occupied = committed && !shared && (taken === ref || credentialInfoOf(rows, ref)?.configured === true)
+  const separate = useSeparateKeyRef(app, rows, ref, shared || occupied)
+  const replacement = occupied && !separate.pending && selected?.from === ref && selected.to === separate.ref
+    ? separate.ref : undefined
+  return {
+    ...separate, occupied, replacement, blocked: occupied && !replacement,
+    markTaken() { setTaken(ref); select(undefined) },
+    control: disabled => !occupied ? null : h('div', { className: 'dms-note' },
+      h('span', null, app.t('keyRetryOccupied', { ref })),
+      separate.retry ? h(SeparateKeyRetry, { app, retry: separate.retry })
+        : replacement ? h('span', null, app.t('keyRetryTarget', { ref: replacement }))
+          : h(ui.Button, { variant: 'outline', size: 'sm', disabled: disabled || separate.pending,
+              onClick: () => select({ from: ref, to: separate.ref }) }, app.t('keySeparateOption'))),
+  }
+}
+
+function SeparateKeyRetry({ app, retry }) {
+  return retry === undefined ? null : h('div', { className: 'dms-note dms-err', role: 'alert' },
+    app.t('keyProbeFailed'), h(ui.Button, { variant: 'outline', size: 'sm', onClick: retry }, app.t('retry')))
 }
 
 /**

@@ -1,0 +1,145 @@
+- insert:
+    - id: dsh-session-desk-bundle-guard
+      name: 'dsh-session-desk/collection/bundle-guard'
+      group: true
+      config: []
+    - id: dsh-session-desk-bundle-status
+      name: 'dsh-session-desk/collection/bundle-guard'
+      inject: [dsh-session-desk.bundle-state]
+      config: { bundle: dsh-session-desk, report: true }
+    - id: dsh-session-desk-bundle
+      name: '@deepseek-ai/cordis-plugin-group'
+      group: true
+      inject: [dsh-session-desk.bundle-allowed]
+      config: []
+- id: dsh-session-desk-bundle
+  insert:
+    - id: dsh-session-desk-root
+      name: 'dsh-session-desk'
+    - id: dsh-workbench-tasks
+      name: 'dsh-session-desk/collection/tasks'
+    - id: dsh-workbench-notify
+      name: 'dsh-session-desk/collection/notify'
+    - id: dsh-workbench-rerun
+      name: 'dsh-session-desk/collection/rerun'
+    - id: dsh-workbench-reply
+      name: 'dsh-session-desk/collection/reply'
+    - id: dsh-workbench-find
+      name: 'dsh-session-desk/collection/find'
+    - id: dsh-workbench-organize
+      name: 'dsh-session-desk/collection/organize'
+    - id: dsh-workbench-checkpoints
+      name: 'dsh-session-desk/collection/checkpoints'
+    - id: dsh-workbench-keep-awake
+      name: 'dsh-session-desk/collection/keep-awake'
+    - id: dsh-workbench-command-palette
+      name: 'dsh-session-desk/collection/command-palette'
+    - id: dsh-workbench-attention
+      name: 'dsh-session-desk/collection/attention'
+    - id: dsh-workbench-turn-nav
+      name: 'dsh-session-desk/collection/turn-nav'
+    - id: dsh-workbench-session-cards
+      name: 'dsh-session-desk/collection/session-cards'
+    - id: dsh-workbench-session-title
+      name: 'dsh-session-desk/collection/session-title'
+    - id: dsh-workbench-busy
+      name: 'dsh-session-desk/collection/busy'
+    - id: dsh-workbench-session-keys
+      name: 'dsh-session-desk/collection/session-keys'
+    - id: dsh-workbench-ask
+      name: 'dsh-session-desk/collection/ask'
+- insert:
+    - id: dsh-review-desk-bundle-guard
+      name: 'dsh-review-desk/collection/bundle-guard'
+      group: true
+      config: []
+    - id: dsh-review-desk-bundle-status
+      name: 'dsh-review-desk/collection/bundle-guard'
+      inject: [dsh-review-desk.bundle-state]
+      config: { bundle: dsh-review-desk, report: true }
+    - id: dsh-review-desk-bundle
+      name: '@deepseek-ai/cordis-plugin-group'
+      group: true
+      inject: [dsh-review-desk.bundle-allowed]
+      config: []
+- id: dsh-review-desk-bundle
+  insert:
+    - id: dsh-review-desk-root
+      name: 'dsh-review-desk'
+    - id: dsh-workbench-review
+      name: 'dsh-review-desk/collection/review'
+    - id: dsh-workbench-plan
+      name: 'dsh-review-desk/collection/plan'
+    - id: dsh-workbench-pages
+      name: 'dsh-review-desk/collection/pages'
+    - id: dsh-workbench-browser-viewport
+      name: 'dsh-review-desk/collection/browser-viewport'
+    - id: dsh-workbench-git-commands
+      name: 'dsh-review-desk/collection/git-commands'
+- insert:
+    - id: dsh-usage-desk-bundle-guard
+      name: 'dsh-usage-desk/collection/bundle-guard'
+      group: true
+      config: []
+    - id: dsh-usage-desk-bundle-status
+      name: 'dsh-usage-desk/collection/bundle-guard'
+      inject: [dsh-usage-desk.bundle-state]
+      config: { bundle: dsh-usage-desk, report: true }
+    - id: dsh-usage-desk-bundle
+      name: '@deepseek-ai/cordis-plugin-group'
+      group: true
+      inject: [dsh-usage-desk.bundle-allowed]
+      config: []
+- id: dsh-usage-desk-bundle
+  insert:
+    - id: dsh-usage-desk-root
+      name: 'dsh-usage-desk'
+    - id: dsh-workbench-usage
+      name: 'dsh-usage-desk/collection/usage'
+    - id: dsh-workbench-quota
+      name: 'dsh-usage-desk/collection/quota'
+    - id: dsh-workbench-context
+      name: 'dsh-usage-desk/collection/context'
+    - id: dsh-workbench-compaction
+      name: 'dsh-usage-desk/collection/compaction'
+    - id: dsh-workbench-model-settings
+      name: 'dsh-usage-desk/collection/model-settings'
+    - id: dsh-workbench-opencode-session
+      name: 'dsh-usage-desk/collection/opencode-session'
+    - id: dsh-workbench-model-switch
+      name: 'dsh-usage-desk/collection/model-switch'
+- insert:
+    - id: dsh-guard-desk-bundle-guard
+      name: 'dsh-guard-desk/collection/bundle-guard'
+      group: true
+      config: []
+    - id: dsh-guard-desk-bundle-status
+      name: 'dsh-guard-desk/collection/bundle-guard'
+      inject: [dsh-guard-desk.bundle-state]
+      config: { bundle: dsh-guard-desk, report: true }
+    - id: dsh-guard-desk-bundle
+      name: '@deepseek-ai/cordis-plugin-group'
+      group: true
+      inject: [dsh-guard-desk.bundle-allowed]
+      config: []
+- id: dsh-guard-desk-bundle
+  insert:
+    - id: dsh-guard-desk-root
+      name: 'dsh-guard-desk'
+    - id: dsh-workbench-memory
+      name: 'dsh-guard-desk/collection/memory'
+    - id: dsh-workbench-mcp
+      name: 'dsh-guard-desk/collection/mcp'
+    - id: dsh-workbench-approval-rules
+      name: 'dsh-guard-desk/collection/approval-rules'
+    - id: dsh-workbench-workspace-trust
+      name: 'dsh-guard-desk/collection/workspace-trust'
+      disabled: true
+    - id: dsh-workbench-presets
+      name: 'dsh-guard-desk/collection/presets'
+    - id: dsh-workbench-tool-discovery
+      name: 'dsh-guard-desk/collection/tool-discovery'
+    - id: dsh-workbench-workspace-folders
+      name: 'dsh-guard-desk/collection/workspace-folders'
+    - id: dsh-workbench-workspace-guard
+      name: 'dsh-guard-desk/collection/workspace-guard'

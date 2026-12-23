@@ -1,4 +1,4 @@
-/** API 密钥格式、Provider ID 和 API 地址的判断（凭据名的规则在 lib/model-settings/key-ref.js）；规则照 DSH 0.2.1-rc.5 内置模型页（MIT，见 NOTICE 和 README「第三方来源」）。 */
+/** API 密钥格式、Provider ID 和 API 地址的判断（凭据名的规则在 lib/model-settings/key-ref.js）；规则照 DSH 0.2.1-rc.5 内置模型页（MIT，见 NOTICE）。 */
 
 const LEGAL_API_KEY = /^[\x21-\x7E]+$/
 const ENV_LINE = /^[A-Z][A-Z0-9_]*=[^=]/

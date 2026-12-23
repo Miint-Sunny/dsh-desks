@@ -4,12 +4,12 @@ import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { presetHost } from './helpers/preset-host.mjs'
+import { presetHost, presetHostAvailable } from './helpers/preset-host.mjs'
 
 const modeIds = ['dsh-workbench-coding', 'dsh-workbench-full']
 
 test('chore136 standalone workbench exposes healthy Code and Full modes without LSP or a generated bundle',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
     const result = await presetHost()
     const modes = result.roster.filter(preset => ['dsh-workbench-coding', 'dsh-workbench-full'].includes(preset.id))
     assert.deepEqual(modes.map(preset => preset.id), ['dsh-workbench-coding', 'dsh-workbench-full'])
@@ -28,7 +28,7 @@ test('chore136 standalone workbench exposes healthy Code and Full modes without 
 
 for (const [version, ready] of [['0.2.2-rc.3', true], ['0.2.2-rc.2', false]]) {
   test(`chore136 ${version} LSP packages keep both modes healthy with LSP ${ready ? 'enabled' : 'omitted'}`,
-    { skip: !(process.env.DSH_APP && process.env.DSH_LSP_FIXTURES && process.env.DSH_LSP_CONFIG) && 'requires cached LSP fixtures', timeout: 40000 }, async () => {
+    { skip: !(presetHostAvailable() && process.env.DSH_LSP_FIXTURES && process.env.DSH_LSP_CONFIG) && 'requires cached LSP fixtures', timeout: 40000 }, async () => {
       const directory = join(process.env.DSH_LSP_FIXTURES, 'lsp-' + version, 'node_modules', '@deepseek-ai')
       const dependencies = Object.fromEntries(['dsh-lsp', 'dsh-lsp-stdio', 'dsh-tool-lsp'].map(name => ['@deepseek-ai/' + name, join(directory, name)]))
       const { lsp } = JSON.parse(readFileSync(process.env.DSH_LSP_CONFIG, 'utf8'))
@@ -49,7 +49,7 @@ for (const [version, ready] of [['0.2.2-rc.3', true], ['0.2.2-rc.2', false]]) {
 }
 
 test('chore136 enabled legacy declarations win without duplicate IDs; disabled legacy rows allow runtime takeover',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
     for (const disabled of [false, true]) {
       const result = await presetHost({ rows: [{ insert: modeIds.map(id => ({ id: 'legacy-' + id,
         name: '@deepseek-ai/dsh-agent-preset', disabled,
@@ -66,7 +66,7 @@ test('chore136 enabled legacy declarations win without duplicate IDs; disabled l
   })
 
 test('chore136 legacy false expressions on rows and groups reserve IDs without breaking the runtime row',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
     for (const grouped of [false, true]) {
       const legacy = modeIds.map(id => ({ id: 'legacy-' + id, name: '@deepseek-ai/dsh-agent-preset',
         disabled: { __jsExpr: 'false' }, config: { id, name: 'Legacy ' + id, plugins: [] } }))
@@ -79,7 +79,7 @@ test('chore136 legacy false expressions on rows and groups reserve IDs without b
   })
 
 test('chore136 malformed optional MCP fields leave both base presets healthy',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async t => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'dwb-mcp-invalid-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     for (const config of [{ serverName: 'fixture', transport: 'stdio' },
@@ -98,23 +98,29 @@ test('chore136 malformed optional MCP fields leave both base presets healthy',
   })
 
 test('chore136 live legacy disable, enable and removal hand ownership over without missing or duplicate modes',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
     const legacy = modeIds.map(id => ({ id: 'legacy-' + id, name: '@deepseek-ai/dsh-agent-preset',
       config: { id, name: 'Legacy ' + id, plugins: [] } }))
     const result = await presetHost({ rows: [{ insert: legacy }], inspect: `
-      const profile = ctx.get('profileContext')
-      const { pathToFileURL } = await import('node:url')
-      const { reconcileProfilePatches } = await loader.internal.import('@deepseek-ai/dsh-app-boot', pathToFileURL(profile.installAnchor).href, {})
-      const base = structuredClone(loader.resolve('include').options.config.patches)
+      const pluginManager = ctx.get('pluginManager'), editor = ctx.get('configEditor')
       const states = []
-      const record = async () => ({ roster: await registry.list(), runtimeState: [...loader.entries()].find(e => e.options.id === 'dsh-workbench-presets')?.fiber?.state })
+      const record = async () => ({ roster: await registry.list(), runtimeState: [...loader.entries()].find(e => e.options.id === 'dsh-workbench-presets')?.fiber?.state,
+        legacyRows: loader.entries().filter(row => row.options.id?.startsWith('legacy-')).map(row => ({ id: row.options.id, disabled: row.disabled })) })
       states.push(await record())
-      await reconcileProfilePatches(ctx.root, [...base, ...${JSON.stringify(modeIds)}.map(id => ({ id: 'legacy-' + id, disabled: true }))], 'chore136')
+      for (const id of ${JSON.stringify(modeIds)}) {
+        const row = (await pluginManager.listPlugins()).find(item => item.patchId === 'legacy-' + id)
+        await pluginManager.setPluginEnabled(row.entryId, false)
+      }
       states.push(await record())
-      await reconcileProfilePatches(ctx.root, base, 'chore136')
+      for (const id of ${JSON.stringify(modeIds)}) {
+        const row = (await pluginManager.listPlugins()).find(item => item.patchId === 'legacy-' + id)
+        await pluginManager.setPluginEnabled(row.entryId, true)
+      }
       states.push(await record())
-      const removed = base.map(patch => patch.insert ? { ...patch, insert: patch.insert.filter(row => !row.id?.startsWith('legacy-')) } : patch)
-      await reconcileProfilePatches(ctx.root, removed, 'chore136')
+      for (const id of ${JSON.stringify(modeIds)}) {
+        const entry = editor.entries().find(row => row.options.id === 'legacy-' + id)
+        await editor.remove(entry)
+      }
       states.push(await record())
       return { states }
     ` })
@@ -122,30 +128,28 @@ test('chore136 live legacy disable, enable and removal hand ownership over witho
       const modes = state.roster.filter(row => modeIds.includes(row.id))
       assert.equal(modes.length, 2, 'transition stage ' + index)
       assert.equal(state.runtimeState, 2)
-      for (const mode of modes) { assert.equal(mode.broken, undefined); assert.equal(mode.name.startsWith('Legacy '), index % 2 === 0) }
+      for (const mode of modes) { assert.equal(mode.broken, undefined, `transition ${index}: ${JSON.stringify(state)}`); assert.equal(mode.name.startsWith('Legacy '), index % 2 === 0, `transition ${index}: ${JSON.stringify(state)}`) }
     }
   })
 
 test('chore136 disabling and re-enabling the runtime row releases and recreates both registrations',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
     const result = await presetHost({ inspect: `
-      const profile = ctx.get('profileContext')
-      const { pathToFileURL } = await import('node:url')
-      const { reconcileProfilePatches } = await loader.internal.import('@deepseek-ai/dsh-app-boot', pathToFileURL(profile.installAnchor).href, {})
-      const base = structuredClone(loader.resolve('include').options.config.patches)
-      await reconcileProfilePatches(ctx.root, [...base, { id: 'dsh-workbench-presets', disabled: true }], 'chore136')
+      const pluginManager = ctx.get('pluginManager'), editor = ctx.get('configEditor')
+      const row = (await pluginManager.listPlugins()).find(item => item.patchId === 'dsh-workbench-presets')
+      await pluginManager.setPluginEnabled(row.entryId, false)
       const disabled = await registry.list()
-      await reconcileProfilePatches(ctx.root, base, 'chore136')
+      await pluginManager.setPluginEnabled(row.entryId, true)
       return { disabled, enabled: await registry.list() }
     ` })
-    assert.deepEqual(result.extra.disabled.filter(row => modeIds.includes(row.id)), [])
+    assert.deepEqual(result.extra.disabled.filter(row => modeIds.includes(row.id)), [], JSON.stringify(result.extra.disabled))
     const enabled = result.extra.enabled.filter(row => modeIds.includes(row.id))
     assert.equal(enabled.length, 2)
     for (const preset of enabled) assert.equal(preset.broken, undefined)
   })
 
 test('chore136 legacy LSP rows with absent packages no longer mark their preset broken',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
     const result = await presetHost({ rows: [{ insert: [{ id: 'legacy-with-lsp', name: '@deepseek-ai/dsh-agent-preset', config: {
       id: 'legacy-lsp', plugins: [{ name: 'cordis:group', group: true, isolate: { lsp: true },
         config: [{ name: '@miint-sunny/dsh-workbench/lsp', config: { nodePath: '/missing/node', serverPath: '/missing/server', typescriptPath: '/missing/ts' } }] }],
@@ -156,7 +160,7 @@ test('chore136 legacy LSP rows with absent packages no longer mark their preset 
   })
 
 test('chore136 native Code agents discover tools without generator config; Full and Standard keep all definitions',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async () => {
     const result = await presetHost({ inspect: `
       const agents = ctx.get('agents'), results = {}
       for (const id of ['dsh-workbench-coding', 'dsh-workbench-full', 'standard']) {
@@ -164,9 +168,10 @@ test('chore136 native Code agents discover tools without generator config; Full 
           meta: { cwd: process.cwd(), agentPreset: id }, setup: async scope => { await registry.mount(scope, id) } })
         try {
           handle.agent.session.append('turn/start', { turn: 1 })
-          const definitions = tools.definitions(handle.agent)
-          results[id] = { all: definitions.map(tool => tool.name).sort(),
-            visible: tools.selectExecutor(handle.agent).describe(definitions).schemas.map(tool => tool.name).sort() }
+          const visible = tools.getAll(handle.agent).map(tool => tool.name).sort()
+          const discover = tools.get('workbench_discover_tools', handle.agent)
+          const matches = discover ? await discover.execute({ query: 'schedule_list' }, { agent: handle.agent }) : { matches: [] }
+          results[id] = { all: [...new Set([...visible, ...matches.matches.map(value => value.split(' — ', 1)[0])])].sort(), visible }
           handle.agent.session.append('turn/end', { turn: 1 })
         } finally { await handle.dispose() }
       }
@@ -184,7 +189,7 @@ test('chore136 native Code agents discover tools without generator config; Full 
   })
 
 test('chore136 optional exported MCP registers all four servers in both modes and none in Standard',
-  { skip: !process.env.DSH_APP && 'requires a disposable DSH_APP', timeout: 40000 }, async t => {
+  { skip: !presetHostAvailable() && 'requires a disposable DSH_APP', timeout: 40000 }, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'dwb-mcp-config-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const mcpConfigFile = join(dir, 'export.json')
@@ -202,3 +207,25 @@ test('chore136 optional exported MCP registers all four servers in both modes an
     }
     assert.deepEqual(result.toolNames.standard.filter(name => name.startsWith('mcp__')), [])
   })
+
+test('FW1-29 注册未返回就卸载只注销一次', async () => {
+  const text = readFileSync(new URL('../lib/presets.js', import.meta.url), 'utf8')
+  const body = text.slice(text.indexOf('  const tree ='), text.lastIndexOf('}'))
+  const init = new (async () => {}).constructor('ctx', 'registry', 'options', `
+    const official = () => ({}), officialPresetPair = () => ({ plugins: [], orders: {} })
+    const readPresetConfiguration = () => ({ mcpRows: [] }), probeLspStatus = async () => ({})
+    const watchPresetLocale = () => {}, declaredPresetIds = () => new Set(), randomUUID = () => 't'
+    const presetMcpStates = () => new Map(), forgetPresetMcp = () => {}
+    ${body}
+  `)
+  const started = Promise.withResolvers(), registration = Promise.withResolvers()
+  const tree = { ctx: { fiber: {} }, entries: () => [], root: {} }
+  let cleanup, count = 0
+  const ctx = { fiber: { entry: { parent: { tree } } }, on() {}, effect(fn) { cleanup = fn() } }
+  const ready = init(ctx, { register() { started.resolve(); return registration.promise } }, {})
+  await started.promise
+  const disposed = cleanup()
+  registration.resolve(async () => { count++ })
+  await Promise.all([ready, disposed])
+  assert.equal(count, 1)
+})

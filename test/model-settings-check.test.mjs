@@ -69,3 +69,18 @@ test('流结束带错误时按错误归类', async () => {
   class BlockAssembler { push() {} get finish() { return { kind: 'error', error: { message: 'bad', code: 'AUTH' } } } }
   assert.deepEqual(await runCheck(llm, { createUserMessage: m => m, BlockAssembler }, { provider: 'p', model: 'm' }), { ok: false, reason: 'auth', status: 401 })
 })
+
+test('FW2-17 流结束缺终态不算成功，正常的长度限制算成功', async () => {
+  for (const kind of [undefined, 'stop', 'length']) {
+    const llm = { async prepareCall() { return { async *stream() {} } } }
+    class BlockAssembler { get finish() { return kind ? { kind } : undefined } }
+    const result = await runCheck(llm, { BlockAssembler, createUserMessage: x => x }, { provider: 'p', model: 'm' })
+    assert.equal(result.ok, Boolean(kind))
+  }
+})
+
+test('FW2-20 逆序档位也取最便宜的已声明值', () => {
+  for (const efforts of [['max', 'high', 'low'], [{ id: 'high' }, { id: 'low' }]]) {
+    assert.deepEqual(cheapestEffort({ reasoning: { efforts } }), { reasoningEffort: 'low' })
+  }
+})

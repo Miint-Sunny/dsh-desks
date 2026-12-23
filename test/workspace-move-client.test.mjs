@@ -23,6 +23,7 @@ import { crashMove, done, NOT_RUNNING, setup } from './helpers/workspace-move-fi
 const CLIENT = new URL('../lib/client.js', import.meta.url)
 const ZH = { ...WORKSPACE_FOLDERS_ZH, ...WORKSPACE_MOVE_ZH }
 const t = (key, params = {}) => (ZH[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''))
+const CARRIES = t('move.carries', { list: [t('move.carry.memory'), t('move.carry.trust')].join(t('move.listLast')) })
 const DESKTOP = { pid: 101, ppid: 100, execPath: '/A/DSH.app/Contents/Resources/runtime/bin/node', execArgv: [], argv: ['node', '/x/dsh-desktop-host/lib/index.js'], cwd: '/', ipc: true, tty: false, parentExecutable: '/A/DSH.app/Contents/MacOS/DSH' }
 
 test('文案：中英文的键一样', () => {
@@ -44,7 +45,7 @@ const PREVIEW = {
   target: { kind: 'folder', title: 'work', display: '~/Documents/work/', sessions: 0 },
   result: { title: 'work' },
   counts: { sessions: 5, forks: 1, subagents: 1, archived: 1 },
-  carries: ['checkpoints', 'memory', 'trust'],
+  carries: ['memory', 'trust'],
   untouched: ['mcp', 'rules', 'pages'],
   blockers: [],
   warnings: [],
@@ -59,25 +60,38 @@ test('预览的第一句：改用新文件夹（名字跟着改时写出新名�
 
 test('迁移的内容和不迁移的内容：和样稿一样的几行；没有的项不写', () => {
   assert.deepEqual(moveSummaryLines(t, PREVIEW), {
-    moves: ['5 个会话，其中已归档 1 个、分叉会话 1 个', '1 个子智能体会话', '工作台的检查点、项目记忆和工作区信任设置'],
-    stays: ['MCP 项目规则、放行规则和网页发布仍指向原文件夹，需要时在迁移后手动修改'],
+    moves: ['5 个会话（已归档 1 个、分叉会话 1 个）', '1 个子智能体会话', CARRIES],
+    stays: ['不迁移的项目：MCP 项目规则、审批规则和网页发布。需要时可在迁移后手动修改。'],
     tips: [],
   })
   const bare = moveSummaryLines(t, { ...PREVIEW, counts: { sessions: 2, forks: 0, subagents: 0, archived: 0 }, carries: [], untouched: [], warnings: [{ code: 'subfolder-sessions', count: 3 }, { code: 'memory-conflict' }] })
   assert.deepEqual(bare, { moves: ['2 个会话'], stays: ['3 个会话位于原文件夹的子文件夹中，不迁移'], tips: ['新位置已有项目记忆，原记忆不合并。'] })
 })
 
+test('预览在不迁移的内容中列出留在原目录的检查点数和使用条件', () => {
+  for (const [copy, instruction] of [[WORKSPACE_MOVE_ZH, /原文件夹.*恢复.*撤销/], [WORKSPACE_MOVE_EN, /original folder.*restored.*undone/i]]) {
+    const translate = (key, params) => copy[key]?.replace('{count}', params?.count)
+    for (const count of [1, 12]) {
+      const warnings = [{ code: 'checkpoints-retained', count }]
+      const { stays } = moveSummaryLines(translate, { ...PREVIEW, warnings, untouched: [], carries: [] })
+      assert.equal(stays.length, 1)
+      assert.ok(stays[0].includes(String(count)))
+      assert.match(stays[0], instruction)
+    }
+  }
+})
+
 test('结果：迁移成功带撤销；校验失败、出错、中断带在文件夹显示；撤销和恢复被拒绝的文字不同；不认识的结果按失败', () => {
   const where = { source: { title: 'dsh_work', display: '~/Documents/dsh_work/' }, target: { display: '~/Documents/work/' }, sessions: 6 }
   assert.deepEqual(moveResultNotice(t, { action: 'move', outcome: 'moved', moveId: 'm1', ...where }), { text: 'dsh_work 已迁移到 ~/Documents/work/，共 6 个会话。', tone: 'success', undo: 'm1' })
   assert.deepEqual(moveResultNotice(t, { action: 'undo', outcome: 'undone', ...where }), { text: '已撤销迁移，dsh_work 已回到 ~/Documents/dsh_work/。', tone: 'success' })
-  assert.equal(moveResultNotice(t, { action: 'move', outcome: 'not-quit' }).text, '未迁移：等待 DSH 退出超时。')
-  assert.equal(moveResultNotice(t, { action: 'undo', outcome: 'not-quit' }).text, '未撤销：等待 DSH 退出超时。')
+  assert.equal(moveResultNotice(t, { action: 'move', outcome: 'not-quit' }).text, '未开始“迁移”：等待 DSH 退出超时。')
+  assert.equal(moveResultNotice(t, { action: 'undo', outcome: 'not-quit' }).text, '未开始“撤销”：等待 DSH 退出超时。')
   assert.deepEqual(moveResultNotice(t, { action: 'move', outcome: 'check-failed-undone' }), { text: '迁移失败：迁移后的会话内容校验未通过，已自动撤销，工作区保持原状。', tone: 'warning', reveal: true })
-  assert.equal(moveResultNotice(t, { action: 'undo', outcome: 'refused' }).text, '未撤销：迁移后会话数据、工作区登记或工作台数据有改动。')
-  assert.equal(moveResultNotice(t, { action: 'recover', outcome: 'refused' }).text, '未恢复：中断后会话数据、工作区登记或工作台数据有改动。迁移记录已保留。')
-  assert.deepEqual(moveResultNotice(t, { action: 'move', outcome: 'interrupted' }), { text: '迁移中断，完成情况请查看迁移记录。', tone: 'warning', reveal: true })
-  assert.deepEqual(moveResultNotice(t, { action: 'recover', outcome: 'something-new' }), { text: '恢复失败，详细信息见迁移记录。', tone: 'warning', reveal: true })
+  assert.equal(moveResultNotice(t, { action: 'undo', outcome: 'refused' }).text, t('move.result.refused.undo'))
+  assert.equal(moveResultNotice(t, { action: 'recover', outcome: 'refused' }).text, t('move.result.refused.recover'))
+  assert.deepEqual(moveResultNotice(t, { action: 'move', outcome: 'interrupted' }), { text: '“迁移”已中断，完成情况见迁移记录。', tone: 'warning', reveal: true })
+  assert.deepEqual(moveResultNotice(t, { action: 'recover', outcome: 'something-new' }), { text: '无法完成“恢复”，详细信息见迁移记录。', tone: 'warning', reveal: true })
 })
 
 /**
@@ -172,41 +186,44 @@ function client(server, { picks = [], restarted = false } = {}) {
   return { react, notices, closed, openDialog, openNotices, text, button, until }
 }
 
-test('更换文件夹：选好新位置后预览（和样稿一样的几行），点「退出并迁移」起小进程（AppleScript 退出），DSH 没退出、放弃时面板里显示结果', { skip: NEEDS_APP }, async (t) => {
+test('更换文件夹：预览区分迁移和保留的内容，发起迁移后显示退出超时的结果', { skip: NEEDS_APP }, async context => {
   const { home, id, work } = await setup()
   const server = host(home)
   const ui = client(server, { picks: [work] })
-  t.after(() => { ui.react.unmount() })
+  context.after(() => { ui.react.unmount() })
   ui.openDialog(id)
-  await ui.until(() => ui.text().includes('更换文件夹…'))
-  ui.button('更换文件夹…').props.onClick()
-  await ui.until(() => ui.text().includes('迁移的内容'))
+  await ui.until(() => ui.text().includes(t('move.change')))
+  ui.button(t('move.change')).props.onClick()
+  await ui.until(() => ui.text().includes(t('move.moves')))
   const shown = ui.text()
-  for (const part of ['已选择', '此文件夹尚未添加为工作区。工作区 old 将改用此文件夹，名称随之改为 work。', '3 个会话，其中已归档 1 个、分叉会话 1 个', '1 个子智能体会话',
-    '工作台的检查点、项目记忆和工作区信任设置', '会话记录中的原路径不会更新', '迁移需要退出 DSH：DSH 关闭后开始迁移，完成后自动重新打开。']) assert.ok(shown.includes(part), part)
-  assert.equal(ui.text().includes('不迁移的内容'), false)
-  ui.button('退出并迁移').props.onClick()
-  await ui.until(() => ui.text().includes('正在退出 DSH…'))
+  const detail = [t('move.archived', { count: 1 }), t('move.forks', { count: 1 })].join(t('move.listSep'))
+  for (const part of [
+    t('folders.picked'), t('move.kind.folderRenamed', { source: 'old', result: 'work' }),
+    t('move.sessionsDetail', { count: 3, detail }), t('move.subagents', { count: 1 }), CARRIES,
+    t('move.stays'), t('move.checkpointsRetained', { count: 1 }), t('move.oldPaths'), t('move.quitTip'),
+  ]) assert.ok(shown.includes(part), part)
+  ui.button(t('move.start')).props.onClick()
+  await ui.until(() => ui.text().includes(t('move.quitting')))
   assert.equal(server.started.length, 1)
   assert.deepEqual([server.started[0].action, server.started[0].quit.kind, server.started[0].quit.bundleId, server.started[0].plan.sessions.length], ['move', 'applescript', 'com.example.dsh', 4])
   server.status(server.started[0].requestId, { phase: 'gave-up', outcome: 'not-quit' })
-  await ui.until(() => ui.text().includes('未迁移：等待 DSH 退出超时。'))
+  await ui.until(() => ui.text().includes(t('move.result.not-quit', { verb: t('move.verb.move') })))
   await ui.until(() => existsSync(join(requestsDir(home), server.started[0].requestId, 'ack.json')))
   const next = await server.request('api/dsh-workbench.workspace-move').then(response => response.json())
   assert.deepEqual(next.results, [], '面板里显示过，下次打开不再提示')
 })
 
-test('DSH 重开过（宿主编号变了）：面板里照样显示结果，但不标记为已提示，留给下次打开时的提示条', { skip: NEEDS_APP }, async (t) => {
+test('DSH 重开过（宿主编号变了）：面板里照样显示结果，但不标记为已提示，留给下次打开时的提示条', { skip: NEEDS_APP }, async context => {
   const { home, id, work } = await setup()
   const server = host(home)
   const ui = client(server, { picks: [work], restarted: true })
-  t.after(() => { ui.react.unmount() })
+  context.after(() => { ui.react.unmount() })
   ui.openDialog(id)
-  await ui.until(() => ui.text().includes('更换文件夹…'))
-  ui.button('更换文件夹…').props.onClick()
-  await ui.until(() => ui.text().includes('迁移的内容'))
-  ui.button('退出并迁移').props.onClick()
-  await ui.until(() => ui.text().includes('正在退出 DSH…'))
+  await ui.until(() => ui.text().includes(t('move.change')))
+  ui.button(t('move.change')).props.onClick()
+  await ui.until(() => ui.text().includes(t('move.moves')))
+  ui.button(t('move.start')).props.onClick()
+  await ui.until(() => ui.text().includes(t('move.readingResult')))
   server.status(server.started[0].requestId, { phase: 'finished', outcome: 'moved', moveId: '20261119T100001-bbbbbbbb' })
   await ui.until(() => ui.text().includes('已迁移到'))
   await sleep(300)
@@ -688,5 +705,62 @@ test('撤销前检查和退出后的结果都说明冲突，中英文显示新�
       assert.match(textOf(ui.react.one(n => n.type === 'ui.Modal')), pattern)
       assert.match(moveResultNotice(translate, { action: 'undo', outcome: 'refused', conflict }).text, pattern)
     }
+  }
+})
+
+test('FW4-37 取消添加或选择器报错都保留已检查好的迁移', async ctx => {
+  const ui = timedClient(), picks = ['/new/', null]
+  ctx.after(() => ui.react.unmount())
+  const app = { ctx: { uiWorkspace: { pickDirectory: async () => {
+    if (!picks.length) throw new Error('closed')
+    return picks.shift()
+  } } }, t }
+  const client = { load: async () => ({ workspace: { title: 'old', display: '/old/' }, subfolders: [], externals: [] }) }
+  const moves = { titleOf: () => undefined, client: { status: async () => startupStatus,
+    plan: async () => ({ ok: true, preview: PREVIEW, planId: 'p1', kind: 'desktop' }) } }
+  ui.mount('WorkspaceFoldersDialog', { app, target: { workspaceId: 'w1', displayTitle: 'old' }, client, moves, close() {} })
+  await ui.react.settle()
+  for (const label of ['更换文件夹…','添加文件夹','添加文件夹']) {
+    ui.react.one(n => ['ui.Button','button'].includes(n.type) && textOf(n) === label).props.onClick()
+    await ui.react.settle()
+    assert.equal(ui.react.all(n => n.type === 'ui.Button' && textOf(n) === '退出并迁移').length, 1)
+  }
+})
+
+test('FW4-38 关闭首个中断确认后继续显示下一项，按展示顺序确认', async ctx => {
+  const ui = timedClient(), acks = []
+  const interrupted = [pendingMove, { ...pendingMove, moveId: 'm2', source: { title: 'second' } }]
+  const results = interrupted.map(item => ({ requestId: item.moveId, moveId: item.moveId, outcome: 'interrupted' }))
+  const notices = ui.get('createMoveNotices')({ ctx: {}, t }, {
+    status: async () => ({ ...startupStatus, interrupted, results }), ack: async id => acks.push(id),
+  })
+  ctx.after(() => { notices.dispose(); ui.react.unmount() })
+  ui.react.mount(ui.react.React.createElement(notices.Overlay))
+  await notices.start()
+  await ui.react.settle()
+  const modal = () => ui.react.one(n => n.type === 'ui.Modal')
+  assert.deepEqual(acks, ['m1'])
+  modal().props.onClose()
+  await ui.react.settle()
+  assert.match(textOf(modal()), /second/)
+  assert.deepEqual(acks, ['m1','m2'])
+  modal().props.onClose()
+  await ui.react.settle()
+  assert.equal(ui.react.all(n => n.type === 'ui.Toast' || n.type === 'ui.Modal').length, 0)
+})
+
+test('FW4-39 显示记录查无请求或断线时给出可见反馈', async ctx => {
+  const ui = timedClient()
+  ctx.after(() => ui.react.unmount())
+  let calls = 0
+  const client = { reveal: async () => {
+    if (++calls === 1) return { ok: false, reason: 'no-request' }
+    throw new Error('offline')
+  } }
+  ui.mount('MovePanel', { t, client, reveal: true, move: { result: { requestId: 'missing', action: 'move', outcome: 'interrupted' } } })
+  for (const message of [/找不到迁移记录/, /无法显示迁移记录/]) {
+    ui.react.fire(ui.react.one(n => n.type === 'ui.Button' && textOf(n) === '在文件夹显示'), 'onClick')
+    await ui.react.settle()
+    assert.match(textOf(ui.react.one(n => n.props.role === 'alert')), message)
   }
 })

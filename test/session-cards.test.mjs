@@ -2,11 +2,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  CARD_RECORD, MAX_CARDS, PROPOSE_TOOL, REPORT_SOURCE,
+  CARD_RECORD, MAX_CARDS, MAX_TURN_TEXT, PROPOSE_TOOL, REPORT_SOURCE,
   cardDefaults, cardsFold, cardsInit, cardsViewOf, checkProposal, directStartBlock, fitEffort, parseCardsState, parseCardsView,
   permissionRank, proposalArgsOf, quoteFromUser, resolveProposedOptions, titleKey, validateStartOptions,
 } from '../lib/session-cards-state.js'
-import { emptyCardsStore, parseCardsStore, withChild, withoutChild } from '../lib/session-cards-store.js'
+import { replyMessageText } from '../lib/reply-text.js'
+import { deliveredNotices, emptyCardsStore, parseCardsStore, pendingNoticesOf, resetWakeup, withChild, withNotice, withWakeup, withNoticeDelivery, withoutChild } from '../lib/session-cards-store.js'
 import { cardSummaryOf, needsFullAccessConfirm, startedStateOf } from '../src/client/session-cards.js'
 
 // ---------- 参数 ----------
@@ -287,6 +288,83 @@ test('cards projection: reports from the started session attach to their card; t
   assert.deepEqual(cardsViewOf(state).cards[0].report, { state: 'waiting', last: '全文写好了，等你确认。' })
   state = cardsFold(state, { type: 'turn/start', data: { turn: 2 } })
   assert.equal(state.turnText, '')
+})
+
+test('原话核对只认收尾回答和选中文字回复中的正文', () => {
+  const request = '另开一个会话做'
+  for (const [body, expected] of [['不用', false], ['继续', false], ['请另开一个会话做。', true]]) {
+    const state = cardsFold(cardsInit(), userText(replyMessageText(request, body)))
+    assert.equal(quoteFromUser(request, state.turnText), expected, body)
+    assert.equal(state.turnText.trim(), body)
+  }
+})
+
+test('原话核对先去掉所有引用行再截长，保留前后正文和行内的大于号', () => {
+  const request = '另开一个会话做'
+  const text = `数量 > 3。\r\n>${'长'.repeat(MAX_TURN_TEXT)}${request}\r\n>> ${request}\r> ${request}\n先等等。`
+  const state = cardsFold(cardsInit(), userText(text))
+  assert.equal(state.turnText.trim(), '数量 > 3。\n先等等。')
+  assert.equal(quoteFromUser(request, state.turnText), false)
+})
+
+for (const [kind, prefix, expected] of [
+  ['缩进引用', '  > ', false],
+  ['四空格缩进代码', '    ', false],
+  ['全角引用', '＞ ', false],
+  ['不缩进的普通正文', '', true],
+  ['制表符缩进代码', '\t', false],
+  ['空格和制表符混合缩进', '  \t', false],
+  ['缩进的全角引用', '　＞ ', false],
+  ['三空格缩进的普通正文', '   ', true],
+]) {
+  test(`新会话原话核对：${kind}`, () => {
+    const request = '另开一个会话做'
+    const state = cardsFold(cardsInit(), userText(prefix + request))
+    assert.equal(quoteFromUser(request, state.turnText), expected)
+    assert.equal(state.turnText.includes(request), expected)
+  })
+}
+
+test('cards projection: a combined report updates the latest state on every linked card', () => {
+  const events = ['one', 'two'].flatMap(id => [call(1, id, {}), result(1, id, accepted(id))])
+  const state = [...events, userText('combined', REPORT_SOURCE, {
+    form: 'notice', cardId: 'one', senderSessionId: 'child-one', state: 'done', last: 'one done',
+    reports: [
+      { cardId: 'one', senderSessionId: 'child-one', state: 'done', last: 'one done' },
+      { cardId: 'two', senderSessionId: 'child-two', state: 'approval', last: 'waiting' },
+    ],
+  })].reduce(cardsFold, cardsInit())
+  assert.deepEqual(state.cards.map(card => card.report), [
+    { state: 'done', last: 'one done' }, { state: 'approval', last: 'waiting' },
+  ])
+})
+
+test('cards projection: records the first message source for each turn and ignores later messages', () => {
+  let state = cardsFold(cardsInit(), { type: 'turn/start', data: { turn: 1 } })
+  state = cardsFold(state, userText('用户要求', 'user'))
+  state = cardsFold(state, userText('宿主通知', REPORT_SOURCE))
+  assert.equal(state.turnSource, 'user')
+  state = cardsFold(state, { type: 'turn/start', data: { turn: 2 } })
+  state = cardsFold(state, userText('子会话回报', REPORT_SOURCE))
+  assert.equal(state.turnSource, 'automatic')
+  assert.deepEqual(parseCardsState(JSON.parse(JSON.stringify(state))), state)
+})
+
+test('cards projection: pending proposals expire by age, and withdrawal or expiry records are terminal', () => {
+  const now = 8 * 24 * 60 * 60 * 1000
+  let state = cardsInit()
+  state = cardsFold(state, call(1, 'old', {}))
+  state = cardsFold(state, result(1, 'old', accepted('旧卡', { createdAt: 0 })))
+  state = cardsFold(state, call(1, 'new', {}))
+  state = cardsFold(state, result(1, 'new', accepted('新卡', { createdAt: now - 1000 })))
+  assert.deepEqual(cardsViewOf(state, { now, expiryDays: 7 }).cards.map(card => card.state), ['expired', 'pending'])
+  state = cardsFold(state, record({ cardId: 'new', action: 'withdraw' }))
+  assert.equal(state.cards[1].state, 'withdrawn')
+  assert.equal(cardsFold(state, record({ cardId: 'new', action: 'expire' })), state)
+  state = cardsFold(state, record({ cardId: 'old', action: 'expire' }))
+  assert.equal(state.cards[0].state, 'expired')
+  const ask = cardsFold(cardsFold(cardsInit(), call(1, 'ask-old', { ask: true })), result(1, 'ask-old', accepted('旧询问', { kind: 'ask', createdAt: 0 })))
+  assert.equal(cardsViewOf(ask, { now, expiryDays: 7 }).cards[0].state, 'expired')
 })
 
 test('cards projection: keeps the latest 50 cards and round-trips through its checkpoint parser', () => {
@@ -606,17 +684,99 @@ test('cards store: a session that failed to start is forgotten', () => {
   assert.equal(withoutChild(store, 'nope'), store)
 })
 
+test('cards store: notices keep the newest child state, persist delivery and replay in creation order', () => {
+  let store = emptyCardsStore()
+  store = withNotice(store, 'parent', 'child-a', { cardId: 'a', title: '甲', state: 'done', last: '甲完成' })
+  store = withNotice(store, 'parent', 'child-b', { cardId: 'b', title: '乙', state: 'waiting', last: '乙等待' })
+  store = withNotice(store, 'parent', 'child-a', { cardId: 'a', title: '甲', state: 'error', last: '甲出错' })
+  assert.deepEqual(pendingNoticesOf(JSON.parse(JSON.stringify(store)), 'parent').map(notice => [notice.childId, notice.state, notice.last]), [
+    ['child-a', 'error', '甲出错'], ['child-b', 'waiting', '乙等待'],
+  ])
+  store = deliveredNotices(store, 'parent', ['child-a', 'child-b'])
+  assert.deepEqual(pendingNoticesOf(store, 'parent'), [])
+  store = withNotice(store, 'parent', 'child-b', { cardId: 'b', title: '乙', state: 'done', last: '乙完成' })
+  assert.deepEqual(pendingNoticesOf(store, 'parent').map(notice => [notice.childId, notice.state]), [['child-b', 'done']])
+  store = withWakeup(store, 'parent')
+  store = resetWakeup(store, 'parent', 'user')
+  assert.deepEqual(parseCardsStore(JSON.parse(JSON.stringify(store))), store)
+})
+
+test('cards store: completing an older delivery leaves a newer child notice pending', () => {
+  let store = withNotice(emptyCardsStore(), 'parent', 'child', {
+    cardId: 'card', title: '任务', state: 'done', last: '第一状态', reportedAt: 10,
+  })
+  const oldNotice = pendingNoticesOf(store, 'parent')[0]
+  store = withNoticeDelivery(store, 'parent', [oldNotice], 'delivery-old')
+  assert.equal(pendingNoticesOf(store, 'parent')[0].deliveryId, 'delivery-old')
+  store = withNotice(store, 'parent', 'child', {
+    cardId: 'card', title: '任务', state: 'approval', last: '第二状态', reportedAt: 10,
+  })
+
+  store = deliveredNotices(store, 'parent', [{ ...oldNotice, deliveryId: 'delivery-old' }])
+
+  assert.deepEqual(pendingNoticesOf(store, 'parent').map(notice => [notice.state, notice.last, notice.deliveryId]), [
+    ['approval', '第二状态', undefined],
+  ])
+})
+
+test('cards store: replaying the same notice set in a different order leaves each child at the same latest state', () => {
+  const events = [
+    ['child-a', { cardId: 'a', title: '甲', state: 'done', last: '甲完成', reportedAt: 10 }],
+    ['child-b', { cardId: 'b', title: '乙', state: 'waiting', last: '乙等待', reportedAt: 20 }],
+    ['child-a', { cardId: 'a', title: '甲', state: 'error', last: '甲出错', reportedAt: 30 }],
+  ]
+  const replay = order => order.reduce((store, [childId, notice]) => withNotice(store, 'parent', childId, notice), emptyCardsStore())
+  const view = store => pendingNoticesOf(store, 'parent').map(notice => ({
+    childId: notice.childId, cardId: notice.cardId, title: notice.title, state: notice.state,
+    last: notice.last, delivered: notice.delivered, sequence: notice.sequence, reportedAt: notice.reportedAt,
+  }))
+  assert.deepEqual(view(replay(events)), view(replay([events[2], events[1], events[0]])))
+})
+
 // ---------- 网页：开始以后的状态、选项摘要 ----------
 
-test('startedStateOf: what DSH shows now wins; once idle, the host report says how it ended', () => {
+test('子会话重启后按最新一轮的日志区分完成、中断、手动停止和出错，覆盖旧回报', () => {
+  const start = turn => ({ type: 'turn/start', data: { turn } })
+  const end = (turn, reason) => ({ type: 'turn/end', data: { turn, reason } })
+  const restore = events => {
+    const state = parseCardsState(JSON.parse(JSON.stringify(events.reduce(cardsFold, cardsInit()))))
+    const view = parseCardsView(JSON.parse(JSON.stringify(cardsViewOf(state))))
+    return { running: false, projectionValues: { workbenchSessionCards: view } }
+  }
+  for (const [reason, expected] of [
+    [{ kind: 'aborted', reason: { kind: 'disposed' } }, 'interrupted'],
+    [{ kind: 'interrupted' }, 'interrupted'],
+    [{ kind: 'aborted', reason: { kind: 'user' } }, 'stopped'],
+    [{ kind: 'aborted', reason: { kind: 'parent' } }, 'interrupted'],
+    [{ kind: 'error', error: { code: 'TIMEOUT' } }, 'error'],
+    [{ kind: 'blocked' }, 'interrupted'],
+    [{ kind: 'max-tokens' }, 'interrupted'],
+    [{ kind: 'forked' }, 'interrupted'],
+    [{ kind: 'completed' }, 'done'],
+  ]) {
+    const entry = restore([start(1), end(1, reason)])
+    for (const report of [undefined, { state: 'waiting' }, { state: 'error' }, { state: 'done' }]) {
+      assert.equal(startedStateOf({ running: false }, report, entry), expected, JSON.stringify(reason))
+    }
+    assert.equal(startedStateOf({ running: true }, undefined, entry), 'running')
+    assert.equal(startedStateOf({ pendingInteraction: { kind: 'question' } }, undefined, entry), 'waiting')
+  }
+  const open = restore([start(1), end(1, { kind: 'completed' }), start(2)])
+  assert.equal(startedStateOf({ running: false }, { state: 'done' }, open), 'interrupted')
+  const resumed = restore([start(1), end(1, { kind: 'interrupted' }), start(2), end(2, { kind: 'completed' })])
+  assert.equal(startedStateOf({ running: false }, { state: 'waiting' }, resumed), 'done')
+})
+
+test('子会话状态优先用实时交互，缺少结束依据时不推断已经完成', () => {
   assert.equal(startedStateOf({ running: true }, { state: 'done' }), 'running')
   assert.equal(startedStateOf({ running: true, pendingInteraction: { kind: 'question' } }, undefined), 'waiting')
   assert.equal(startedStateOf({ running: true, pendingInteraction: { kind: 'approval' } }, undefined), 'approval')
   assert.equal(startedStateOf({ running: false, pendingInteraction: { kind: 'plan-review' } }, undefined), 'plan')
   assert.equal(startedStateOf({ running: false }, { state: 'error' }), 'error')
   assert.equal(startedStateOf({ running: false }, { state: 'stopped' }), 'stopped')
-  assert.equal(startedStateOf({ running: false }, { state: 'waiting' }), 'done', 'the question was handled')
-  assert.equal(startedStateOf({ running: false }, undefined), 'done')
+  assert.equal(startedStateOf({ running: false }, { state: 'done' }), 'done')
+  assert.notEqual(startedStateOf({ running: false }, { state: 'waiting' }), 'done')
+  assert.notEqual(startedStateOf({ running: false }, undefined), 'done')
   assert.equal(startedStateOf(undefined, undefined), 'running', 'just started, DSH has no status yet')
   assert.equal(startedStateOf(undefined, { state: 'waiting' }), 'waiting')
 })
@@ -638,4 +798,34 @@ test('needsFullAccessConfirm: Start asks first when it would use full access and
   assert.equal(needsFullAccessConfirm('danger-full-access', 'danger-full-access'), false)
   assert.equal(needsFullAccessConfirm('workspace-write', 'read-only'), false)
   assert.equal(needsFullAccessConfirm(undefined, undefined), false)
+})
+
+test('FW1-35 工作区精确标题先于路径末段，重名不按顺序猜', () => {
+  const old = { id: 'old', title: 'Archive', path: '/tmp/old/report' }
+  const hit = { id: 'new', title: 'report', path: '/tmp/new/2026' }
+  const pick = workspaces => resolveProposedOptions({ workspace: 'report' }, { workspaces }).workspaceId
+  assert.equal(pick([old, hit]), 'new')
+  assert.equal(pick([hit, old]), 'new')
+  assert.equal(pick([hit, { id: 'report' }]), 'report')
+  assert.throws(() => pick([old, { id: 'next', path: '/tmp/new/report' }]), /workspace/)
+})
+
+test('linksOf 只取存档里形状完整的父子记录，附上同一对父子最近一次回报的状态', async () => {
+  const { linksOf, parseCardsStore } = await import('../lib/session-cards-store.js')
+  const store = parseCardsStore({
+    version: 1,
+    children: {
+      a: { parentId: 'p', cardId: 'c1', title: '甲', startedAt: 2 },
+      b: { parentId: 'p', cardId: 'c2', title: '乙', startedAt: 1 },
+      bad: { parentId: 'p', title: '缺卡片编号', startedAt: 3 },
+    },
+    notices: {
+      p: { a: { parentId: 'p', childId: 'a', cardId: 'c1', title: '甲', state: 'error', last: 'x', sequence: 4, reportedAt: 40, delivered: false, userTurn: false } },
+      q: { b: { parentId: 'q', childId: 'b', cardId: 'c2', title: '乙', state: 'done', last: 'y', sequence: 5, reportedAt: 50, delivered: true, userTurn: false } },
+    },
+  })
+  assert.deepEqual(linksOf(store), [
+    { childId: 'b', parentId: 'p', title: '乙', startedAt: 1 },
+    { childId: 'a', parentId: 'p', title: '甲', startedAt: 2, state: 'error', reportedAt: 40 },
+  ])
 })

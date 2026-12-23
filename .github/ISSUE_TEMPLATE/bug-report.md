@@ -11,11 +11,11 @@ Remove keys, tokens, credentials from configuration and private conversations be
 
 ## 环境 / Environment
 
-- DSH App 版本 / DSH App version:
-- 插件包名和版本 / Plugin package name and version:
-- macOS 版本 / macOS version:
-- 芯片（Apple silicon 或 Intel）/ Chip (Apple silicon or Intel):
-- 安装来源（tgz 或 npm 包名）/ Installation source (tgz or npm package name):
+- DSH 版本 / DSH version:
+- 插件名和版本（`dsh-desks`、`dsh-session-desk`、`dsh-review-desk`、`dsh-usage-desk`、`dsh-guard-desk`）/ Plugin name and version:
+- 系统版本和芯片 / OS version and chip:
+- 安装方式（插件页或命令行）/ Installed from (Plugins page or command line):
+- 是否装过旧版工作台 / Had the older Workbench installed:
 
 ## 操作步骤 / Steps
 

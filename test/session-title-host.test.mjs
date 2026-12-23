@@ -14,7 +14,8 @@ const STUBS = {
   '@deepseek-ai/schemastery': `
     const field = () => {
       const node = { defaultValue: undefined }
-      for (const name of ['step', 'min', 'max', 'description']) node[name] = () => node
+      for (const name of ['step', 'min', 'max']) node[name] = () => node
+      node.description = value => { node.described = value; return node }
       node.default = value => { node.defaultValue = value; return node }
       return node
     }
@@ -40,26 +41,42 @@ const row = await import('../lib/session-title.js')
 const { DEFAULTS, PROVIDER_ID } = await import('../lib/session-title-provider.js')
 const { enabledFeatures } = await import('../lib/features.js')
 
+const HAN = /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/u
 const human = (seq, text) => ({ type: 'user/message', seq, data: { content: [{ type: 'text', text }], source: { kind: 'user' } } })
 const assistant = (seq, text) => ({ type: 'assistant/message', seq, data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } })
 const turnEnd = seq => ({ type: 'turn/end', seq, data: {} })
+const liveSessions = new Map()
 
 /** 一个会话：日志、追加的事件、标题服务里的当前标题。 */
 function sessionOf(id, events, { title, header = {} } = {}) {
-  return { id, header, events, appended: [], title, snapshotEvents: () => events, append(type, data) { this.appended.push({ type, data }) } }
+  const session = { id, header, events, appended: [], title, snapshotEvents: () => [...events], requestHeader: () => ({ config: { provider: 'p', model: 'm' } }), append(type, data) {
+    this.appended.push({ type, data })
+    if (type === 'session/title') {
+      const priorEventSeq = Number.isSafeInteger(this.title?.eventSeq) ? this.title.eventSeq : -1
+      const eventSeq = Math.max(0, ...events.map(event => event.seq), priorEventSeq) + 1
+      this.title = { ...data, eventSeq }
+      events.push({ type, seq: eventSeq, data })
+    }
+  } }
+  liveSessions.set(id, session)
+  return session
 }
 
 /**
  * 替身宿主。register 和 commands.register 的撤销函数登记在调用方的 ctx 上，disposeAll 对应插件页关掉这一行。
  * @param {{ answer?: string, failRefresh?: Error, onRegister?: () => void, onUnregister?: () => void }} [options] 模型回答的标题、refresh 要抛的错、注册和注销时的回调。
  */
-function createHost({ answer = '新标题', failRefresh, onRegister, onUnregister } = {}) {
-  const providers = []
+function createHost({ answer = '新标题', failRefresh, onRegister, onUnregister, official = false, locale = 'zh' } = {}) {
+  // 界面语言：和 DSH 一样记在 loader 里 id 为 locale 的那一条上，改了发 settings/document-updated。
+  let preference = locale
+  const settingsListeners = new Set()
+  const providers = official ? [{ id: 'session-title-first-prompt-llm', generate: async () => ({ title: '官方标题', messageSeqs: [1] }) }] : []
   const commands = new Map()
   const listeners = new Set()
   const refreshes = []
   const requests = []
   const warnings = []
+  const pending = new Map()
   const disposers = []
   const running = []
   const keep = dispose => { disposers.push(dispose); return dispose }
@@ -86,6 +103,7 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
     return undefined
   }
   const ctx = {
+    get: name => name === 'loader' ? { *entries() { yield { options: { id: 'locale', config: { preference } } } } } : undefined,
     sessionTitle: {
       register(provider) {
         assert.equal(providers.length, 0, '标题服务同时只接受一个提供方')
@@ -96,13 +114,26 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
       get: session => session.title,
       async refresh(session, signal) {
         refreshes.push(session.id)
+        const previous = pending.get(session.id)
+        if (previous !== undefined) {
+          previous.controller.abort(new Error('title refresh superseded automatic generation'))
+          await Promise.allSettled([previous.operation])
+          pending.delete(session.id)
+        }
+        if (failRefresh) throw failRefresh
         if (failRefresh) throw failRefresh
         const messages = session.events.filter(event => event.type === 'user/message').map(event => ({ seq: event.seq, text: event.data.content[0].text }))
+        if (providers.length === 0) {
+          if (messages.length === 0) return undefined
+          session.append('session/title', { title: messages[0].text, messageSeqs: [messages[0].seq], source: { kind: 'fallback' } })
+          return session.title
+        }
         const result = await providers[0].generate({ session, messages, route: { provider: 'p', model: 'm' }, signal: signal ?? new AbortController().signal })
-        session.title = { title: result.title, messageSeqs: result.messageSeqs, source: { kind: 'provider' } }
+        session.append('session/title', { title: result.title, messageSeqs: result.messageSeqs, source: { kind: 'provider', provider: providers[0].id } })
         return session.title
       },
     },
+    sessions: { get: id => liveSessions.get(id) },
     llm: {
       resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }),
       async *stream(options) {
@@ -112,7 +143,7 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
     },
     logger: { warn: message => warnings.push(message) },
     on(event, listener) {
-      assert.equal(event, 'session/event')
+      assert.ok(['session/event', 'session/disposed'].includes(event))
       listeners.add(listener)
       return keep(() => listeners.delete(listener))
     },
@@ -121,6 +152,11 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
       assert.deepEqual(names, ['commands'])
       mount({
         effect: runEffect,
+        on(event, listener) {
+          assert.equal(event, 'settings/document-updated')
+          settingsListeners.add(listener)
+          return keep(() => settingsListeners.delete(listener))
+        },
         commands: {
           register(command) {
             commands.set(command.name, command)
@@ -133,11 +169,23 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
   }
   const emit = (session, event) => { for (const listener of [...listeners]) listener(session, event) }
   const ready = () => Promise.all(running)
-  return { ctx, providers, commands, listeners, refreshes, requests, warnings, emit, ready }
+  const startAutomatic = session => {
+    const controller = new AbortController()
+    const messages = session.snapshotEvents().filter(event => event.type === 'user/message').map(event => ({ seq: event.seq, text: event.data.content[0].text }))
+    const operation = providers[0].generate({ session, messages, route: { provider: 'p', model: 'm' }, signal: controller.signal })
+    pending.set(session.id, { controller, operation })
+    operation.catch(() => {})
+    return operation
+  }
+  const switchLocale = next => {
+    preference = next
+    for (const listener of [...settingsListeners]) listener('locale')
+  }
+  return { ctx, providers, commands, listeners, refreshes, requests, warnings, emit, ready, startAutomatic, switchLocale }
 }
 
 const config = (overrides = {}) => ({ ...DEFAULTS, titleEfforts: [...DEFAULTS.titleEfforts], ...overrides })
-const settle = () => new Promise(resolve => setImmediate(resolve))
+const settle = async () => { for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve)) }
 
 test('默认值等于独立插件补丁里写的 10 个值；Config 的默认值从这里取，补丁不写显式 config', () => {
   assert.deepEqual({ ...DEFAULTS, titleEfforts: [...DEFAULTS.titleEfforts] }, {
@@ -147,25 +195,16 @@ test('默认值等于独立插件补丁里写的 10 个值；Config 的默认值
   const defaults = Object.fromEntries(Object.entries(row.Config.shape).filter(([, node]) => node.defaultValue !== undefined).map(([key, node]) => [key, node.defaultValue]))
   assert.deepEqual(defaults, { ...DEFAULTS, titleEfforts: [...DEFAULTS.titleEfforts] })
   assert.equal(row.name, '@miint-sunny/dsh-workbench/session-title')
-  assert.deepEqual(row.inject, ['sessionTitle', 'llm'])
+  assert.deepEqual(row.inject, ['sessionTitle', 'sessions', 'llm'])
 })
 
-test('标题提供方：id 是 dsh-session-title-headtail，automatic 是 first-prompt；自动起名只看首条，请求先记进会话日志', async () => {
-  const host = createHost()
+test('官方首条起名提供方不被工作台接管', async () => {
+  const host = createHost({ official: true })
+  const official = host.providers[0]
   row.apply(host.ctx, config())
   await host.ready()
-  assert.equal(host.providers.length, 1)
-  assert.equal(host.providers[0].id, PROVIDER_ID)
-  assert.equal(PROVIDER_ID, 'dsh-session-title-headtail')
-  assert.equal(host.providers[0].automatic, 'first-prompt')
-  const session = sessionOf('s1', [human(1, '写一个解析器'), assistant(2, '好的'), human(3, '换成流式的')])
-  const result = await host.providers[0].generate({ session, messages: [{ seq: 1, text: '写一个解析器' }, { seq: 3, text: '换成流式的' }], route: { provider: 'p', model: 'm' }, signal: new AbortController().signal })
-  assert.deepEqual(result, { title: '新标题', messageSeqs: [1], model: { provider: 'p', model: 'm' } })
-  assert.deepEqual(session.appended.map(event => event.type), ['session/title-llm-request'])
-  assert.equal(session.appended[0].data.titleProvider, PROVIDER_ID)
-  assert.doesNotMatch(host.requests[0].messages[0].content[0].text, /recent_conversation/)
-  assert.equal(host.requests[0].reasoningEffort, 'low')
-  assert.equal(host.requests[0].purpose, 'session-title')
+  assert.deepEqual(host.providers, [official])
+  assert.equal(host.commands.has('retitle'), true)
   await host.ctx.disposeAll()
 })
 
@@ -182,7 +221,8 @@ test('/retitle：注册成命令；带参数时报用法；成功写出新标题
   assert.match(host.requests.at(-1).messages[0].content[0].text, /recent_conversation/)
   assert.deepEqual(host.refreshes, ['s1'])
 
-  const failing = createHost({ failRefresh: new Error('rate limited') })
+  const failing = createHost()
+  failing.ctx.llm.stream = async function* () { throw new Error('rate limited') }
   row.apply(failing.ctx, config())
   await failing.ready()
   const failed = await failing.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session } })
@@ -196,9 +236,58 @@ test('/retitle：注册成命令；带参数时报用法；成功写出新标题
   empty.ctx.sessionTitle.refresh = async () => undefined
   row.apply(empty.ctx, config())
   await empty.ready()
-  assert.deepEqual(await empty.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session } }), { kind: 'error', text: '这个会话还没有可用来起标题的消息。' })
+  const emptySession = sessionOf('empty', [])
+  assert.deepEqual(await empty.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session: emptySession } }), { kind: 'error', text: '这个会话还没有可用来起标题的消息。' })
   await empty.ctx.disposeAll()
   await host.ctx.disposeAll()
+})
+
+test('英文界面：/retitle 的说明和每一种执行结果都不含汉字；改界面语言后命令说明跟着换', async () => {
+  const host = createHost({ locale: 'en', answer: 'Streaming parser' })
+  row.apply(host.ctx, config())
+  await host.ready()
+  const run = (target, session, rawInput = '', signal = new AbortController().signal) =>
+    target.commands.get('retitle').handler({ rawInput, signal, agent: { session } })
+  const session = sessionOf('en', [human(1, 'write a parser'), assistant(2, 'ok'), human(3, 'make it streaming')])
+  const texts = [host.commands.get('retitle').description]
+  texts.push((await run(host, session, 'now')).text)
+  const done = await run(host, session)
+  assert.equal(done.kind, 'success')
+  assert.match(done.text, /Streaming parser/u)
+  texts.push(done.text)
+
+  const failing = createHost({ locale: 'en', failRefresh: new Error('rate limited') })
+  row.apply(failing.ctx, config())
+  await failing.ready()
+  const failed = await run(failing, sessionOf('en-failing', [human(1, 'a')]))
+  assert.match(failed.text, /rate limited/u)
+  const aborted = new AbortController()
+  aborted.abort()
+  texts.push(failed.text, (await run(failing, sessionOf('en-aborted', [human(1, 'a')]), '', aborted.signal)).text)
+  const empty = createHost({ locale: 'en' })
+  row.apply(empty.ctx, config())
+  await empty.ready()
+  texts.push((await run(empty, sessionOf('en-empty', []))).text)
+  for (const text of texts) assert.doesNotMatch(text, HAN, text)
+
+  host.switchLocale('zh')
+  assert.match(host.commands.get('retitle').description, HAN)
+  assert.match((await run(host, session, 'x')).text, /^用法：/u)
+  host.switchLocale('en')
+  assert.doesNotMatch(host.commands.get('retitle').description, HAN)
+
+  for (const target of [host, failing, empty]) await target.ctx.disposeAll()
+  assert.equal(host.commands.has('retitle'), false)
+  host.switchLocale('zh')
+  assert.equal(host.commands.has('retitle'), false, '撤下以后改语言不再注册命令')
+})
+
+test('配置表单的说明中英各一份，英文不含汉字', () => {
+  for (const [field, node] of Object.entries(row.Config.shape)) {
+    assert.match(node.described.zh, HAN, field)
+    assert.ok(node.described.en.length > 0, field)
+    assert.doesNotMatch(node.described.en, HAN, field)
+  }
 })
 
 test('轮末：临时标题的会话又发过消息时只看首条补一次；手动改过的标题不碰；refreshEveryPrompts 到了才带上下文重算；子智能体不管', async () => {
@@ -211,7 +300,7 @@ test('轮末：临时标题的会话又发过消息时只看首条补一次；�
   host.emit(fallback, turnEnd(4))
   await settle()
   assert.deepEqual(host.refreshes, ['fallback'], '补救每次启动只做一次')
-  assert.doesNotMatch(host.requests[0].messages[0].content[0].text, /recent_conversation/, '补救只看首条')
+  assert.match(host.requests[0].messages[0].content[0].text, /recent_conversation/, '补救使用最新上下文更新标题')
 
   const renamed = sessionOf('renamed', [human(1, 'a'), human(2, 'b'), human(3, 'c')], { title: { title: '我起的', messageSeqs: [], source: { kind: 'user' } } })
   host.emit(renamed, turnEnd(4))
@@ -225,58 +314,151 @@ test('轮末：临时标题的会话又发过消息时只看首条补一次；�
   const due = sessionOf('due', [human(1, 'a'), assistant(2, 'x'), human(3, 'b'), human(4, 'c')], { title: { title: '模型起的', messageSeqs: [1], source: { kind: 'provider' } } })
   host.emit(due, turnEnd(5))
   await settle()
-  assert.deepEqual(host.refreshes, ['fallback', 'due'])
+  assert.deepEqual(host.refreshes, ['fallback'])
+  assert.equal(host.requests.length, 2)
   assert.match(host.requests.at(-1).messages[0].content[0].text, /recent_conversation/, '到了间隔就带上下文重算')
   await host.ctx.disposeAll()
 })
 
-test('撤下这一行：提供方注销、/retitle 撤掉、轮末监听撤掉、功能清单里不再有 session-title', async () => {
-  const host = createHost()
+test('撤下这一行：/retitle、轮末监听和功能清单均撤下', async () => {
+  const host = createHost({ official: true })
+  const official = host.providers[0]
   row.apply(host.ctx, config())
   await host.ready()
-  assert.equal(host.providers.length, 1)
+  assert.deepEqual(host.providers, [official])
   assert.ok(enabledFeatures().some(feature => feature.id === 'session-title'))
   await host.ctx.disposeAll()
-  assert.equal(host.providers.length, 0)
+  assert.deepEqual(host.providers, [official])
   assert.equal(host.commands.has('retitle'), false)
   assert.equal(host.listeners.size, 0)
   assert.equal(enabledFeatures().some(feature => feature.id === 'session-title'), false)
 })
 
-test('provider 和 model 要同时设置，只设一个时这一行加载失败', async () => {
-  const host = createHost()
-  assert.throws(() => row.apply(host.ctx, config({ provider: 'p' })), /provider and model must be set together/)
-  assert.equal(host.providers.length, 0)
+test('官方标题正在生成时，重算通过官方服务取消旧请求后再登记头尾标题', async () => {
+  const host = createHost({ official: true })
+  let cancelled = false
+  let calls = 0
+  host.providers[0].generate = ({ signal }) => {
+    calls += 1
+    if (calls > 1) return Promise.resolve({ title: '官方标题', messageSeqs: [1] })
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => { cancelled = true; reject(signal.reason) }, { once: true })
+    })
+  }
+  const initial = sessionOf('initial', [human(1, '开头'), assistant(2, '后续')], {
+    title: { title: '开头', messageSeqs: [1], source: { kind: 'fallback' }, eventSeq: 3 },
+  })
+  row.apply(host.ctx, config())
+  await host.ready()
+  const firstPrompt = host.startAutomatic(initial)
+  const command = host.commands.get('retitle')
+  await command.handler({ rawInput: '', signal: new AbortController().signal, agent: { session: initial } })
+  await firstPrompt.catch(() => {})
+  assert.equal(cancelled, true)
+  assert.deepEqual(host.providers.map(provider => provider.id), ['session-title-first-prompt-llm'])
+  assert.deepEqual(host.refreshes, ['initial'])
+  assert.deepEqual(initial.appended.filter(event => event.type === 'session/title').map(event => event.data.source.kind), ['provider', 'provider'])
+  assert.deepEqual(initial.appended.at(-1).data.source, { kind: 'provider', provider: PROVIDER_ID, model: { provider: 'p', model: 'm' } })
   await host.ctx.disposeAll()
 })
 
-test('fix#226 先收回 DSH 自带那一行的许可、等它卸载完才注册；撤下时先注销自己的提供方，再交还许可', async () => {
-  const { offerOfficialRows, withdrawOfficialRows } = await import('../lib/official-rows.js')
-  const log = []
-  let unloadOfficial
-  let immediate = false
-  const guard = {
-    provide(key) {
-      assert.equal(key, 'dsh-workbench.session-title-llm-allowed')
-      log.push('grant')
-      return () => {
-        log.push('withdraw')
-        return immediate ? Promise.resolve() : new Promise(resolve => { unloadOfficial = () => { log.push('official unloaded'); resolve() } })
-      }
-    },
+test('并发更新期间发生人工改名时不覆盖人工标题', async t => {
+  let release
+  const host = createHost({ official: true, answer: '自动标题' })
+  host.ctx.llm.stream = async function* (options) {
+    host.requests.push(options)
+    await new Promise(resolve => { release = resolve })
+    yield { type: 'text', text: '自动标题' }
   }
-  offerOfficialRows(guard, 'dsh-workbench', [{ id: 'session-title-llm', inject: ['dsh-workbench.session-title-llm-allowed'] }])
-  const host = createHost({ onRegister: () => log.push('register'), onUnregister: () => log.push('unregister') })
+  const session = sessionOf('manual-race', [human(1, '开头'), assistant(2, '最近')], {
+    title: { title: '旧标题', messageSeqs: [1], source: { kind: 'provider', provider: 'official' }, eventSeq: 4 },
+  })
   row.apply(host.ctx, config())
-  await settle()
-  assert.deepEqual(log, ['grant', 'withdraw'])
-  assert.equal(host.providers.length, 0, 'DSH 自带的那一行还没卸载完，先不注册')
-  assert.ok(host.commands.has('retitle'), '/retitle 不等许可')
-  unloadOfficial()
   await host.ready()
-  assert.deepEqual(log, ['grant', 'withdraw', 'official unloaded', 'register'])
+  const command = host.commands.get('retitle')
+  const updating = command.handler({ rawInput: '', signal: new AbortController().signal, agent: { session } })
+  while (!release) await settle()
+  session.append('session/title', { title: '人工标题', messageSeqs: [], source: { kind: 'user' } })
+  release()
+  const result = await updating
+  assert.equal(result.kind, 'error')
+  assert.equal(session.title.title, '人工标题')
+  assert.equal(session.appended.filter(event => event.type === 'session/title').length, 1)
   await host.ctx.disposeAll()
-  assert.deepEqual(log.slice(-2), ['unregister', 'grant'], '先注销自己，再交还许可')
-  immediate = true
-  withdrawOfficialRows(guard)
+})
+
+test('生成期间对话继续变化时丢弃旧标题', async t => {
+  let release
+  const host = createHost({ official: true })
+  host.ctx.llm.stream = async function* (options) {
+    host.requests.push(options)
+    await new Promise(resolve => { release = resolve })
+    yield { type: 'text', text: '旧对话标题' }
+  }
+  const session = sessionOf('conversation-race', [human(1, '开头'), assistant(2, '第一阶段')], {
+    title: { title: '现有标题', messageSeqs: [1], eventSeq: 4, source: { kind: 'provider', provider: 'official' } },
+  })
+  row.apply(host.ctx, config())
+  await host.ready()
+  const updating = host.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session } })
+  while (!release) await settle()
+  session.events.push(human(5, '第二阶段'), assistant(6, '第二阶段回复'))
+  release()
+  const result = await updating
+  assert.equal(result.kind, 'error')
+  assert.equal(session.title.title, '现有标题')
+  assert.equal(session.appended.filter(event => event.type === 'session/title').length, 0)
+  await host.ctx.disposeAll()
+})
+
+test('新一次重算取消同一会话的旧请求，只提交最新标题', async t => {
+  let releaseFirst
+  let requestCount = 0
+  const host = createHost({ official: true })
+  host.ctx.llm.stream = async function* (options) {
+    requestCount += 1
+    host.requests.push(options)
+    if (requestCount === 1) {
+      await new Promise((resolve, reject) => {
+        releaseFirst = resolve
+        options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+      })
+      yield { type: 'text', text: '旧标题' }
+      return
+    }
+    yield { type: 'text', text: '新标题' }
+  }
+  const session = sessionOf('superseded', [human(1, '开头'), assistant(2, '最近')], {
+    title: { title: '现有标题', messageSeqs: [1], eventSeq: 4, source: { kind: 'provider', provider: 'official' } },
+  })
+  row.apply(host.ctx, config())
+  await host.ready()
+  const command = host.commands.get('retitle')
+  const oldRequest = command.handler({ rawInput: '', signal: new AbortController().signal, agent: { session } })
+  while (!releaseFirst) await settle()
+  const newRequest = command.handler({ rawInput: '', signal: new AbortController().signal, agent: { session } })
+  const [oldResult, newResult] = await Promise.all([oldRequest, newRequest])
+  assert.equal(oldResult.kind, 'error')
+  assert.equal(newResult.kind, 'success')
+  assert.equal(session.title.title, '新标题')
+  assert.equal(session.appended.filter(event => event.type === 'session/title').length, 1)
+  releaseFirst?.()
+  await host.ctx.disposeAll()
+})
+
+test('FW1-36 尾部只有助手消息时成功刷新仍推进计数', async t => {
+  const host = createHost()
+  row.apply(host.ctx, config({ tailMessages: 1, refreshEveryPrompts: 2 }))
+  t.after(() => host.ctx.disposeAll())
+  await host.ready()
+  const session = sessionOf('timed', [], { title: { title: '模型起的', messageSeqs: [1], source: { kind: 'provider' } } })
+  const times = []
+  for (let i = 1; i <= 6; i++) {
+    session.events.push(human(i * 2 - 1, '问'), assistant(i * 2, '答'))
+    host.emit(session, turnEnd(i * 2 + 1))
+    await settle()
+    if (host.requests.length > times.length) times.push(i)
+    assert.deepEqual(session.title.messageSeqs, [1])
+  }
+  assert.deepEqual(times, [3, 5])
 })

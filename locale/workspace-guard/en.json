@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Protect DSH data and workspaces",
-    "description": "Require human approval before an agent modifies DSH storages or sessions directories, or moves or deletes a registered workspace folder; approval rules do not auto-answer and auto review cannot bypass it."
+    "title": "DSH data and workspace protection",
+    "description": "Asks for approval when an agent may change the DSH sessions or storages folder or move or delete a workspace folder. Blocks these actions under Full access and in subagents."
   }
 }

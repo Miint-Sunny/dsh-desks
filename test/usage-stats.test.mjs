@@ -24,14 +24,10 @@ test('Mann–Whitney 处理手算无交叠样本、并列和样本不足', () =>
   const same = stats.mannWhitney([1,2,3,4,5,6,7,8], [1,2,3,4,5,6,7,8])
   assert.equal(same.p, 1)
 })
-test('基尼、无数据、短基线预测和闰月剩余天数', () => {
-  assert.equal(typeof stats.forecastMonth, 'function')
+test('基尼和无数据', () => {
   close(stats.gini([0, 0, 10]), 2 / 3)
   assert.equal(stats.gini([]), 0)
   assert.equal(stats.gini([0, 0]), 0)
-  const f = stats.forecastMonth([{ day: '2024-02-27', c: 2 }, { day: '2024-02-28', c: 4 }], '2024-02-28', 14)
-  assert.equal(f.spent, 6); assert.equal(f.rem, 1); assert.equal(f.mean, 3); assert.equal(f.est, 9)
-  assert.deepEqual(stats.forecastMonth([], '2024-02-28', 14), { spent: 0, rem: 1, mean: 0, sd: 0, est: 0, lo: 0, hi: 0 })
 })
 test('连续天数和小时基线只用已有日历日，空基线保持 null', () => {
   assert.equal(typeof stats.streaks, 'function')

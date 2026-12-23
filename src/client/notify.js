@@ -16,21 +16,14 @@
  */
 import { settingsFormLabels } from './copy.js'
 import { clientPlatform } from './features.js'
+import { DEFAULT_EXCLUDED_PRESETS, defaultNotifyConfig } from '../../lib/notify-defaults.js'
 
 /** 事件键 → 词条键（完成、等待审批、等待回答、计划待审）。 */
 const EVENT_KIND = { approval: 'approval', question: 'question', 'plan-review': 'planReview' }
 
-/** 默认不通知的预设（和宿主 lib/notify-state.js 的 DEFAULT_EXCLUDED_PRESETS 一致，改的时候一起改）。 */
-const DEFAULT_EXCLUDED_PRESETS = ['whale', 'whale-dream']
-
-/** 客户端起手的默认配置（真正的配置从宿主读）。 */
+/** 客户端起手的默认配置（与宿主共用 defaultNotifyConfig）。 */
 export function defaultConfig() {
-  return {
-    events: { completed: true, approval: true, question: true, planReview: true },
-    excludedPresets: [...DEFAULT_EXCLUDED_PRESETS],
-    notifyForeground: false,
-    showFirstLine: false,
-  }
+  return defaultNotifyConfig()
 }
 
 /**
@@ -97,19 +90,24 @@ export async function admitUnknownPresets(candidates, config, deps) {
 /** 通知配置的读取器：宿主是真身，这里只是缓存；配置页保存成功后用宿主回答里的配置调 set，正在跑的监听下一次就用新的。 */
 function createNotifyConfig(app) {
   let config = defaultConfig()
+  let revision = 0
   const load = async () => {
+    const mine = ++revision
     try {
       const response = await fetch('api/dsh-workbench.notify.config', { credentials: 'same-origin' })
-      if (response.ok) {
-        const body = await response.json()
-        config = adoptConfig(body, config)
-      }
+      if (!response.ok) return
+      const body = await response.json()
+      if (!Array.isArray(body?.excludedPresets) || !body.excludedPresets.every(id => typeof id === 'string' && id.trim())
+        || typeof body.notifyForeground !== 'boolean' || typeof body.showFirstLine !== 'boolean'
+        || Object.keys(config.events).some(key => typeof body.events?.[key] !== 'boolean')) return
+      if (mine !== revision) return
+      config = adoptConfig(body, config)
+      return config
     } catch {
-      // 读不到就先用起手配置。
+      // 监听器保留已有快照，编辑页必须重新取得有效配置。
     }
-    return config
   }
-  return { load, get: () => config, set: (next) => { config = next } }
+  return { load, get: () => config, set: next => { revision++; config = next } }
 }
 
 /** 从接口回答里挑认识的字段；不认识的忽略，缺的保持原值。 */
@@ -218,31 +216,45 @@ function startWatcher(app, configStore) {
   // 客户端守卫的 ctx 不暴露 logger，日志直接进网页控制台。
   const log = console
   let prev = null
+  const pending = new Map()
   const onStatus = () => {
     const next = app.ctx.uiSession.sessionStatus.getSnapshot()
     const candidates = notificationsBetween(prev, next, configStore.get(), isFrontmost(), presets.read)
+    for (const id of pending.keys()) {
+      const status = next.get(id)
+      if (!status || status.running !== prev?.get(id)?.running || status.pendingInteraction?.key !== prev?.get(id)?.pendingInteraction?.key
+        || status.pendingInteraction?.kind !== prev?.get(id)?.pendingInteraction?.kind) pending.delete(id)
+    }
+    for (const item of candidates) pending.set(item.sessionId, item)
     prev = next
     void admitUnknownPresets(candidates, configStore.get(), {
       presetOf: presets.read,
       refreshPresetOf: presets.refresh,
       onUnknownPreset: (sessionId) => { log.warn(`dsh-workbench/notify: 会话 ${sessionId} 的预设没读到，照常通知`) },
     }).then((batch) => {
-      for (const { sessionId, event } of batch) {
+      for (const item of batch) {
+        const { sessionId, event } = item
+        if (pending.get(sessionId) !== item) continue
+        const show = text => {
+          if (pending.get(sessionId) !== item) return
+          pending.delete(sessionId)
+          notifier.show(sessionId, title, text)
+        }
         const summary = app.ctx.sessions?.list.getSnapshot().byId[sessionId]
         const title = summary?.displayTitle ?? sessionId
         const state = app.t(`notify.state.${event}`)
         if (event === 'completed' && configStore.get().showFirstLine) {
           void replyFirstLine(app, sessionId).then(line => {
-            notifier.show(sessionId, title, line === undefined ? state : `${state}：${line}`)
+            show(line === undefined ? state : app.t('notify.stateLine', { state, line }))
           })
         } else {
-          notifier.show(sessionId, title, state)
+          show(state)
         }
       }
     }).catch(error => { log.warn(`dsh-workbench/notify: 决定通知时出错：${error instanceof Error ? error.message : String(error)}`) })
   }
   const dispose = app.ctx.effect(() => app.ctx.uiSession.sessionStatus.subscribe(onStatus), '@miint-sunny/dsh-workbench/notify: session status watcher')
-  return () => dispose()
+  return () => { pending.clear(); dispose() }
 }
 
 // ---------- 配置页（插件页 → 工作台 → 系统通知 → 配置） ----------
@@ -266,17 +278,25 @@ function NotifyConfigPage(props) {
   const [presets, setPresets] = useState([])
   const [saving, setSaving] = useState(false)
   const [failed, setFailed] = useState(undefined)
+  const [attempt, retry] = useState(0)
+  const [unavailable, setUnavailable] = useState(false)
   useEffect(() => {
+    let live = true
     void (async () => {
       const config = await app.notifyConfig.load()
+      if (!live) return
+      if (!config) { setUnavailable(true); return }
       setLoaded(config)
       setDraft(config)
       const roster = await app.ctx.remote.agentPresets?.list?.()
-      if (roster?.ok) setPresets(roster.value.presets)
+      if (live && roster?.ok) setPresets(roster.value.presets)
     })()
-  }, [])
-  if (draft === undefined) return null
+    return () => { live = false }
+  }, [attempt])
   const t = app.t
+  if (unavailable) return h('div', { role: 'alert' }, t('notify.form.unavailable'),
+    h(ui.Button, { size: 'sm', onClick: () => { setUnavailable(false); retry(n => n + 1) } }, t('notify.page.retry')))
+  if (draft === undefined) return null
   const copy = notifyPageCopy(clientPlatform())
   const dirty = JSON.stringify(draft) !== JSON.stringify(loaded)
   const toggleEvent = (key) => setDraft(current => ({ ...current, events: { ...current.events, [key]: !current.events[key] } }))
@@ -354,9 +374,10 @@ function applyNotify(app) {
   app.notifyConfig = createNotifyConfig(app)
   const stopWatcher = app.notifyConfig.load().then(() => startWatcher(app, app.notifyConfig)).catch(() => () => {})
   const disposers = [
-    ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-      { name: 'plugins.row.config', key: '@miint-sunny/dsh-workbench#dsh-workbench-notify', locale: '@miint-sunny/dsh-workbench' },
-      (props) => h(NotifyConfigEntry, { app, ...props }))),
+    // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
+    ...['@miint-sunny/dsh-workbench#dsh-workbench-notify', 'dsh-desks#dsh-workbench-notify'].map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+      { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
+      (props) => h(NotifyConfigEntry, { app, ...props })))),
   ]
   return () => {
     for (const dispose of disposers) dispose()

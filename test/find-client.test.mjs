@@ -323,3 +323,72 @@ test('applyFind 的 resolve：焦点会话、主对话区回退、没有对话�
     dispose()
   }
 })
+
+async function findDock(t, loadThrough, value = 'word') {
+  const { loadClient } = await import('./react-harness.mjs')
+  const frames = [], timers = [], opened = []
+  const hidden = el('div', { hidden: 'until-found' }, [text(value)])
+  hidden.dispatchEvent = e => opened.push(e.type)
+  const root = el('div', {}, [hidden])
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document: { body: {} }, requestAnimationFrame: fn => frames.push(fn),
+    setTimeout: fn => timers.push(fn), clearTimeout() {},
+  })
+  const { react } = client
+  const store = client.get('findBar')
+  store.open('A')
+  store.setQuery('word')
+  const app = { t: k => k, ctx: { sessions: { binding: () => ({ session: { loadThrough } }) } } }
+  react.mount(react.React.createElement(client.get('FindDock'), { app, sessionId: 'A', useSession: () => true }))
+  t.after(() => react.unmount())
+  await react.settle()
+  const attach = () => { react.one(n => n.props['data-dwb-find-anchor'] === '').closest = () => root }
+  const flush = () => { attach(); timers.splice(0).forEach(fn => fn()); for (let i = 0; i < 20 && frames.length; i++) frames.shift()() }
+  return { react, store, opened, flush, frames, hidden }
+}
+
+test('FW3-20 未能展开的匹配每次导航只尝试一次', async t => {
+  const d = await findDock(t)
+  d.flush()
+  assert.deepEqual(d.opened, ['beforematch'])
+  assert.equal(d.frames.length, 0)
+})
+
+test('FW3-21 加载完成后已切换会话时不在旧对话重画', async t => {
+  const load = Promise.withResolvers()
+  const d = await findDock(t, () => load.promise)
+  d.flush()
+  d.react.fire(d.react.one(n => n.props.className === 'dwb-linklike'), 'onClick')
+  d.store.open('B')
+  d.store.setQuery('word')
+  await d.react.settle()
+  load.resolve()
+  await d.react.settle()
+  d.flush()
+  assert.deepEqual(d.opened, ['beforematch'])
+})
+
+test('FW3-40 查找输入组词时回车和 Esc 留给输入法', async t => {
+  const d = await findDock(t)
+  const input = d.react.one(n => n.type === 'input')
+  for (const key of ['Enter', 'Escape']) {
+    const event = d.react.fire(input, 'onKeyDown', { key, nativeEvent: { isComposing: true } })
+    assert.equal(event.defaultPrevented, false)
+  }
+  assert.equal(d.store.getSnapshot().sessionId, 'A')
+})
+
+test('FW3-41 换词后当即跳转不使用旧匹配', async t => {
+  const d = await findDock(t)
+  d.flush()
+  d.store.setQuery('absent')
+  d.react.fire(d.react.one(n => n.type === 'input'), 'onKeyDown', { key: 'Enter' })
+  assert.deepEqual(d.opened, ['beforematch'])
+})
+
+test('FW3-42 补充平面大小写和展开小写保持 UTF-16 原文范围', () => {
+  const segments = [{ text: 'İ𐐀Z' }]
+  const spans = word => findMatches(segments, word).matches.map(m => [m.start, m.end])
+  assert.deepEqual(spans('𐐨'), [[1, 3]])
+  assert.deepEqual(spans('i\u0307𐐨z'), [[0, 4]])
+})

@@ -1,0 +1,35 @@
+- insert:
+    - id: dsh-guard-desk-bundle-guard
+      name: 'dsh-guard-desk/bundle-guard'
+      group: true
+      config: []
+    - id: dsh-guard-desk-bundle-status
+      name: 'dsh-guard-desk/bundle-guard'
+      inject: [dsh-guard-desk.bundle-state]
+      config: { bundle: dsh-guard-desk, report: true }
+    - id: dsh-guard-desk-bundle
+      name: cordis:group
+      group: true
+      inject: [dsh-guard-desk.bundle-allowed]
+      config: []
+- id: dsh-guard-desk-bundle
+  insert:
+    - id: dsh-guard-desk-single-root
+      name: 'dsh-guard-desk'
+    - id: dsh-workbench-memory
+      name: 'dsh-guard-desk/memory'
+    - id: dsh-workbench-mcp
+      name: 'dsh-guard-desk/mcp'
+    - id: dsh-workbench-approval-rules
+      name: 'dsh-guard-desk/approval-rules'
+    - id: dsh-workbench-workspace-trust
+      name: 'dsh-guard-desk/workspace-trust'
+      disabled: true
+    - id: dsh-workbench-presets
+      name: 'dsh-guard-desk/presets'
+    - id: dsh-workbench-tool-discovery
+      name: 'dsh-guard-desk/tool-discovery'
+    - id: dsh-workbench-workspace-folders
+      name: 'dsh-guard-desk/workspace-folders'
+    - id: dsh-workbench-workspace-guard
+      name: 'dsh-guard-desk/workspace-guard'

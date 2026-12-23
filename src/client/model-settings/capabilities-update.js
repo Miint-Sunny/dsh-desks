@@ -21,12 +21,13 @@ export function applyCapabilityChanges(rows, changes) {
   const pending = new Map()
   for (const change of changes) {
     if (!CAPABILITY_FIELDS.has(change.field)) continue
-    const queue = pending.get(change.model)
-    if (queue === undefined) pending.set(change.model, [change])
+    const key = change.index ?? change.model
+    const queue = pending.get(key)
+    if (queue === undefined) pending.set(key, [change])
     else queue.push(change)
   }
-  return rows.map((row) => {
-    const queue = typeof row?.id === 'string' ? pending.get(row.id) : undefined
+  return rows.map((row, index) => {
+    const queue = typeof row?.id === 'string' ? pending.get(index) ?? pending.get(row.id) : undefined
     if (queue === undefined || queue.length === 0) return row
     let next = row
     while (queue.length > 0) {
@@ -47,7 +48,7 @@ export function applyCapabilityChanges(rows, changes) {
  */
 function effortsFit(target, change) {
   if (change.field !== 'reasoningEfforts' || target.levelsFor === undefined) return true
-  const row = target.rows.find(candidate => candidate?.id === change.model)
+  const row = target.rows[change.index]
   const levels = row === undefined ? undefined : target.levelsFor(row)
   if (levels?.levelsOnly !== true) return true
   return validateReasoningEfforts([{ reasoningEfforts: change.to }], levels.levels) === undefined
@@ -66,7 +67,12 @@ export function planCapabilityUpdate(targets, data) {
   const models = new Set()
   let changes = 0
   for (const target of targets) {
-    const diff = diffModelCapabilities(target.rows, data, { provider: target.provider, endpoint: target.endpoint, family: target.family })
+    const diff = { changes: [], unknown: [] }
+    target.rows.forEach((row, index) => {
+      const result = diffModelCapabilities([row], data, { provider: target.provider, endpoint: target.endpoint, family: target.family })
+      diff.changes.push(...result.changes.map(change => ({ ...change, index })))
+      diff.unknown.push(...result.unknown)
+    })
     const kept = diff.changes.filter(change => CAPABILITY_FIELDS.has(change.field) && effortsFit(target, change))
     for (const change of kept) models.add(`${target.provider}\u0000${change.model}`)
     changes += kept.length
@@ -132,12 +138,12 @@ function contextWindowPair(app, from, to) {
 function capabilityValueText(app, field, value) {
   if (field === 'input' || field === 'inputModalities') {
     return Array.isArray(value) && value.length > 0
-      ? value.map(type => (type === 'image' ? app.t('inputImage') : type === 'text' ? app.t('inputText') : String(type))).join('、')
+      ? value.map(type => (type === 'image' ? app.t('inputImage') : type === 'text' ? app.t('inputText') : String(type))).join(punctuation(app).list)
       : app.t('capUnset')
   }
   if (field === 'reasoningEfforts') {
     if (value === null || (typeof value === 'object' && Object.keys(value).length === 0)) return app.t('capEffortsOff')
-    return typeof value === 'object' ? Object.keys(value).join('、') : app.t('capUnset')
+    return typeof value === 'object' ? Object.entries(value).map(([level, param]) => level === param ? level : `${level} (${JSON.stringify(param)})`).join(punctuation(app).list) : app.t('capUnset')
   }
   return String(value ?? '')
 }
@@ -233,14 +239,25 @@ function UnknownGroup({ app, items, targetOf }) {
  * @param {(result: object) => void} [props.onDone] 改完后的结果。
  * @param {boolean} [props.disabled] 入口暂时不可点。
  */
-function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled }) {
+function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled, capabilities, comparisonKey }) {
   const [state, setState] = useState(undefined)
+  const [changes, setChanges] = useState(undefined)
   const live = useRef(true)
   const run = useRef(0)
   useEffect(() => {
     live.current = true
     return () => { live.current = false }
   }, [])
+  useEffect(() => {
+    let active = true
+    setChanges(undefined)
+    if (capabilities !== undefined && !disabled) {
+      void Promise.resolve().then(() => targets(capabilities)).then(({ list }) => {
+        if (active) setChanges(planCapabilityUpdate(list, capabilities).changes)
+      }).catch(() => {})
+    }
+    return () => { active = false }
+  }, [capabilities, comparisonKey, disabled])
   const close = () => {
     run.current += 1
     if (live.current) setState(undefined)
@@ -249,6 +266,7 @@ function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled }) {
     const mine = ++run.current
     setState({ phase: 'loading' })
     const fresh = await app.ops.refreshCapabilities()
+    if (!live.current || run.current !== mine) return
     let data
     let failure
     if (fresh.ok) {
@@ -258,6 +276,7 @@ function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled }) {
       // 现抓失败不动原来的缓存：再读一次当前生效的数据接着列。
       failure = fresh.message
       const current = await app.ops.capabilities()
+      if (!live.current || run.current !== mine) return
       data = current.ok ? current.data : undefined
     }
     let next
@@ -277,7 +296,11 @@ function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled }) {
     close()
     onDone?.(result)
   }
-  const entry = h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => { void open() } }, app.t('capUpdate'))
+  const entry = h('span', { className: 'dms-cap-entry' },
+    h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => { void open() } }, app.t('capUpdate'),
+      changes > 0 ? h('span', { className: 'dms-cap-count' }, app.t('capChangeCount', { count: changes })) : null),
+    h('span', { className: 'dms-cap-date' }, app.t('capDataDate', { date: capabilityDate(generatedOf(capabilities)) }),
+      capabilities?.incompleteRefresh === true ? ` · ${app.t('capIncompleteRefresh')}` : null))
   if (state === undefined) return entry
   const plan = state.plan
   const body = state.phase === 'loading'
@@ -347,20 +370,27 @@ async function listCapabilityTargets(app, snapshot, data) {
     const userValue = schema.getPath(namespace.user, path)
     const user = capIsRecord(userValue) ? userValue : undefined
     const fallback = schema.getPath(namespace.value, path) ?? {}
+    const inherited = schema.getPath(namespace.base, path) ?? {}
     const endpoint = (user?.baseURL ?? fallback.baseURL ?? row.entry.defaultBaseURL ?? '').trim()
-    const meta = metaOf(row)
+    const meta = metaOf(app, row)
     const target = {
       provider: row.entry.provider, name: meta.name, meta, endpoint, family,
-      ns: namespace.ns, path, revision: namespace.revision, user,
+      ns: namespace.ns, path, revision: namespace.revision, user, inherited, declared,
       tags: companion ? [] : [meta.tag, declared ? app.t('customTag') : undefined].filter(Boolean),
     }
-    const own = user !== undefined && Array.isArray(user.models) ? modelDrafts(user.models) : undefined
+    const own = user !== undefined && hasFixedModels(user) ? modelDrafts(user.models) : undefined
     if (own !== undefined) target.rows = own
-    else if (family === 'deepseek' || declared) target.rows = modelDrafts(fallback.models)
+    else if (family === 'deepseek' || declared || hasFixedModels(inherited)) target.rows = modelDrafts(fallback.models)
     else {
       const answer = await app.ops.discoverModels(namespace.ns, { provider: row.entry.provider })
       if (answer.kind !== 'found') { unreadable.push({ name: meta.name, reason: answer.message }); continue }
-      target.rows = answer.models.map(candidate => adoptCandidate(candidate, family, endpoint, data))
+      target.catalogRows = catalogRowsWithOverrides(answer.models.map(candidate => adoptCandidate(candidate, family, endpoint)), inherited.modelOverrides)
+      target.fixed = false
+      target.rows = catalogRowsWithOverrides(target.catalogRows, user?.modelOverrides)
+    }
+    if (target.catalogRows === undefined && family === 'pi-ai' && !declared) {
+      target.catalogRows = target.rows
+      target.fixed = true
     }
     // 推理档位按协议收窄：自定义的提供商看它选的协议，目录外的模型看它所在条目的协议。
     if (companion) {
@@ -388,8 +418,17 @@ async function applyListCapabilityPlan(app, plan) {
     if (group.changes.length === 0) continue
     const target = group.target
     const next = applyCapabilityChanges(target.rows, group.changes)
+    const profile = target.family === 'pi-ai' && target.declared !== true && Array.isArray(target.catalogRows)
+      ? modelProfileForRows(target.user ?? {}, next, target.catalogRows, target.fixed === true, target.rows)
+      : { ...(target.user ?? {}), models: next }
+    const problem = modelProfileProblem(profile, target.inherited)
+    if (problem !== undefined) {
+      return { models: 0, changes: 0, failures: [{ name: target.name, message: app.t(problem) }], conflict: false }
+    }
     const bucket = byNamespace.get(target.ns) ?? { revision: target.revision, ops: [], groups: [] }
-    bucket.ops.push(...pathOps(target.path, target.user, { ...target.user, models: next }))
+    const ops = target.family === 'pi-ai' && target.declared !== true
+      ? modelProfileOps(target.path, target.user, profile, pathOps) : pathOps(target.path, target.user, profile)
+    bucket.ops.push(...ops)
     bucket.groups.push(group)
     byNamespace.set(target.ns, bucket)
   }
@@ -402,7 +441,7 @@ async function applyListCapabilityPlan(app, plan) {
     if (written.kind !== 'written') {
       if (written.kind === 'conflict') conflict = true
       failures.push({
-        name: bucket.groups.map(group => group.target.name).join('、'),
+        name: bucket.groups.map(group => group.target.name).join(punctuation(app).list),
         message: written.kind === 'conflict' ? app.t('capConflict') : written.message,
       })
       continue
@@ -424,8 +463,8 @@ async function applyListCapabilityPlan(app, plan) {
  */
 function listCapabilityNotice(app, result) {
   if (result.failures.length === 0) return { ok: true, text: app.t('capDone', { models: result.models, changes: result.changes }) }
-  const message = result.failures.map(failure => failure.message).join('；')
+  const message = result.failures.map(failure => failure.message).join(punctuation(app).clause)
   if (result.changes === 0) return { ok: false, text: result.conflict ? app.t('capConflict') : app.t('saveFailed', { message }) }
-  const failed = [...new Set(result.failures.map(failure => failure.name))].join('、')
+  const failed = [...new Set(result.failures.map(failure => failure.name))].join(punctuation(app).list)
   return { ok: false, text: spaced(app.t('capPartial', { models: result.models, changes: result.changes, failed, message })) }
 }

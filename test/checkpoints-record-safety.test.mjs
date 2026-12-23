@@ -7,14 +7,13 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync } from 'node:fs'
 import { chmod, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCheckpointsService } from '../lib/checkpoints.js'
 import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
 import { tempDirSync } from './helpers/temp-dir.mjs'
 
 const write = (path, text) => writeFile(path, text, 'utf8')
@@ -34,7 +33,7 @@ function recordScenario(options = {}) {
     keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: options.waitSeconds ?? 5, maxFileMB: 2,
   })
   const warnLog = []
-  const service = createCheckpointsService({
+  const service = createLocalCheckpointsService({
     subprocess: options.subprocess ?? createLocalSubprocess({ home: join(work, 'git-home') }),
     fs: { processPath: target => target.path },
     agents: { get: () => undefined },
@@ -105,7 +104,7 @@ test('记录：数据目录在要快照的仓库里面时，整个仓库不存�
     await startTurn(scene.service, 's1', 2, join(fakeHome, 'proj1'))
     const listed = await (await scene.service.list('s1')).json()
     assert.deepEqual(listed.entries, [], '整个仓库不存检查点')
-    assert.equal(existsSync(join(scene.dataRoot, 's1', 'meta.json')), false)
+    assert.equal(existsSync(join(scene.dataRoot, 's1', 'meta-v2.json')), false)
     const warned = scene.warnLog.filter(message => message.includes('检查点目录在仓库里面'))
     assert.equal(warned.length, 1, '每个仓库警告一次，不是每轮一次')
   } finally {
@@ -250,9 +249,9 @@ test('记录：files 种类一轮碰很多文件，jsonl 增量追加不再翻�
       await scene.service.onFsIntent({ path: join(ws, 'src', `module-${index}.js`) }, exec, async () => 1)
       await write(join(ws, 'src', `module-${index}.js`), `// ${index}\n`)
     }
-    const lines = (await readFile(join(scene.dataRoot, 's1', 'checkpoints.jsonl'), 'utf8')).split('\n').filter(line => line !== '')
+    const lines = (await readFile(join(scene.dataRoot, 's1', 'checkpoints-v2.jsonl'), 'utf8')).split('\n').filter(line => line !== '')
     assert.equal(lines.length, 101, '一条开头加一百条增量')
-    assert.ok(statSync(join(scene.dataRoot, 's1', 'checkpoints.jsonl')).size < 40_000, '不再每个文件抄整张表')
+    assert.deepEqual(lines.slice(1).map(line => Object.keys(JSON.parse(line).captures).length), Array(100).fill(1), '不再每个文件抄整张表')
     const entries = await scene.store.readEntries('s1')
     assert.equal(Object.keys(entries[0].captures).length, 100, '读回来合成整张表')
     // 恢复照常能用：回到这一轮开始前，一百个文件都删掉。
@@ -275,7 +274,7 @@ test('记录：钩子空目录固定在数据目录下，不在系统临时目�
     await runGit(work, ['init', repo])
     await write(join(repo, 'a.txt'), 'a\n')
     for (let round = 0; round < 2; round += 1) {
-      const service = createCheckpointsService({
+      const service = createLocalCheckpointsService({
         subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
         agents: { get: () => undefined },
         dataRoot,
@@ -315,9 +314,11 @@ test('记录：config 的 waitSeconds 超出 1–60 答 400，写失败答 500',
       assert.equal(response.status, 500)
       const body = await response.json()
       assert.equal(body.reason, 'failed')
-      // 文件系统的原始报错放进 detail，网页端附在「保存失败：」后面（chore#106）。
-      assert.match(body.detail, /EACCES|permission denied/iu)
-      assert.doesNotMatch(body.detail, /配置保存失败/u)
+      // 只给错误码和参数，网页端写在「保存失败：」后面；原始报错只进日志。
+      assert.equal(body.errorCode, 'permission-denied')
+      assert.ok(body.errorParams.target.startsWith(scene.configDir), body.errorParams.target)
+      assert.doesNotMatch(JSON.stringify(body), /EACCES|permission denied, /u)
+      assert.match(scene.warnLog.join('\n'), /EACCES/u, '原始报错记进日志')
     } finally {
       await chmod(scene.configDir, 0o755)
     }

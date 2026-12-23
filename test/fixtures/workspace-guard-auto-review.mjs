@@ -29,7 +29,8 @@ for (const guardFirst of [true, false]) {
     let requests = 0
     const ctx = {
       get(key) { return this[key] },
-      on(event, fn, { prepend }) {
+      on(event, fn, { prepend } = {}) {
+        if (event === 'tools/result') return () => {}
         assert.equal(event, 'tools/pre-execute')
         if (prepend) listeners.unshift(fn)
         else listeners.push(fn)

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Code mode and Full mode",
+    "description": "Adds two agent presets with the current DSH Standard mode tools: Code mode loads less-used tools on demand, and Full mode loads every tool definition from the start."
+  }
+}

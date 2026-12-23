@@ -31,13 +31,23 @@ function snapshotOf(rows) {
   }
 }
 
+const freeCredentials = async refs => ({ ok: true, value: Object.fromEntries(refs.map(ref => [ref, { configured: false }])) })
+
 function open(t0, component, props) {
   const client = loadClient(CLIENT)
   const calls = []
   const app = {
     t, schema, ctx: {},
     ops: {
-      async writeSettings(ns, ops) { calls.push(['write', ops[0].op, ops[0].path.join('.'), ops[0].value]); return { kind: 'written', view: { revision: 8, user: {} } } },
+      describeCredentials: freeCredentials,
+      async writeSettings(ns, ops) {
+        calls.push(['write', ops[0].op, ops[0].path.join('.'), ops[0].value])
+        if (ops[0].op === 'unset' && ops[0].path.length === 2) {
+          props.snapshot.rows = props.snapshot.rows.filter(r => r.entry.provider !== ops[0].path[1])
+          props.snapshot.namespaces.get(ns).revision = 8
+        }
+        return { kind: 'written', view: { revision: 8, user: {} } }
+      },
       async storeCredential(ref) { calls.push(['store', ref]); return undefined },
       async removeCredential(ref) { calls.push(['remove', ref]); return undefined },
       async discoverModels() { return { kind: 'refused', message: 'offline' } },
@@ -180,11 +190,16 @@ test('feat#174 两个选项用方向键切换，Tab 先落在第一项', async (
 
 test('feat#174 详情页换密钥时别的提供商点名了同一个凭据名：先选，两边一起换就存到原来的名字下', async (t0) => {
   const snapshot = snapshotOf([row('foo', { env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
+  // 这个测试替身让本地 App 模型目录读取失败，详情页会显示目录不可用和固定列表状态。
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
   await typeKey(react, 'sk-new')
   assert.deepEqual(alerts(react), [])
-  assert.deepEqual(notes(react), ['keyReplaceChoose {"provider":"bar"}'])
+  assert.deepEqual(notes(react), [
+    'followCatalogUnavailable',
+    'fixedModelsDirectoryFailed',
+    'keyReplaceChoose {"provider":"bar"}',
+  ])
   assert.equal(button(react, 'save').props.disabled, true)
   await choose(react, 'both')
   react.fire(button(react, 'save'), 'onClick')
@@ -247,6 +262,39 @@ test('TS-001 删除提供商时，它的凭据还被别的提供商用着，就�
   assert.deepEqual(calls, [['write', 'unset', 'providers.foo', undefined]])
 })
 
+test('TS-001 删除提供商时，确认期间出现新的共享者也不删凭据', async (t0) => {
+  const client = loadClient(CLIENT)
+  let current = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
+  const latest = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
+  const calls = []
+  let release
+  const opened = new Promise(resolve => { release = resolve })
+  let loads = 0
+  const app = {
+    t, schema, ctx: {},
+    ops: {
+      async writeSettings(ns, ops) { calls.push(['write', ops[0].op, ops[0].path.join('.'), ops[0].value]); return { kind: 'written', view: { revision: 8, user: {} } } },
+      async removeCredential(ref) { calls.push(['remove', ref]); return undefined },
+      async discoverModels() { return { kind: 'refused', message: 'offline' } },
+    },
+    store: {
+      async load() { loads++; if (loads === 1) { await opened; current = latest } },
+      setCheck() {},
+      getSnapshot: () => current,
+    },
+  }
+  const react = client.react
+  react.mount(react.React.createElement(client.get('ProviderDetail'), { app, go() {}, back() {}, snapshot: current, row: current.rows[0], namespace: current.namespaces.get('llm-pi-ai') }))
+  t0.after(() => react.unmount())
+  await react.settle()
+  const modal = react.one(node => node.type === 'ui.Modal', '删除确认框')
+  modal.props.footer.props.children[1].props.onClick()
+  assert.equal(loads, 1)
+  release()
+  await react.settle()
+  assert.deepEqual(calls, [['write', 'unset', 'providers.foo', undefined]])
+})
+
 test('TS-001 删除提供商时，没有别人用它的凭据，照旧一起删', async (t0) => {
   const snapshot = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' }), row('bar', { declared: true, apiKeyEnv: 'BAR_API_KEY' })])
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
@@ -290,11 +338,12 @@ test('TS-001 credentialUsers 认点名的、目录环境变量名和派生名；
 test('feat#174 带提供商名字的句子：中文名字两边不加空格，英文名字和中文之间补一个空格', () => {
   const spaced = loadClient(CLIENT).get('spaced')
   assert.equal(spaced('凭据名 FOO_API_KEY 已被公司网关使用。'), '凭据名 FOO_API_KEY 已被公司网关使用。')
+  assert.equal(spaced('凭据名 FOO_API_KEY 已被 公司网关 使用。'), '凭据名 FOO_API_KEY 已被公司网关使用。')
   assert.equal(spaced('凭据名 FOO_API_KEY 已被Google Gemini使用。'), '凭据名 FOO_API_KEY 已被 Google Gemini 使用。')
   assert.equal(spaced('The credential name FOO_API_KEY is already used by bar.'), 'The credential name FOO_API_KEY is already used by bar.')
 })
 
-test('feat#174 已经共用的提供商：不输入时写「与 X 共用这把 API 密钥，不能在这里清除」；输入新密钥时只出选项，这句不再挂', async (t0) => {
+test('feat#174 已经共用的提供商：不输入时写「与 X 共用此 API 密钥，无法在此清除」；输入新密钥时只出选项，这句不再挂', async (t0) => {
   const shared = row('foo', { declared: true, apiKeyEnv: 'SHARED_API_KEY', masked: 'sk-ab••••9f2c' })
   const snapshot = snapshotOf([shared, row('bar', { declared: true, apiKeyEnv: 'SHARED_API_KEY', masked: 'sk-ab••••9f2c' })])
   const { react } = open(t0, 'ProviderDetail', { snapshot, row: shared, namespace: snapshot.namespaces.get('llm-pi-ai') })
@@ -314,6 +363,7 @@ test('feat#174 详情页选「只替换这一家」遇写配置冲突重载后�
   const app = {
     t, schema, ctx: {},
     ops: {
+      describeCredentials: freeCredentials,
       async writeSettings(ns, ops) { calls.push(['write', ops]); return nextWrite },
       async storeCredential(ref) { calls.push(['store', ref]); return undefined },
       async removeCredential() { return undefined },
@@ -359,10 +409,13 @@ test('feat#174 详情页选「只替换这一家」配置写入成功但存密�
   const client = loadClient(CLIENT)
   const calls = []
   const snap = snapshotOf([row('foo', { env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
+  // 编辑器仍持有未重读的旧快照。重试主动读取时，宿主应回报已经写成的第 8 版。
+  let latest = snap
   const storeResults = ['keychain locked', undefined]
   const app = {
     t, schema, ctx: {},
     ops: {
+      describeCredentials: freeCredentials,
       async writeSettings(ns, ops) {
         calls.push(['write', ops])
         return { kind: 'written', view: { revision: 8, user: { providers: { foo: profileOf('FOO_2_API_KEY') } } } }
@@ -371,7 +424,14 @@ test('feat#174 详情页选「只替换这一家」配置写入成功但存密�
       async removeCredential() { return undefined },
       async discoverModels() { return { kind: 'refused', message: 'offline' } },
     },
-    store: { async load() {}, setCheck() {}, getSnapshot: () => snap },
+    store: {
+      async load() {
+        if (!calls.some(([op]) => op === 'write')) return
+        latest = snapshotOf([row('foo', { env: ['FOO_API_KEY'], apiKeyEnv: 'FOO_2_API_KEY', saved: false }), snap.rows[1]])
+        latest.namespaces.get('llm-pi-ai').revision = 8
+      },
+      setCheck() {}, getSnapshot: () => latest,
+    },
   }
   const react = client.react
   react.mount(react.React.createElement(client.get('ProviderDetail'), { app, go() {}, back() {}, snapshot: snap, row: snap.rows[0], namespace: snap.namespaces.get('llm-pi-ai') }))
@@ -433,7 +493,7 @@ test('feat#174 未知命名空间（不能写 apiKeyEnv）仍用 keyRefTakenSave
   const spaced = loadClient(CLIENT).get('spaced')
   assert.equal(
     spaced(zh.keyRefTakenSave.replaceAll('{ref}', 'OTHER_GW_API_KEY').replaceAll('{provider}', '公司网关')),
-    '凭据名 OTHER_GW_API_KEY 已被公司网关使用，在此保存会覆盖其 API 密钥。如需两者使用不同的 API 密钥，请先在 cordis.patch.yml 中为公司网关设置其他凭据名。',
+    '凭据名 OTHER_GW_API_KEY 已被公司网关使用。在此保存会覆盖其 API 密钥。如需使用不同的 API 密钥，请先在 cordis.patch.yml 中为公司网关设置其他凭据名。',
   )
 })
 
@@ -506,7 +566,7 @@ test('feat#174 separateKeyRef 支持跳过额外已存在的凭据名，且 Fill
   assert.equal(callsCustom[0][1].apiKeyEnv, 'FOO_3_API_KEY')
   assert.deepEqual(callsCustom[1], ['store', 'FOO_3_API_KEY'])
 
-  // 3. ProviderDetail：describeCredentials 跳过 FOO_2_API_KEY 用 FOO_3_API_KEY；如果 describeCredentials 报错则回退到 FOO_2_API_KEY 不卡死
+  // 3. ProviderDetail：describeCredentials 跳过 FOO_2_API_KEY 用 FOO_3_API_KEY；查询失败保留草稿并允许重试
   const callsDetail = []
   const snapDetail = snapshotOf([row('foo', { env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
   const appDetail = {
@@ -538,9 +598,10 @@ test('feat#174 separateKeyRef 支持跳过额外已存在的凭据名，且 Fill
 
   const c4 = loadClient(CLIENT)
   const rErr = c4.react
+  let offline = true
   const appErr = {
     ...appDetail,
-    ops: { ...appDetail.ops, async describeCredentials() { return { ok: false, message: 'unavailable' } } },
+    ops: { ...appDetail.ops, async describeCredentials(refs) { return offline ? { ok: false, message: 'unavailable' } : appDetail.ops.describeCredentials(refs) } },
   }
   rErr.mount(rErr.React.createElement(c4.get('ProviderDetail'), { app: appErr, snapshot: snapDetail, row: snapDetail.rows[0], namespace: snapDetail.namespaces.get('llm-pi-ai'), go() {} }))
   t0.after(() => rErr.unmount())
@@ -548,7 +609,12 @@ test('feat#174 separateKeyRef 支持跳过额外已存在的凭据名，且 Fill
   await typeKey(rErr, 'sk-fallback')
   await choose(rErr, 'only')
   await rErr.settle()
-  assert.match(textOf(radios(rErr)[1]), /keyReplaceOnlyNote \{"ref":"FOO_2_API_KEY","provider":"bar"\}/)
+  assert.equal(button(rErr, 'save').props.disabled, true)
+  assert.equal(keyInputs(rErr)[0].props.value, 'sk-fallback')
+  offline = false
+  rErr.fire(button(rErr, 'retry'), 'onClick')
+  await rErr.settle()
+  assert.match(textOf(radios(rErr)[1]), /FOO_3_API_KEY/)
   assert.equal(button(rErr, 'save').props.disabled, false)
 })
 
@@ -631,7 +697,7 @@ test('feat#174 CustomStep 隐藏密钥框时不被旧的非法草稿吞掉底栏
   assert.deepEqual(notes(react), ['keyShareChoose {"provider":"bar"}'])
 })
 
-test('feat#174 添加页无冲突写配置成功、存密钥失败后，外部快照新增占用该凭据名的提供商时仍能直接重试存密钥而不锁死', async (t0) => {
+test('feat#174 添加页无冲突写配置成功、存密钥失败后，新增共用者后须重选，单独存只改引用，共用不覆盖已有值', async (t0) => {
   // 1. CustomStep
   const client = loadClient(CLIENT)
   const callsCustom = []
@@ -640,6 +706,7 @@ test('feat#174 添加页无冲突写配置成功、存密钥失败后，外部�
   const appCustom = {
     t, schema, ctx: {},
     ops: {
+      describeCredentials: freeCredentials,
       async writeSettings(ns, ops) { callsCustom.push(['write', ops]); return { kind: 'written', view: { revision: 8, user: {} } } },
       async storeCredential(ref) { callsCustom.push(['store', ref]); return storeCustom.shift() },
       async discoverModels() { return { kind: 'refused', message: 'offline' } },
@@ -659,10 +726,14 @@ test('feat#174 添加页无冲突写配置成功、存密钥失败后，外部�
   snapCustom = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   client.react.update(renderCustom())
   await client.react.settle()
+  assert.equal(button(client.react, 'create').props.disabled, true)
+  await choose(client.react, 'separate')
+  assert.equal(keyInputs(client.react)[0].props.value, 'sk-foo')
   assert.equal(button(client.react, 'create').props.disabled, false)
   client.react.fire(button(client.react, 'create'), 'onClick')
   await client.react.settle()
-  assert.deepEqual(callsCustom.filter(call => call[0] === 'store'), [['store', 'FOO_API_KEY'], ['store', 'FOO_API_KEY']])
+  assert.deepEqual(callsCustom[2], ['write', [{ op: 'set', path: ['providers', 'foo', 'apiKeyEnv'], value: 'FOO_2_API_KEY' }]])
+  assert.deepEqual(callsCustom.filter(call => call[0] === 'store'), [['store', 'FOO_API_KEY'], ['store', 'FOO_2_API_KEY']])
 
   // 2. FillStep
   const c2 = loadClient(CLIENT)
@@ -690,10 +761,12 @@ test('feat#174 添加页无冲突写配置成功、存密钥失败后，外部�
   snapFill = snapshotOf([row('foo', { configured: true, apiKeyEnv: 'FOO_API_KEY', env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   c2.react.update(renderFill())
   await c2.react.settle()
+  assert.equal(button(c2.react, 'addAction').props.disabled, true)
+  await choose(c2.react, 'share')
   assert.equal(button(c2.react, 'addAction').props.disabled, false)
   c2.react.fire(button(c2.react, 'addAction'), 'onClick')
   await c2.react.settle()
-  assert.deepEqual(callsFill.filter(call => call[0] === 'store'), [['store', 'FOO_API_KEY'], ['store', 'FOO_API_KEY']])
+  assert.deepEqual(callsFill.filter(call => call[0] === 'store'), [['store', 'FOO_API_KEY']])
 })
 
 test('feat#174 三处两选一的 radiogroup 都通过 aria-describedby 关联到上方的冲突说明', async (t0) => {
@@ -721,4 +794,412 @@ test('feat#174 三处两选一的 radiogroup 都通过 aria-describedby 关联�
   await detail.react.settle()
   await typeKey(detail.react, 'sk-new')
   assertDescribed(detail.react, 'keyReplaceNotice ')
+})
+
+test('目录添加页收到同一线路已配置的刷新后不再写入', async t0 => {
+  const snapshot = snapshotOf([row('foo', { configured: false, env: ['FOO_API_KEY'] })])
+  const entry = { family: { id: 'foo', name: 'Foo' }, variants: [{ route: 'foo', added: false }] }
+  const { react, client, calls } = open(t0, 'FillStep', { snapshot, entry })
+  await typeKey(react, 'example')
+  const props = react.instancesOf(client.get('FillStep'))[0].props
+  const latest = snapshotOf([row('foo', { apiKeyEnv: 'EXISTING' })])
+  latest.namespaces.get('llm-pi-ai').revision++
+  react.update(react.React.createElement(client.get('FillStep'), { ...props, snapshot: latest, entry: { ...entry, variants: [{ route: 'foo', added: true }] } }))
+  await react.settle()
+  const add = button(react, 'addAction')
+  if (!add.props.disabled) react.fire(add, 'onClick')
+  await react.settle()
+  assert.deepEqual(calls, [])
+})
+
+test('单独存储写入前发现名字刚被占用，保留旧凭据', async () => {
+  const client = loadClient(CLIENT)
+  const written = []
+  const store = client.get('createModelsStore')({
+    configForms: { describe: () => ({}) },
+    remote: { credentials: {
+      describe: async () => ({ ok: true, value: { FOO: { configured: true } } }),
+      set: async ref => { written.push(ref); return { ok: true } },
+    } },
+  })
+  const result = await store.operations.storeCredential('FOO', 'fixture', { createOnly: true, unavailable: 'occupied' })
+  assert.equal(result, 'occupied')
+  assert.deepEqual(written, [])
+})
+
+// 远端设置和凭据用内存替身，刷新、合并与检查结果走页面的真实存储。
+async function modelsFixture(t0, initial, { checked = { ok: true, ms: 12, model: 'm1' } } = {}) {
+  const client = loadClient(CLIENT, { fetch: async () => Response.json(checked) })
+  const { react } = client
+  const calls = []
+  const host = { providers: initial, revision: 7, describe: () => ({ configured: true, writable: true, source: 'file', masked: '••' }) }
+  const view = () => ({ ns: 'llm-pi-ai', revision: host.revision, schema: {}, base: {},
+    value: { providers: host.providers }, user: { providers: host.providers } })
+  const ok = value => ({ ok: true, value })
+  const settingsSchema = { ...schema, hasPath: (value, path) => schema.getPath(value, path) !== undefined }
+  const ctx = {
+    settingsSchema, locale: { getSnapshot: () => ({ active: "zh" }) },
+    configForms: { describe: () => ({ ensure() {}, getSnapshot: () => ({ view: { writable: true, namespaces: [view()] } }) }) },
+    remote: {
+      llm: {
+        listProviders: () => ok(Object.keys(host.providers).map(id => ({ id }))),
+        listConfigurableProviders: () => ok(Object.keys(host.providers).map(id => row(id, { declared: true }).entry)),
+      },
+      models: { catalog: () => ok({ groups: [] }) },
+      credentials: {
+        describe: refs => ok(Object.fromEntries(refs.map(ref => [ref, host.describe(ref)]))),
+        unset: ref => { calls.push(['unset', ref]); return ok() },
+        set: ref => { calls.push(['set', ref]); return ok() },
+      },
+      settings: { async mutate(ns, ops, revision) {
+        calls.push(['write', revision])
+        if (revision !== host.revision) return { ok: false, error: { code: 'settings/conflict' } }
+        const providers = structuredClone(host.providers)
+        for (const op of ops) {
+          const [, id, key] = op.path
+          const target = key ? providers[id] : providers
+          if (op.op === 'unset') delete target[key ?? id]
+          else target[key ?? id] = op.value
+        }
+        host.providers = providers
+        host.revision++
+        const written = view()
+        await host.afterWrite?.()
+        return ok(written)
+      } },
+    },
+  }
+  const store = client.get('createModelsStore')(ctx)
+  const app = { t, ctx, schema: settingsSchema, store, ops: store.operations }
+  const render = () => {
+    const snapshot = store.getSnapshot()
+    return react.React.createElement(client.get('ProviderDetail'), { app, go() {}, snapshot,
+      row: snapshot.rows.find(r => r.entry.provider === 'foo'), namespace: snapshot.namespaces.get('llm-pi-ai') })
+  }
+  await store.load()
+  react.mount(render())
+  t0.after(() => react.unmount())
+  await react.settle()
+  return { client, react, host, store, app, calls, async update() { await store.load(); react.update(render()); await react.settle() } }
+}
+
+test('清除时设置写成后收到了新的共用者，保留凭据并说明配置已保存', async t0 => {
+  const { react, calls, host, store } = await modelsFixture(t0, { foo: profileOf('FOO_API_KEY') })
+  host.afterWrite = async () => {
+    host.providers = { ...host.providers, bar: profileOf('FOO_API_KEY') }
+    host.revision++
+    await store.load()
+  }
+  react.fire(react.one(n => n.type === 'button' && textOf(n) === 'keyClear'), 'onClick')
+  await react.settle()
+  react.fire(react.one(n => n.type === 'button' && n.props.className === 'dms-disc'), 'onClick')
+  await react.settle()
+  react.fire(react.one(n => n.type === 'input' && n.props.id === 'dms-url-foo'), 'onChange', { target: { value: 'https://other.example/v1' } })
+  await react.settle()
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.deepEqual(calls, [['write', 7]])
+  assert.match(alerts(react).join(' '), /keyRemoveChanged/)
+})
+
+for (const stage of ['确认前移除共用者', '写入后新增共用者']) {
+  test('删除时保留凭据：' + stage, async t0 => {
+    const shared = stage === '确认前移除共用者'
+    const foo = profileOf('FOO_API_KEY'), bar = profileOf('FOO_API_KEY')
+    const { react, host, calls, store, update } = await modelsFixture(t0, shared ? { foo, bar } : { foo })
+    react.fire(react.one(n => n.props.className === 'dms-danger'), 'onClick')
+    await react.settle()
+    const modal = () => react.one(n => n.type === 'ui.Modal' && n.props.open)
+    assert.match(modal().props.description, shared ? /^deleteDescription / : /^deleteDescriptionWithCredential /)
+    if (shared) {
+      host.providers = { foo }
+      host.revision++
+      await update()
+      assert.match(modal().props.description, /^deleteDescription /)
+    } else {
+      host.afterWrite = async () => {
+        host.providers = { bar }
+        host.revision++
+        await store.load()
+      }
+    }
+    modal().props.footer.props.children[1].props.onClick()
+    await react.settle()
+    assert.deepEqual(calls, [['write', shared ? 8 : 7]])
+    assert.equal(host.providers.foo, undefined)
+  })
+}
+
+test('检查已成功后推送新地址，详情不保留旧结果，列表也不沿用旧失败', async t0 => {
+  const { react, host, store, client, app, update } = await modelsFixture(t0, { foo: profileOf('FOO_API_KEY') })
+  const visible = () => react.all(n => n.props.className === 'dms-state').map(textOf).join(' ')
+  react.fire(button(react, 'check'), 'onClick')
+  await react.settle()
+  await update()
+  assert.match(visible(), /checkOk/)
+  host.providers = { foo: { ...host.providers.foo, baseURL: 'https://second.example/v1' } }
+  host.revision++
+  await update()
+  assert.doesNotMatch(visible(), /checkOk/)
+  const status = () => client.get('statusOf')(app, store.getSnapshot(), store.getSnapshot().rows[0]).key
+  for (const patch of [{ api: 'anthropic-messages' }, { models: [{ id: 'm2' }] }, { apiKeyEnv: 'SECOND' }]) {
+    store.setCheck('foo', { ok: false, reason: 'network' })
+    assert.equal(status(), 'statusCheckFailed')
+    host.providers = { foo: { ...host.providers.foo, ...patch } }
+    host.revision++
+    await update()
+    assert.notEqual(status(), 'statusCheckFailed')
+  }
+  store.setCheck('foo', { ok: false, reason: 'auth' })
+  host.describe = () => ({ configured: true, writable: true, source: 'file', masked: '••', revision: 2 })
+  await update()
+  assert.notEqual(status(), 'statusCheckFailed')
+})
+
+for (const phase of ['提交前', '提交期间']) {
+  test('单独替换时新名字在' + phase + '被占用，不留下错误引用并能改用空闲名', async t0 => {
+    const original = { foo: profileOf('FOO_API_KEY'), bar: profileOf('FOO_API_KEY') }
+    const { react, host, calls } = await modelsFixture(t0, original)
+    let taken = false
+    host.describe = ref => ({ configured: ref === 'FOO_API_KEY' || (taken && ref === 'FOO_2_API_KEY'), source: 'file', writable: true })
+    await typeKey(react, 'fixture')
+    await choose(react, 'only')
+    if (phase === '提交前') taken = true
+    else host.afterWrite = () => { taken = true }
+    react.fire(button(react, 'save'), 'onClick')
+    await react.settle()
+    assert.deepEqual(host.providers, original)
+    assert.equal(calls.some(([op]) => op === 'set'), false)
+    if (phase === '提交前') assert.deepEqual(calls, [])
+    assert.ok(alerts(react).length)
+    assert.equal(keyInputs(react)[0].props.value, 'fixture')
+    react.fire(button(react, 'save'), 'onClick')
+    await react.settle()
+    assert.equal(host.providers.foo.apiKeyEnv, 'FOO_3_API_KEY')
+    assert.deepEqual(calls.filter(([op]) => op === 'set'), [['set', 'FOO_3_API_KEY']])
+  })
+}
+
+test('单独替换回滚遇到新修订时不覆盖第三方更新，明确提示核对引用', async t0 => {
+  const { react, host, calls } = await modelsFixture(t0, { foo: profileOf('FOO_API_KEY'), bar: profileOf('FOO_API_KEY') })
+  host.describe = ref => ({ configured: ref === 'FOO_API_KEY' || host.revision > 7, writable: true, source: 'file' })
+  host.afterWrite = () => {
+    host.providers = { ...host.providers, foo: profileOf('LATEST') }
+    host.revision++
+  }
+  await typeKey(react, 'fixture')
+  await choose(react, 'only')
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.equal(host.providers.foo.apiKeyEnv, 'LATEST')
+  assert.equal(calls.some(([op]) => op === 'set'), false)
+  assert.match(alerts(react).join(' '), /keyRollbackFailed/)
+})
+
+for (const extra of [false, true]) test('替换草稿不跟随推送改写新目标或新共用者 ' + extra, async t => {
+  const foo = profileOf('FIRST')
+  const { react, host, calls, update } = await modelsFixture(t, extra ? { foo, bar: foo } : { foo })
+  await typeKey(react, 'fixture')
+  if (extra) await choose(react, 'both')
+  host.providers = extra ? { ...host.providers, baz: foo } : { foo: profileOf('SECOND') }
+  host.revision++
+  await update()
+  const save = button(react, 'save')
+  if (!save.props.disabled) react.fire(save, 'onClick')
+  await react.settle()
+  assert.deepEqual(calls, [])
+  assert.equal(keyInputs(react)[0].props.value, 'fixture')
+})
+
+test('同名线路在确认删除时被换过，保留新配置', async t => {
+  const { react, host, calls } = await modelsFixture(t, { foo: profileOf('FIRST') })
+  react.fire(react.one(n => n.props.className === 'dms-danger'), 'onClick')
+  await react.settle()
+  host.providers = { foo: { ...profileOf('FOO_API_KEY'), baseURL: 'https://other.example' } }
+  host.revision++
+  react.one(n => n.type === 'ui.Modal' && n.props.open).props.footer.props.children[1].props.onClick()
+  await react.settle()
+  assert.deepEqual(calls, [])
+  assert.ok(host.providers.foo)
+})
+
+for (const custom of [false, true]) test('首次共用不能覆盖提交时已存在的凭据 ' + custom, async t0 => {
+  const client = loadClient(CLIENT)
+  const { react } = client
+  const snapshot = snapshotOf([row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', saved: false })])
+  if (!custom) snapshot.rows.push(row('foo', { configured: false, env: ['FOO_API_KEY'] }))
+  const entry = { family: { id: 'foo', name: 'Foo' }, variants: [{ route: 'foo', added: false }] }
+  const writes = []
+  let taken = false
+  const remote = { credentials: {
+    describe: refs => ({ ok: true, value: Object.fromEntries(refs.map(r => [r, { configured: taken }])) }),
+    set: ref => { writes.push(ref); return { ok: true } },
+  } }
+  const ops = client.get('createModelsStore')({ configForms: { describe: () => ({}) }, remote }).operations
+  ops.discoverModels = async () => ({ kind: 'refused', message: 'offline' })
+  ops.writeSettings = async () => { taken = true; return { kind: 'written', view: { revision: 8 } } }
+  const app = { t, schema, ctx: {}, ops, store: { async load() {} } }
+  react.mount(react.React.createElement(client.get(custom ? 'CustomStep' : 'FillStep'), { app, snapshot, entry, initialName: 'Foo', go() {} }))
+  t0.after(() => react.unmount())
+  await react.settle()
+  if (custom) await fillCustom(react, client)
+  await choose(react, 'share')
+  await typeKey(react, 'fixture')
+  react.fire(button(react, custom ? 'create' : 'addAction'), 'onClick')
+  await react.settle()
+  assert.equal(taken, true)
+  assert.deepEqual(writes, [])
+  assert.ok(alerts(react).length)
+})
+
+test('FW3-43 已声明无需凭据的线路允许检查', async t => {
+  const snapshot = snapshotOf([row('foo', { declared: true })])
+  const { react } = open(t, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
+  await react.settle()
+  assert.equal(button(react, 'check').props.disabled, false)
+})
+
+async function interruptedSeparateKey(t0) {
+  const f = await modelsFixture(t0, { foo: profileOf('FOO_API_KEY'), bar: profileOf('FOO_API_KEY') })
+  const occupied = new Set(['FOO_API_KEY'])
+  f.host.describe = ref => ({ configured: occupied.has(ref), writable: true, source: 'file' })
+  const sets = []
+  f.app.ctx.remote.credentials.set = ref => {
+    sets.push(ref)
+    if (sets.length === 1) return { ok: false, error: { message: 'locked' } }
+    return { ok: true }
+  }
+  const save = async () => {
+    f.react.fire(button(f.react, 'save'), 'onClick')
+    await f.react.settle()
+  }
+  await typeKey(f.react, 'fixture')
+  await choose(f.react, 'only')
+  await save()
+  assert.deepEqual(sets, ['FOO_2_API_KEY'])
+  assert.equal(f.host.providers.foo.apiKeyEnv, 'FOO_2_API_KEY')
+  return { ...f, save, occupied, sets }
+}
+
+test('W263-29 再补 补存前新增共用者，重新选择只替换本家也不能写给别人', async t0 => {
+  const { react, host, update, sets, save } = await interruptedSeparateKey(t0)
+  host.providers = { ...host.providers, third: profileOf('FOO_2_API_KEY') }
+  host.revision++
+  await update()
+  await choose(react, 'only')
+  await save()
+  assert.notEqual(sets.at(-1), 'FOO_2_API_KEY')
+  assert.equal(host.providers.foo.apiKeyEnv, sets[1])
+  assert.equal(host.providers.third.apiKeyEnv, 'FOO_2_API_KEY')
+  assert.equal(host.providers.bar.apiKeyEnv, 'FOO_API_KEY')
+})
+
+test('W263-29 再补 详情快照未推送时重读也要查新增使用者', async t0 => {
+  const { host, save, sets, react } = await interruptedSeparateKey(t0)
+  host.providers = { ...host.providers, other: profileOf('FOO_2_API_KEY') }
+  host.revision++
+  await save()
+  assert.deepEqual(sets, ['FOO_2_API_KEY'])
+  assert.equal(keyInputs(react)[0].props.value, 'fixture')
+})
+
+test('W263-29 再补 详情补存前仅有值被占用，允许重新选名后保存', async t0 => {
+  const { react, host, update, save, sets, occupied } = await interruptedSeparateKey(t0)
+  occupied.add('FOO_2_API_KEY')
+  await update()
+  assert.equal(button(react, 'save').props.disabled, true)
+  react.fire(button(react, 'keySeparateOption'), 'onClick')
+  await react.settle()
+  await save()
+  assert.equal(sets.length, 2)
+  assert.ok(!occupied.has(sets[1]))
+  assert.equal(host.providers.foo.apiKeyEnv, sets[1])
+})
+
+for (const custom of [true, false]) test('W263-29 再补 添加后凭据名被占用，另选空名只改引用 ' + (custom ? '自定义' : '目录'), async t0 => {
+  const client = loadClient(CLIENT), { react } = client
+  let snapshot = snapshotOf(custom ? [] : [row('foo', { configured: false, env: ['FOO_API_KEY'] })])
+  const writes = [], sets = []
+  const app = { t, schema, ctx: {}, store: { async load() {}, getSnapshot: () => snapshot }, ops: {
+    describeCredentials: async refs => ({ ok: true, value: Object.fromEntries(refs.map(ref => [ref, { configured: ref === 'FOO_API_KEY' && sets.length > 0 }])) }),
+    async discoverModels() { return { kind: 'refused', message: 'offline' } },
+    async writeSettings(ns, ops, revision) { writes.push({ ops, revision }); return { kind: 'written', view: { revision: revision + 1, user: {} } } },
+    async storeCredential(ref) { sets.push(ref); if (sets.length === 1) return 'locked' },
+  } }
+  const entry = { family: { id: 'foo', name: 'Foo', initials: 'F' }, variants: [{ route: 'foo', added: false }] }
+  const render = () => react.React.createElement(client.get(custom ? 'CustomStep' : 'FillStep'), { app, snapshot, entry, initialName: 'Foo', go() {} })
+  const confirm = () => button(react, custom ? 'create' : 'addAction')
+  react.mount(render())
+  t0.after(() => react.unmount())
+  await react.settle()
+  if (custom) await fillCustom(react, client)
+  await typeKey(react, 'fixture')
+  react.fire(confirm(), 'onClick')
+  await react.settle()
+  assert.deepEqual(sets, ['FOO_API_KEY'])
+  snapshot = snapshotOf([row('foo', { declared: custom, apiKeyEnv: 'FOO_API_KEY' })])
+  snapshot.namespaces.get('llm-pi-ai').revision = 9
+  react.update(render())
+  await react.settle()
+  assert.equal(confirm().props.disabled, true)
+  react.fire(button(react, 'keySeparateOption'), 'onClick')
+  await react.settle()
+  react.fire(confirm(), 'onClick')
+  await react.settle()
+  assert.deepEqual(sets, ['FOO_API_KEY', 'FOO_2_API_KEY'])
+  assert.deepEqual(writes[1], { revision: 9, ops: [{ op: 'set', path: ['providers', 'foo', 'apiKeyEnv'], value: 'FOO_2_API_KEY' }] })
+})
+
+for (const mode of ['独用', '已确认共用', '只替换本家', '改名', '无变化']) {
+  test('FW3-3 补 设置写成与存凭据之间重新核对 ' + mode, async t0 => {
+    const shared = mode === '已确认共用' || mode === '只替换本家'
+    const foo = profileOf('FOO_API_KEY')
+    const { react, host, calls, store } = await modelsFixture(t0, shared ? { foo, other: foo } : { foo })
+    host.describe = ref => ({ configured: ref === 'FOO_API_KEY', writable: true, source: 'file' })
+    host.afterWrite = async () => {
+      if (mode === '无变化') return
+      const ref = host.providers.foo.apiKeyEnv
+      host.providers = mode === '改名'
+        ? { ...host.providers, foo: profileOf('SECOND') }
+        : { ...host.providers, bar: profileOf(ref) }
+      host.revision++
+      await store.load()
+    }
+    react.fire(react.one(n => n.type === 'button' && n.props.className === 'dms-disc'), 'onClick')
+    await react.settle()
+    react.fire(react.one(n => n.props.id === 'dms-url-foo' && n.type === 'input'), 'onChange', { target: { value: 'https://other.example/v1' } })
+    await typeKey(react, 'fixture')
+    if (shared) await choose(react, mode === '只替换本家' ? 'only' : 'both')
+    react.fire(button(react, 'save'), 'onClick')
+    await react.settle()
+    if (mode === '无变化') {
+      assert.deepEqual(calls, [['write', 7], ['set', 'FOO_API_KEY']])
+    } else {
+      assert.deepEqual(calls, [['write', 7]])
+      assert.equal(keyInputs(react)[0].props.value, 'fixture')
+      assert.match(alerts(react).join(' '), /keyWriteChanged/)
+    }
+  })
+}
+
+for (const custom of [false, true]) test('FW3-3 补 添加配置后多出凭据使用者 ' + (custom ? '自定义' : '目录'), async t0 => {
+  const { react, client, app, calls, host } = await modelsFixture(t0, { foo: profileOf('OLD') })
+  react.unmount()
+  host.providers = {}
+  host.describe = () => ({ configured: false, writable: true })
+  host.afterWrite = () => {
+    host.providers.bar = profileOf('FOO_API_KEY')
+    host.revision++
+  }
+  const snapshot = snapshotOf(custom ? [] : [row('foo', { configured: false, env: ['FOO_API_KEY'] })])
+  const entry = { family: { id: 'foo', name: 'Foo' }, variants: [{ route: 'foo', added: false }] }
+  react.mount(react.React.createElement(client.get(custom ? 'CustomStep' : 'FillStep'), { app, snapshot, entry, initialName: 'Foo', go() {} }))
+  await react.settle()
+  if (custom) await fillCustom(react, client)
+  await typeKey(react, 'fixture')
+  react.fire(button(react, custom ? 'create' : 'addAction'), 'onClick')
+  await react.settle()
+  assert.deepEqual(calls, [['write', 7]])
+  assert.match(alerts(react).join(' '), /keyWriteChanged/)
+  assert.equal(keyInputs(react)[0].props.value, 'fixture')
 })

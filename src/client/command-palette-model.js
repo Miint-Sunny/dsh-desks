@@ -18,7 +18,7 @@ export function paletteItems({
       detail: row.description ?? '',
     })),
     ...sessions
-      .filter((row) => row.origin !== 'subagent' && !row.blank && !archived.has(row.id))
+      .filter((row) => row.origin !== 'subagent' && row.origin !== 'side' && !row.blank && !archived.has(row.id))
       .map((row) => ({
         id: `session:${row.id}`,
         kind: 'session',
@@ -544,15 +544,4 @@ export function paletteShortcutEnabled({ region, modal, ownDialog }, open, recor
 /** A persisted blank draft is not an opened conversation, even while the composer retains it. */
 export function paletteHasMainSession(entry) {
   return entry !== undefined && entry.blank !== true && entry.retainedBy?.mainView > 0
-}
-
-/**
- * ⌘/ 交给谁。焦点在侧边栏时官方也记成 modal（'sidebar'），但那不是弹窗，照常开面板。
- * @param {string|null|undefined} modal 官方快捷键上下文里的 modal。
- * @param {boolean} paletteOpen 命令面板是否开着。
- * @returns {'official'|'palette'} 走官方的快捷键窗口，或走命令面板的「快捷键」页。
- */
-export function shortcutsCommandOwner(modal, paletteOpen) {
-  if (modal === 'settings' || modal === 'shortcuts') return 'official'
-  return modal != null && modal !== 'sidebar' && !paletteOpen ? 'official' : 'palette'
 }

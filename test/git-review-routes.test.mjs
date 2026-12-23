@@ -173,6 +173,7 @@ test('路由安全与参数校验：令牌头、application/json、查询参数�
 
     for (const payload of [
       { action: 'unknown', sessionId: 's1', repo: repoId },
+      { action: 'push', sessionId: 's1', repo: repoId },
       { action: 'push', sessionId: 's1', repo: repoId, force: true },
       { action: 'stage', sessionId: 's1', repo: repoId, scope: 'unstaged', version: 'v', patch: 'evil' },
       { action: 'commit', sessionId: 's1', repo: repoId, message: 'x', extra: 1 },
@@ -343,7 +344,10 @@ test('路由端到端：GET/POST 全套动作通过 Request/Response 驱动真�
     const genStatus = await callGet(`?requestId=${requestId}`)
     assert.deepEqual(genStatus, { status: 200, body: { ok: true, status: 'done', message: 'feat: update b to 20' } })
 
+    const { branch, head, pushTarget } = st.body.repos[0]
+    const staged = await callGet(`?sessionId=s1&repo=${repoId}&scope=staged`)
     const commitRes = await callPost(token, {
+      expected: { branch, head, pushTarget, version: staged.body.version },
       action: 'commit',
       sessionId: 's1',
       repo: repoId,
@@ -355,9 +359,16 @@ test('路由端到端：GET/POST 全套动作通过 Request/Response 驱动真�
     assert.equal(commitRes.body.pushed, true)
     assert.match(commitRes.body.sha, /^[0-9a-f]{40}$/)
 
+    const obsolete = await callPost(token, {
+      action: 'push', sessionId: 's1', repo: repoId,
+      expected: { branch, sha: st.body.repos[0].headOid, pushTarget },
+    })
+    assert.equal(obsolete.body.code, 'stale')
+
     // 游离 HEAD 建分支
     await mustGit(repo, ['checkout', '--detach', 'HEAD'])
-    const cbRes = await callPost(token, { action: 'create-branch', sessionId: 's1', repo: repoId, name: 'from-detached' })
+    const cbRes = await callPost(token, { action: 'create-branch', sessionId: 's1', repo: repoId, name: 'from-detached',
+      expected: { branch: null, detached: true, headOid: commitRes.body.sha } })
     assert.deepEqual(cbRes, { status: 200, body: { ok: true, branch: 'from-detached' } })
   } finally {
     await unregister()
@@ -379,7 +390,7 @@ test('lib/review/index.js apply：同时挂载改动审阅和 Git 审阅路由�
   try {
     assert.throws(
       () => apply(ctx, { dataDir: join(dir, 'review'), gitReviewDataDir: join(dir, 'git-review'), maxFileBytes: 0 }),
-      /maxFileBytes 要是正整数/,
+      /maxFileBytes/,
     )
     // 错误发生前登记过的功能行在清理后不再残留
     for (const c of children) await c.dispose()
@@ -484,7 +495,7 @@ test('unmount waits for an accepted write and rejects late requests', async t =>
     commit: async () => { entered.resolve(); await release.promise; return { ok: true, sha: '01234567' } },
   })
   const { token } = await (await route.fetch(getReq('?sessionId=s1'))).json()
-  const body = { action: 'commit', sessionId: 's1', repo: '0123456789abcdef', message: 'save' }
+  const body = { action: 'commit', sessionId: 's1', repo: '0123456789abcdef', message: 'save', expected: { version: 'v1', branch: 'main', head: null } }
   const writing = route.fetch(postReq(body, { token }))
   await entered.promise
   let drained = false

@@ -108,28 +108,6 @@ test('不运行脚本时放进预览框的页面去掉我们的上报脚本，�
   assert.equal(pagesPreviewHtml(html, 'allow-scripts'), html)
 })
 
-test('static design boards authorize their own bridge for this render and preserve document mode', async () => {
-  const { designFrameHTML } = await import('../lib/design-bridge.js')
-  const opts = { nonce: 'test-channel', board: 'desktop', version: 1, declarations: [], limits: {} }
-  const input = published('<h1>Quarterly report</h1>')
-  const render = () => designFrameHTML(input, opts)
-  const html = render()
-  const bridgeNonce = value => {
-    const bridge = value.match(/<script\b[^>]*\bid="dsh-design-bridge"[^>]*>/i)?.[0]
-    return bridge?.match(/\bnonce="([^"]+)"/i)?.[1]
-  }
-  const nonce = bridgeNonce(html)
-  assert.ok(nonce, 'the trusted bridge has its own CSP nonce')
-  assert.notEqual(nonce, opts.nonce, 'the public message channel is independent')
-  assert.notEqual(bridgeNonce(render()), nonce)
-  assert.ok(html.startsWith('<!doctype html>'))
-  const policies = [...html.matchAll(/http-equiv="Content-Security-Policy" content="([^"]+)"/gi)].map(match => match[1])
-  assert.ok(policies.some(policy => policy.split(';').map(part => part.trim()).includes("script-src 'nonce-" + nonce + "'")))
-  assert.ok(html.indexOf("script-src 'nonce-") < html.indexOf('Quarterly report'))
-  assert.ok(!html.includes(cspReportScriptTag()))
-  assert.ok(designFrameHTML(published('<script></script><h1>Report</h1>'), opts).includes(cspReportScriptTag()), 'the approved interactive board retains the published content')
-})
-
 test('only the publishing preamble owns a reporter; displayed source remains intact', () => {
   const source = '<textarea>' + cspReportScriptTag() + '</textarea>'
   const preview = pagesPreviewHtml(published(source), '')

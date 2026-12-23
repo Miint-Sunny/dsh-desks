@@ -4,10 +4,11 @@
  * 计划待审时回复等于要求修改，输入框被审阅面板占着：「添加到输入框」不显示，回车也不做添加，只留「发送回复」。
  * 消息使用普通 Markdown 引用；已发引用显示为灰色竖线块，关闭本行恢复官方展示。
  *
- * 做法是盖住官方的选区按钮：`conversation.chat.text-interaction` 的 key `quote`，priority -1。官方的判断
- * （哪些选区能用、哪些会话能用）、Esc 和点别处收起由 DSH 管理。回复卡片和菜单整体按会话可见范围定位，
+ * 回复动作挂到官方 `conversation.chat.selection-actions` 子插槽，留在 DSH 管理的选区胶囊里；只隐藏该胶囊里的官方「引用文本」按钮。
+ * 官方的判断（哪些选区能用、哪些会话能用）、Esc 和点别处收起由 DSH 管理。回复卡片和菜单整体按会话可见范围定位，
  * 随尺寸、滚动和缩放更新；焦点进入回复框后用 CSS Highlight 保留选区。界面卸载时移除覆盖与监听。
  */
+import { replyMessageText } from '../../lib/reply-text.js'
 import { mountModuleStyle } from './style.js'
 import { clientPlatform } from './features.js'
 
@@ -22,6 +23,7 @@ export const REPLY_ZH = {
   'reply.disconnected': '和 DSH 的连接已断开',
   'reply.sending': '发送中…',
   'reply.textFailed': '回复暂时无法添加到输入框，请稍后重试',
+  'reply.reviewChanged': '原计划已结束或已更换，请检查排队中的回复。',
   'reply.reviewQueued': '回复已排队，模型尚未收到。请重新发送，或点击「要求修改」发送',
   'reply.reviewBlocked': '当前计划无法通过回复要求修改，回复未发送',
 }
@@ -37,50 +39,41 @@ export const REPLY_EN = {
   'reply.disconnected': 'The connection to DSH is lost',
   'reply.sending': 'Sending…',
   'reply.textFailed': 'The reply could not be added to the input. Try again.',
+  'reply.reviewChanged': 'The original review ended or changed. Check your queued reply.',
   'reply.reviewQueued': 'Reply queued, but the model has not received it. Send again or choose “Request changes” to deliver it.',
   'reply.reviewBlocked': 'This plan cannot accept a reply as a change request right now. The reply was not sent.',
 }
 
 const REPLY_HIGHLIGHT = 'dwb-reply'
 const REPLY_CSS = `
-.dwb-reply-bar{display:inline-flex;gap:2px;padding:2px;border-radius:999px;background:var(--dsw-alias-button-floating-fill);--dsw-elevation-stroke-color:var(--dsw-alias-border-l3);box-shadow:var(--dsw-elevation-panel)}
-.dwb-reply-bar button{all:unset;padding:3px 10px;border-radius:999px;font:var(--dsw-font-xs-13);color:var(--dsw-alias-label-primary);white-space:nowrap;cursor:pointer}
-.dwb-reply-bar button:focus-visible{background:var(--dsw-alias-button-floating-hover)}
+.dwb-reply-action{all:unset;padding:3px 10px;border-radius:var(--dsw-radius-sm);font:var(--dsw-font-xs-13);color:var(--dsw-alias-label-primary);white-space:nowrap;cursor:pointer}
+.dwb-reply-action:not([data-reply-quote]){margin-inline-start:2px}
+.dwb-reply-action[data-reply-quote]{margin-inline:2px}
+.dwb-reply-action:focus-visible{background:var(--dsw-alias-button-floating-hover)}
+[data-selection-action-bar]>button:first-child{display:none}
 .dwb-reply-surface{position:fixed;z-index:20;width:404px;box-sizing:border-box;overflow:visible;overscroll-behavior:contain;padding:12px}
-.dwb-reply-card{position:relative;box-sizing:border-box;width:100%;max-width:100%;padding:10px 8px 8px 12px;border-radius:14px;background:var(--dsw-alias-button-floating-fill);--dsw-elevation-stroke-color:var(--dsw-alias-border-l3);box-shadow:var(--dsw-elevation-panel);color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.6}
-.dwb-reply-quote{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;margin:0 4px 6px 0;padding-left:8px;border-left:2px solid var(--dsw-alias-border-l2);font-size:13px;line-height:1.5;color:var(--dsw-alias-label-secondary);white-space:pre-wrap}
+.dwb-reply-card{position:relative;box-sizing:border-box;width:100%;max-width:100%;padding:10px 8px 8px 12px;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-2);--dsw-elevation-stroke-color:var(--dsw-alias-border-l4);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.6}
+.dwb-reply-quote{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;margin:0 4px 6px 0;padding-left:8px;border-left:2px solid var(--dsw-alias-label-caption);font-size:13px;line-height:1.5;color:var(--dsw-alias-label-secondary);white-space:pre-wrap}
 .dwb-reply-row{display:flex;align-items:flex-end;gap:8px}
 .dwb-reply-input{all:unset;flex:1 1 auto;min-width:0;min-height:22px;max-height:132px;field-sizing:content;overflow:auto;overscroll-behavior:contain;white-space:pre-wrap;padding-bottom:3px}
 .dwb-reply-input::placeholder{color:var(--dsw-alias-label-tertiary)}
-.dwb-reply-icon{all:unset;display:grid;place-items:center;flex:0 0 auto;width:28px;height:28px;border-radius:8px;color:var(--dsw-alias-label-secondary);cursor:pointer}
-.dwb-reply-icon:not(:disabled){background:var(--dsw-alias-button-floating-hover)}
+.dwb-reply-icon{all:unset;display:grid;place-items:center;flex:0 0 auto;width:28px;height:28px;border-radius:var(--dsw-radius-sm);color:var(--dsw-alias-label-secondary);cursor:pointer}
 .dwb-reply-icon svg{width:16px;height:16px}
 .dwb-reply-icon:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
-.dwb-reply-menu{width:max-content;max-width:100%;margin:0 8px 4px auto;display:grid;gap:1px;padding:4px;border-radius:10px;background:var(--dsw-alias-button-floating-fill);--dsw-elevation-stroke-color:var(--dsw-alias-border-l3);box-shadow:var(--dsw-elevation-panel)}
-.dwb-reply-menu button{all:unset;display:flex;justify-content:space-between;gap:20px;padding:2px 8px;border-radius:6px;font-size:13px;line-height:20px;white-space:nowrap;cursor:pointer}
+.dwb-reply-menu{width:max-content;max-width:100%;margin:0 8px 4px auto;display:grid;gap:1px;padding:4px;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-menu-surface-fill);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent)}
+.dwb-reply-menu button{all:unset;display:flex;justify-content:space-between;gap:20px;padding:2px 8px;border-radius:var(--dsw-radius-md);font-size:13px;line-height:20px;white-space:nowrap;cursor:pointer}
 .dwb-reply-menu kbd{font:inherit;color:var(--dsw-alias-label-tertiary)}
-.dwb-reply-menu button:focus-visible{background:var(--dsw-alias-button-floating-hover)}
+.dwb-reply-menu button:focus-visible{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-reply-error{margin:6px 4px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
-@media (hover:hover){.dwb-reply-bar button:hover,.dwb-reply-menu button:hover,.dwb-reply-icon:hover{background:var(--dsw-alias-button-floating-hover)}}
+@media (hover:hover){.dwb-reply-action:hover,.dwb-reply-menu button:hover,.dwb-reply-icon:hover{background:var(--dsw-alias-button-floating-hover)}}
 .dwb-reply-icon:disabled,.dwb-reply-menu button:disabled{opacity:.5;cursor:default}
-.dwb-reply-bar button:focus-visible,.dwb-reply-menu button:focus-visible{outline:2px solid var(--dsw-focus-ring-color);outline-offset:-2px}
-.dwb-reply-sent-quote{display:block;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;padding-inline-start:10px;border-inline-start:2px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-size:13px;line-height:1.5}
-::highlight(dwb-reply){background-color:var(--dsw-alias-text-selection-background,Highlight)}
+.dwb-reply-action:focus-visible,.dwb-reply-menu button:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
+.dwb-reply-sent-quote{display:block;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;padding-inline-start:10px;border-inline-start:2px solid var(--dsw-alias-label-caption);color:var(--dsw-alias-label-secondary);font-size:13px;line-height:1.5}
+::highlight(dwb-reply){background-color:var(--dsw-alias-bg-document-selection)}
 @media(max-width:600px){.dwb-reply-input{font-size:16px}}
 `
 
 let replyApp
-
-/**
- * 回复发出去的消息文字：引用的每一行前面加 `> `，空一行，再是回复。和官方输入框提交引用时的写法一样。
- * @param {string} quote 选中的文字。
- * @param {string} body 回复。
- * @returns {string} 消息文字。
- */
-export function replyMessageText(quote, body) {
-  const quoted = quote.replace(/\r\n?/g, '\n').split('\n').map(line => `> ${line}`).join('\n')
-  return `${quoted}\n\n${body.trim()}`
-}
 
 /**
  * 回复框里按键的含义。输入法组词时的 Enter 不算；Shift+Enter 留给换行。计划待审时输入框被
@@ -134,9 +127,11 @@ export function pendingPlanReview(status) {
  * @param {{dismissal: string, dismiss: () => Promise<void>} | undefined} request.review 等待中的计划审阅，见 pendingPlanReview。
  * @param {boolean} request.alreadyQueued 这条回复上一次已经排上队了。
  * @param {() => Promise<string | undefined>} request.queue 排队这条回复；失败时返回原因。
- * @returns {Promise<{state: 'sent'} | {state: 'unsent', reason: string} | {state: 'queued'} | {state: 'blocked'}>} sent 发出了；unsent 没发出，没有排队；queued 排上队了但模型没收到；blocked 这个审阅取消不了，什么都没做。
+ * @returns {Promise<{state: 'sent'} | {state: 'unsent', reason: string} | {state: 'queued'} | {state: 'blocked'} | {state: 'changed'}>} sent 发出了；unsent 没发出，没有排队；queued 排上队了但模型没收到；blocked 这个审阅取消不了，什么都没做。
  */
-export async function sendReply({ review, alreadyQueued, queue }) {
+export async function sendReply({ review, alreadyQueued, queuedFor, sessionId, queue }) {
+  if (alreadyQueued && queuedFor && (queuedFor.sessionId !== sessionId || !review
+    || (queuedFor.key != null ? review.key !== queuedFor.key : review !== queuedFor.review))) return { state: 'changed' }
   // dismissal 'hide' 的面板关掉只是收起，等待还在：排了队也送不到模型，所以一步都不做。
   if (review !== undefined && review.dismissal !== 'cancel') return { state: 'blocked' }
   if (!alreadyQueued) {
@@ -233,11 +228,11 @@ export function replyEnabled(session) {
 }
 
 /**
- * 选区上的浮层：先是「回复」和「引用文本」两个按钮，点「回复」变成回复框。
- * @param {object} props 插槽的属性：trigger、readText、dismiss、clearSelection，加 DSH 给的 inputActions、useSession、useSessionStatus、sessionId。
+ * 选区上的次级动作：保留 DSH 的 QuoteSelectionAction 外壳，把其默认引用按钮藏在原位，并在官方子插槽内提供原有工作台动作。
+ * @param {object} props 选区插槽的回调、inputActions、useSession、useSessionStatus 与 sessionId。
  * @returns {object | null} 浮层内容。
  */
-function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSession, useSessionStatus, sessionId }) {
+function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSession, useSessionStatus, sessionId, renderSlot }) {
   const app = replyApp
   const { t } = app
   const enabled = useSession(replyEnabled)
@@ -250,7 +245,8 @@ function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSe
   const sending = useRef(false)
   const [busy, setBusy] = useState(false)
   // 这条回复已经排上队、只差取消等待：文字不能再改，也不能再加进输入框，不然模型会收到两份。
-  const [queued, setQueued] = useState(false)
+  const [queuedFor, setQueued] = useState()
+  const queued = queuedFor !== undefined
   const alive = useRef(true), range = useRef(null), surface = useRef(null), inserted = useRef(false), composing = useRef(false)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   React.useLayoutEffect(() => {
@@ -298,9 +294,9 @@ function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSe
       replyHoldHighlight(range.current)
       setQuote(text)
     }
-    return h('div', { className: 'dwb-reply-bar', onPointerDown: event => { event.preventDefault() } },
-      h('button', { type: 'button', onClick: startReply }, t('reply.action')),
-      h('button', { type: 'button', onClick: quoteOnly }, t('reply.quote')))
+    return h(Fragment, null,
+      h('button', { type: 'button', className: 'dwb-reply-action', onPointerDown: event => { event.preventDefault() }, onClick: startReply }, t('reply.action')),
+      h('button', { type: 'button', className: 'dwb-reply-action', 'data-reply-quote': '', onPointerDown: event => { event.preventDefault() }, onClick: quoteOnly }, t('reply.quote')))
   }
   const add = () => {
     if (busy || queued || reviewing || !draft.trim()) return
@@ -323,8 +319,9 @@ function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSe
     if (draft.trim() === '' || sending.current) return
     sending.current = true
     setBusy(true)
+    const review = pendingPlanReview(app.ctx.uiSession.sessionStatus.getSnapshot().get(sessionId))
     const result = await sendReply({
-      review: pendingPlanReview(app.ctx.uiSession.sessionStatus.getSnapshot().get(sessionId)),
+      review, sessionId, queuedFor,
       alreadyQueued: queued,
       queue: () => sendUserMessage(app, sessionId, replyMessageText(quote, draft), 'reply.disconnected'),
     })
@@ -335,7 +332,8 @@ function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSe
     else if (result.state === 'unsent') setError(result.reason)
     else if (result.state === 'blocked') setError(t('reply.reviewBlocked'))
     else {
-      setQueued(true)
+      if (result.state === 'changed') { setError(t('reply.reviewChanged')); return }
+      setQueued({ sessionId, key: review?.key, review })
       setError(t('reply.reviewQueued'))
     }
   }
@@ -389,12 +387,12 @@ export function applyReply(app) {
   replyApp = app
   const removeStyle = mountModuleStyle('dsh-workbench-reply', REPLY_CSS)
   window.addEventListener('pointerup', clampReplySelection, true)
-  const dispose = ctx.effect(() => ctx.slots.inject('conversation.chat.text-interaction', () => ctx.slots.register({
-    name: 'conversation.chat.text-interaction',
-    key: 'quote',
-    priority: -1,
+  const dispose = ctx.effect(() => ctx.slots.inject('conversation.chat.selection-actions', () => ctx.slots.register({
+    name: 'conversation.chat.selection-actions',
+    id: 'dsh-workbench-reply',
+    order: -100,
     locale: '@miint-sunny/dsh-workbench',
-  }, ReplySelection)), '@miint-sunny/dsh-workbench/reply: selection surface')
+  }, ReplySelection)), '@miint-sunny/dsh-workbench/reply: selection action')
   const disposeQuote = ctx.effect(() => ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({ name: 'conversation.user.text.node', key: 'quote', priority: -1 }, ({ node }) => h('span', { className: 'dwb-reply-sent-quote' }, node.data.text))), '@miint-sunny/dsh-workbench/reply: sent quote')
   return () => {
     disposeQuote()

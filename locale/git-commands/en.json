@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Commit and change request commands",
+    "description": "Adds the /commit, /push, /pr and /fix-ci slash commands. Each one sends a message to the session for the model to carry out; approvals work as usual."
+  }
+}

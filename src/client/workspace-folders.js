@@ -210,7 +210,6 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
 
   const choose = async () => {
     setError('')
-    setMove(null)
     setPick({ picking: true })
     setBusy(true)
     let picked
@@ -232,7 +231,7 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
     }
     try {
       const result = await client.classify(workspaceId, picked)
-      if (live.current) setPick(result)
+      if (live.current) { setMove(null); setPick(result) }
     } catch (reason) {
       if (live.current) {
         setPick(null)
@@ -254,7 +253,6 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
   /** 更换文件夹：选新位置并检查迁移内容；取消选择时什么都不变。 */
   const changeFolder = async () => {
     setError('')
-    setPick(null)
     setBusy(true)
     let picked
     try {
@@ -272,6 +270,7 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
   }
   /** 请宿主预览：迁移的内容、阻碍；宿主拒绝时显示原因。 */
   const planMove = async (path) => {
+    setPick(null)
     setMove({ planning: true, path })
     try {
       const value = await moves.client.plan(workspaceId, path)
@@ -456,31 +455,31 @@ const WORKSPACE_FOLDERS_STYLE = `
 .dwb-wf-rename { min-width: 0; }
 .dwb-wf-rename-input { width: 100%; font-size: 16px; font-weight: 600; }
 .dwb-wf-heading { margin: 0; font-size: 14px; font-weight: 500; }
-.dwb-wf-iconbtn { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: none; border-radius: 6px;
+.dwb-wf-iconbtn { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: none; border-radius: var(--dsw-radius-sm);
   background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
 .dwb-wf-iconbtn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .dwb-wf-iconbtn:disabled { opacity: .5; cursor: default; }
 .dwb-wf-iconbtn svg { display: block; }
 .dwb-wf-close { width: 28px; height: 28px; margin: -2px -6px 0 0; }
-.dwb-wf-folders { border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; overflow: hidden; }
-.dwb-wf-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto 24px; gap: 10px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+.dwb-wf-folders { border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); overflow: hidden; }
+.dwb-wf-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto 24px; gap: 10px; align-items: center; padding: 10px 12px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }
 .dwb-wf-child { padding-left: 30px; }
 .dwb-wf-glyph { display: inline-flex; color: var(--dsw-alias-label-secondary); }
 .dwb-wf-glyph svg { display: block; }
 .dwb-wf-text { display: grid; gap: 2px; min-width: 0; }
 .dwb-wf-dir { font-family: var(--dsw-alias-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
 .dwb-wf-note { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
-.dwb-wf-warn { color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary)); }
+.dwb-wf-warn { color: var(--dsw-alias-state-warn-label); }
 .dwb-wf-tag { font-size: 12px; color: var(--dsw-alias-label-tertiary); white-space: nowrap; }
 .dwb-wf-spacer { width: 24px; }
 .dwb-wf-seg { min-width: 0; height: auto; }
 .dwb-wf-seg [role="tab"] { height: 20px; min-height: 20px; padding: 0 9px; font-size: 12px; line-height: 20px; }
-.dwb-wf-add { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 12px; border: none; background: color-mix(in srgb, var(--dsw-alias-label-primary) 4%, transparent); color: var(--dsw-alias-label-primary);
+.dwb-wf-add { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 12px; border: none; background: transparent; box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l3); color: var(--dsw-alias-label-primary);
   font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .dwb-wf-add:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
 .dwb-wf-add:disabled { opacity: .5; cursor: default; }
 .dwb-wf-add svg { display: block; }
-.dwb-wf-panel { display: grid; gap: 8px; padding: 12px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 4%, transparent); border-bottom: 1px solid var(--dsw-alias-border-l2); font-size: 13px; }
+.dwb-wf-panel { display: grid; gap: 8px; padding: 12px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); font-size: 13px; }
 .dwb-wf-folders > .dwb-wf-panel:last-child, .dwb-wf-folders > .dwb-wf-row:last-child { border-bottom: none; }
 .dwb-wf-line { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
 .dwb-wf-kind { margin: 0; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }

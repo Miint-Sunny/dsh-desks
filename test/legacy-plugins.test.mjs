@@ -43,14 +43,17 @@ const oldModelSettings = (name = '@miint-sunny/dsh-model-settings', extra = {}) 
 ]
 const oldSessionTitle = (name = '@miint-sunny/dsh-session-title-headtail', extra = {}) => [{ id: 'session-title-headtail', name, ...extra }]
 
-/** 跑一次守卫（不是报告那一行）：它在检查时记下同级里的旧插件。返回它提供的服务。 */
-async function runGuard(rows, module = guard, name = full) {
+/** 跑一次守卫（不是报告那一行）：它在检查时记下同级里的旧插件和界面语言。返回它提供的服务。 */
+async function runGuard(rows, module = guard, name = full, preference = 'zh-CN') {
   const services = new Map()
   const ctx = {
     fiber: { entry: { parent: { data: rows } } },
     logger: { warn() {} },
     effect: body => body(),
     on() {},
+    get: name => name === 'loader'
+      ? { entries: () => [{ options: { id: 'locale', config: { preference } } }] }
+      : undefined,
     provide(key, value) { services.set(key, value); return () => services.delete(key) },
   }
   await module.apply(ctx, { bundle: name })
@@ -80,34 +83,49 @@ function applyRows() {
   return outcome
 }
 
-const MODEL = '「模型设置」已并入工作台，旧插件 @miint-sunny/dsh-model-settings 还装着。请在「插件」页卸载它，然后重启 DSH。'
-const OPENCODE = '「OpenCode 会话 ID」已并入工作台，旧插件 @miint-sunny/dsh-model-settings 还装着。请在「插件」页卸载它，然后重启 DSH。'
-const TITLE = '「会话标题」已并入工作台，旧插件 @miint-sunny/dsh-session-title-headtail 还装着。请在「插件」页卸载它，然后重启 DSH。'
+const OLD_PACKAGE = /(?:@miint-sunny\/)?dsh-(?:model-settings|session-title-headtail)/
+/** 每一行的结果：加载了，或提示里写的旧包名；提示里还要有这一行在插件页上的名字。 */
+function blocked(outcome, lang = 'zh') {
+  return Object.fromEntries(Object.entries(outcome).map(([row, message]) => {
+    if (message === 'loaded') return [row, message]
+    assert.ok(message.includes(legacy.LEGACY_TITLES[lang][row]), message)
+    return [row, message.match(OLD_PACKAGE)?.[0]]
+  }))
+}
+const MODEL = '@miint-sunny/dsh-model-settings'
+const TITLE = '@miint-sunny/dsh-session-title-headtail'
 
 test('旧的模型设置插件没停用：模型设置、OpenCode 会话 ID 两行不加载并写明旧包名和怎么办，会话标题照常，守卫照常放行', async () => {
   const services = await runGuard([bundle(), ...oldModelSettings()])
   assert.equal(services.get(full + '.bundle-allowed'), true)
-  assert.deepEqual(applyRows(), { 'model-settings': MODEL, 'opencode-session': OPENCODE, 'session-title': 'loaded' })
+  assert.deepEqual(blocked(applyRows()), { 'model-settings': MODEL, 'opencode-session': MODEL, 'session-title': 'loaded' })
 })
 
 test('只有旧的会话标题插件：反过来，会话标题这一行不加载，模型设置两行照常', async () => {
   await runGuard([bundle(), ...oldSessionTitle()])
-  assert.deepEqual(applyRows(), { 'model-settings': 'loaded', 'opencode-session': 'loaded', 'session-title': TITLE })
+  assert.deepEqual(blocked(applyRows()), { 'model-settings': 'loaded', 'opencode-session': 'loaded', 'session-title': TITLE })
 })
 
 test('旧插件的行停用了不算；两个旧插件都在时三行都不加载', async () => {
   await runGuard([bundle(), ...oldModelSettings(undefined, { disabled: true }), ...oldSessionTitle(undefined, { disabled: true })])
   assert.deepEqual(applyRows(), { 'model-settings': 'loaded', 'opencode-session': 'loaded', 'session-title': 'loaded' })
   await runGuard([bundle(), ...oldModelSettings(), ...oldSessionTitle()])
-  assert.deepEqual(applyRows(), { 'model-settings': MODEL, 'opencode-session': OPENCODE, 'session-title': TITLE })
+  assert.deepEqual(blocked(applyRows()), { 'model-settings': MODEL, 'opencode-session': MODEL, 'session-title': TITLE })
 })
 
 test('更早的无作用域名字也认：dsh-model-settings（只剩 opencode-session 那一行也算）、dsh-session-title-headtail', async () => {
   await runGuard([bundle(), { id: 'model-settings-opencode-session', name: 'dsh-model-settings/opencode-session' }, ...oldSessionTitle('dsh-session-title-headtail')])
-  const outcome = applyRows()
-  assert.match(outcome['model-settings'], /旧插件 dsh-model-settings 还装着/)
-  assert.match(outcome['opencode-session'], /旧插件 dsh-model-settings 还装着/)
-  assert.match(outcome['session-title'], /旧插件 dsh-session-title-headtail 还装着/)
+  assert.deepEqual(blocked(applyRows()), { 'model-settings': 'dsh-model-settings', 'opencode-session': 'dsh-model-settings', 'session-title': 'dsh-session-title-headtail' })
+})
+
+test('提示跟着界面语言：英文界面里没有汉字，带英文行名和旧包名；切回中文后是中文', async () => {
+  const rows = [bundle(), ...oldModelSettings(), ...oldSessionTitle()]
+  await runGuard(rows, guard, full, 'en-US')
+  const english = applyRows()
+  for (const message of Object.values(english)) assert.doesNotMatch(message, /\p{Script=Han}/u)
+  assert.deepEqual(blocked(english, 'en'), { 'model-settings': MODEL, 'opencode-session': MODEL, 'session-title': TITLE })
+  await runGuard(rows)
+  for (const message of Object.values(applyRows())) assert.match(message, /「插件」页/)
 })
 
 test('没有旧插件时三行照常加载；名字只是前缀相同的包不算', async () => {
@@ -115,25 +133,26 @@ test('没有旧插件时三行照常加载；名字只是前缀相同的包不�
   assert.deepEqual(applyRows(), { 'model-settings': 'loaded', 'opencode-session': 'loaded', 'session-title': 'loaded' })
 })
 
-test('插件页上的名字和三行的 locale/<行>/zh.json 一致', () => {
-  for (const [row, title] of Object.entries(legacy.LEGACY_TITLES)) {
-    assert.equal(JSON.parse(readFileSync(new URL(`../locale/${row}/zh.json`, import.meta.url), 'utf8')).meta.title, title, row)
+test('提示里的行名和三行的 locale/<行>/<语言>.json 一致', () => {
+  for (const lang of ['zh', 'en']) for (const [row, title] of Object.entries(legacy.LEGACY_TITLES[lang])) {
+    assert.equal(JSON.parse(readFileSync(new URL(`../locale/${row}/${lang}.json`, import.meta.url), 'utf8')).meta.title, title, row)
   }
 })
 
-test('小包里的守卫只管自己包里的行：「设置」小包记下的旧插件不影响整包的行，反过来也一样', async (t) => {
+test('台里的守卫只管自己包里的行：用量台记下的旧插件不影响整包的行，反过来也一样', async (t) => {
   const scratch = mkdtempSync(join(tmpdir(), 'dwb-legacy-'))
   t.after(() => rmSync(scratch, { recursive: true, force: true }))
-  const dir = buildPacks({ output: join(scratch, 'packs') }).find(pack => pack.name === '@miint-sunny/dsh-workbench-settings').dir
+  const desk = 'dsh-usage-desk'
+  const dir = buildPacks({ output: join(scratch, 'packs') }).find(pack => pack.name === desk).dir
   const packGuard = await import(pathToFileURL(join(dir, 'lib/bundle-guard.js')).href)
   const packLegacy = await import(pathToFileURL(join(dir, 'lib/legacy-plugins.js')).href)
   await runGuard([bundle()], guard, full)
-  await runGuard([bundle(full + '-settings'), ...oldModelSettings()], packGuard, full + '-settings')
-  assert.throws(() => packLegacy.assertNoLegacyPlugin('model-settings'), { message: MODEL })
+  await runGuard([bundle(desk), ...oldModelSettings()], packGuard, desk)
+  assert.throws(() => packLegacy.assertNoLegacyPlugin('model-settings'), { message: OLD_PACKAGE })
   assert.doesNotThrow(() => legacy.assertNoLegacyPlugin('model-settings'))
-  await runGuard([bundle(full + '-settings')], packGuard, full + '-settings')
+  await runGuard([bundle(desk)], packGuard, desk)
   await runGuard([bundle(), ...oldModelSettings()], guard, full)
   assert.doesNotThrow(() => packLegacy.assertNoLegacyPlugin('model-settings'))
-  assert.throws(() => legacy.assertNoLegacyPlugin('model-settings'), { message: MODEL })
+  assert.throws(() => legacy.assertNoLegacyPlugin('model-settings'), { message: OLD_PACKAGE })
   await runGuard([bundle()], guard, full)
 })

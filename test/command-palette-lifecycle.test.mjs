@@ -79,11 +79,11 @@ async function harness({ activePanelId = null, panels = [], pendingCommands = fa
     AbortController, console,
     requestAnimationFrame: callback => { frames.set(++nextFrame, callback); return nextFrame },
     cancelAnimationFrame: id => frames.delete(id),
-    fetch: async () => ({ ok: true, json: async () => ({ features: [{ id: 'command-palette' }, { id: 'new-tab' }] }) }),
+    fetch: async () => ({ ok: true, json: async () => ({ features: [{ id: 'command-palette' }] }) }),
     window: { ...events, __ModuleLoader__: { load: ({ factory }) => {
       module = factory(name => name === 'react' ? { createElement: (type, props) => ({ type, props }) } : {})
     } } },
-    document: { ...events,
+    document: { ...events, querySelectorAll: () => [],
       createElement: () => { const style = { dataset: {}, remove: () => styles.delete(style) }; return style },
       head: { appendChild: style => styles.add(style) },
     },
@@ -93,7 +93,7 @@ async function harness({ activePanelId = null, panels = [], pendingCommands = fa
   const dialog = () => slots.get('shell.overlay')().props
   const controller = dialog().controller
   return {
-    controller, dialog, panelInfo, usagePanels, catalog, requests, opened, styles, frames, recording, registered,
+    controller, dialog, shortcuts: ctx.shortcuts, panelInfo, usagePanels, catalog, requests, opened, styles, frames, recording, registered,
     subscriptions: () => feeds.reduce((sum, item) => sum + item.size(), 0),
     unload: () => { for (const dispose of [...cleanups].reverse()) dispose() },
   }
@@ -102,7 +102,7 @@ async function harness({ activePanelId = null, panels = [], pendingCommands = fa
 test('侧边栏页面遮住保留的主会话时，不读命令或提供右侧栏动作；切回后重新索引', async () => {
   const h = await harness({ activePanelId: 'plugins' })
   try {
-    assert.equal(h.subscriptions(), 1, '面板关着时只留 ⌘/ 接管用的目录监听')
+    assert.equal(h.subscriptions(), 0, '面板关着时不保留目录监听')
     await h.controller.open()
     assert.equal(h.controller.getSnapshot().hasSession, false)
     assert.equal(h.requests.length, 0)
@@ -114,7 +114,7 @@ test('侧边栏页面遮住保留的主会话时，不读命令或提供右侧�
     h.panelInfo.set({ activePanelId: 'usage' })
     assert.equal(h.controller.getSnapshot().hasSession, false)
     h.controller.close()
-    assert.equal(h.subscriptions(), 1)
+    assert.equal(h.subscriptions(), 0)
     h.panelInfo.set({ activePanelId: null })
     assert.equal(h.requests.length, 1)
   } finally { h.unload() }
@@ -181,51 +181,27 @@ test('根客户端卸载释放仍在听按键的快捷键一项', async () => {
   assert.equal(h.subscriptions(), 0)
 })
 
-test('⌘/ 进面板的快捷键一项；设置页和官方窗口开着时还是官方的；卸载后原样还回去', async () => {
+test('命令面板默认用 ⌘⇧P，在注册快捷键的同时不修改官方快捷键', async () => {
   const resolve = () => ({ status: 'handled', run: 'official' })
   const command = { modals: ['settings', 'shortcuts'], resolve }
   const h = await harness({ commands: new Map([['shortcuts.open', command]]) })
-  const press = modal => command.resolve({ region: 'page', modal })
-  assert.equal(press('settings').run, 'official')
-  assert.equal(press('shortcuts').run, 'official')
-  assert.equal(press('other').run, 'official', '别的对话框开着、面板没开时不抢')
-  press(null).run()
-  await settle()
-  assert.equal(h.controller.getSnapshot().open, true)
-  assert.equal(h.controller.getSnapshot().kind, 'shortcut')
-  assert.equal(h.controller.getSnapshot().recording, false)
-  press('other').run()
-  assert.equal(h.controller.getSnapshot().open, false, '面板自己开着时再按一次是关闭')
-  h.unload()
-  assert.equal(command.resolve, resolve)
-  assert.deepEqual(command.modals, ['settings', 'shortcuts'])
+  try {
+    const paletteShortcut = h.registered.get('dsh-workbench.command-palette')
+    assert.deepEqual(JSON.parse(JSON.stringify(paletteShortcut.defaults)), {
+      'desktop:macos': { code: 'KeyP', modifiers: ['primary', 'shift'] },
+      'desktop:windows': { code: 'KeyP', modifiers: ['primary', 'shift'] },
+    })
+    assert.strictEqual(command.resolve, resolve)
+    assert.deepEqual(command.modals, ['settings', 'shortcuts'])
+  } finally {
+    h.unload()
+  }
 })
 
-test('官方命令比插件晚注册或者换了一个时，⌘/ 照样接上，旧的还回去', async () => {
-  const commands = new Map()
-  const h = await harness({ commands })
-  const resolve = () => ({ status: 'handled', run: 'official' })
-  const first = { modals: [], resolve }
-  commands.set('shortcuts.open', first)
-  h.catalog.set([...h.catalog.getSnapshot()])
-  const wrapped = first.resolve
-  assert.notEqual(wrapped, resolve)
-  h.catalog.set([...h.catalog.getSnapshot()])
-  assert.equal(first.resolve, wrapped, '目录变化不重复包')
-  const second = { modals: [], resolve }
-  commands.set('shortcuts.open', second)
-  h.catalog.set([...h.catalog.getSnapshot()])
-  assert.equal(first.resolve, resolve)
-  assert.notEqual(second.resolve, resolve)
-  h.unload()
-  assert.equal(second.resolve, resolve)
-  assert.deepEqual(second.modals, [])
-})
-
-test('「打开快捷键」这一行和「编辑快捷键」去官方窗口，从当前行搜起', async () => {
+test('从命令面板打开官方快捷键设置并搜索当前行', async () => {
   const calls = []
   const store = { actions: { open: () => calls.push('open'), search: query => calls.push(query) } }
-  const commands = new Map([['shortcuts.open', { modals: [], resolve: () => assert.fail('这一行不走 ⌘/ 的路由') }]])
+  const commands = new Map([['shortcuts.open', { modals: [], resolve: () => assert.fail('应通过官方快捷键设置入口打开') }]])
   const h = await harness({ commands, overlays: [{ options: { id: 'shortcuts' }, store: { create: () => store } }] })
   try {
     h.catalog.set([...h.catalog.getSnapshot(), { id: 'shortcuts.open', label: '快捷键', keys: ['⌘', '/'] }])

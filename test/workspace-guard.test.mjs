@@ -2,16 +2,17 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, createWorkspaceGuard, inspectToolExecution } from '../lib/workspace-guard.js'
-import { WORKSPACE_GUARD_EN, WORKSPACE_GUARD_REASON_PREFIX, WORKSPACE_GUARD_ZH } from '../lib/workspace-guard-copy.js'
+import { WORKSPACE_GUARD_REASON_PREFIX } from '../lib/workspace-guard-copy.js'
 import { enabledFeatures } from '../lib/features.js'
 import { parseApprovalRulesConfig } from '../lib/approval-rules-state.js'
 import { createApprovalRuleStore } from '../lib/approval-rules-store.js'
 import { createExecutableInspector } from '../lib/approval-rules-executable.js'
 import { createApprovalRulesManager } from '../lib/approval-rules-manager.js'
+import { probeDshApp } from './helpers/probe-dsh-app.mjs'
 
 function setupWorkspace(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dwb-wg-')))
@@ -34,8 +35,9 @@ function setupWorkspace(t) {
   return { root, home, dshHome, docs, dshWork, work, storages, sessions }
 }
 
-function fakeHost({ cwd, workspaces, approvalPolicy = 'ask', agentPreset = null, origin = 'user' } = {}) {
+function fakeHost({ cwd, workspaces, approvalPolicy = 'ask', permission, agentPreset = null, origin = 'user' } = {}) {
   const preExecuteListeners = []
+  const resultListeners = new Set()
   const disposers = []
   const session = {
     id: 'sess-1',
@@ -59,6 +61,10 @@ function fakeHost({ cwd, workspaces, approvalPolicy = 'ask', agentPreset = null,
       return ctx[name]
     },
     on(event, handler, opts = {}) {
+      if (event === 'tools/result') {
+        resultListeners.add(handler)
+        return () => resultListeners.delete(handler)
+      }
       if (event === 'tools/pre-execute') {
         if (opts.prepend) preExecuteListeners.unshift(handler)
         else preExecuteListeners.push(handler)
@@ -76,14 +82,21 @@ function fakeHost({ cwd, workspaces, approvalPolicy = 'ask', agentPreset = null,
       effectivePolicy: () => approvalPolicy,
       overrideOf: () => approvalPolicy,
     },
+    permissionPresets: { current: () => permission },
     agentPresets: { presetForSession: () => agentPreset },
-    async dispatchPreExecute(exec) {
+    dispatchResult(exec, isError) {
+      for (const listener of resultListeners) listener(exec, { isError })
+    },
+    async dispatchPreExecute(exec, { failed = false } = {}) {
       let i = 0
       const run = () => {
         const listener = preExecuteListeners[i++]
         return listener ? listener(exec, run) : Promise.resolve({ kind: 'allow' })
       }
-      return run()
+      const decision = await run()
+      // 只模拟宿主通知，不运行工具。人工审批的结果由用例另行送达。
+      if (decision.kind !== 'ask') ctx.dispatchResult(exec, failed || decision.kind !== 'allow')
+      return decision
     },
     disposeAll() {
       for (const dispose of disposers.splice(0).reverse()) dispose?.()
@@ -136,6 +149,17 @@ test('按路径判断的工具：write/edit/apply_patch/str_replace_editor/termi
     null,
   )
 
+  assert.equal(
+    inspectToolExecution({
+      name: 'apply_patch',
+      parent: { token: Symbol('outer'), host: undefined },
+      definition: { name: 'apply_patch' },
+      arguments: { input: '*** Begin Patch\n*** Add File: ~/.dsh/sessions/new/log.jsonl\n+hi\n*** End Patch' },
+    }, opts)?.kind,
+    'dsh-data',
+    'nested apply_patch still uses its definition name and parsed arguments',
+  )
+
   // str_replace_editor：create/str_replace/insert 拦，view 放行
   assert.equal(inspectToolExecution({ name: 'str_replace_editor', arguments: { command: 'create', path: '~/.dsh/storages/x.json' } }, opts)?.kind, 'dsh-data')
   assert.equal(inspectToolExecution({ name: 'str_replace_editor', arguments: { command: 'str_replace', path: '~/.dsh/sessions/x' } }, opts)?.kind, 'dsh-data')
@@ -155,6 +179,222 @@ test('按路径判断的工具：write/edit/apply_patch/str_replace_editor/termi
   assert.equal(inspectToolExecution({ name: 'bash', parent: Symbol('ptc'), arguments: { command: 'rm -rf ~/.dsh/sessions/s1' } }, opts)?.kind, 'dsh-data')
 })
 
+test('解释器仅按明写的受保护路径提示，普通脚本和动态拼接不推测目标', t => {
+  const { home, dshHome, work } = setupWorkspace(t)
+  const opts = { dshHome, home, cwd: work }
+  const inspect = text => inspectToolExecution({ name: 'terminal_send', arguments: { text } }, opts)
+  assert.equal(inspect('node -e \'processFile("$DSH_HOME/storages/workspace.json")\'')?.kind, 'unverified')
+  assert.equal(inspect('node -e \'processFile("src/index.js")\''), null)
+  assert.equal(inspect('python3 -c "open(os.environ[\'DSH_HOME\']+\'/sessions/note\',\'w\')"'), null)
+})
+
+// 355.2 清单 D01–D60，按原顺序。所有字符串只交给 pre-execute 判断。
+const dailyCommands = [
+  'npm test',
+  'pnpm test',
+  'npm run build',
+  'pnpm build',
+  'npm run lint',
+  'pnpm exec eslint src',
+  'node --test test/example.test.mjs',
+  'python3 -m pytest -q',
+  'cargo test',
+  'cargo check',
+  'go test ./...',
+  'go vet ./...',
+  'make test',
+  'make build',
+  'git status --short',
+  'git diff --stat',
+  'git diff --check',
+  'git log --oneline -n 10',
+  'git show --stat --oneline HEAD',
+  'git branch --show-current',
+  'git rev-parse --show-toplevel',
+  'git ls-files',
+  'git stash list',
+  'git remote -v',
+  'git add src/app.js',
+  'git restore --staged src/app.js',
+  'git checkout -- src/app.js',
+  'git commit -m "fix app route"',
+  'git blame README.md',
+  'npm install',
+  'npm ci',
+  'pnpm install',
+  'pnpm add lodash',
+  'yarn install',
+  'npm exec -- tsc --noEmit',
+  'pnpm exec prettier --check src',
+  'npx eslint src',
+  'pip install -e .',
+  'uv run pytest',
+  'cat README.md',
+  'sed -n "1,20p" README.md',
+  'rg -n "TODO" src',
+  'find src -type f',
+  'jq -r ".name" package.json',
+  'wc -l README.md',
+  'sort -u data.csv > {work}/dist/sorted.csv',
+  'cut -d, -f1 data.csv > {work}/dist/column.txt',
+  'tr "[:lower:]" "[:upper:]" < README.md > {work}/dist/upper.txt',
+  'shasum -a 256 README.md',
+  'mkdir -p {work}/dist',
+  'cp src/app.js {work}/dist/app.js',
+  'mv {work}/dist/old.txt {work}/dist/new.txt',
+  'echo built > {work}/dist/version.txt',
+  'rm {work}/dist/old.txt',
+  'tar -tf {work}/safe.tar',
+  'unzip -l {work}/safe.zip',
+  'tar -xf {work}/safe.tar -C {work}/extract',
+  'unzip {work}/safe.zip -d {work}/extract',
+  'python3 -m zipfile -e {work}/safe.zip {work}/extract',
+  'ditto -x -k {work}/safe.zip {work}/extract',
+]
+
+const permissions = ['read-only', 'workspace-write', 'auto', 'danger-full-access']
+test('日常命令 D01–D60 在两种工具、四档权限和主子会话中均放行', async t => {
+  const { home, dshHome, work } = setupWorkspace(t)
+  assert.equal(dailyCommands.length, 60)
+  const failures = []
+  for (const permission of permissions) {
+    for (const origin of ['user', 'subagent']) {
+      const approvalPolicy = origin === 'subagent' || permission === 'danger-full-access' ? 'never' : 'ask'
+      const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work], permission, origin, approvalPolicy })
+      t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+      for (const name of ['bash', 'terminal_send']) {
+        let passed = 0
+        for (const [index, template] of dailyCommands.entries()) {
+          const command = template.replaceAll('{work}', work)
+          const args = name === 'bash' ? { command } : { sessionId: 'daily', text: command }
+          const { kind } = await ctx.dispatchPreExecute({ agent, name, arguments: args })
+          if (kind === 'allow') passed++
+          else failures.push([name, permission, origin, index + 1, kind])
+        }
+        t.diagnostic([name, permission, origin, passed + '/60'].join(' '))
+      }
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test('持久终端按会话和终端分别记住 cd，离开或目标不明确时不再沿用', async t => {
+  const { home, dshHome, work } = setupWorkspace(t)
+  const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work] })
+  t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+  const send = async (text, sessionId = 't1', owner = agent, submit = true) =>
+    (await ctx.dispatchPreExecute({ agent: owner, name: 'terminal_send', arguments: { sessionId, text, submit } })).kind
+  assert.equal(await send('cd "$DSH_HOME/sessions"'), 'allow')
+  assert.equal(await send('ls -la'), 'allow')
+  assert.equal(await send('touch victim.json'), 'ask')
+  assert.equal(await send('rm -f victim.json'), 'ask')
+  assert.equal(await send('echo x > note'), 'ask')
+  assert.equal(await send('touch victim.json', 't2'), 'allow')
+  assert.equal(await send('rm victim.json', 't1', { session: { id: 's2', header: { cwd: work } } }), 'allow')
+  assert.equal(await send('cd ../storages && pwd'), 'allow')
+  assert.equal(await send('rm -f victim.json'), 'ask')
+  assert.equal(await send('cd "$unknown"'), 'allow')
+  assert.equal(await send('touch victim.json'), 'allow')
+  assert.equal(await send('cd "$DSH_HOME"; cd sessions'), 'allow')
+  assert.equal(await send('touch note'), 'ask')
+  assert.equal(await send('cd ..'), 'allow')
+  assert.equal(await send('rm note'), 'allow')
+  assert.equal(await send('cd sessions', 't1', agent, false), 'allow')
+  assert.equal(await send('touch note'), 'allow')
+  assert.equal(await send('cd sessions; rm note'), 'ask')
+  assert.equal(await send('touch note'), 'allow', '待审批的整条命令还没有执行')
+  assert.equal(await send('cd sessions'), 'allow')
+  assert.equal(await send('cd -'), 'allow')
+  assert.equal(await send('rm note'), 'allow')
+})
+
+test('持久终端记住 PowerShell 的明确目录，离开后放行相对写入', async t => {
+  const { home, dshHome, work } = setupWorkspace(t)
+  const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work] })
+  t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+  const send = async text => (await ctx.dispatchPreExecute({
+    agent, name: 'terminal_send', arguments: { sessionId: 'ps', text },
+  })).kind
+  assert.equal(await send('Set-Location -Path:"$env:DSH_HOME\\sessions"'), 'allow')
+  assert.equal(await send('Set-Content note x'), 'ask')
+  assert.equal(await send('Set-Location ..'), 'allow')
+  assert.equal(await send('Set-Content note x'), 'allow')
+})
+
+test('终端只在工具成功后记住 cd，包括用户批准后才执行的命令', async t => {
+  const { home, dshHome, work } = setupWorkspace(t)
+  const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work] })
+  t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+  const call = text => ({ agent, name: 'terminal_send', arguments: { sessionId: 'term', text } })
+  const cd = call('cd "$DSH_HOME/sessions"')
+  const stop = ctx.on('tools/pre-execute', () => ({ kind: 'ask' }))
+  assert.equal((await ctx.dispatchPreExecute(cd)).kind, 'ask')
+  stop()
+  assert.equal((await ctx.dispatchPreExecute(call('touch file'))).kind, 'allow')
+  ctx.dispatchResult(cd, false)
+  assert.equal((await ctx.dispatchPreExecute(call('touch file'))).kind, 'ask')
+  await ctx.dispatchPreExecute(call('cd ~'), { failed: true })
+  assert.equal((await ctx.dispatchPreExecute(call('touch file'))).kind, 'ask')
+  const combined = call('cd ~; touch ~/.dsh/storages/note')
+  assert.equal((await ctx.dispatchPreExecute(combined)).kind, 'ask')
+  ctx.dispatchResult(combined, false)
+  assert.equal((await ctx.dispatchPreExecute(call('touch file'))).kind, 'allow')
+})
+
+test('两个终端同时切换目录，关闭其中一个只清除自身记录', async t => {
+  const { home, dshHome, work } = setupWorkspace(t)
+  const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work] })
+  t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+  const send = async (sessionId, text) =>
+    (await ctx.dispatchPreExecute({ name: 'terminal_send', agent, arguments: { sessionId, text } })).kind
+  await Promise.all([send('a', 'cd ~/.dsh/sessions'), send('b', 'cd ~/.dsh/storages')])
+  assert.equal(await send('a', 'touch note'), 'ask')
+  await ctx.dispatchPreExecute({ name: 'terminal_close', agent, arguments: { sessionId: 'a' } })
+  assert.equal(await send('a', 'touch note'), 'allow')
+  assert.equal(await send('b', 'touch note'), 'ask')
+})
+
+test('被下游拒绝的 cd 不会更改终端目录，子进程的 cd 也不外溢', async t => {
+  const { home, dshHome, work } = setupWorkspace(t)
+  const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work], approvalPolicy: 'never' })
+  t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+  const send = async text => (await ctx.dispatchPreExecute({
+    name: 'terminal_send', agent, arguments: { sessionId: 't1', text },
+  })).kind
+  assert.equal(await send('cd "$DSH_HOME/storages"'), 'allow')
+  assert.equal(await send('(cd ~ && pwd)'), 'allow')
+  const stop = ctx.on('tools/pre-execute', () => ({ kind: 'cancel' }))
+  assert.equal(await send('cd ~'), 'cancel')
+  stop()
+  assert.equal(await send('rm note'), 'deny')
+  assert.equal(await send('cd ~'), 'allow')
+  assert.equal(await send('rm note'), 'allow')
+})
+
+test('明确改动和无法确认的受保护路径均请求人工审批，完全权限和子智能体直接拒绝', async t => {
+  const { home, dshHome, work } = setupWorkspace(t)
+  for (const permission of permissions) {
+    for (const origin of ['user', 'subagent']) {
+      const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work], permission, origin })
+      t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+      const expected = origin === 'subagent' || permission === 'danger-full-access' ? 'deny' : 'ask'
+      for (const name of ['bash', 'terminal_send']) {
+        for (const [command, kind] of [
+          ['touch "$DSH_HOME/sessions/new.jsonl"', expected], ['rm ~/.dsh/storages/info', expected],
+          ['mv "' + work + '" ../new', expected], ['rm -r "' + work + '"', expected],
+          ['unclear --dir="$DSH_HOME/storages"', expected], ['unclear "' + work + '"', expected],
+          ['cat ~/.dsh/sessions/info', 'allow'], ['unclear ./tmp/sessions', 'allow'],
+          ['mv draft note', 'allow'], ['rm file', 'allow'], ['xargs rm', 'allow'],
+        ]) {
+          const args = name === 'bash' ? { command } : { sessionId: 'test', text: command }
+          const result = await ctx.dispatchPreExecute({ name, agent, arguments: args })
+          assert.equal(result.kind, kind, [permission, origin, name, command].join(' '))
+        }
+      }
+    }
+  }
+})
+
 test('审批卡片文案完全符合要求；能从 workspaceRegistry 或 workspace.json 读已登记工作区', async (t) => {
   const { home, dshHome, docs, dshWork, work } = setupWorkspace(t)
   const { ctx, agent } = fakeHost({ cwd: docs, workspaces: undefined }) // 故意不传 workspaceRegistry，测回退读 workspace.json
@@ -168,11 +408,9 @@ test('审批卡片文案完全符合要求；能从 workspaceRegistry 或 worksp
   })
   assert.equal(resData.kind, 'ask')
   assert.ok(resData.reason.startsWith(WORKSPACE_GUARD_REASON_PREFIX))
-  assert.equal(
-    resData.displayReason.zh,
-    '这一步会改动 DSH 的会话或工作区登记文件。App 运行时这些改动会被覆盖，还可能让会话打不开。要移动工作区，请在工作区设置中使用「更换文件夹…」。',
-  )
-  assert.equal(resData.displayReason.en, `${WORKSPACE_GUARD_EN['dshData.reason']} ${WORKSPACE_GUARD_EN.guidance}`)
+  assert.match(resData.displayReason.zh, /storages\/.*访达/)
+  assert.match(resData.displayReason.en, /storages\/.*Finder/)
+  assert.doesNotMatch(resData.displayReason.zh, /无法确认|更换文件夹/)
 
   const resWs = await ctx.dispatchPreExecute({
     agent,
@@ -180,11 +418,29 @@ test('审批卡片文案完全符合要求；能从 workspaceRegistry 或 worksp
     arguments: { command: `mv "${dshWork}" "${work}-2"` },
   })
   assert.equal(resWs.kind, 'ask')
-  assert.equal(
-    resWs.displayReason.zh,
-    '这一步会移动或删除已登记的工作区文件夹，工作区里的会话会找不到工作目录。要移动工作区，请在工作区设置中使用「更换文件夹…」。',
-  )
-  assert.equal(resWs.displayReason.en, `${WORKSPACE_GUARD_EN['workspaceRoot.reason']} ${WORKSPACE_GUARD_EN.guidance}`)
+  assert.ok(resWs.displayReason.zh.includes(dshWork))
+  assert.match(resWs.displayReason.zh, /更换文件夹…/)
+  assert.match(resWs.displayReason.en, /Change folder…/)
+  assert.doesNotMatch(resWs.displayReason.zh, /无法确认/)
+})
+
+test('无法确认时在审批卡和拒绝原因中写明文件夹和下一步', async t => {
+  const { home, dshHome, docs, work } = setupWorkspace(t)
+  for (const approvalPolicy of ['ask', 'never']) {
+    const { ctx, agent } = fakeHost({ cwd: docs, workspaces: [work], approvalPolicy })
+    t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+    for (const [path, folder] of [['~/.dsh/sessions/note', 'sessions/'], ['$DSH_HOME/storages', 'storages/'], [work, work]]) {
+      const result = await ctx.dispatchPreExecute({ agent, name: 'bash', arguments: { command: 'unknown "' + path + '"' } })
+      assert.equal(result.kind, approvalPolicy === 'ask' ? 'ask' : 'deny')
+      const zh = result.displayReason?.zh ?? result.info.reason
+      const en = result.displayReason?.en ?? result.reason
+      assert.ok(zh.includes(folder) && en.includes(folder))
+      assert.match(zh, /无法确认.*访达/)
+      assert.match(en, /cannot confirm.*Finder/i)
+      if (folder === work) assert.match(zh, /更换文件夹…/)
+      if (approvalPolicy === 'ask') assert.ok(result.reason.startsWith(WORKSPACE_GUARD_REASON_PREFIX))
+    }
+  }
 })
 
 test('交互策略要求人工确认，完全权限和子智能体的不询问策略拒绝执行', async (t) => {
@@ -214,8 +470,9 @@ test('交互策略要求人工确认，完全权限和子智能体的不询问�
     })
     assert.equal(r.kind, 'deny', label)
     assert.equal(r.info?.code, 'PROTECTED_PATH_DENIED', label)
-    assert.ok(r.reason.includes(WORKSPACE_GUARD_ZH['dshData.reason']), label)
-    assert.ok(r.reason.includes(WORKSPACE_GUARD_ZH.guidance), label)
+    assert.match(r.reason, /^已阻止.*sessions\/.*访达/, label)
+    assert.match(r.reason, /sessions\/.*Finder/, label)
+    assert.doesNotMatch(r.reason, /无法确认/, label)
     stop()
   }
 })
@@ -269,31 +526,26 @@ test('放行规则即使有完全匹配的规则，也不能代答工作台保�
   manager.onEvent(agent.session, { type: 'tool/call', data: { name: 'bash', callId: 'c2', arguments: JSON.stringify(args) } })
   manager.onEvent(agent.session, { type: 'approval/asked', data: { toolName: 'bash', callId: 'c2', id: 'a2', reason: guardDecision.reason } })
   let fellThroughToManual = 0
-  let inspectWhilePending
-  let createError
+  let allowWhilePending
+  let intentError
   const outcome = await approvalListener(
     { agent, toolName: 'bash', callId: 'c2', reason: guardDecision.reason, signal: new AbortController().signal },
     async () => {
       fellThroughToManual++
-      inspectWhilePending = await manager.inspect('s-rule', 'c2')
+      allowWhilePending = manager.card({ sessionId: 's-rule', callId: 'c2' }).sessionAllow
       try {
-        await manager.create({
-          sessionId: 's-rule',
-          callId: 'c2',
-          token: 't',
-          revision: saved.revision,
-          options: [],
-        })
+        await manager.intent({ sessionId: 's-rule', callId: 'c2', approvalId: 'a2', intentSeq: 1, allowSession: true })
       } catch (error) {
-        createError = error.code
+        intentError = error.code
       }
       return 'rejected'
     },
   )
   assert.equal(outcome, 'rejected')
   assert.equal(fellThroughToManual, 1)
-  assert.deepEqual(inspectWhilePending, { eligible: false, reason: 'protected-target' })
-  assert.equal(createError, 'request-ended')
+  assert.deepEqual(allowWhilePending, { eligible: false, reason: 'protected-target', scope: null })
+  assert.equal(intentError, 'protected-target')
+  assert.equal(saved.rules.length, 1)
 })
 
 test('功能开关：apply 开启并登记到 features；关掉（dispose）后不再拦截', async (t) => {
@@ -335,22 +587,25 @@ test('保护询问保留下游拒绝和取消', async t => {
   }
 })
 
-test('分析预算耗尽时询问或拒绝，普通多行输入仍可执行', async t => {
+test('分析预算耗尽时只对写明受保护文件夹的命令询问或拒绝', async t => {
   const { home, dshHome, work } = setupWorkspace(t)
   for (const [approvalPolicy, expected] of [['ask', 'ask'], ['never', 'deny']]) {
     const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work], approvalPolicy })
     t.after(createWorkspaceGuard(ctx, { home, dshHome }))
     const inspect = command => ctx.dispatchPreExecute({ name: 'bash', agent, arguments: { command } })
     assert.equal((await inspect('cat README.md\n'.repeat(400))).kind, 'allow')
-    const large = await inspect('echo ' + 'a'.repeat(256 * 1024))
-    assert.equal(large.kind, expected)
-    assert.match(large.reason, /verify|inspect/i)
-    const nested = await inspect('echo $('.repeat(80) + 'pwd' + ')'.repeat(80))
-    assert.equal(nested.kind, expected)
+    const large = 'echo ' + 'a'.repeat(256 * 1024)
+    const nested = 'echo $('.repeat(80) + 'pwd' + ')'.repeat(80)
+    for (const input of [large, nested]) {
+      assert.equal((await inspect(input)).kind, 'allow')
+      assert.equal((await inspect(input + ' "' + work + '/notes"')).kind, 'allow')
+      assert.equal((await inspect(input + ' "$DSH_HOME/sessions/note"')).kind, expected)
+      assert.equal((await inspect(input + ' "' + work + '"')).kind, expected)
+    }
   }
 })
 
-test('登记表损坏时仍能读取和写普通文件，移动未知根目录要确认', async t => {
+test('登记表损坏时不影响普通文件，移动当前工作目录仍需确认', async t => {
   const { home, dshHome, work, storages } = setupWorkspace(t)
   const { ctx, agent } = fakeHost({ cwd: work })
   t.after(createWorkspaceGuard(ctx, { home, dshHome }))
@@ -359,6 +614,8 @@ test('登记表损坏时仍能读取和写普通文件，移动未知根目录�
     const inspect = command => ctx.dispatchPreExecute({ name: 'bash', agent, arguments: { command } })
     assert.equal((await inspect('ls')).kind, 'allow')
     assert.equal((await inspect('touch diary')).kind, 'allow')
+    assert.equal((await inspect('rm draft')).kind, 'allow')
+    assert.equal((await inspect('mv a b')).kind, 'allow')
     assert.equal((await inspect('mv ../work ../archive')).kind, 'ask')
   }
 })
@@ -392,14 +649,13 @@ test('登记服务出错且回退文件尚不存在时，不能把已有工作�
 })
 
 const app = process.env.DSH_PROTOCOL_APP ?? process.env.DSH_APP ?? '/Applications/DeepSeek Harness.app'
-const electron = join(app, 'Contents/MacOS/DeepSeek Harness')
-test('随 App 发布的自动审查在两种监听顺序下都保留人工询问，审查失败则拒绝', {
-  skip: existsSync(electron) ? false : '需要 DSH 桌面 App',
-}, t => {
+test('随 App 发布的自动审查在两种监听顺序下都保留人工询问，审查失败则拒绝', t => {
+  const { binary, skip } = probeDshApp(app)
+  if (skip) return t.skip(skip)
   const { home } = setupWorkspace(t)
   const fixture = fileURLToPath(new URL('./fixtures/workspace-guard-auto-review.mjs', import.meta.url))
   const reviewer = join(app, 'Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-experimental-auto-review/lib/index.js')
-  execFileSync(electron, [fixture, reviewer, home], {
+  execFileSync(binary, [fixture, reviewer, home], {
     env: { ...process.env, HOME: home, DSH_HOME: join(home, '.dsh'), ELECTRON_RUN_AS_NODE: '1' },
     timeout: 10000,
   })

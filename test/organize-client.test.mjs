@@ -1,11 +1,15 @@
-/** organize 客户端的测试：纯函数（分组、筛选、批量、未读清除、时间、菜单动作）、数据层、applyOrganize 的注册和撤销。和侧边对话共用的会话列表、目录名、主会话、状态词在 split-client.test.mjs 里测。 */
+/** organize 客户端的测试：纯函数（分组、筛选、批量、时间、菜单动作）、数据层、applyOrganize 的注册和撤销。 */
+import { createWindow, loadClient, textOf } from './react-harness.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   applyOrganize, createOrganizeStore, groupByDate, groupByLabel, organizeCounts, organizeDefaultClientState,
-  organizeMenuActions, organizeRenameProblem, organizeRows,
-  organizeTimeParts, organizeVisible, startOrganizeUnreadWatcher, unreadToClear,
+  organizeAttentionRows, organizeMenuActions, organizeRenameProblem, organizeRows, organizeWaitingCount,
+  organizeRunningFlags, organizeTimeParts, organizeWorkbenchKind, organizeVisible,
+  organizePanelDotKind,
 } from '../src/client/organize.js'
+import { defaultOrganizeState, parseOrganizeState } from '../lib/organize-state.js'
+import { listedSessions, mainViewSessionId, sessionStatusKey, sessionWorkspaceName } from '../src/client/features.js'
 
 // ---------- 「会话」页列表、筛选、分组 ----------
 
@@ -17,11 +21,80 @@ function entry(id, over = {}) {
 /** 照 SessionListState 的形状造快照。 */
 const list = (...entries) => ({ ids: entries.map(item => item.id), byId: Object.fromEntries(entries.map(item => [item.id, item])) })
 
+test('工作区目录名：取最后一段，`/` 和 `\\` 都算分隔，尾部分隔符丢掉', () => {
+  assert.equal(sessionWorkspaceName('/Users/u/work/写作'), '写作')
+  assert.equal(sessionWorkspaceName('C:\\x\\api-docs'), 'api-docs')
+  assert.equal(sessionWorkspaceName('/w/x/'), 'x')
+  assert.equal(sessionWorkspaceName('单段'), '单段')
+  assert.equal(sessionWorkspaceName(undefined), '')
+  assert.equal(sessionWorkspaceName(''), '')
+})
+
+test('主对话区的会话：retainedBy.mainView 计数大于 0 的那个', () => {
+  const byId = {
+    a: { id: 'a', retainedBy: {} },
+    b: { id: 'b', retainedBy: { mainView: 2 } },
+    c: { id: 'c' },
+  }
+  assert.equal(mainViewSessionId(byId), 'b')
+  assert.equal(mainViewSessionId({ a: { id: 'a', retainedBy: { mainView: 0 } } }), undefined)
+  assert.equal(mainViewSessionId({}), undefined)
+  assert.equal(mainViewSessionId(undefined), undefined)
+})
+
+test('会话列表候选：排除当前、已归档、子智能体和空白会话，按活动时间排序', () => {
+  const snapshot = list(
+    entry('current'),
+    entry('archived'),
+    entry('sub', { origin: 'subagent' }),
+    entry('side', { origin: 'side' }),
+    entry('blank', { blank: true }),
+    entry('old', { updatedAt: 1 }),
+    entry('new', { updatedAt: 9 }),
+    entry('mid-b', { updatedAt: 5 }),
+    entry('mid-a', { updatedAt: 5 }),
+  )
+  const ids = listedSessions(snapshot, { currentId: 'current', archivedIds: ['archived'] }).map(item => item.id)
+  assert.deepEqual(ids, ['new', 'mid-a', 'mid-b', 'old'])
+  assert.deepEqual(
+    listedSessions(snapshot, { currentId: 'current', archivedIds: new Set(['archived']) }).map(item => item.id),
+    ids,
+  )
+  assert.deepEqual(listedSessions(undefined, {}), [])
+  assert.deepEqual(listedSessions({ byId: undefined }, {}), [])
+})
+
+test('会话列表搜索：按标题和工作区目录名过滤，不分大小写并忽略首尾空白', () => {
+  const snapshot = list(
+    entry('login', { displayTitle: '登录页校验', cwd: '/work/web-app' }),
+    entry('doc', { displayTitle: '接口文档整理', cwd: '/work/api-docs' }),
+    entry('weekly', { displayTitle: '周报草稿', cwd: '/work/默认工作区' }),
+    entry('nocwd', { displayTitle: '没有目录的会话', cwd: undefined }),
+  )
+  assert.deepEqual(listedSessions(snapshot, { query: '登录' }).map(item => item.id), ['login'])
+  assert.deepEqual(listedSessions(snapshot, { query: 'API-DOCS' }).map(item => item.id), ['doc'])
+  assert.deepEqual(listedSessions(snapshot, { query: '  周报 ' }).map(item => item.id), ['weekly'])
+  assert.deepEqual(listedSessions(snapshot, { query: '没有目录' }).map(item => item.id), ['nocwd'])
+  assert.deepEqual(listedSessions(snapshot, { query: '不存在的会话' }), [])
+})
+
+test('会话状态词：等待类优先于运行中，已完成不写', () => {
+  assert.equal(sessionStatusKey(entry('s'), { pendingInteraction: { kind: 'approval' } }), 'session.status.approval')
+  assert.equal(sessionStatusKey(entry('s'), { pendingInteraction: { kind: 'plan-review' } }), 'session.status.planReview')
+  assert.equal(sessionStatusKey(entry('s'), { pendingInteraction: { kind: 'question' } }), 'session.status.question')
+  assert.equal(sessionStatusKey(entry('s'), { running: true, pendingInteraction: { kind: 'approval' } }), 'session.status.approval')
+  assert.equal(sessionStatusKey(entry('s'), { running: true }), 'session.status.running')
+  assert.equal(sessionStatusKey(entry('s', { running: true }), undefined), 'session.status.running')
+  assert.equal(sessionStatusKey(entry('s', { running: true }), { running: false }), undefined)
+  assert.equal(sessionStatusKey(entry('s'), undefined), undefined)
+  assert.equal(sessionStatusKey(entry('s'), { pendingInteraction: { kind: 'mystery' }, running: false }), undefined)
+})
+
 test('行对象并上标签和未读；筛选和计数一起算', () => {
   const rows = organizeRows([entry('a'), entry('b'), entry('c')], {
     assignments: { a: 'red', b: 'blue' },
     unread: ['b'],
-  })
+  }, new Map([['b', { completionUnread: true }]]))
   assert.deepEqual(rows.map(row => [row.id, row.labelId, row.unread]), [['a', 'red', false], ['b', 'blue', true], ['c', null, false]])
   // 全部。
   assert.equal(organizeVisible(rows).length, 3)
@@ -34,6 +107,432 @@ test('行对象并上标签和未读；筛选和计数一起算', () => {
   assert.deepEqual(organizeVisible(rows, { query: 'b', filter: { kind: 'none' } }).map(row => row.id), [])
   const counts = organizeCounts(organizeVisible(rows, { query: 'a' }).concat(organizeVisible(rows, { query: 'b' })))
   assert.deepEqual(counts, { all: 2, unread: 1, none: 0, red: 1, orange: 0, yellow: 0, green: 0, blue: 1, purple: 0 })
+})
+
+test('八种工作台补点情况尊重官方状态先后', () => {
+  const emptyChildren = []
+  const noStatuses = new Map()
+  const cases = [
+    ['待回答且未读仍补黄', { waiting: { kind: 'question' } }, { completionUnread: true }, 'warning'],
+    ['待回答且已读补黄', { waiting: { kind: 'question' } }, undefined, 'warning'],
+    ['未完成补黄', { incomplete: { pending: true } }, undefined, 'warning'],
+    ['手动停止且未读把绿变红', { interrupted: { kind: 'stopped' } }, { completionUnread: true }, 'error'],
+    ['手动停止且已读补红', { interrupted: { kind: 'stopped' } }, { completionUnread: false }, 'error'],
+    ['宿主退出补红', { interrupted: { kind: 'host-exit' } }, undefined, 'error'],
+    ['已读错误仍补红', { interrupted: { kind: 'error' } }, { completionFailed: true, completionUnread: false }, 'error'],
+    ['普通未读保留官方绿', {}, { completionUnread: true }, undefined],
+  ]
+  for (const [name, state, official, expected] of cases) {
+    assert.equal(organizeWorkbenchKind(state, official, { running: false }, emptyChildren, noStatuses), expected, name)
+  }
+  assert.equal(organizeWorkbenchKind({ interrupted: { kind: 'stopped' } }, { pendingInteraction: { kind: 'approval' } }, { running: false }, emptyChildren, noStatuses), undefined)
+  assert.equal(organizeWorkbenchKind({ incomplete: { pending: true } }, { running: true }, { running: true }, emptyChildren, noStatuses), undefined)
+  assert.equal(organizeWorkbenchKind({ incomplete: { pending: true } }, undefined, { running: false }, [{ running: true }], noStatuses), undefined)
+  assert.equal(organizeWorkbenchKind({ interrupted: { kind: 'host-exit' } }, undefined, { running: false }, emptyChildren, noStatuses, true), undefined)
+})
+
+test('面板圆点与侧栏共用状态优先级，子智能体状态读会话列表', () => {
+  const childCatalog = [{ id: 'child', mode: 'task', createdAt: 0 }]
+  const sessionById = { child: entry('child', { running: true }) }
+  const statuses = new Map([
+    ['approval', { pendingInteraction: { kind: 'approval' }, completionUnread: true }],
+    ['running', { running: true, completionUnread: true }],
+    ['error', { completionFailed: true, completionUnread: true }],
+    ['stopped', { completionUnread: true }],
+    ['unread', { completionUnread: true }],
+  ])
+  assert.equal(organizePanelDotKind({}, statuses.get('approval'), entry('approval'), [], statuses), 'warning')
+  assert.equal(organizePanelDotKind({}, statuses.get('running'), entry('running'), [], statuses), 'running')
+  assert.equal(organizePanelDotKind({}, statuses.get('child'), entry('child'), childCatalog, statuses, false, false, sessionById), 'running')
+  assert.equal(organizePanelDotKind({}, statuses.get('error'), entry('error'), [], statuses), 'error')
+  assert.equal(organizePanelDotKind({ interrupted: { kind: 'stopped' } }, statuses.get('stopped'), entry('stopped'), [], statuses), 'error')
+  assert.equal(organizePanelDotKind({ waiting: { kind: 'question' } }, {}, entry('waiting'), [], statuses), 'warning')
+  assert.equal(organizePanelDotKind({ incomplete: { pending: true } }, {}, entry('incomplete'), [], statuses), 'warning')
+  const both = { interrupted: { kind: 'stopped' }, incomplete: { pending: true } }
+  for (const kind of [organizeWorkbenchKind, organizePanelDotKind]) {
+    assert.equal(kind(both, statuses.get('unread'), entry('unread'), [], statuses), 'error')
+  }
+  assert.equal(organizePanelDotKind({}, statuses.get('unread'), entry('unread'), [], statuses), 'unread')
+  assert.equal(organizePanelDotKind({}, {}, entry('idle'), [], statuses), undefined)
+})
+
+test('等待和中断筛选分别涵盖全部黄色点和红色点', () => {
+  const rows = organizeRows(
+    ['approval', 'question', 'plan', 'incomplete', 'error', 'stopped', 'unread'].map(id => entry(id)),
+    organizeDefaultClientState(),
+    new Map([
+      ['approval', { pendingInteraction: { kind: 'approval' }, completionUnread: true }],
+      ['question', { pendingInteraction: { kind: 'question' } }],
+      ['plan', { pendingInteraction: { kind: 'plan-review' } }],
+      ['error', { completionFailed: true, completionUnread: true }],
+      ['unread', { completionUnread: true }],
+    ]),
+    {
+      question: { waiting: { kind: 'question' } },
+      incomplete: { incomplete: { pending: true } },
+      stopped: { interrupted: { kind: 'stopped' } },
+    },
+  )
+  assert.deepEqual(organizeVisible(rows, { filter: { kind: 'waiting' } }).map(row => row.id), ['approval', 'question', 'plan', 'incomplete'])
+  assert.deepEqual(organizeVisible(rows, { filter: { kind: 'interrupted' } }).map(row => row.id), ['error', 'stopped'])
+  assert.deepEqual(organizeVisible(rows, { filter: { kind: 'unread' } }).map(row => row.id), ['approval', 'error', 'unread'])
+})
+
+test('会话面板行首点、运行与错误签及状态筛选和侧栏一致', async t => {
+  const state = organizeDefaultClientState()
+  state.assignments = { label: 'red' }
+  const workbench = {
+    waiting: { waiting: { kind: 'question', question: '请确认问题' } },
+    incomplete: { incomplete: { pending: true } },
+    interrupted: { interrupted: { kind: 'stopped', reason: { code: 'manual-stop' } } },
+    child: { interrupted: { kind: 'stopped' }, incomplete: { pending: true } },
+  }
+  const official = new Map([
+    ['approval', { pendingInteraction: { kind: 'approval' }, completionUnread: true }],
+    ['running', { running: true }],
+    ['child', { running: false }],
+    ['error', { completionFailed: true, completionUnread: true }],
+    ['unread', { completionUnread: true }],
+  ])
+  const sessionList = list(
+    entry('approval'), entry('running'), entry('child'), entry('error'), entry('interrupted'),
+    entry('waiting'), entry('incomplete'), entry('unread'), entry('label'), entry('empty'),
+  )
+  sessionList.projectionsBySession = {
+    child: { values: { subagentCatalog: [{ id: 'child-agent', mode: 'task', createdAt: 0 }] } },
+  }
+  sessionList.byId['child-agent'] = entry('child-agent', { running: true })
+  const { ctx } = fakeCtx()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async path => String(path).includes('session-status')
+      ? Response.json({ ok: true, state: { sessions: workbench } })
+      : Response.json({ ok: true, state }),
+  })
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  t.after(() => { client.react.unmount(); dispose() })
+  const View = client.get('OrganizePage')
+  client.react.mount(client.react.React.createElement(View, {
+    useSessions: select => select(sessionList),
+    useSessionStatus: select => select(official),
+    useWorkspaces: select => select({ archivedSessionIds: [] }),
+  }))
+  await client.react.settle()
+  await new Promise(resolve => setImmediate(resolve))
+  const rows = () => client.react.all(node => node.props.className === 'dwb-og-row')
+  const rowFor = id => rows().find(row => textOf(row.children[2]) === id)
+  const dotFor = id => rowFor(id)?.children[1]?.children?.[0]
+  const cssDotKind = id => dotFor(id)?.props?.className
+
+  assert.match(cssDotKind('approval'), /dwb-og-row-dot-warning/u)
+  assert.equal(dotFor('running')?.type, 'ui.StateDot')
+  assert.equal(dotFor('running')?.props?.state, 'ongoing')
+  assert.equal(dotFor('child')?.type, 'ui.StateDot')
+  assert.equal(dotFor('child')?.props?.state, 'ongoing')
+  assert.match(cssDotKind('error'), /dwb-og-row-dot-error/u)
+  assert.match(cssDotKind('interrupted'), /dwb-og-row-dot-error/u)
+  assert.match(cssDotKind('waiting'), /dwb-og-row-dot-warning/u)
+  assert.match(cssDotKind('incomplete'), /dwb-og-row-dot-warning/u)
+  assert.match(cssDotKind('unread'), /dwb-og-row-dot-unread/u)
+  assert.equal(dotFor('empty'), undefined)
+  assert.equal(dotFor('label')?.props?.className, 'dwb-og-dot')
+
+  const tags = id => rowFor(id).children[4].children.map(tag => textOf(tag))
+  // 子项运行时父项仍有中断签，但只将最终为红点的会话计入中断筛选。
+  assert.deepEqual(tags('child'), ['session.status.running', 'organize.status.interrupted', 'organize.status.incomplete'])
+  assert.deepEqual(tags('error'), ['organize.status.officialError', 'organize.unread'])
+
+  const filters = [
+    ['organize.status.waiting', ['approval', 'incomplete', 'waiting']],
+    ['organize.status.interrupted', ['error', 'interrupted']],
+    ['organize.unread', ['approval', 'error', 'unread']],
+  ]
+  for (const [label, expected] of filters) {
+    const button = client.react.one(node => node.type === 'button' && textOf(node).startsWith(label))
+    client.react.fire(button, 'onClick')
+    await client.react.settle()
+    const titles = rows().map(row => textOf(row.children[2]))
+    assert.deepEqual(new Set(titles), new Set(expected))
+  }
+})
+
+test('实际行首点将已读错误标红并将纯未完成标黄', async t => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async path => String(path).includes('session-status')
+      ? Response.json({
+        ok: true,
+        state: { sessions: {
+          errorRead: { interrupted: { kind: 'error' } },
+          incomplete: { incomplete: { pending: true } },
+        } },
+      })
+      : Response.json({ ok: true, state: organizeDefaultClientState() }),
+  })
+  const { ctx } = fakeCtx()
+  const official = new Map([
+    ['errorRead', { completionFailed: true, completionUnread: false }],
+    ['incomplete', { completionFailed: false, completionUnread: false }],
+  ])
+  ctx.sessions.list.getSnapshot = () => ({
+    byId: { errorRead: entry('errorRead'), incomplete: entry('incomplete') },
+    projectionsBySession: {},
+  })
+  ctx.sessions.list.subscribe = () => () => {}
+  ctx.uiSession = { sessionStatus: { getSnapshot: () => official, subscribe: () => () => {} } }
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  t.after(() => { client.react.unmount(); dispose() })
+  const Lead = client.get('OrganizeRowDot')
+  client.react.mount(client.react.React.createElement(client.react.React.Fragment, null,
+    client.react.React.createElement(Lead, { sessionId: 'errorRead' }),
+    client.react.React.createElement(Lead, { sessionId: 'incomplete' })))
+  await client.react.settle()
+  assert.equal(client.react.all(item => item.props.className === 'dwb-og-row-dot dwb-og-row-dot-error').length, 1)
+  assert.equal(client.react.all(item => item.props.className === 'dwb-og-row-dot dwb-og-row-dot-warning').length, 1)
+})
+
+test('悬停状态块沿用样稿的点列和标题行高度', () => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const css = client.get('ORGANIZE_CSS')
+  assert.match(css, /\.dwb-og-status-block\{[^}]*grid-template-columns:10px minmax\(0,1fr\) auto;[^}]*align-items:center;[^}]*line-height:20px/)
+  assert.match(css, /\.dwb-og-status-detail\{[^}]*line-height:16px/)
+  assert.match(css, /\.dwb-og-status-extra\{[^}]*line-height:16px/)
+})
+
+test('行首插槽实际绘制工作台点并为同时未读的官方绿点提供单行标记', async t => {
+  const status = { interrupted: { kind: 'stopped', reason: { code: 'manual-stop' } } }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async path => String(path).includes('session-status')
+      ? Response.json({ ok: true, state: { sessions: { s: status } } })
+      : Response.json({ ok: true, state: organizeDefaultClientState() }),
+  })
+  const { ctx } = fakeCtx()
+  const official = new Map([['s', { completionUnread: true }]])
+  ctx.sessions.list.getSnapshot = () => ({ byId: { s: entry('s') }, projectionsBySession: {} })
+  ctx.sessions.list.subscribe = () => () => {}
+  ctx.uiSession = { sessionStatus: { getSnapshot: () => official, subscribe: () => () => {} } }
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  t.after(() => { client.react.unmount(); dispose() })
+  const Lead = client.get('OrganizeRowDot')
+  const StateMarker = client.get('OrganizeRowStateMarker')
+  assert.equal(typeof Lead, 'function')
+  assert.equal(typeof StateMarker, 'function')
+  const node = client.react.React.createElement(client.react.React.Fragment, null,
+    client.react.React.createElement(Lead, { sessionId: 's' }),
+    client.react.React.createElement(StateMarker, { sessionId: 's' }))
+  client.react.mount(node)
+  await client.react.settle()
+  assert.equal(client.react.all(item => item.props.className === 'dwb-og-state-lead').length, 1)
+  assert.equal(client.react.all(item => item.props.className === 'dwb-og-row-dot dwb-og-row-dot-error').length, 1)
+  assert.equal(client.react.all(item => item.props.className === 'dwb-og-row-state' && item.props['data-dwb-og-kind'] === 'error').length, 1)
+})
+
+test('子智能体和主会话运行状态在官方状态缺值时回退到会话列表', () => {
+  assert.deepEqual(organizeRunningFlags(undefined, { running: true }, [], new Map()), { primary: true, child: false })
+  assert.deepEqual(organizeRunningFlags({ running: false }, { running: false }, [{ id: 'child', mode: 'task', createdAt: 0 }], new Map(), { child: { running: true } }), { primary: false, child: true })
+})
+
+test('实际行首插槽用列表里的子智能体 running 兜底并隐藏工作台状态点', async t => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async path => String(path).includes('session-status')
+      ? Response.json({ ok: true, state: { sessions: { parent: { incomplete: { pending: true } } } } })
+      : Response.json({ ok: true, state: organizeDefaultClientState() }),
+  })
+  const { ctx } = fakeCtx()
+  const official = new Map([['parent', { running: false }]])
+  ctx.sessions.list.getSnapshot = () => ({
+    byId: { parent: entry('parent'), child: entry('child', { running: true }) },
+    projectionsBySession: { parent: { values: { subagentCatalog: [{ id: 'child', mode: 'task', createdAt: 0 }] } } },
+  })
+  ctx.sessions.list.subscribe = () => () => {}
+  ctx.uiSession = { sessionStatus: { getSnapshot: () => official, subscribe: () => () => {} } }
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  t.after(() => { client.react.unmount(); dispose() })
+  const node = client.react.React.createElement(client.get('OrganizeRowDot'), { sessionId: 'parent' })
+  client.react.mount(node)
+  await client.react.settle()
+  assert.equal(client.react.all(item => item.props.className?.startsWith('dwb-og-row-dot')).length, 0)
+})
+
+test('普通轮次只刷新一次工作台状态，时间更新不重读', async t => {
+  const { ctx } = fakeCtx()
+  let listListener
+  let statusListener
+  let sessions = { byId: { s: entry('s') }, archivedSessionIds: [] }
+  let official = new Map([['s', { running: false, completionUnread: false, completionFailed: false }]])
+  const reads = []
+  ctx.sessions.list.getSnapshot = () => sessions
+  ctx.sessions.list.subscribe = listener => { listListener = listener; return () => {} }
+  ctx.uiSession = { sessionStatus: {
+    getSnapshot: () => official,
+    subscribe: listener => { statusListener = listener; return () => {} },
+  } }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async path => {
+      reads.push(String(path))
+      return String(path).includes('session-status')
+        ? Response.json({ ok: true, state: { sessions: {} } })
+        : Response.json({ ok: true, state: organizeDefaultClientState() })
+    },
+  })
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  t.after(() => { client.react.unmount(); dispose() })
+  const statusReads = () => reads.filter(path => path.includes('session-status')).length
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const initialReads = statusReads()
+  assert.ok(initialReads > 0)
+
+  sessions = { byId: { s: entry('s', { updatedAt: 10 }) }, archivedSessionIds: [] }
+  listListener()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(statusReads(), initialReads)
+
+  sessions = { byId: { s: entry('s', { updatedAt: 20 }) }, archivedSessionIds: [] }
+  listListener()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(statusReads(), initialReads)
+
+  sessions = { byId: { s: entry('s', { running: true, updatedAt: 30 }) }, archivedSessionIds: [] }
+  listListener()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  official = new Map([['s', { running: true, completionUnread: false, completionFailed: false }]])
+  statusListener()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(statusReads(), initialReads)
+
+  sessions = { byId: { s: entry('s', { running: false, updatedAt: 40 }) }, archivedSessionIds: [] }
+  listListener()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  official = new Map([['s', { running: false, completionUnread: true, completionFailed: false }]])
+  statusListener()
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(statusReads(), initialReads + 1)
+})
+
+async function holdFirstStatusRead(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { ctx } = fakeCtx()
+  const listListeners = new Set()
+  const statusListeners = new Set()
+  let sessions = list(entry('s'))
+  let official = new Map([['s', { running: false, completionUnread: false, completionFailed: false }]])
+  const initialStatus = Promise.withResolvers()
+  let statusRequests = 0
+  ctx.sessions.list.getSnapshot = () => sessions
+  ctx.sessions.list.subscribe = listener => { listListeners.add(listener); return () => listListeners.delete(listener) }
+  ctx.uiSession = { sessionStatus: {
+    getSnapshot: () => official,
+    subscribe: listener => { statusListeners.add(listener); return () => statusListeners.delete(listener) },
+  } }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async path => {
+      if (String(path).includes('session-status')) {
+        statusRequests += 1
+        const sessions = statusRequests === 1 ? {} : { s: { incomplete: { pending: true } } }
+        if (statusRequests === 1) await initialStatus.promise
+        return Response.json({ ok: true, state: { sessions } })
+      }
+      return Response.json({ ok: true, state: organizeDefaultClientState() })
+    },
+  })
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  t.after(() => { client.react.unmount(); dispose() })
+  client.react.mount(client.react.React.createElement(client.get('OrganizeRowDot'), { sessionId: 's' }))
+  await client.react.settle()
+  const warningDots = () => client.react.all(node => node.props.className === 'dwb-og-row-dot dwb-og-row-dot-warning').length
+  assert.equal(statusRequests, 1)
+  assert.equal(warningDots(), 0)
+  return {
+    update(running, pendingInteraction, notify = true) {
+      sessions = list(entry('s', { running }))
+      if (notify) for (const listener of listListeners) listener()
+      official = new Map([['s', { running, pendingInteraction, completionUnread: false, completionFailed: false }]])
+      if (notify) for (const listener of statusListeners) listener()
+    },
+    async release(afterResponse) {
+      assert.equal(statusRequests, 1)
+      initialStatus.resolve()
+      await client.react.settle()
+      t.mock.timers.tick(300)
+      afterResponse?.()
+      await client.react.settle()
+      assert.deepEqual({ requests: statusRequests, yellow: warningDots() }, { requests: 2, yellow: 1 })
+    },
+    async checkIdle() {
+      t.mock.timers.tick(1000)
+      await client.react.settle()
+      assert.equal(statusRequests, 2)
+    },
+  }
+}
+
+test('轮次在旧响应前已通知结束，合并计时器先到仍补读一次并画出黄点', async t => {
+  const read = await holdFirstStatusRead(t)
+  read.update(true)
+  read.update(false)
+  t.mock.timers.tick(780)
+  await read.release()
+  await read.checkIdle()
+})
+
+test('结束快照先于订阅通知到达，旧响应返回时仍能发现轮次结束', async t => {
+  const read = await holdFirstStatusRead(t)
+  read.update(true)
+  read.update(false, undefined, false)
+  await read.release(() => read.update(false))
+  await read.checkIdle()
+})
+
+test('一次读取期间连续变化只补读一次，之后相同的通知不再重读', async t => {
+  const read = await holdFirstStatusRead(t)
+  for (let i = 0; i < 20; i++) {
+    read.update(false, { kind: i % 2 ? 'approval' : 'question' })
+    t.mock.timers.tick(56)
+  }
+  read.update(false)
+  t.mock.timers.tick(300)
+  await read.release()
+  for (let i = 0; i < 100; i++) read.update(false)
+  await read.checkIdle()
+})
+
+test('等待筛选包含只有未完成标志的会话', () => {
+  const rows = organizeRows([{ id: 'unfinished' }], organizeDefaultClientState(), new Map(), {
+    unfinished: { incomplete: { pending: true } },
+  })
+  assert.deepEqual(organizeVisible(rows, { filter: { kind: 'waiting' } }).map(row => row.id), ['unfinished'])
+})
+
+test('待处理筛选合并黄色状态与官方等待，并把未列入会话页的子智能体加入结果', () => {
+  const sessions = [entry('parent'), entry('yellow', { waiting: true })]
+  const attention = [
+    { id: 'parent', kind: 'question', title: 'parent', cwd: '/w/project', child: false, receivedAt: 100 },
+    { id: 'child-agent', kind: 'approval', title: 'Child task', cwd: '/w/project', child: true, parentId: 'parent', receivedAt: null },
+  ]
+  const rows = organizeAttentionRows(sessions, attention, { childTitle: 'Subagent request' })
+  const filtered = organizeVisible(rows, { filter: { kind: 'waiting' }, attentionIds: new Set(attention.map(row => row.id)) })
+  assert.deepEqual(filtered.map(row => row.id), ['parent', 'yellow', 'child-agent'])
+  assert.equal(filtered.at(-1).displayTitle, 'Child task')
+  assert.equal(filtered.at(-1).cwd, '/w/project', '子智能体保留窄屏行内工作区提示的数据')
+  assert.equal(organizeWaitingCount(rows, new Set(attention.map(row => row.id))), 3, '同一会话只计一次')
+})
+
+test('会话面板始终显示未读零数签，状态数据不可用时隐藏等待和中断签', async t => {
+  const state = organizeDefaultClientState()
+  const { ctx } = fakeCtx()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async path => String(path).includes('session-status')
+      ? Response.json({ ok: false, state: { sessions: {} } })
+      : Response.json({ ok: true, state }),
+  })
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  t.after(() => { client.react.unmount(); dispose() })
+  client.react.mount(client.react.React.createElement(client.get('OrganizePage'), {
+    useSessions: fn => fn(list(entry('s'))), useSessionStatus: fn => fn(new Map()), useWorkspaces: fn => fn({ archivedSessionIds: [] }),
+  }))
+  await client.react.settle()
+  const chips = client.react.all(node => node.props.className?.includes('dwb-og-chip') === true)
+  assert.ok(chips.some(node => textOf(node).includes('organize.unread0')))
+  assert.equal(chips.some(node => textOf(node).includes('organize.status.waiting')), false)
+  assert.equal(chips.some(node => textOf(node).includes('organize.status.interrupted')), false)
 })
 
 test('按日期分组：今天、昨天、本周（周一起）、更早，本地时区', () => {
@@ -85,60 +584,6 @@ test('行尾时间：今天 HH:mm，昨天写「昨天」，更早取月日', ()
   assert.deepEqual(organizeTimeParts(new Date(2025, 2, 9, 8, 0, 0).getTime(), now), { kind: 'date', month: 3, day: 9 })
 })
 
-// ---------- 未读清除 ----------
-
-test('unreadToClear：主对话区换到标了未读的会话才返回它', () => {
-  const unread = new Set(['a', 'b'])
-  // 起步（上一个是 undefined）打开的就是标了的会话：清。
-  assert.equal(unreadToClear(undefined, 'a', unread), 'a')
-  // 换到标了的会话：清。
-  assert.equal(unreadToClear('c', 'b', unread), 'b')
-  // 换到没标的会话、没换、没有主会话：都不清。
-  assert.equal(unreadToClear('a', 'c', unread), undefined)
-  assert.equal(unreadToClear('a', 'a', unread), undefined)
-  assert.equal(unreadToClear('a', undefined, unread), undefined)
-  assert.equal(unreadToClear(undefined, undefined, unread), undefined)
-})
-
-test('未读看守：停满 1 秒才清，期间换走或已清掉就不动；停止函数收走计时器', () => {
-  let main = 'a'
-  let watcher = undefined
-  const unread = new Set(['a'])
-  const cleared = []
-  const timers = []
-  const stop = startOrganizeUnreadWatcher({
-    getMainId: () => main,
-    getUnreadSet: () => unread,
-    subscribe: (listener) => { watcher = listener; return () => { watcher = undefined } },
-    clear: (id) => { cleared.push(id); unread.delete(id) },
-    setTimer: (fn) => { timers.push(fn); return timers.length },
-    clearTimer: (handle) => { timers[handle - 1] = undefined },
-  })
-  // 起步：打开的就是标了的会话 a，排一个计时器。
-  assert.equal(timers.length, 1)
-  // 计时器没走之前换到 c：计时器还在，但走的时候发现主会话已经不是 a，不清。
-  main = 'c'
-  watcher()
-  assert.equal(timers.length, 1)
-  timers[0]()
-  assert.deepEqual(cleared, [])
-  // 换回 a（还没清掉）：排新的计时器；走的时候清掉。
-  main = 'a'
-  watcher()
-  timers.at(-1)()
-  assert.deepEqual(cleared, ['a'])
-  // 已经清掉之后再看：没有新计时器。
-  main = 'c'
-  watcher()
-  main = 'a'
-  watcher()
-  assert.equal(timers.length, 2)
-  stop()
-  // 停止后再触发不再排计时器（停订以后 watcher 没了）。
-  assert.equal(watcher, undefined)
-  assert.equal(timers.length, 2)
-})
-
 // ---------- 改名预检、菜单动作 ----------
 
 test('改名预检：空、超长、重名各返回词典键', () => {
@@ -158,7 +603,7 @@ test('菜单动作：每一项带图标，当前标签在图标上带 current，
   const applied = []
   const state = { ...organizeDefaultClientState(), assignments: { s1: 'red' }, unread: [] }
   const actions = organizeMenuActions(state, t, 's1', op => { applied.push(op) })
-  const [setLabel, markUnread] = actions
+  const [setLabel] = actions
   assert.equal(setLabel.id, 'set-label')
   assert.equal(setLabel.label, 'organize.menu.setLabel')
   assert.equal(setLabel.icon.key, 'dsh-workbench.organize.labels')
@@ -177,19 +622,13 @@ test('菜单动作：每一项带图标，当前标签在图标上带 current，
   assert.equal('disabled' in clear, false)
   clear.run()
   assert.deepEqual(applied.at(-1), { op: 'setLabel', sessionIds: ['s1'], labelId: null })
-  // 「标为未读」：图标、点击后发 setUnread。
-  assert.equal(markUnread.label, 'organize.menu.markUnread')
-  assert.equal(markUnread.icon.key, 'dsh-workbench.organize.unreadmark')
-  markUnread.run()
-  assert.deepEqual(applied.at(-1), { op: 'setUnread', sessionIds: ['s1'], unread: true })
+  assert.equal(actions.length, 1)
 
   // 没有标签的会话：「清除标签」置灰，子项都不带 current。
   const plain = organizeMenuActions(organizeDefaultClientState(), t, 's2', () => {})
   assert.equal(plain[0].children.at(-1).disabled, true)
   assert.equal(plain[0].children.some(item => item.icon.current === true), false)
-  // 标了未读的会话：动作文字换成「取消未读标记」。
-  const marked = organizeMenuActions({ ...organizeDefaultClientState(), unread: ['s2'] }, t, 's2', () => {})
-  assert.equal(marked[1].label, 'organize.menu.unmarkUnread')
+  assert.equal(organizeMenuActions({ ...organizeDefaultClientState(), unread: ['s2'] }, t, 's2', () => {}).length, 1)
 })
 
 // ---------- 数据层 ----------
@@ -249,7 +688,7 @@ test('数据层：损坏文件、坏回答、断线各自落到 error，状态�
   assert.deepEqual(store.getSnapshot().state, organizeDefaultClientState())
   // 500、断线、坏形状：保留上一份状态，带 message。
   await store.load()
-  assert.equal(store.getSnapshot().error.message, 'HTTP undefined')
+  assert.equal(store.getSnapshot().error.message, 'HTTP 500')
   assert.equal(store.getSnapshot().state.assignments.s1, undefined)
   await store.load()
   assert.equal(store.getSnapshot().error.message, '网络断了')
@@ -275,14 +714,34 @@ test('数据层：写失败带回 code 或 message，状态不动', async () => 
  * @returns {{ctx: object, log: object}} 假上下文和记账。
  */
 function fakeCtx() {
+  const shortcutWindow = createWindow()
   const log = {
     menuActions: [], slotNames: [], slotDefs: [], events: [], shortcuts: [], disposers: 0, locale: { subscribe: () => () => {} },
   }
+  log.press = async (id, context = {}) => {
+    const command = log.shortcuts.find(item => item.id === id)
+    const resolved = command?.resolve(context)
+    return resolved?.run?.()
+  }
+  log.keydown = (overrides = {}) => shortcutWindow.dispatchEvent({
+    type: 'keydown', code: 'KeyU', metaKey: true, altKey: true, ctrlKey: false, shiftKey: false,
+    repeat: false, target: null, ...overrides,
+  })
   const ctx = {
     effect(fn) { const dispose = fn(); return () => { log.disposers += 1; dispose() } },
     on(event, listener) { log.events.push({ event, listener }); return () => {} },
     contextMenus: { register(def) { log.menuActions.push(def); return () => { log.menuActions.pop() } } },
-    shortcuts: { register(def) { log.shortcuts.push(def); return () => { log.shortcuts.pop() } } },
+    shortcuts: { register(def) {
+      log.shortcuts.push(def)
+      const onKeydown = event => {
+        const binding = def.defaults?.['desktop:macos']
+        if (event.code !== binding?.code || event.metaKey !== true || event.altKey !== true || event.ctrlKey || event.shiftKey || event.repeat) return
+        const resolution = def.resolve({ source: 'keyboard', region: 'page', modal: null, target: null })
+        if (resolution.status === 'handled') void resolution.run()
+      }
+      shortcutWindow.addEventListener('keydown', onKeydown)
+      return () => { shortcutWindow.removeEventListener('keydown', onKeydown); log.shortcuts.pop() }
+    } },
     slots: {
       inject(name, factory) {
         log.slotNames.push(name)
@@ -296,6 +755,8 @@ function fakeCtx() {
       register(def) { log.slotDefs.push(def); return () => {} },
     },
     sessions: { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } },
+    workspaces: { list: { getSnapshot: () => ({ archivedSessionIds: [] }) } },
+    remoteAccess: { source: () => ({ getSnapshot: () => true }) },
     locale: log.locale,
     uiWorkspace: { openSession: () => {} },
   }
@@ -322,15 +783,15 @@ test('applyOrganize：注册菜单、图标、行首、悬停、面板和页面�
     // resolve 给到的动作：形状由 organizeMenuActions 的测试查，这里看它接得上。
     const actions = menu.resolve({ sessionId: 's1', displayTitle: 's1' })
     assert.equal(actions[0].id, 'set-label')
-    // 五个插槽：菜单图标、行首、悬停、侧边栏面板按钮、`main` 页面。
+    // 行尾时间仍由官方显示，工作台把行状态合并到官方行首。
     assert.deepEqual(log.slotNames, [
-      'contextMenu.icon', 'sidebar.session.row.leading', 'sidebar.session.row.hover', 'sidebar.panellist', 'main',
+      'contextMenu.icon', 'sidebar.session.row.leading', 'sidebar.session.row.hover', 'sidebar.workspaces.session.row.action', 'sidebar.panellist', 'main',
     ])
     const icons = log.slotDefs.filter(def => def.name === 'contextMenu.icon')
     assert.deepEqual(icons.map(icon => icon.key), [
       'dsh-workbench.label.red', 'dsh-workbench.label.orange', 'dsh-workbench.label.yellow',
       'dsh-workbench.label.green', 'dsh-workbench.label.blue', 'dsh-workbench.label.purple',
-      'dsh-workbench.organize.labels', 'dsh-workbench.organize.unreadmark', 'dsh-workbench.organize.clear',
+      'dsh-workbench.organize.labels', 'dsh-workbench.organize.clear',
     ])
     const leading = log.slotDefs.filter(def => def.name === 'sidebar.session.row.leading')
     assert.equal(leading.length, 1)
@@ -347,7 +808,7 @@ test('applyOrganize：注册菜单、图标、行首、悬停、面板和页面�
     const main = log.slotDefs.filter(def => def.name === 'main')
     assert.equal(main.length, 1)
     assert.equal(main[0].key, 'dsh-workbench-organize')
-    // 当前会话标为未读或清除未读标记的快捷键：⌥⌘U（Windows Ctrl+Alt+U），没有主会话时不接。
+    // 当前会话切换已读/未读的快捷键：⌥⌘U（Windows Ctrl+Alt+U），没有主会话时不接。
     assert.deepEqual(log.shortcuts.map(item => item.id), ['dsh-workbench.session.unread'])
     assert.deepEqual(log.shortcuts[0].defaults, {
       'desktop:macos': { code: 'KeyU', modifiers: ['primary', 'alt'] },
@@ -361,6 +822,282 @@ test('applyOrganize：注册菜单、图标、行首、悬停、面板和页面�
     dispose()
   }
   assert.equal(log.menuActions.length, 0)
-  // 八个 effect 的撤销（菜单、图标、行首、悬停、面板、页面、连接重置、快捷键）加看守的订阅。
-  assert.equal(log.disposers, 9)
+  // 注册、连接和快捷键 effects 都完成撤销。
+  assert.equal(log.disposers, 10)
+})
+
+test('⌥⌘U 实际键盘事件只在官方读状态可用且会话可操作时切换', async () => {
+  const { ctx, log } = fakeCtx()
+  const calls = []
+  let entry = { id: 's', blank: false, retainedBy: { mainView: 1 } }
+  let ready = true
+  ctx.sessions.list.getSnapshot = () => ({ byId: { s: entry } })
+  ctx.uiSession = { sessionStatus: {
+    readingReady: { getSnapshot: () => ready },
+    getSnapshot: () => new Map([['s', { completionUnread: false }]]),
+    subscribe: () => () => {},
+  } }
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (_path, init) => {
+    calls.push(JSON.parse(init.body))
+    return Response.json({ ok: true })
+  }
+  const dispose = applyOrganize({ ctx, store: {}, t: key => key })
+  try {
+    const shortcut = log.shortcuts.find(item => item.id === 'dsh-workbench.session.unread')
+    assert.deepEqual(shortcut.resolve({ modal: 'dialog' }), { status: 'pass' })
+    assert.equal(shortcut.resolve({}).status, 'handled')
+    await log.keydown()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, [{ sessionId: 's' }])
+    await log.keydown()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, [{ sessionId: 's' }, { sessionId: 's' }])
+    ready = false
+    assert.deepEqual(shortcut.resolve({}), { status: 'pass' })
+    ready = true
+    entry = { ...entry, blank: true }
+    assert.deepEqual(shortcut.resolve({}), { status: 'pass' })
+    entry = { ...entry, blank: false }
+    ctx.workspaces.list.getSnapshot = () => ({ archivedSessionIds: ['s'] })
+    assert.deepEqual(shortcut.resolve({}), { status: 'pass' })
+  } finally {
+    dispose()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('筛选到另一会话后清除隐藏的选择与批量操作', async t => {
+  const { ctx } = fakeCtx()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async () => Response.json({ ok: true, state: organizeDefaultClientState() }) })
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  const { react } = client
+  t.after(() => { react.unmount(); dispose() })
+  const sessions = list(entry('alpha'), entry('beta'))
+  react.mount(react.React.createElement(client.get('OrganizePage'), {
+    useSessions: fn => fn(sessions), useSessionStatus: fn => fn(new Map()), useWorkspaces: fn => fn({ archivedSessionIds: [] }),
+  }))
+  await react.settle()
+  const input = label => react.one(node => node.type === 'input' && node.props['aria-label'] === label, label)
+  react.fire(input('alpha'), 'onChange')
+  await react.settle()
+  react.fire(input('organize.page.search'), 'onChange', { target: { value: 'beta' } })
+  await react.settle()
+  assert.equal(input('beta').props.checked, false)
+  assert.equal(react.all(node => node.props.className === 'dwb-og-batch').length, 0)
+})
+
+test('审-11 数据层：在途的读取还没返回时，要求新版本的读取再发一次；先发的旧回答、写之前发出的读取都不盖掉新的', async () => {
+  const pending = []
+  const calls = []
+  const store = createOrganizeStore((path, init) => { calls.push(1); return new Promise((resolve, reject) => pending.push({ resolve, reject })) })
+  const answer = unread => ({ status: 200, body: { ok: true, state: { ...organizeDefaultClientState(), unread } } })
+  const first = store.load(), second = store.load({ fresh: true })
+  assert.equal(calls.length, 2, '要求新版本的读取不并入在途的那一次')
+  pending[1].resolve(answer(['s']))
+  await second
+  assert.deepEqual(store.getSnapshot().state.unread, ['s'])
+  pending[0].reject(new TypeError('fetch failed'))
+  await first
+  assert.deepEqual(store.getSnapshot().state.unread, ['s'], '旧请求失败后仍是新的状态')
+  assert.equal(store.getSnapshot().error, undefined)
+  // 普通读取并入在途的那一次。
+  const third = store.load(), joined = store.load()
+  assert.equal(calls.length, 3)
+  pending[2].resolve(answer([]))
+  await Promise.all([third, joined])
+  assert.deepEqual(store.getSnapshot().state.unread, [])
+  // 写成功之前发出的读取，晚回来也不把写的结果盖掉。
+  const beforeWrite = store.load()
+  assert.equal(calls.length, 4)
+  const writing = store.apply({ op: 'setUnread', sessionIds: ['written'], unread: true })
+  assert.equal(calls.length, 5)
+  pending[4].resolve({ status: 200, body: { ok: true, state: { ...organizeDefaultClientState(), unread: ['written'] } } })
+  assert.deepEqual(await writing, { ok: true })
+  assert.deepEqual(store.getSnapshot().state.unread, ['written'])
+  pending[3].resolve(answer(['stale']))
+  await beforeWrite
+  assert.deepEqual(store.getSnapshot().state.unread, ['written'], '写之前发出的读取不盖掉写入结果')
+})
+
+async function mountOrganizeForBatch(t, fetch, sessions = list(entry('alpha')), translate = key => key) {
+  const { ctx } = fakeCtx()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch })
+  const dispose = client.get('applyOrganize')({ ctx, t: translate })
+  const { react } = client
+  t.after(() => { react.unmount(); dispose() })
+  react.mount(react.React.createElement(client.get('OrganizePage'), {
+    useSessions: fn => fn(sessions), useSessionStatus: fn => fn(new Map()), useWorkspaces: fn => fn({ archivedSessionIds: [] }),
+  }))
+  await react.settle()
+  return client
+}
+
+test('FW4-3 未编辑的标签跟随刷新，移开焦点不覆盖新名字', async t => {
+  const posts = [], state = organizeDefaultClientState()
+  const client = await mountOrganizeForBatch(t, async (_, init) => {
+    if (init.method === 'POST') posts.push(JSON.parse(init.body))
+    return Response.json({ ok: true, state })
+  })
+  const { react } = client
+  react.fire(react.one(n => n.children.includes('organize.page.manage')), 'onClick')
+  await react.settle()
+  state.labels[0].name = 'Next'
+  await client.get('organizeStore').load()
+  await react.settle()
+  const input = react.one(n => n.props['aria-label'] === 'Next' && n.type === 'input')
+  assert.equal(input.props.value, 'Next')
+  react.fire(input, 'onBlur', { target: { value: input.props.value } })
+  await react.settle()
+  assert.deepEqual(posts, [])
+})
+
+test('FW4-5 按标签分组显示改过的名称和无标签标题', async t => {
+  const state = organizeDefaultClientState()
+  state.labels[0].name = 'New red'
+  state.assignments = { a: state.labels[0].id, b: state.labels[1].id }
+  const { react } = await mountOrganizeForBatch(t, async () => Response.json({ ok: true, state }), list(entry('a'), entry('b'), entry('c')))
+  react.fire(react.one(n => n.type === 'button' && n.children.includes('organize.page.byLabel')), 'onClick')
+  await react.settle()
+  assert.deepEqual(react.all(n => n.props.className === 'dwb-og-gh').map(n => n.children[0]), ['New red', 'organize.label.orange', 'organize.none'])
+})
+
+test('FW4-7 无 JSON 的整理读取显示状态码，有说明优先使用', async () => {
+  for (const [body, expected] of [[undefined, 'HTTP 503'], [{ ok: false }, 'HTTP 503'], [{ ok: false, message: 'offline' }, 'offline']]) {
+    const store = createOrganizeStore(async () => ({ status: 503, body }))
+    await store.load()
+    assert.equal(store.getSnapshot().error.message, expected)
+  }
+})
+
+test('审-11 再补 重连已发出时旧成功先到、新读取随后失败，保留重连前状态', async () => {
+  const pending = []
+  const store = createOrganizeStore(() => {
+    const request = Promise.withResolvers()
+    pending.push(request)
+    return request.promise
+  })
+  const unread = id => ({ status: 200, body: { ok: true, state: { ...organizeDefaultClientState(), unread: [id] } } })
+  const initial = store.load()
+  pending[0].resolve(unread('keep'))
+  await initial
+  const changes = []
+  const stop = store.subscribe(() => changes.push(store.getSnapshot().state.unread))
+  const old = store.load(), fresh = store.load({ fresh: true })
+  pending[1].resolve(unread('old'))
+  await old
+  pending[2].reject(new Error('offline'))
+  await fresh
+  stop()
+  assert.deepEqual(changes, [['keep']], '旧响应也不能短暂发布')
+  assert.deepEqual(store.getSnapshot().state.unread, ['keep'])
+  assert.equal(store.getSnapshot().error.message, 'offline')
+})
+
+// ---------- 界面语言 ----------
+
+const HAN = /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/u
+
+/** 照 DSH 的 locale.bind 读词条；键不在词典里时原样返回键名（共用词条由别的模块提供）。 */
+const translatorOf = dictionary => (key, params = {}) => Object.hasOwn(dictionary, key)
+  ? dictionary[key].replace(/\{(\w+)\}/g, (hole, name) => (Object.hasOwn(params, name) ? String(params[name]) : hole))
+  : key
+
+/** 从装好的客户端里取本行的词典。 */
+const dictionariesOf = () => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {})
+  return { zh: client.get('ORGANIZE_ZH'), en: client.get('ORGANIZE_EN') }
+}
+
+test('默认标签名按界面语言显示，改过的名字照原样；状态里存的内容不变', () => {
+  const { zh, en } = dictionariesOf()
+  // 旧状态文件：五个默认中文名加一个用户改过的名字。
+  const state = parseOrganizeState(JSON.parse(JSON.stringify({ ...defaultOrganizeState(), assignments: { s1: 'red' } })))
+  state.labels[1].name = '待回复'
+  const before = JSON.stringify(state)
+  const namesIn = dictionary => organizeMenuActions(state, translatorOf(dictionary), 's1', () => {})[0].children.slice(0, 6).map(item => item.label)
+  assert.deepEqual(namesIn(zh), ['红色', '待回复', '黄色', '绿色', '蓝色', '紫色'])
+  assert.deepEqual(namesIn(en), ['Red', '待回复', 'Yellow', 'Green', 'Blue', 'Purple'])
+  assert.equal(JSON.stringify(state), before)
+})
+
+test('英文界面的会话页：标签名、悬停以外的各处都不含汉字，改名写回默认名时存默认中文名', async t => {
+  const { en } = dictionariesOf()
+  const state = organizeDefaultClientState()
+  state.assignments = { a: 'red', b: 'orange' }
+  const posts = []
+  const client = await mountOrganizeForBatch(t, async (_, init) => {
+    if (init.method === 'POST') {
+      const op = JSON.parse(init.body)
+      posts.push(op)
+      state.labels = state.labels.map(label => label.id === op.labelId ? { ...label, name: op.name } : label)
+    }
+    return Response.json({ ok: true, state: structuredClone(state) })
+  }, list(entry('a'), entry('b')), translatorOf(en))
+  const { react } = client
+  const han = () => react.all(() => true).flatMap(node => [...node.children, ...Object.values(node.props)])
+    .filter(value => typeof value === 'string' && HAN.test(value) && !value.includes('{'))
+  react.fire(react.one(n => n.type === 'button' && n.children.includes('By label')), 'onClick')
+  await react.settle()
+  assert.deepEqual(react.all(n => n.props.className === 'dwb-og-gh').map(n => n.children[0]), ['Red', 'Orange'])
+  assert.deepEqual(han(), [])
+  react.fire(react.one(n => n.children.includes('Manage labels')), 'onClick')
+  await react.settle()
+  assert.deepEqual(han(), [])
+  const inputOf = name => react.one(n => n.type === 'input' && n.props['aria-label'] === name)
+  assert.equal(inputOf('Red').props.value, 'Red')
+
+  // 点进输入框又按原样离开：不写。
+  react.fire(inputOf('Red'), 'onChange', { target: { value: 'Red' } })
+  await react.settle()
+  react.fire(inputOf('Red'), 'onBlur', { target: { value: 'Red' } })
+  await react.settle()
+  assert.deepEqual(posts, [])
+
+  react.fire(inputOf('Red'), 'onChange', { target: { value: 'Urgent' } })
+  await react.settle()
+  react.fire(inputOf('Red'), 'onBlur', { target: { value: 'Urgent' } })
+  await react.settle()
+  assert.deepEqual(posts.at(-1), { op: 'renameLabel', labelId: 'red', name: 'Urgent', expectedName: '红色' })
+  react.fire(inputOf('Urgent'), 'onChange', { target: { value: 'Red' } })
+  await react.settle()
+  react.fire(inputOf('Urgent'), 'onBlur', { target: { value: 'Red' } })
+  await react.settle()
+  assert.deepEqual(posts.at(-1), { op: 'renameLabel', labelId: 'red', name: '红色', expectedName: 'Urgent' })
+  assert.equal(inputOf('Red').props.value, 'Red')
+
+  // 和另一个标签显示出来的名字相同也算重名。
+  react.fire(inputOf('Red'), 'onChange', { target: { value: 'Orange' } })
+  await react.settle()
+  react.fire(inputOf('Red'), 'onBlur', { target: { value: 'Orange' } })
+  await react.settle()
+  assert.equal(posts.length, 2)
+  assert.ok(react.one(n => n.props.role === 'alert').children.includes('The name must be unique'))
+})
+
+test('保存整理设置失败：按错误码写原因，英文界面不含汉字，中文和原来一致', async t => {
+  const { zh, en } = dictionariesOf()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {})
+  const text = client.get('organizeFailureText')
+  assert.equal(text(translatorOf(zh), { ok: false, code: 'storage-failed', message: 'x' }), '无法读取或保存整理设置。')
+  for (const code of ['storage-failed', 'sessions.tooMany', 'sessionIds.tooMany', 'body.bad']) {
+    const english = text(translatorOf(en), { ok: false, code, message: '宿主的说明' })
+    assert.doesNotMatch(english, HAN, code)
+    assert.notEqual(english, '', code)
+  }
+  assert.equal(text(translatorOf(en), { ok: false, message: 'HTTP 503' }), 'HTTP 503')
+
+  const state = organizeDefaultClientState()
+  const mounted = await mountOrganizeForBatch(t, async (_, init) => init.method === 'POST'
+    ? Response.json({ ok: false, code: 'storage-failed', message: 'x' }, { status: 500 })
+    : Response.json({ ok: true, state }), list(entry('a')), translatorOf(en))
+  const { react } = mounted
+  react.fire(react.one(n => n.children.includes('Manage labels')), 'onClick')
+  await react.settle()
+  const input = () => react.one(n => n.type === 'input' && n.props['aria-label'] === 'Red')
+  react.fire(input(), 'onChange', { target: { value: 'Urgent' } })
+  await react.settle()
+  react.fire(input(), 'onBlur', { target: { value: 'Urgent' } })
+  await react.settle()
+  assert.equal(react.one(n => n.props.role === 'alert').children.join(''), 'Save failed: Could not read or save organizer settings.')
 })

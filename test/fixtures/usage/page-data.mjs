@@ -2,7 +2,7 @@
 import { digestSession } from '../../../lib/usage-digest.js'
 import { fixture } from './events.mjs'
 import { parseUsageConfig } from '../../../lib/usage-config.js'
-import { buildOverview } from '../../../lib/usage-overview.js'
+import { buildOverview, providerNamesOf } from '../../../lib/usage-overview.js'
 
 export const PAGE_NOW = Date.parse('2026-11-10T14:30:00+08:00')
 const DAY = 86400e3
@@ -50,5 +50,8 @@ export function pageOverview({ idleDays = 0, now = PAGE_NOW } = {}) {
     session: { ...session, preset: null, created: 0, req: 0, turns: 0, lastPrompt: 0, snap: 0 },
     rows: rows.filter(row => row.s === session.s), tools: tools.filter(tool => tool.s === session.s), retryLog: retryLog.filter(entry => entry.s === session.s), turnEnds: [], deleted: false,
   }))
-  return buildOverview(digests, parseUsageConfig({ timeZone: 'Asia/Shanghai' }), { now })
+  const data = buildOverview(digests, parseUsageConfig({ timeZone: 'Asia/Shanghai' }), { now })
+  // 和真实路由一样带 providerNames；这里没有 DSH 的提供商目录，只有表里查得到的产品名（自定义的 relay 查不到，页面原样写 ID）。
+  const routes = [...data.status.map(item => item.p), ...data.apiCost.providers.map(item => item.provider)]
+  return { ...data, providerNames: providerNamesOf(routes) }
 }

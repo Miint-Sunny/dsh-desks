@@ -360,3 +360,120 @@ test('a read-only preview Agent never acquires or retains workspace writable roo
   assert.deepEqual(scope.registered.map(entry => entry.session), [live.session.id])
   assert.deepEqual(store.read()['w-main'].externals, [paths.ext])
 })
+
+/** 官方的沙箱说明（rc.3 dsh-sandbox-policy 的 sandbox:policy）：按这个会话此刻登记的目录写。 */
+function sandboxPolicyContext(scope) {
+  scope.systemPrompt.context({
+    name: 'sandbox:policy', order: CONTEXT_ORDERS.SANDBOX_POLICY,
+    text: ({ agent }) => `writable ${JSON.stringify(scope.live(agent.session.id))}`,
+  })
+}
+
+test('审-4 请求前同步过、next() 期间外部文件夹没了：紧跟的组装照样撤掉登记，说明里不再列它', async (t) => {
+  const paths = fixture(t)
+  createFoldersStore(paths.data).addExternal('w-main', paths.ext)
+  const scope = fakeScope(paths)
+  sandboxPolicyContext(scope)
+  applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh })
+  const agent = agentAt('main-1', paths.main)
+  scope.emit('agent/created', { agent, source: 'fresh' })
+  await scope.emit('agent/pre-step', { agent }, async () => {
+    rmSync(paths.ext, { recursive: true })
+    assert.deepEqual(scope.assemble(agent), ['writable []'], '组装前仍核验目录在不在')
+    return { kind: 'continue' }
+  })
+  assert.deepEqual(scope.live('main-1'), [])
+})
+
+test('审-4 请求前那次同步没全部登记上：组装时再对一遍，把没登记上的目录补上', async (t) => {
+  const paths = fixture(t)
+  const store = createFoldersStore(paths.data)
+  store.addExternal('w-main', paths.ext)
+  const scope = fakeScope(paths)
+  sandboxPolicyContext(scope)
+  const register = scope.sandboxPolicy.registerWritableRoot
+  let refuse = false
+  scope.sandboxPolicy.registerWritableRoot = (session, dir) => {
+    if (refuse) throw new Error('sandbox busy')
+    return register(session, dir)
+  }
+  applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh })
+  const agent = agentAt('main-1', paths.main)
+  scope.emit('agent/created', { agent, source: 'fresh' })
+  refuse = true
+  store.addExternal('w-main', paths.other)
+  await scope.emit('agent/pre-step', { agent }, async () => {
+    refuse = false
+    assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext, paths.other])}`], '登记失败过就不算同步过')
+    return { kind: 'continue' }
+  })
+  assert.deepEqual(scope.live('main-1'), [paths.ext, paths.other])
+})
+
+test('审-5 工作区登记表临时读不出来：只记警告，请求照常往下走，组装也不带出异常', async (t) => {
+  const paths = fixture(t)
+  createFoldersStore(paths.data).addExternal('w-main', paths.ext)
+  const scope = fakeScope(paths)
+  sandboxPolicyContext(scope)
+  const warnings = []
+  scope.logger = { warn: message => warnings.push(message) }
+  const list = scope.workspaceRegistry.list
+  let broken = false
+  scope.workspaceRegistry.list = () => { if (broken) throw new Error('registry offline'); return list() }
+  applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh })
+  const agent = agentAt('main-1', paths.main)
+  scope.emit('agent/created', { agent, source: 'fresh' })
+  broken = true
+  let stepped = 0
+  const decision = await scope.emit('agent/pre-step', { agent }, async () => {
+    stepped++
+    assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext])}`], '登记表读不出来时登记不动，组装不抛')
+    return { kind: 'continue' }
+  })
+  assert.equal(stepped, 1, '登记表读不出来也要往下走')
+  assert.deepEqual(decision, { kind: 'continue' })
+  assert.ok(warnings.some(message => message.includes('registry offline')), '记一条警告')
+  broken = false
+})
+
+test('审-4 登记期间另一处移除外部文件夹，组装不能把旧候选配上新设置版本', async t => {
+  const paths = fixture(t)
+  const store = createFoldersStore(paths.data)
+  const scope = fakeScope(paths)
+  sandboxPolicyContext(scope)
+  const register = scope.sandboxPolicy.registerWritableRoot
+  scope.sandboxPolicy.registerWritableRoot = (session, dir) => {
+    const dispose = register(session, dir)
+    store.removeExternal('w-main', dir)
+    return dispose
+  }
+  applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh })
+  const agent = agentAt('main-1', paths.main)
+  scope.emit('agent/created', { agent, source: 'fresh' })
+  store.addExternal('w-main', paths.ext)
+  await scope.emit('agent/pre-step', { agent }, async () => {
+    assert.deepEqual(scope.assemble(agent), ['writable []'])
+  })
+})
+
+test('审-5 登记表只失败一次也应记录警告，留到组装时再同步', async t => {
+  const paths = fixture(t)
+  const scope = fakeScope(paths)
+  const warnings = []
+  scope.logger = { warn: message => warnings.push(message) }
+  sandboxPolicyContext(scope)
+  applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh })
+  const agent = agentAt('main-1', paths.main)
+  scope.emit('agent/created', { agent, source: 'fresh' })
+  createFoldersStore(paths.data).addExternal('w-main', paths.ext)
+  const list = scope.workspaceRegistry.list
+  scope.workspaceRegistry.list = () => {
+    scope.workspaceRegistry.list = list
+    throw new Error('registry offline')
+  }
+  await scope.emit('agent/pre-step', { agent }, async () => {
+    assert.ok(warnings.some(message => message.includes('registry offline')))
+    assert.deepEqual(scope.live('main-1'), [])
+    assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext])}`])
+  })
+})

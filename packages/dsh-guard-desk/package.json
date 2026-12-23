@@ -1,0 +1,183 @@
+{
+  "name": "dsh-guard-desk",
+  "version": "0.4.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "Approval rules, protection for DSH data and workspaces, workspace folders, MCP tool management, project memory, plus Code mode and Full mode. 审批规则、DSH 数据和工作区保护、工作区文件夹、MCP 工具管理、项目记忆，以及代码模式和全开模式。",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "approval",
+    "permissions",
+    "mcp"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Miint-Sunny/dsh-desks.git",
+    "directory": "packages/dsh-guard-desk"
+  },
+  "bugs": {
+    "url": "https://github.com/Miint-Sunny/dsh-desks/issues"
+  },
+  "homepage": "https://github.com/Miint-Sunny/dsh-desks#readme",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./locale/en.json": "./locale/en.json",
+    "./locale/zh.json": "./locale/zh.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./memory": {
+      "default": "./lib/memory.js"
+    },
+    "./memory/locale/zh.json": "./locale/memory/zh.json",
+    "./memory/locale/en.json": "./locale/memory/en.json",
+    "./mcp": {
+      "default": "./lib/mcp.js"
+    },
+    "./mcp/locale/zh.json": "./locale/mcp/zh.json",
+    "./mcp/locale/en.json": "./locale/mcp/en.json",
+    "./approval-rules": {
+      "default": "./lib/approval-rules.js"
+    },
+    "./approval-rules/locale/zh.json": "./locale/approval-rules/zh.json",
+    "./approval-rules/locale/en.json": "./locale/approval-rules/en.json",
+    "./lsp": {
+      "default": "./lib/lsp.js"
+    },
+    "./presets": {
+      "default": "./lib/presets.js"
+    },
+    "./lsp/locale/zh.json": "./locale/lsp/zh.json",
+    "./lsp/locale/en.json": "./locale/lsp/en.json",
+    "./tool-discovery": {
+      "default": "./lib/tool-discovery.js"
+    },
+    "./tool-discovery/locale/zh.json": "./locale/tool-discovery/zh.json",
+    "./tool-discovery/locale/en.json": "./locale/tool-discovery/en.json",
+    "./bundle-guard": {
+      "default": "./lib/bundle-guard.js"
+    },
+    "./workspace-trust": {
+      "default": "./lib/workspace-trust.js"
+    },
+    "./workspace-trust/locale/zh.json": "./locale/workspace-trust/zh.json",
+    "./workspace-trust/locale/en.json": "./locale/workspace-trust/en.json",
+    "./presets/locale/zh.json": "./locale/presets/zh.json",
+    "./presets/locale/en.json": "./locale/presets/en.json",
+    "./preset-mcp": {
+      "default": "./lib/preset-mcp.js"
+    },
+    "./workspace-folders": {
+      "default": "./lib/workspace-folders.js"
+    },
+    "./workspace-folders/locale/zh.json": "./locale/workspace-folders/zh.json",
+    "./workspace-folders/locale/en.json": "./locale/workspace-folders/en.json",
+    "./workspace-guard": {
+      "default": "./lib/workspace-guard.js"
+    },
+    "./workspace-guard/locale/zh.json": "./locale/workspace-guard/zh.json",
+    "./workspace-guard/locale/en.json": "./locale/workspace-guard/en.json",
+    "./bundle-guard/locale/zh.json": "./locale/bundle-guard/zh.json",
+    "./bundle-guard/locale/en.json": "./locale/bundle-guard/en.json",
+    "./collection/approval-rules": {
+      "default": "./lib/approval-rules.js"
+    },
+    "./collection/approval-rules/locale/en.json": "./locale/approval-rules/en.json",
+    "./collection/approval-rules/locale/zh.json": "./locale/approval-rules/zh.json",
+    "./collection/workspace-trust": {
+      "default": "./lib/workspace-trust.js"
+    },
+    "./collection/workspace-trust/locale/en.json": "./locale/workspace-trust/en.json",
+    "./collection/workspace-trust/locale/zh.json": "./locale/workspace-trust/zh.json",
+    "./collection/workspace-folders": {
+      "default": "./lib/workspace-folders.js"
+    },
+    "./collection/workspace-folders/locale/en.json": "./locale/workspace-folders/en.json",
+    "./collection/workspace-folders/locale/zh.json": "./locale/workspace-folders/zh.json",
+    "./collection/workspace-guard": {
+      "default": "./lib/workspace-guard.js"
+    },
+    "./collection/workspace-guard/locale/en.json": "./locale/workspace-guard/en.json",
+    "./collection/workspace-guard/locale/zh.json": "./locale/workspace-guard/zh.json",
+    "./collection/mcp": {
+      "default": "./lib/mcp.js"
+    },
+    "./collection/mcp/locale/en.json": "./locale/mcp/en.json",
+    "./collection/mcp/locale/zh.json": "./locale/mcp/zh.json",
+    "./collection/memory": {
+      "default": "./lib/memory.js"
+    },
+    "./collection/memory/locale/en.json": "./locale/memory/en.json",
+    "./collection/memory/locale/zh.json": "./locale/memory/zh.json",
+    "./collection/tool-discovery": {
+      "default": "./lib/tool-discovery.js"
+    },
+    "./collection/tool-discovery/locale/en.json": "./locale/tool-discovery/en.json",
+    "./collection/tool-discovery/locale/zh.json": "./locale/tool-discovery/zh.json",
+    "./collection/presets": {
+      "default": "./lib/presets.js"
+    },
+    "./collection/presets/locale/en.json": "./locale/presets/en.json",
+    "./collection/presets/locale/zh.json": "./locale/presets/zh.json",
+    "./collection/bundle-guard": {
+      "default": "./lib/bundle-guard.js"
+    },
+    "./collection/bundle-guard/locale/en.json": "./locale/bundle-guard/en.json",
+    "./collection/bundle-guard/locale/zh.json": "./locale/bundle-guard/zh.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-models",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-api-settings-controller",
+        "@deepseek-ai/dsh-api-workspace-files",
+        "@deepseek-ai/dsh-client-ui-session-status"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-app-boot": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-scope": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0"
+  }
+}

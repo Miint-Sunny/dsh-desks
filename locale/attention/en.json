@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Needs your action",
-    "description": "Filter sessions by pending approvals, questions and plan reviews."
+    "title": "Pending sessions",
+    "description": "Lists sessions waiting for approval, an answer or a plan review under the Needs action filter on the Sessions page, and removes them once handled. Shift+Cmd+J (Ctrl+Shift+J on Windows) opens the next one. Session organizer provides the Sessions page."
   }
 }

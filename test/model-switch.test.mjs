@@ -1,11 +1,13 @@
 /**
  * 切换模型提示（feat#325）的测试：出现规则的纯函数各组合、压缩回答的四种情况、模型显示名、「不再提示」的读写，
- * 以及 dock 条目的注册参数（有 id、没有 key）、抽屉的三个操作、换了一对就清掉红字、底色用随主题变的变量、
+ * 以及 dock 条目的注册参数（有 id、没有 key）、抽屉的三个操作、换了一对就清掉红字、
+ * 抽屉的外壳和面板照 DSH 原生排队抽屉的变量和尺寸、
  * 模型页开关的可见文字、要重新读入的量与门槛、正文和数字格式、压缩不了时只显示一句说明然后收起、
  * 压缩后还没有新请求时校正虚高的数字。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import {
   MODEL_SWITCH_ALREADY_SHORT_TOKENS, MODEL_SWITCH_HINT_KEY,
@@ -208,10 +210,24 @@ function quietWindow() {
   return { ...createWindow(), matchMedia: () => ({ matches: true }) }
 }
 
+/** 样式表里某个选择器的那一条规则（不含花括号）。 */
+function ruleOf(css, selector) {
+  const hit = css.match(new RegExp(`(?:^|\\n)\\s*${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{([^}]*)\\}`))
+  assert.ok(hit, `样式里应当有 ${selector} 这一条`)
+  return hit[1]
+}
+
 /** 假的客户端上下文：记下槽位注册，宿主接口由测试给。 */
-function fakeCtx({ execute, selectModel, catalog, binding, locale } = {}) {
+function fakeCtx({ execute, selectModel, catalog, modelCatalog, binding, locale } = {}) {
   const entries = []
+  const local = new EventEmitter()
+  const remote = new EventEmitter()
+  const subscribe = events => (name, listener) => {
+    events.on(name, listener)
+    return () => events.off(name, listener)
+  }
   const ctx = {
+    on: subscribe(local),
     slots: {
       inject: (_name, make) => make(),
       register: (info, render) => {
@@ -221,17 +237,18 @@ function fakeCtx({ execute, selectModel, catalog, binding, locale } = {}) {
       },
     },
     remote: {
+      $on: subscribe(remote),
       session: {
-        modelCatalog: async () => (catalog === undefined ? { ok: true, value: { groups: [] } } : { ok: true, value: catalog }),
         selectModel: selectModel ?? (async () => ({ ok: true })),
       },
+      models: { catalog: modelCatalog ?? (async () => ({ ok: true, value: catalog ?? { groups: [{ id: 'deepseek', models: [{ id: 'deepseek-chat' }] }] } })) },
       commands: { execute: execute ?? (async () => ({ ok: true, value: { result: { kind: 'success' } } })) },
     },
     sessions: { binding: () => binding },
   }
   // 宿主有 locale 时才给；不给表示读不到界面语言。
   if (locale !== undefined) ctx.locale = { getSnapshot: () => ({ active: locale }) }
-  return { ctx, entries }
+  return { ctx, entries, local, remote }
 }
 
 /** 假的宿主配置路由：按门槛回答 GET api/dsh-workbench.model-switch.config。 */
@@ -246,14 +263,14 @@ function configFetch(minReloadTokens = 20000) {
  * 在替身 React 里挂上这一行的 dock 条目，返回渲染、找节点和撤销的方法。
  * lang 是宿主 locale 的 active（默认 'zh'；null 表示宿主没有 locale）；dictionary 选词典（默认跟着 lang，lang 为 null 时是中文）。
  */
-function mountDock({ view, pressure, breakdown, asked, execute, selectModel, catalog, binding, hintOff = false, fetch = configFetch(), lang = 'zh', dictionary = lang === 'en' ? 'en' : 'zh' } = {}) {
+function mountDock({ view, pressure, breakdown, asked, execute, selectModel, catalog, modelCatalog, binding, hintOff = false, fetch = configFetch(), lang = 'zh', dictionary = lang === 'en' ? 'en' : 'zh' } = {}) {
   const storage = createMemoryStorage()
   if (hintOff) storage.setItem(MODEL_SWITCH_HINT_KEY, '1')
   Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
   const client = loadClient(CLIENT, { window: quietWindow(), fetch })
   const words = client.get(dictionary === 'en' ? 'MODEL_SWITCH_EN' : 'MODEL_SWITCH_ZH')
   const t = (key, params = {}) => (words[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''))
-  const { ctx, entries } = fakeCtx({ execute, selectModel, catalog, binding, locale: lang ?? undefined })
+  const { ctx, entries, local, remote } = fakeCtx({ execute, selectModel, catalog, modelCatalog, binding, locale: lang ?? undefined })
   const app = { ctx, t }
   const dispose = client.get('FEATURE_UI')['model-switch'](app)
   const dock = entries.find(entry => entry.info.name === 'conversation.input.dock')
@@ -262,7 +279,7 @@ function mountDock({ view, pressure, breakdown, asked, execute, selectModel, cat
   const useProjection = (name) => { asked?.push(name); return projections[name] }
   react.mount(dock.render({ sessionId: 's1', useProjection }))
   return {
-    client, react, storage, entries, dock, dispose, useProjection,
+    client, react, storage, entries, dock, dispose, useProjection, ctx, local, remote,
     drawer: () => react.all(node => node.props['data-testid'] === 'dwb-model-switch')[0],
     buttons: () => react.all(node => node.type === 'ui.Button'),
     status: () => react.all(node => node.props.className === 'dwb-msw-status')[0],
@@ -284,7 +301,10 @@ test('dock 注册参数：有 id（dsh-workbench-model-switch）、没有 key；
 
 test('抽屉：换了模型才出现；点「不再提示」记下键并收回', async () => {
   const view = { lastUsed: DEEPSEEK, next: MINIMAX }
-  const harness = mountDock({ view, catalog: { groups: [{ id: 'minimax', name: 'MiniMax', models: [{ id: 'minimax-m4', name: 'MiniMax-M4' }] }] } })
+  const harness = mountDock({ view, catalog: { groups: [
+    { id: 'minimax', name: 'MiniMax', models: [{ id: 'minimax-m4', name: 'MiniMax-M4' }] },
+    { id: 'deepseek', models: [{ id: 'deepseek-chat' }] },
+  ] } })
   await harness.react.settle()
   assert.ok(harness.drawer(), '换了模型应当出现抽屉')
   assert.equal(harness.drawer().props['data-open'], '')
@@ -298,6 +318,92 @@ test('抽屉：换了模型才出现；点「不再提示」记下键并收回',
   await harness.react.settle()
   assert.equal(harness.storage.getItem(MODEL_SWITCH_HINT_KEY), '1')
   assert.equal(harness.drawer(), undefined, '点「不再提示」后抽屉收回')
+})
+
+test('抽屉：目录未读到时保留「换回」，确认旧提供商或模型不在目录后只留另外两个按钮', async () => {
+  const view = { lastUsed: DEEPSEEK, next: MINIMAX }
+  for (const groups of [[], [{ id: 'minimax', models: [{ id: 'deepseek-chat' }] }], [{ id: 'deepseek', models: [{ id: 'other' }] }]]) {
+    const pending = Promise.withResolvers()
+    const harness = mountDock({ view, modelCatalog: () => pending.promise })
+    await harness.react.settle()
+    assert.match(harness.text(), /换回 deepseek-chat/)
+    pending.resolve({ ok: true, value: { groups } })
+    await harness.react.settle()
+    assert.deepEqual(harness.buttons().map(node => textOf(node)), ['压缩', '不再提示'])
+  }
+  const unavailable = mountDock({ view, modelCatalog: async () => ({ ok: false }) })
+  await unavailable.react.settle()
+  assert.match(unavailable.text(), /换回 deepseek-chat/)
+})
+
+test('抽屉打开期间移除和恢复旧模型，目录更新后「换回」跟着变化', async () => {
+  const view = { lastUsed: DEEPSEEK, next: MINIMAX }
+  const listed = { groups: [{ id: DEEPSEEK.provider, models: [{ id: DEEPSEEK.model, name: '原模型' }] }] }
+  let value = listed
+  const h = mountDock({ view, modelCatalog: async () => ({ ok: true, value }) })
+  await h.react.settle()
+  assert.match(h.text(), /换回 原模型/)
+  value = { groups: [] }
+  h.remote.emit('llm/models-updated', { provider: DEEPSEEK.provider })
+  await h.react.settle()
+  assert.deepEqual(h.buttons().map(node => textOf(node)), ['压缩', '不再提示'])
+  value = listed
+  h.remote.emit('settings/document-updated', {})
+  await h.react.settle()
+  assert.match(h.text(), /换回 原模型/)
+  value = { groups: [] }
+  h.remote.emit('llm/adapters-updated')
+  await h.react.settle()
+  assert.doesNotMatch(h.text(), /换回/)
+  h.react.unmount()
+  assert.equal(h.remote.emit('llm/models-updated'), false, '卸载后不再监听目录')
+  assert.equal(h.local.emit('connection/reset'), false, '卸载后不再监听重连')
+})
+
+test('抽屉：连续更新和重连时，迟到的旧目录和旧错误都不能盖掉新结果', async () => {
+  const stale = Promise.withResolvers()
+  const disconnected = Promise.withResolvers()
+  const latest = { ok: true, value: { groups: [{ id: MINIMAX.provider, models: [{ id: MINIMAX.model, name: '最新模型' }] }] } }
+  let response = stale.promise
+  const h = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX }, modelCatalog: () => response })
+  await h.react.settle()
+  response = disconnected.promise
+  h.remote.emit('credentials/reference-updated')
+  await h.react.settle()
+  response = latest
+  h.local.emit('connection/reset')
+  await h.react.settle()
+  assert.match(h.text(), /最新模型/)
+  assert.doesNotMatch(h.text(), /换回/)
+  stale.resolve({ ok: true, value: { groups: [{ id: DEEPSEEK.provider, models: [{ id: DEEPSEEK.model }] }] } })
+  await h.react.settle()
+  assert.doesNotMatch(h.text(), /换回/)
+  disconnected.resolve({ ok: false })
+  await h.react.settle()
+  assert.match(h.text(), /最新模型/)
+  assert.doesNotMatch(h.text(), /换回/)
+})
+
+test('抽屉：旧提供商读取失败时保留「换回」，仅其他提供商失败时照目录判断', async () => {
+  let failures = [{ id: DEEPSEEK.provider, message: '提供商暂时不可用' }]
+  const modelCatalog = async () => ({ ok: true, value: { groups: [], failures } })
+  const h = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX }, modelCatalog })
+  await h.react.settle()
+  assert.match(h.text(), /换回 deepseek-chat/)
+  failures = [{ id: GLM.provider }]
+  h.remote.emit('credentials/record-updated')
+  await h.react.settle()
+  assert.deepEqual(h.buttons().map(node => textOf(node)), ['压缩', '不再提示'])
+})
+
+test('抽屉：同一连接每次读取都返回新代理，重绘时仍保留已读目录，不闪回「换回」', async () => {
+  const harness = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX }, catalog: { groups: [] } })
+  await harness.react.settle()
+  const pending = Promise.withResolvers()
+  Object.defineProperty(harness.ctx.remote, 'models', { get: () => ({ catalog: () => pending.promise }) })
+  harness.react.update(harness.dock.render({ sessionId: 's1', useProjection: harness.useProjection }))
+  await harness.react.settle()
+  assert.deepEqual(harness.buttons().map(node => textOf(node)), ['压缩', '不再提示'])
 })
 
 test('抽屉：只改推理等级、还没发过消息、关掉了提示都不出现', async () => {
@@ -447,11 +553,51 @@ test('抽屉：换了模型（这一对变了）就清掉上一对的红字；�
   assert.equal(harness.status(), undefined, '换回原来那一对也没有红字')
 })
 
-test('抽屉底色：随主题变的 DSH 变量，不用不随主题变的 static 色', () => {
+test('抽屉照 DSH 原生排队抽屉的样子：外壳的宽度和压进输入框的 3 像素；面板只有上面两个角是圆角，底色和描边照抄', () => {
   const css = loadClient(CLIENT, { window: quietWindow() }).get('MODEL_SWITCH_CSS')
-  assert.match(css, /background:var\(--dsw-specific-login-input\)/)
-  // static 色不随主题变：浅色主题下会在白色输入框后面垫出一整块黑。
+  const dock = ruleOf(css, '.dwb-msw-drawer')
+  assert.match(dock, /width:calc\(100% - var\(--dsh-composer-side-clearance\) - var\(--dsh-composer-side-clearance\) - var\(--dsh-composer-dock-inset\) - var\(--dsh-composer-dock-inset\)\)/)
+  assert.match(dock, /max-width:calc\(var\(--dsh-composer-card-max-width\) - var\(--dsh-composer-dock-inset\) - var\(--dsh-composer-dock-inset\)\)/)
+  assert.match(dock, /margin:0 auto calc\(0px - var\(--dsh-composer-stack-gap\) - 3px\)/)
+  assert.match(dock, /padding:0 var\(--dsh-composer-dock-inset\)/)
+  const panel = ruleOf(css, '.dwb-msw-panel')
+  assert.match(panel, /position:relative/)
+  assert.match(panel, /isolation:isolate/)
+  assert.match(panel, /overflow:hidden/)
+  assert.match(panel, /width:100%/)
+  assert.match(panel, /padding:2px 0/)
+  assert.match(panel, /border-radius:var\(--dsw-radius-lg\) var\(--dsw-radius-lg\) 0 0/)
+  const before = ruleOf(css, '.dwb-msw-panel::before')
+  assert.match(before, /z-index:-1/)
+  assert.match(before, /inset:0/)
+  assert.match(before, /border-radius:inherit/)
+  assert.match(before, /background:var\(--dsw-specific-menu\)/)
+  assert.match(before, /backdrop-filter:var\(--dsw-menu-backdrop-filter\)/)
+  const after = ruleOf(css, '.dwb-msw-panel::after')
+  assert.match(after, /border:\.5px solid var\(--dsw-alias-border-l1\)/)
+  assert.match(after, /border-bottom:none/)
+  assert.match(after, /border-radius:inherit/)
+  // 底色随主题变：不用固定色，也不再是垫在输入框后面的那一档。
   assert.doesNotMatch(css, /--dsw-static-/)
+  assert.doesNotMatch(css, /--dsw-specific-login-input/)
+  // 不再藏一截在输入框后面。
+  assert.doesNotMatch(css, /56px/)
+})
+
+test('抽屉的结构：外壳里是面板，正文和按钮都在面板里；没有藏在输入框后面的尾巴', async () => {
+  const harness = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX } })
+  await harness.react.settle()
+  const drawer = harness.drawer()
+  assert.equal(drawer.children.length, 1, '外壳里只有面板')
+  const panel = drawer.children[0]
+  assert.equal(panel.props.className, 'dwb-msw-panel')
+  assert.equal(harness.react.all(node => node.props?.className === 'dwb-msw-tail').length, 0)
+  const grow = panel.children[0]
+  const clip = grow.children[0]
+  const body = clip.children[0]
+  assert.deepEqual([grow.props.className, clip.props.className, body.props.className], ['dwb-msw-grow', 'dwb-msw-clip', 'dwb-msw-body'])
+  assert.deepEqual(body.children.map(node => node.props.className), ['dwb-msw-text', 'dwb-msw-actions'])
+  assert.equal(harness.buttons().length, 3)
 })
 
 test('模型页的开关：看得见的文字加开关，包在一个 label 里；点开关写同一个键', async () => {
@@ -761,12 +907,12 @@ test('正文：中英两份词典和 locale/model-switch/{zh,en}.json 逐字一�
     }
     assert.ok(file['modelSwitch.body'] !== undefined && file['modelSwitch.bodyBare'] !== undefined && file['modelSwitch.compactableTooShort'] !== undefined, `${lang} 语言文件里要有两份正文和压缩不了的说明`)
   }
-  // 需求方 12-10 逐字定稿。
-  assert.equal(zh['modelSwitch.body'], '{model} 没有这段对话的缓存，需要重新读取前面约 {N} token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。')
+  // 12-10 定稿。
+  assert.equal(zh['modelSwitch.body'], '{model} 没有这段对话的缓存，需要重新读取前面约 {N} Token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。')
   assert.equal(zh['modelSwitch.bodyBare'], '{model} 没有这段对话的缓存，需要重新读取前面的全部内容，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。')
   assert.equal(en['modelSwitch.body'], '{model} has no cache for this conversation and must re-read the earlier ~{N} tokens, which raises the usage of the first message after switching. Compacting reduces that usage.')
   assert.equal(en['modelSwitch.bodyBare'], '{model} has no cache for this conversation and must re-read all earlier content, which raises the usage of the first message after switching. Compacting reduces that usage.')
-  // 需求方 12-10 定的说明：压缩不了时只显示这一句。
+  // 12-10 定稿的说明：压缩不了时只显示这一句。
   assert.equal(zh['modelSwitch.compactableTooShort'], '前面可压缩的内容短于压缩所需长度，无需压缩。')
   assert.equal(en['modelSwitch.compactableTooShort'], 'The compactable part of the conversation is shorter than compaction needs, so there is no need to compact.')
   // 「正文 + 中性一行 + 去掉压缩按钮」那一版取消。
@@ -774,7 +920,7 @@ test('正文：中英两份词典和 locale/model-switch/{zh,en}.json 逐字一�
   assert.equal(en['modelSwitch.alreadyShort'], undefined)
 })
 
-test('抽屉正文：有数字时写「约 {N} token」（中文按万、英文按 K），没有数字时写「全部内容」', async () => {
+test('抽屉正文：有数字时写「约 {N} Token」（中文按万、英文按 K），没有数字时写「全部内容」', async () => {
   const view = { lastUsed: DEEPSEEK, next: MINIMAX }
   const catalog = { groups: [{ id: 'minimax', name: 'MiniMax', models: [{ id: 'minimax-m4', name: 'MiniMax-M4' }] }] }
   const shown = async (options) => {
@@ -783,9 +929,9 @@ test('抽屉正文：有数字时写「约 {N} token」（中文按万、英文�
     assert.ok(harness.drawer(), '应当出现抽屉')
     return harness.text()
   }
-  assert.ok((await shown({ pressure: { projectedTokens: 290000 } })).includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面约 29 万 token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。'))
-  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0) })).includes('需要重新读取前面约 2.9 万 token'))
-  assert.ok((await shown({ pressure: { projectedTokens: 2500 }, fetch: configFetch(0) })).includes('需要重新读取前面约 2,500 token'))
+  assert.ok((await shown({ pressure: { projectedTokens: 290000 } })).includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面约 29 万 Token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。'))
+  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0) })).includes('需要重新读取前面约 2.9 万 Token'))
+  assert.ok((await shown({ pressure: { projectedTokens: 2500 }, fetch: configFetch(0) })).includes('需要重新读取前面约 2,500 Token'))
   // 读不到估算量：不带数字的那句。
   assert.ok((await shown({})).includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面的全部内容，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。'))
   // 英文。
@@ -793,9 +939,9 @@ test('抽屉正文：有数字时写「约 {N} token」（中文按万、英文�
   assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: 'en' })).includes('must re-read the earlier ~29K tokens'))
   assert.ok((await shown({ lang: 'en' })).includes('MiniMax-M4 has no cache for this conversation and must re-read all earlier content, which raises the usage of the first message after switching. Compacting reduces that usage.'))
   // zh-CN 也按中文写数字。
-  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: 'zh-CN' })).includes('约 2.9 万 token'))
+  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: 'zh-CN' })).includes('约 2.9 万 Token'))
   // 宿主没有 locale：按词典里「压缩」按钮的字认。
-  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: null })).includes('约 2.9 万 token'))
+  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: null })).includes('约 2.9 万 Token'))
   assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: null, dictionary: 'en' })).includes('~29K tokens'))
 })
 
@@ -826,12 +972,12 @@ function endEvent(seq, error) {
   return { type: 'event', event: { type: 'compaction/end', seq, data: error === undefined ? { compactionId: 'c1' } : { compactionId: 'c1', error } } }
 }
 
-/** 需求方遇到的那句原文（会话日志里 compaction/end 的 error）。 */
-const NOT_SMALLER = 'summary is not smaller than the shadowed content (1377 estimated framed tokens >= 1304)'
+/** 合成数据的错误原文示例（会话日志里 compaction/end 的 error 形状）。 */
+const NOT_SMALLER = 'summary is not smaller than the shadowed content (1241 estimated framed tokens >= 1179)'
 /** /compact 在「压不出有用的摘要」时回给界面的回答。 */
 const SUMMARY_REFUSED = { ok: true, value: { result: { kind: 'error', text: 'Compaction could not produce a useful summary. The attempt is recorded in the session log.' } } }
 const REFUSED_TEXT = '压缩失败：Compaction could not produce a useful summary. The attempt is recorded in the session log.'
-/** 需求方 12-10 定的说明：压缩不了时抽屉只显示这一句。 */
+/** 12-10 定稿的说明：压缩不了时抽屉只显示这一句。 */
 const TOO_SHORT = '前面可压缩的内容短于压缩所需长度，无需压缩。'
 const TOO_SHORT_EN = 'The compactable part of the conversation is shorter than compaction needs, so there is no need to compact.'
 
@@ -998,9 +1144,9 @@ test('抽屉：只看这次尝试的 compaction/end；上一次留下的旧错�
 
 // ---------- 压缩后、还没有新请求时的虚高 ----------
 
-/** 一条带用量的 assistant/message；默认是需求方真实会话里压缩前最后一次请求的用量。 */
-const REAL_USAGE = { inputTokens: 2, cacheReadTokens: 719708, cacheWriteTokens: 1333 }
-function usageEvent(seq, usage = REAL_USAGE) {
+/** 一条带用量的 assistant/message；默认是合成数据中压缩前最后一次请求的用量。 */
+const SAMPLE_USAGE = { inputTokens: 3, cacheReadTokens: 612847, cacheWriteTokens: 1742 }
+function usageEvent(seq, usage = SAMPLE_USAGE) {
   return { type: 'event', event: { type: 'assistant/message', seq, data: { turn: 1, step: 1, stream: [], usage } } }
 }
 
@@ -1009,15 +1155,15 @@ function compactionEvent(seq, shadowedTokenCount, type = 'compaction/summary') {
   return { type: 'event', event: { type, seq, data: { compactionId: 'c1', shadowedRange: { start: 1, end: seq - 1 }, shadowedSeqs: [], shadowedTokenCount } } }
 }
 
-/** 需求方 12-10 给的真实数字（另一台机器上的会话）。 */
-const REAL = (() => {
-  // 压缩前最后一次请求，Claude 实际计 2 + 719708 + 1333。
-  const actual = REAL_USAGE.inputTokens + REAL_USAGE.cacheReadTokens + REAL_USAGE.cacheWriteTokens
-  // 12-08 自动压缩的 compaction/summary 里的 shadowedTokenCount（DSH 估算）。
-  const shadowed = 291639
-  // 压完后 projectedTokens ≈ 43 万：实际输入 − 被压掉的估算 + 总结（约 1.2 万字节，按 DSH 的 4 字符 1 token 约 3,000）。
+/** 合成数据的压缩场景：下面的值都由 SAMPLE_USAGE 和这里写死的参数算出来。 */
+const SAMPLE = (() => {
+  // 压缩前最后一次请求的用量（合成数据）：3 + 612847 + 1742。
+  const actual = SAMPLE_USAGE.inputTokens + SAMPLE_USAGE.cacheReadTokens + SAMPLE_USAGE.cacheWriteTokens
+  // 这次压缩被压掉部分的估算量（合成数据）。
+  const shadowed = 243517
+  // 压完后 projectedTokens：实际输入 − 被压掉的估算 + 总结（合成的约 3,000）。
   const projected = actual - shadowed + 3000
-  // 压完后 DSH 的估算构成：总结和几条短记录合计约 2 万字节（5,000）；系统提示词和工具定义任务单没给，按量级假设。
+  // 压完后 DSH 的估算构成（合成数据）：总结和几条短记录合计约 2 万字节（5,000），系统提示词和工具定义按量级假设。
   const breakdown = { systemTokens: 4000, toolsTokens: 8000, messageTokens: 5000 }
   // 同一时刻（那次请求时）DSH 的估算 = 现在的估算 − 压完之后的增减。
   const estimate = breakdown.systemTokens + breakdown.toolsTokens + breakdown.messageTokens - projected + actual
@@ -1028,13 +1174,13 @@ test('压缩之后有没有带用量的请求：从新到旧看事件窗口；�
   const since = modelSwitchCompactionSinceUsage
   const user = (seq) => ({ type: 'event', event: { type: 'user/message', seq, data: {} } })
   // 压缩之后没有带用量的请求：要校正，被压掉的量是这次压缩的 shadowedTokenCount。
-  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, 291639), user(21)])), { shadowedTokens: 291639 })
+  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), user(21)])), { shadowedTokens: SAMPLE.shadowed })
   // 两次压缩（summary 和 prune）之间没有用量：加起来。
-  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, 291639), compactionEvent(30, 1304, 'compaction/prune')])), { shadowedTokens: 292943 })
+  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), compactionEvent(30, 1179, 'compaction/prune')])), { shadowedTokens: SAMPLE.shadowed + 1179 })
   // 窗口里没有更早的带用量请求（窗口只到压缩为止）：照样要校正。
-  assert.deepEqual(since(eventSource([compactionEvent(20, 291639), user(21)])), { shadowedTokens: 291639 })
+  assert.deepEqual(since(eventSource([compactionEvent(20, SAMPLE.shadowed), user(21)])), { shadowedTokens: SAMPLE.shadowed })
   // 压缩之后有带用量的请求：不用校正。
-  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, 291639), usageEvent(30)])), undefined)
+  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), usageEvent(30)])), undefined)
   // 压缩在带用量的请求之前：不用校正。
   assert.deepEqual(since(eventSource([compactionEvent(5, 100000), usageEvent(10), user(11)])), undefined)
   // 窗口里没有压缩：不用校正。
@@ -1043,14 +1189,14 @@ test('压缩之后有没有带用量的请求：从新到旧看事件窗口；�
   // 失败重试的那次尝试（assistant/attempt）流里有 usage 块：也算带用量的请求。
   const attempt = (seq, stream) => ({ type: 'event', event: { type: 'assistant/attempt', seq, data: { turn: 1, step: 2, attemptId: 'a1', stream } } })
   const usageChunk = { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 5, outputTokens: 7 } } }
-  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, 291639), attempt(30, [{ type: 'text-chunks', texts: ['x'] }, usageChunk])])), undefined)
+  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), attempt(30, [{ type: 'text-chunks', texts: ['x'] }, usageChunk])])), undefined)
   // 失败的尝试没有 usage 块：不算带用量的请求。
-  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, 291639), attempt(30, [{ type: 'text-chunks', texts: ['x'] }])])), { shadowedTokens: 291639 })
+  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), attempt(30, [{ type: 'text-chunks', texts: ['x'] }])])), { shadowedTokens: SAMPLE.shadowed })
   // 压缩事件上读不到 shadowedTokenCount：要校正，但拿不到被压掉的量。
   assert.deepEqual(since(eventSource([usageEvent(10), { type: 'event', event: { type: 'compaction/summary', seq: 20, data: { compactionId: 'c1' } } }])), { shadowedTokens: undefined })
   assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, 'x')])), { shadowedTokens: undefined })
   // 条目形状不对的不看；transient 条目（流式中的行）不算。
-  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, 291639), null, 'x', { type: 'event' }, { type: 'event', event: null }, { type: 'transient', event: { type: 'assistant/attempt', seq: 30, data: { stream: [usageChunk] } } }])), { shadowedTokens: 291639 })
+  assert.deepEqual(since(eventSource([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), null, 'x', { type: 'event' }, { type: 'event', event: null }, { type: 'transient', event: { type: 'assistant/attempt', seq: 30, data: { stream: [usageChunk] } } }])), { shadowedTokens: SAMPLE.shadowed })
   // 读不到窗口：不用校正（照旧用 projectedTokens）。
   assert.equal(since(undefined), undefined)
   assert.equal(since({}), undefined)
@@ -1058,16 +1204,16 @@ test('压缩之后有没有带用量的请求：从新到旧看事件窗口；�
   assert.equal(since({ getSnapshot: () => { throw new Error('x') } }), undefined)
 })
 
-test('压缩后未发消息时按比例校正被压掉的部分（需求方 12-10 的真实数字）；拿不到同一时刻的估算时没有数字', () => {
+test('压缩后未发消息时按比例校正被压掉的部分（合成数据）；拿不到同一时刻的估算时没有数字', () => {
   const corrected = modelSwitchCorrectedReload
-  assert.equal(REAL.actual, 721043)
-  assert.equal(REAL.projected, 432404)
-  assert.equal(REAL.estimate, 305639)
-  const pressure = { pressureTokens: REAL.actual, projectedTokens: REAL.projected }
+  assert.equal(SAMPLE.actual, SAMPLE_USAGE.inputTokens + SAMPLE_USAGE.cacheReadTokens + SAMPLE_USAGE.cacheWriteTokens)
+  assert.equal(SAMPLE.projected, SAMPLE.actual - SAMPLE.shadowed + 3000)
+  assert.equal(SAMPLE.estimate, SAMPLE.breakdown.systemTokens + SAMPLE.breakdown.toolsTokens + SAMPLE.breakdown.messageTokens - SAMPLE.projected + SAMPLE.actual)
+  const pressure = { pressureTokens: SAMPLE.actual, projectedTokens: SAMPLE.projected }
   // 校正后的量 = projectedTokens − 被压掉的估算 ×（实际输入 ÷ 同一时刻的估算 − 1）。
-  assert.equal(corrected(pressure, REAL.breakdown, REAL.shadowed), REAL.corrected)
-  assert.ok(Math.abs(REAL.corrected - 36027) < 1, String(REAL.corrected))
-  assert.ok(REAL.corrected < REAL.projected / 10, '比虚高的 43 万小一个量级')
+  assert.equal(corrected(pressure, SAMPLE.breakdown, SAMPLE.shadowed), SAMPLE.corrected)
+  assert.ok(Math.abs(SAMPLE.corrected - 36413) < 1, String(SAMPLE.corrected))
+  assert.ok(SAMPLE.corrected < SAMPLE.projected / 10, '比虚高的 projectedTokens 小一个量级')
   // 估算没有少算（比例 1）：不动。
   assert.equal(corrected({ pressureTokens: 100000, projectedTokens: 60000 }, { systemTokens: 10000, toolsTokens: 20000, messageTokens: 30000 }, 40000), 60000)
   // 估算比实际多（比例小于 1）：被压掉的部分按比例调小，量跟着调大，不超过「实际输入 + 之后新增的估算」。
@@ -1076,13 +1222,13 @@ test('压缩后未发消息时按比例校正被压掉的部分（需求方 12-1
   assert.equal(corrected({ pressureTokens: 1000000, projectedTokens: 900000 }, { systemTokens: 300, toolsTokens: 300, messageTokens: 400 }, 800000), 0)
   // 拿不到同一时刻的估算：没有可靠数字。
   for (const breakdown of [undefined, null, 'x', {}, { systemTokens: 4000, toolsTokens: 8000 }, { systemTokens: -1, toolsTokens: 8000, messageTokens: 5000 }, { systemTokens: 4000, toolsTokens: Number.NaN, messageTokens: 5000 }, { systemTokens: '4000', toolsTokens: 8000, messageTokens: 5000 }]) {
-    assert.equal(corrected(pressure, breakdown, REAL.shadowed), undefined, JSON.stringify(breakdown))
+    assert.equal(corrected(pressure, breakdown, SAMPLE.shadowed), undefined, JSON.stringify(breakdown))
   }
-  for (const bad of [undefined, null, 'x', {}, { projectedTokens: REAL.projected }, { pressureTokens: REAL.actual }, { pressureTokens: Number.NaN, projectedTokens: REAL.projected }, { pressureTokens: -1, projectedTokens: REAL.projected }, { pressureTokens: REAL.actual, projectedTokens: 'x' }]) {
-    assert.equal(corrected(bad, REAL.breakdown, REAL.shadowed), undefined, JSON.stringify(bad))
+  for (const bad of [undefined, null, 'x', {}, { projectedTokens: SAMPLE.projected }, { pressureTokens: SAMPLE.actual }, { pressureTokens: Number.NaN, projectedTokens: SAMPLE.projected }, { pressureTokens: -1, projectedTokens: SAMPLE.projected }, { pressureTokens: SAMPLE.actual, projectedTokens: 'x' }]) {
+    assert.equal(corrected(bad, SAMPLE.breakdown, SAMPLE.shadowed), undefined, JSON.stringify(bad))
   }
-  for (const bad of [undefined, null, Number.NaN, -1, '291639']) {
-    assert.equal(corrected(pressure, REAL.breakdown, bad), undefined, JSON.stringify(bad))
+  for (const bad of [undefined, null, Number.NaN, -1, String(SAMPLE.shadowed)]) {
+    assert.equal(corrected(pressure, SAMPLE.breakdown, bad), undefined, JSON.stringify(bad))
   }
   // 同一时刻的估算算出来不是正数（投影对不上）：没有可靠数字。
   assert.equal(corrected({ pressureTokens: 1000, projectedTokens: 900000 }, { systemTokens: 100, toolsTokens: 100, messageTokens: 100 }, 500000), undefined)
@@ -1091,16 +1237,16 @@ test('压缩后未发消息时按比例校正被压掉的部分（需求方 12-1
 test('抽屉：压缩后还没发消息时正文用校正后的数字；拿不到同一时刻的估算时用不带数字的那句并照旧显示', async () => {
   const view = { lastUsed: DEEPSEEK, next: MINIMAX }
   const catalog = { groups: [{ id: 'minimax', name: 'MiniMax', models: [{ id: 'minimax-m4', name: 'MiniMax-M4' }] }] }
-  const pressure = { pressureTokens: REAL.actual, projectedTokens: REAL.projected }
-  const events = [usageEvent(10), compactionEvent(20, REAL.shadowed), { type: 'event', event: { type: 'user/message', seq: 21, data: {} } }]
-  const shown = mountDock({ view, catalog, pressure, breakdown: REAL.breakdown, binding: { eventSource: eventSource(events) } })
+  const pressure = { pressureTokens: SAMPLE.actual, projectedTokens: SAMPLE.projected }
+  const events = [usageEvent(10), compactionEvent(20, SAMPLE.shadowed), { type: 'event', event: { type: 'user/message', seq: 21, data: {} } }]
+  const shown = mountDock({ view, catalog, pressure, breakdown: SAMPLE.breakdown, binding: { eventSource: eventSource(events) } })
   await shown.react.settle()
   assert.ok(shown.drawer(), '应当出现抽屉')
-  assert.ok(shown.text().includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面约 3.6 万 token，'), shown.text())
-  assert.ok(!shown.text().includes('43.2 万'), '不写虚高的数字')
+  assert.ok(shown.text().includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面约 3.6 万 Token，'), shown.text())
+  assert.ok(!shown.text().includes('37.4 万'), '不写虚高的数字')
 
-  // 校正后低于门槛：不出抽屉（虚高的 43 万本来会出）。
-  const below = mountDock({ view, pressure, breakdown: REAL.breakdown, binding: { eventSource: eventSource(events) }, fetch: configFetch(50000) })
+  // 校正后低于门槛：不出抽屉（虚高的 37.4 万本来会出）。
+  const below = mountDock({ view, pressure, breakdown: SAMPLE.breakdown, binding: { eventSource: eventSource(events) }, fetch: configFetch(50000) })
   await below.react.settle()
   assert.equal(below.drawer(), undefined, '校正后 3.6 万低于门槛 5 万，不出现')
 
@@ -1111,32 +1257,96 @@ test('抽屉：压缩后还没发消息时正文用校正后的数字；拿不�
   assert.ok(bare.text().includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面的全部内容，'), bare.text())
 
   // 压缩之后已经有带用量的请求：照旧用 projectedTokens。
-  const after = mountDock({ view, catalog, pressure, breakdown: REAL.breakdown, binding: { eventSource: eventSource([usageEvent(10), compactionEvent(20, REAL.shadowed), usageEvent(30)]) } })
+  const after = mountDock({ view, catalog, pressure, breakdown: SAMPLE.breakdown, binding: { eventSource: eventSource([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), usageEvent(30)]) } })
   await after.react.settle()
-  assert.ok(after.text().includes('需要重新读取前面约 43.2 万 token'), after.text())
+  assert.ok(after.text().includes('需要重新读取前面约 37.4 万 Token'), after.text())
 
   // 窗口里没有压缩、读不到事件窗口：照旧用 projectedTokens。
   for (const binding of [{ eventSource: eventSource([usageEvent(10), { type: 'event', event: { type: 'user/message', seq: 11, data: {} } }]) }, undefined, { eventSource: {} }]) {
-    const plain = mountDock({ view, catalog, pressure, breakdown: REAL.breakdown, binding })
+    const plain = mountDock({ view, catalog, pressure, breakdown: SAMPLE.breakdown, binding })
     await plain.react.settle()
-    assert.ok(plain.text().includes('需要重新读取前面约 43.2 万 token'), '照旧用 projectedTokens')
+    assert.ok(plain.text().includes('需要重新读取前面约 37.4 万 Token'), '照旧用 projectedTokens')
   }
 })
 
 test('抽屉：事件窗口变了（压缩到了、之后又发了消息）正文跟着变', async () => {
   const view = { lastUsed: DEEPSEEK, next: MINIMAX }
   const catalog = { groups: [{ id: 'minimax', name: 'MiniMax', models: [{ id: 'minimax-m4', name: 'MiniMax-M4' }] }] }
-  const pressure = { pressureTokens: REAL.actual, projectedTokens: REAL.projected }
+  const pressure = { pressureTokens: SAMPLE.actual, projectedTokens: SAMPLE.projected }
   const source = eventSource([usageEvent(10)])
-  const harness = mountDock({ view, catalog, pressure, breakdown: REAL.breakdown, binding: { eventSource: source } })
+  const harness = mountDock({ view, catalog, pressure, breakdown: SAMPLE.breakdown, binding: { eventSource: source } })
   await harness.react.settle()
-  assert.ok(harness.text().includes('约 43.2 万 token'), '还没有压缩：照旧')
+  assert.ok(harness.text().includes('约 37.4 万 Token'), '还没有压缩：照旧')
   // 压缩到了（投影也会变，这里只换事件窗口）。
-  source.set([usageEvent(10), compactionEvent(20, REAL.shadowed)])
+  source.set([usageEvent(10), compactionEvent(20, SAMPLE.shadowed)])
   await harness.react.settle()
-  assert.ok(harness.text().includes('约 3.6 万 token'), harness.text())
+  assert.ok(harness.text().includes('约 3.6 万 Token'), harness.text())
   // 之后又发了带用量的消息。
-  source.set([usageEvent(10), compactionEvent(20, REAL.shadowed), usageEvent(30)])
+  source.set([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), usageEvent(30)])
   await harness.react.settle()
-  assert.ok(harness.text().includes('约 43.2 万 token'), harness.text())
+  assert.ok(harness.text().includes('约 37.4 万 Token'), harness.text())
+})
+
+for (const initial of ['旧目录', '同步失败', '异步失败']) {
+  test('同一个连接重挂抽屉能重读模型名：' + initial, async () => {
+    let calls = 0
+    const modelCatalog = () => {
+      if (++calls === 1) {
+        if (initial === '同步失败') throw new Error('offline')
+        if (initial === '异步失败') return Promise.reject(new Error('offline'))
+      }
+      return { ok: true, value: { groups: [{ id: 'minimax', models: [{ id: 'minimax-m4', name: calls === 1 ? initial : '新目录' }] }] } }
+    }
+    const h = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX }, modelCatalog })
+    await h.react.settle()
+    assert.match(h.text(), initial === '旧目录' ? /旧目录/ : /minimax-m4/)
+    h.react.update(null)
+    h.react.update(h.dock.render({ sessionId: 's1', useProjection: h.useProjection }))
+    await h.react.settle()
+    assert.match(h.text(), /新目录/)
+  })
+}
+
+test('FW3-33 抽屉收起再出现不解除同一会话的在途压缩', async () => {
+  const first = Promise.withResolvers()
+  const h = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX }, execute: () => first.promise })
+  await h.react.settle()
+  h.react.fire(h.buttons()[0], 'onClick')
+  for (const next of [DEEPSEEK, GLM]) {
+    h.react.update(h.dock.render({ sessionId: 's1', useProjection: () => ({ lastUsed: DEEPSEEK, next }) }))
+    await h.react.settle()
+  }
+  assert.equal(h.buttons()[0].props.disabled, true)
+  first.resolve({ ok: true, value: { result: { kind: 'success' } } })
+  await h.react.settle()
+  assert.equal(h.buttons()[0].props.disabled, false)
+})
+
+test('FW3-47 功能重挂重新读取门槛，迟到的旧值无效', async () => {
+  const first = Promise.withResolvers()
+  let calls = 0
+  const client = loadClient(CLIENT, { fetch: () => ++calls === 1 ? first.promise : configFetch(50000)('api/dsh-workbench.model-switch.config') })
+  const { ctx } = fakeCtx()
+  const mount = () => client.get('FEATURE_UI')['model-switch']({ ctx })
+  mount()()
+  const dispose = mount()
+  first.resolve(Response.json({ minReloadTokens: 10000 }))
+  await client.react.settle()
+  assert.equal(client.get('modelSwitchConfig').getSnapshot().minReloadTokens, 50000)
+  dispose()
+})
+
+test('FW3-48 取得存储对象失败或缺失时仍能在当前窗口关闭提示', t => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, 'localStorage', saved)
+    else delete globalThis.localStorage
+  })
+  for (const get of [() => undefined, () => { throw new Error('denied') }]) {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get })
+    const hint = loadClient(CLIENT).get('modelSwitchHint')
+    assert.equal(hint.getSnapshot(), false)
+    hint.set(true)
+    assert.equal(hint.getSnapshot(), true)
+  }
 })

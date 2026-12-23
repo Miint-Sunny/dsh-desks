@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:net'
 
 export const repository = fileURLToPath(new URL('../..', import.meta.url))
+
+export const presetHostAvailable = (app = process.env.DSH_APP) => Boolean(app && existsSync(app))
 
 export async function presetHost({ app = process.env.DSH_APP, rows = [], dependencies = {}, bundles = [], inspect = '', files = {}, packageName = '@miint-sunny/dsh-workbench', source = repository, timeout = 30000 } = {}) {
   if (!app) throw new Error('DSH_APP must point to a disposable App copy')
@@ -34,10 +36,10 @@ export async function presetHost({ app = process.env.DSH_APP, rows = [], depende
   for (const [name, text] of Object.entries(files)) writeFileSync(join(profile, name), text)
   writeFileSync(join(profile, 'inspect.mjs'), `
 import { writeFileSync } from 'node:fs'
-export const inject = ['agentPresets', 'loader']
+export const inject = ['agentPresets', 'loader', 'tools']
 export function apply(ctx) {
   let stopped = false
-  const registry = ctx.agentPresets, loader = ctx.loader, tools = ctx.get('tools')
+  const registry = ctx.agentPresets, loader = ctx.loader, tools = ctx.tools
   const timer = setTimeout(async () => {
     try {
       await loader.await()
@@ -49,7 +51,7 @@ export function apply(ctx) {
       const toolNames = {}
       for (const preset of roster.filter(row => row.broken === undefined)) {
         const lease = await registry.acquireScope(preset.id)
-        try { toolNames[preset.id] = tools.definitions(lease.key).map(tool => tool.name).sort() }
+        try { toolNames[preset.id] = tools.getAll(lease.key).map(tool => tool.name).sort() }
         finally { await lease[Symbol.asyncDispose]() }
         if (stopped) return
       }

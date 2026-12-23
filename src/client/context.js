@@ -1,5 +1,6 @@
 /** 紧凑的上下文页：用量、按会话的压缩下拉、构成表；/context 与原生 guide 共享入口，兼容 better-sidebar。 */
 import { mountModuleStyle } from './style.js'
+import { idleThresholds } from './context-model.js'
 const CONTEXT_INJECT = ['sidebarRight', 'resources', 'commandUi', 'uiSession']
 const CONTEXT_TAB = 'dsh-workbench-context',
   CONTEXT_PROTOCOL = 'wbcontext',
@@ -9,11 +10,8 @@ const CONTEXT_STYLE = `
   --ctx-line: var(--dsw-alias-border-l2);
   --ctx-muted: var(--dsw-alias-label-tertiary);
   --ctx-second: var(--dsw-alias-label-secondary);
-  --ctx-blue: #3987e5;
-  --ctx-g1: color-mix(in srgb, var(--dsw-alias-label-primary) 55%, transparent);
-  --ctx-g2: color-mix(in srgb, var(--dsw-alias-label-primary) 32%, transparent);
-  --ctx-res: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);
-  --ctx-track: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
+  --ctx-res: var(--dsw-alias-bg-layer-2);
+  --ctx-track: var(--dsw-alias-interactive-bg-hover);
   height: 100%;
   overflow: auto;
   color: var(--dsw-alias-label-primary);
@@ -53,7 +51,7 @@ const CONTEXT_STYLE = `
 .dwb-ctx-meter {
   position: relative;
   height: 5px;
-  border-radius: 999px;
+  border-radius: var(--dsw-radius-xs);
   background: var(--ctx-track);
   margin: 8px 0;
   overflow: hidden;
@@ -85,13 +83,13 @@ const CONTEXT_STYLE = `
   z-index: 1;
 }
 .dwb-ctx .is-blue {
-  background: var(--ctx-blue);
+  background: var(--dsw-alias-chart-messages);
 }
 .dwb-ctx .is-g1 {
-  background: var(--ctx-g1);
+  background: var(--dsw-alias-chart-tools);
 }
 .dwb-ctx .is-g2 {
-  background: var(--ctx-g2);
+  background: var(--dsw-alias-chart-system);
 }
 .dwb-ctx .is-dim {
   background: var(--ctx-res);
@@ -119,7 +117,7 @@ const CONTEXT_STYLE = `
   font: inherit;
   border: 0;
   border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-interactive-bg-hover);
+  background: var(--dsw-alias-bg-module-platform);
   color: var(--dsw-alias-label-primary);
   white-space: nowrap;
   cursor: pointer;
@@ -155,8 +153,8 @@ const CONTEXT_STYLE = `
   font-size: 12px;
   line-height: 18px;
   padding: 0 6px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: 999px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-sm);
   color: var(--dsw-alias-label-secondary);
 }
 .dwb-ctx-cap {
@@ -174,7 +172,7 @@ const CONTEXT_STYLE = `
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-link);
   font: inherit;
   cursor: pointer;
 }
@@ -190,7 +188,7 @@ const CONTEXT_STYLE = `
   min-height: 24px;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -205,7 +203,7 @@ button.dwb-ctx-row:hover {
 .dwb-ctx-sw {
   width: 8px;
   height: 8px;
-  border-radius: 2px;
+  border-radius: 50%;
   display: block;
 }
 .dwb-ctx-name {
@@ -334,7 +332,7 @@ button.dwb-ctx-row:hover {
 .dwb-ctx-spark i {
   flex: 1;
   min-width: 1px;
-  background: var(--ctx-blue);
+  background: var(--dsw-alias-chart-messages);
 }
 .dwb-ctx-foot {
   margin-top: 10px;
@@ -428,8 +426,8 @@ button.dwb-ctx-row:hover {
   font-size: 12px;
   line-height: 1.5;
   color: var(--dsw-alias-label-primary);
-  background: transparent;
-  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+  border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-sm);
   padding: 8px;
   box-sizing: border-box;
@@ -457,18 +455,22 @@ const contextTokens = (value) => {
   return `${scaled(n / 1e6)}M`
 }
 const contextPercent = (value, window) => (window ? `${((value / window) * 100).toFixed(1)}%` : '')
-const contextYuan = (value) =>
-  value < 0.005 ? '<¥0.01' : `¥${value < 10 ? value.toFixed(2) : value.toFixed(1)}`
+function contextMoney(value, cur) {
+  const symbol = cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : undefined
+  if (symbol === undefined) return null
+  return value < 0.005 ? `<${symbol}0.01` : symbol + (value < 10 ? value.toFixed(2) : value.toFixed(1))
+}
 const contextHourMinute = (time) => {
   const date = new Date(time)
   return [date.getHours(), date.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':')
 }
 /** 缓存还在和过期时压一次的钱。摘要按 2000 token、新内容按 600 token 算。 */
 const contextCompactCost = (used, prices) =>
-  prices
+  prices && (prices.cur === 'USD' || prices.cur === 'CNY')
     ? {
+        cur: prices.cur,
         warm: (used * prices.hit + 600 * prices.miss + 2000 * prices.out) / 1e6,
-        cold: (used * prices.miss + 2000 * prices.out) / 1e6,
+        cold: ((used + 600) * prices.miss + 2000 * prices.out) / 1e6,
       }
     : null
 /** 只解析本功能的会话资源；guide 页由所在会话决定。 */
@@ -660,9 +662,11 @@ function contextCaption({ comp, data, reducible, after, cost, status, t, onCance
     else if (state === 'armed') {
       const at = contextHourMinute(runtime.dueAt)
       const minutes = settings.idleMinutes
-      if (cost && comp.life?.goneAfter != null && minutes >= comp.life.goneAfter)
-        add(t('context.capArmedCold', { at, c: contextYuan(cost.cold), x: Math.max(2, Math.round(cost.cold / cost.warm)) }), true)
-      else if (cost) add(t('context.capArmed', { r: contextTokens(reducible), a: contextTokens(after), at, c: contextYuan(cost.warm) }))
+      if (cost && comp.life?.goneAfter != null && minutes >= comp.life.goneAfter) {
+        const x = cost.warm > 0 ? Math.round(cost.cold / cost.warm * 10) / 10 : 0
+        add(t(x > 1 ? 'context.capArmedCold' : 'context.capArmedExpired', { at, c: contextMoney(cost.cold, cost.cur), x }), true)
+      }
+      else if (cost) add(t('context.capArmed', { r: contextTokens(reducible), a: contextTokens(after), at, c: contextMoney(cost.warm, cost.cur) }))
       else add(t('context.capArmedPlain', { r: contextTokens(reducible), a: contextTokens(after), at }))
     } else if (state === 'done') add(t('context.capDone', { at: contextHourMinute(runtime.at), b: contextTokens(runtime.before), a: contextTokens(runtime.after) }))
     else if (state === 'failed') add(t('context.capFailed', { why: t(runtime.code === 'rate' ? 'context.whyRate' : runtime.code === 'timeout' ? 'context.whyTimeout' : 'context.whyError'), at: contextHourMinute(runtime.at) }), true)
@@ -672,7 +676,6 @@ function contextCaption({ comp, data, reducible, after, cost, status, t, onCance
     else if (state === 'turn-failed') add(t('context.capTurnFailed'))
     else if (state === 'activity') add(t('context.capJob'))
     else if (state === 'small') add(t('context.capSmall', { r: contextTokens(reducible) }))
-    else if (state === 'never') add(t('context.capNever', { w: contextTokens(settings.work) }))
     else if (state === 'below') add(t('context.capBelow', { t: contextTokens(settings.idle) }))
     else if (state === 'excluded' || comp.excluded) add(t('context.capExcluded'))
     else if (state === 'subagent' || comp.subagent) add(t('context.capSub'))
@@ -691,13 +694,15 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     t = app.t
   const addressed = contextAddressSession(tab.contentId, sessionId)
   const [snapshot, setData] = useState(null),
-    [comp, setComp] = useState(null),
+    [compState, setComp] = useState(null),
     [error, setError] = useState(false),
     [loading, setLoading] = useState(true),
     [revision, refresh] = useState(0),
     [readAt, setReadAt] = useState(null),
     [status, setStatus] = useState(null),
     [saveFailed, setSaveFailed] = useState(false)
+  const compTicket = useRef(0)
+  const comp = compState?.id === addressed ? compState.value : null
   const data = snapshot?.sessionId === addressed ? snapshot : null
   const provider = data?.provider ?? data?.lastRequest?.provider
   const query = useCallback(
@@ -715,6 +720,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     setLoading(true)
     setError(false)
     let current = true
+    const read = ++compTicket.current
     fetch(`/api/dsh-workbench.context?sessionId=${encodeURIComponent(addressed)}`, { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error('context read')
@@ -726,7 +732,8 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
         setReadAt(Date.now())
         // 这一行关掉时路由是 404：下拉不出现，表还在。
         const response = await fetch(query(addressed, value.provider ?? value.lastRequest?.provider), { signal: controller.signal })
-        if (current) setComp(response.ok ? await response.json() : null)
+        const valueRead = response.ok ? await response.json() : null
+        if (current && read === compTicket.current) setComp({ id: addressed, value: valueRead })
       })
       .catch(() => {
         if (current && !controller.signal.aborted) setError(true)
@@ -764,11 +771,12 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     let live = true
     const delay = waiting ? 2000 : Math.max(1000, dueAt - Date.now() + 1000)
     const timer = setTimeout(async () => {
+      const read = compTicket.current
       const response = await fetch(query(addressed, provider)).catch(() => null)
       if (!live || !response?.ok) return
       const next = await response.json()
-      if (!live) return
-      setComp(next)
+      if (!live || read !== compTicket.current) return
+      setComp({ id: addressed, value: next })
       if (next.runtime?.state === 'done') refresh((x) => x + 1)
     }, delay)
     return () => {
@@ -777,13 +785,16 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     }
   }, [comp, addressed, provider, tab.visible, query])
   const post = async (body) => {
+    const mine = ++compTicket.current
     const response = await fetch('/api/dsh-workbench.compaction', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId: addressed, ...(provider ? { provider } : {}), ...body }),
     }).catch(() => null)
-    setSaveFailed(!response?.ok)
-    if (response?.ok) setComp(await response.json())
+    const value = response?.ok ? await response.json().catch(() => null) : null
+    if (mine !== compTicket.current) return
+    setSaveFailed(!value)
+    if (value) setComp({ id: addressed, value })
   }
   const foot = (route) =>
     h(
@@ -846,23 +857,15 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     const pickers = (() => {
       if (!comp || subagent) return null
       const disabled = !allowed
-      const { tiers, selected: workSelected } = workLineChoices({ work: settings.work, official: line ?? null, min: comp.tiers.min, step: comp.tiers.step, max: 700_000 })
-      const running = status?.running === true
-      const workOptions = [
-        ...tiers.map((tier) => contextOption(String(tier), contextTokens(tier), { t, rec: tier === 400_000, dimmed: tier <= used, hint: tier <= used ? t(running ? 'context.next' : 'context.now') : undefined })),
-        contextOption(CONTEXT_OFFICIAL_CHOICE, t('context.official'), { t, hint: line ? contextTokens(line) : undefined }),
-      ]
+      const tiers = idleThresholds({ min: comp.tiers.min, step: comp.tiers.step, max: window ? Math.min(700_000, window) : 700_000 })
       const idleOptions = [
         contextOption('off', t('context.off'), { t }),
-        ...tiers.map((tier) => {
-          const never = settings.work !== null && tier >= settings.work
-          return contextOption(String(tier), contextTokens(tier), { t, rec: tier === 300_000 && !never, dimmed: never, pc: window ? `${Math.round((tier / window) * 100)}%` : undefined, hint: never ? t('context.idleNever') : undefined })
-        }),
+        ...tiers.map((tier) => contextOption(String(tier), contextTokens(tier), { t, rec: tier === 300_000, pc: window ? `${Math.round((tier / window) * 100)}%` : undefined })),
       ]
       const life = comp.life
       const timeHint = (minutes) => {
         if (!life?.known) return {}
-        if (life.goneAfter !== null && minutes >= life.goneAfter) return { dimmed: true, hint: cost ? t('context.cold', { c: contextYuan(cost.cold) }) : undefined }
+        if (life.goneAfter !== null && minutes >= life.goneAfter) return { dimmed: true, hint: cost ? t('context.cold', { c: contextMoney(cost.cold, cost.cur) }) : undefined }
         if (life.warmAtLeast !== null && minutes <= life.warmAtLeast) return { hint: t('context.warm') }
         return {}
       }
@@ -901,14 +904,6 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
       return h(
         Fragment,
         null,
-        h(ContextSelect, {
-          label: t('context.work'),
-          value: workSelected,
-          valueLabel: workSelected !== CONTEXT_OFFICIAL_CHOICE ? contextTokens(settings.work) : line ? t('context.officialAt', { n: contextTokens(line) }) : t('context.official'),
-          options: workOptions,
-          onChange: set('work'),
-          disabled: disabled || !window,
-        }),
         h(ContextSelect, {
           label: t('context.idle'),
           value: settings.idle === null ? 'off' : String(settings.idle),
@@ -1021,7 +1016,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
                   { className: 'dwb-ctx-kid', key: i },
                   h('span', null, workbenchClock(record.at, app.clock)),
                   h('small', null, record.ok ? t(`context.kind.${record.kind}`) : `${t(`context.kind.${record.kind}`)} · ${t('context.recordFailed')}`),
-                  h('span', { className: 'dwb-ctx-num' }, [record.before != null && record.after != null ? `${contextTokens(record.before)} → ${contextTokens(record.after)}` : null, record.cost != null ? contextYuan(record.cost) : null].filter(Boolean).join(' · ') || '—'),
+                  h('span', { className: 'dwb-ctx-num' }, [record.before != null && record.after != null ? `${contextTokens(record.before)} → ${contextTokens(record.after)}` : null, record.cost != null ? contextMoney(record.cost, record.cur) : null].filter(Boolean).join(' · ') || '—'),
                 ),
               ),
             ),
@@ -1038,17 +1033,21 @@ function CompactionSettings({ app }) {
   const [data, setData] = useState(null),
     [error, setError] = useState(null),
     [draft, setDraft] = useState(''),
+    [editCustom, setEditCustom] = useState(false),
     [saved, setSaved] = useState(false),
     [revision, reload] = useState(0)
+  const ticket = useRef(0)
   const locale = t('compaction.title') === 'Compaction' ? 'en' : 'zh'
   useEffect(() => {
     const controller = new AbortController()
+    const read = ++ticket.current
     fetch('/api/dsh-workbench.compaction.settings', { signal: controller.signal })
       .then((r) => {
         if (!r.ok) throw new Error('read')
         return r.json()
       })
       .then((value) => {
+        if (controller.signal.aborted || read !== ticket.current) return
         setData(value)
         setDraft(value.prompt.custom || value.seven[locale])
         setError(null)
@@ -1059,13 +1058,16 @@ function CompactionSettings({ app }) {
     return () => controller.abort()
   }, [revision, locale, t])
   const save = async (body) => {
+    const mine = ++ticket.current
     setSaved(false)
     const response = await fetch('/api/dsh-workbench.compaction.settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null)
-    if (!response?.ok) {
+    const value = response?.ok ? await response.json().catch(() => null) : null
+    if (mine !== ticket.current) return false
+    if (!value) {
       setError(t('compaction.saveError'))
       return false
     }
-    setData(await response.json())
+    setData(value)
     setError(null)
     return true
   }
@@ -1079,13 +1081,12 @@ function CompactionSettings({ app }) {
         ? h('div', { role: 'alert' }, h('p', { className: 'dwb-cs-notice' }, error), h(ui.Button, { variant: 'secondary', onClick: () => reload((x) => x + 1) }, t('context.retry')))
         : h('p', { role: 'status' }, t('compaction.loading')),
     )
-  const selection = data.prompt.selection
-  const tiers = []
-  for (let tier = data.tiers.min; tier <= 700_000; tier += data.tiers.step) tiers.push(tier)
+  const selection = editCustom ? 'custom' : data.prompt.selection
+  const tiers = idleThresholds({ min: data.tiers.min, step: data.tiers.step, max: 700_000 })
   const tierOptions = (rec) => tiers.map((tier) => contextOption(String(tier), contextTokens(tier), { t, rec: tier === rec }))
   const minutesLabel = (minutes) => (minutes < 60 ? t('context.minutes', { n: minutes }) : t('context.hours', { n: minutes / 60 }))
   const trimmed = draft.trim()
-  const dirty = draft !== data.prompt.custom
+  const dirty = draft !== data.prompt.custom || selection !== data.prompt.selection
   const defaults = data.defaults
   const setDefault = (key) => (next) => save({ defaults: { [key]: next === 'off' ? null : Number(next) } })
   return h(
@@ -1110,7 +1111,9 @@ function CompactionSettings({ app }) {
           ],
           onChange: (next) => {
             setSaved(false)
-            save({ prompt: { selection: next, custom: next === 'custom' ? draft : data.prompt.custom, locale } })
+            setEditCustom(next === 'custom')
+            if (next === 'custom' && !data.prompt.custom.trim()) return
+            void save({ prompt: { selection: next, custom: data.prompt.custom, locale } })
           },
         }),
         h('p', { className: 'dwb-cs-note' }, t('compaction.promptNote')),
@@ -1151,7 +1154,7 @@ function CompactionSettings({ app }) {
                   },
                   t('compaction.promptRestore'),
                 ),
-                trimmed === '' ? h('span', null, t('compaction.customEmpty')) : saved ? h('span', { role: 'status' }, t('compaction.saved')) : null,
+                trimmed === '' ? h('span', null, t('compaction.customEmpty')) : saved && !dirty ? h('span', { role: 'status' }, t('compaction.saved')) : null,
               ),
             )
           : null,
@@ -1161,7 +1164,6 @@ function CompactionSettings({ app }) {
         null,
         h('h3', null, t('compaction.defaults')),
         h('p', { className: 'dwb-cs-note' }, t('compaction.defaultsNote')),
-        h(WorkbenchSelect, { label: t('context.work'), value: defaults.work === null ? 'off' : String(defaults.work), options: [...tierOptions(400_000), { id: CONTEXT_OFFICIAL_CHOICE, label: t('context.official') }], onChange: setDefault('work') }),
         h(WorkbenchSelect, { label: t('context.idle'), value: defaults.idle === null ? 'off' : String(defaults.idle), options: [{ id: 'off', label: t('context.off') }, ...tierOptions(300_000)], onChange: setDefault('idle') }),
         h(WorkbenchSelect, {
           label: t('context.time'),

@@ -167,6 +167,7 @@ export function moveBlockerText(t, blocker, titleOf) {
   const title = blocker.sessionId === undefined ? undefined : titleOf(blocker.sessionId)
   const named = title ?? blocker.sessionId
   switch (blocker.code) {
+    case 'memory-oversized': return t('move.blocker.memory-oversized')
     case 'open-turn':
     case 'open-job':
       return title === undefined ? t(`move.blocker.${blocker.code}.untitled`, { count: 1 }) : t(`move.blocker.${blocker.code}`, { title })
@@ -181,6 +182,8 @@ export function moveBlockerText(t, blocker, titleOf) {
     case 'header-mismatch':
     case 'log-format':
       return t('move.blocker.log', { title: named })
+    case 'sqlite-unsupported':
+      return t('move.blocker.sqlite-unsupported')
     default:
       // 宿主端以后新加的阻碍码：照原样写出，不当成能迁移
       return t('move.blocker.other', { code: blocker.code })
@@ -217,12 +220,15 @@ export function moveSummaryLines(t, preview) {
     ...preview.carries.length > 0 ? [t('move.carries', { list: moveJoin(t, preview.carries.map(key => t(`move.carry.${key}`))) })] : [],
   ]
   const subfolder = preview.warnings.find(item => item.code === 'subfolder-sessions')
+  const retained = preview.warnings.find(item => item.code === 'checkpoints-retained')
   const stays = [
+    ...retained ? [t('move.checkpointsRetained', { count: retained.count })] : [],
     ...preview.untouched.length > 0 ? [t('move.untouched', { list: moveJoin(t, preview.untouched.map(key => t(`move.untouched.${key}`))) })] : [],
     ...subfolder === undefined ? [] : [t('move.subfolderSessions', { count: subfolder.count })],
   ]
   const tips = [
     ...preview.warnings.some(item => item.code === 'memory-conflict') ? [t('move.memoryConflict')] : [],
+    ...preview.warnings.some(item => item.code === 'memory-retained') ? [t('move.memoryRetained')] : [],
     ...preview.warnings.some(item => item.code === 'memory-unreadable') ? [t('move.memoryUnreadable')] : [],
   ]
   return { moves, stays, tips }
@@ -346,6 +352,21 @@ function MoveWait({ t, client, requestId, hostId, kind, action, onResult }) {
   return h('p', { className: 'dwb-mv-wait', role: 'status' }, text)
 }
 
+/** 面板、对话框和结果提示共用，保留原失败信息并允许重试。 */
+function useMoveReveal(t, client) {
+  const [error, setError] = useState()
+  const show = async id => {
+    try {
+      const result = await client.reveal(id)
+      setError(result?.ok ? undefined : { id, text: t(result?.reason === 'no-request' ? 'move.recordGone' : 'move.revealFailed') })
+    } catch {
+      setError({ id, text: t('move.revealFailed') })
+    }
+  }
+  const text = id => error && error.id === id ? error.text : undefined
+  return { show, text, alert: id => text(id) ? h('p', { role: 'alert', className: 'dwb-mv-alert' }, text(id)) : null }
+}
+
 /**
  * 工作区设置里选好新位置以后的面板：正在检查、出错、预览（含阻碍）、等 DSH 退出、DSH 没退出时的结果。
  * @param {{ t: Function, client: object, titleOf: Function, move: object, busy: boolean, reveal: boolean,
@@ -354,6 +375,7 @@ function MoveWait({ t, client, requestId, hostId, kind, action, onResult }) {
  * @returns {object} React 元素。
  */
 export function MovePanel({ t, client, titleOf, move, busy, reveal, onRechoose, onRecheck, onStart, onResult, onClose }) {
+  const record = useMoveReveal(t, client)
   const heading = useRef(null)
   React.useLayoutEffect(() => {
     heading.current?.focus()
@@ -365,8 +387,9 @@ export function MovePanel({ t, client, titleOf, move, busy, reveal, onRechoose, 
     const notice = moveResultNotice(t, move.result)
     return h('div', { className: 'dwb-wf-panel' },
       h('p', { ...focusTarget, className: notice.tone === 'success' ? 'dwb-wf-kind' : 'dwb-wf-alert', role: 'status' }, notice.text),
+      record.alert(move.result.requestId),
       h('div', { className: 'dwb-wf-btns' },
-        notice.reveal && reveal ? h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void client.reveal(move.result.requestId).catch(() => {}) } }, t('move.reveal')) : null,
+        notice.reveal && reveal ? h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void record.show(move.result.requestId) } }, t('move.reveal')) : null,
         h(ui.Button, { variant: 'primary', size: 'sm', onClick: onClose }, t('move.close'))))
   }
   if (move.error !== undefined) {
@@ -418,6 +441,7 @@ export function MovePanel({ t, client, titleOf, move, busy, reveal, onRechoose, 
  * @returns {object} React 元素。
  */
 function MoveUndoDialog({ t, client, titleOf, target, kind, reveal, close }) {
+  const record = useMoveReveal(t, client)
   const [state, setState] = useState({ phase: 'checking' })
   const live = useRef(true)
   useEffect(() => {
@@ -485,9 +509,9 @@ function MoveUndoDialog({ t, client, titleOf, target, kind, reveal, close }) {
       break
     case 'result': {
       const notice = moveResultNotice(t, state.view)
-      body = h('p', { role: 'status' }, notice.text)
+      body = h(Fragment, null, h('p', { role: 'status' }, notice.text), record.alert(state.view.requestId))
       buttons = [
-        notice.reveal && reveal ? h(ui.Button, { key: 'reveal', variant: 'outline', onClick: () => { void client.reveal(state.view.requestId).catch(() => {}) } }, t('move.reveal')) : null,
+        notice.reveal && reveal ? h(ui.Button, { key: 'reveal', variant: 'outline', onClick: () => { void record.show(state.view.requestId) } }, t('move.reveal')) : null,
         closeButton,
       ]
       break
@@ -509,6 +533,7 @@ function MoveUndoDialog({ t, client, titleOf, target, kind, reveal, close }) {
  * @returns {object} React 元素。
  */
 function MoveRecoverDialog({ t, client, target, kind, reveal, close, requestIds }) {
+  const record = useMoveReveal(t, client)
   const [state, setState] = useState({ phase: 'confirm' })
   const live = useRef(true)
   useEffect(() => {
@@ -544,9 +569,9 @@ function MoveRecoverDialog({ t, client, target, kind, reveal, close, requestIds 
     buttons = [h(ui.Button, { key: 'close', variant: 'outline', onClick: close }, t('move.close'))]
   } else if (state.phase === 'result') {
     const notice = moveResultNotice(t, state.view)
-    body = h('p', { role: 'status' }, notice.text)
+    body = h(Fragment, null, h('p', { role: 'status' }, notice.text), record.alert(state.view.requestId))
     buttons = [
-      notice.reveal && reveal ? h(ui.Button, { key: 'reveal', variant: 'outline', onClick: () => { void client.reveal(state.view.requestId).catch(() => {}) } }, t('move.reveal')) : null,
+      notice.reveal && reveal ? h(ui.Button, { key: 'reveal', variant: 'outline', onClick: () => { void record.show(state.view.requestId) } }, t('move.reveal')) : null,
       h(ui.Button, { key: 'close', variant: 'primary', onClick: close }, t('move.close')),
     ]
   } else if (state.phase === 'error') {
@@ -565,16 +590,17 @@ function MoveRecoverDialog({ t, client, target, kind, reveal, close, requestIds 
  * @returns {object} React 元素。
  */
 function MoveToast({ t, client, view, reveal, onUndo, onDone }) {
+  const record = useMoveReveal(t, client)
   useEffect(() => {
     void client.ack(view.requestId).catch(() => {}) // 记不下时下次打开再提示一遍，不影响这次
   }, [client, view.requestId])
   const notice = moveResultNotice(t, view)
   const actions = [
     ...notice.undo === undefined ? [] : [{ label: t('move.undo'), onClick: () => { onDone(); onUndo({ moveId: notice.undo, sessions: view.sessions ?? 0 }) } }],
-    ...notice.reveal && reveal ? [{ label: t('move.reveal'), onClick: () => { void client.reveal(view.requestId).catch(() => {}) } }] : [],
+    ...notice.reveal && reveal ? [{ label: t('move.reveal'), onClick: () => { void record.show(view.requestId) } }] : [],
   ]
   return h(ui.Toast, {
-    text: notice.text, onDone, holdMs: MOVE_TOAST_HOLD_MS,
+    text: [notice.text, record.text(view.requestId)].filter(Boolean).join(' '), onDone, holdMs: MOVE_TOAST_HOLD_MS,
     ...notice.tone === 'success' ? { tone: 'success' } : { icon: h(ui.IconWarningOutlineRegular, {}) },
     ...actions.length > 0 ? { actions } : {},
   })
@@ -590,7 +616,7 @@ const WORKSPACE_MOVE_STYLE = `
 .dwb-mv-side { display: inline-flex; align-items: center; gap: 10px; white-space: nowrap; }
 .dwb-mv-side button { white-space: nowrap; }
 .dwb-wf-row.dwb-mv-attached { border-bottom: none; }
-.dwb-mv-record { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 0 12px 10px 38px; margin-top: -4px; border-bottom: 1px solid var(--dsw-alias-border-l2);
+.dwb-mv-record { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 0 12px 10px 38px; margin-top: -4px; border-bottom: 0.5px solid var(--dsw-alias-border-l2);
   font-size: 12px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
 .dwb-mv-modal { width: min(400px, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
 .dwb-mv-body { display: grid; gap: 10px; font-size: 13px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
@@ -624,7 +650,19 @@ export function createMoveNotices(app, client) {
     getSnapshot: () => state,
   }
   const open = (dialog) => { set({ dialog }) }
-  const close = () => { set({ dialog: null }) }
+  const recoveries = new Map()
+  const nextRecovery = () => {
+    const dialog = recoveries.values().next().value
+    if (dialog) {
+      recoveries.delete(dialog.target.moveId)
+      offeredRecovery.add(dialog.target.moveId)
+    }
+    set({ dialog: dialog ?? null })
+  }
+  const close = () => {
+    if (controller.signal.aborted) { recoveries.clear(); set({ dialog: null }) }
+    else nextRecovery()
+  }
   const controller = new AbortController()
   const seen = new Set()
   const offeredRecovery = new Set()
@@ -645,15 +683,22 @@ export function createMoveNotices(app, client) {
     lastReply = Date.now()
     const fresh = status.results.filter(view => !seen.has(view.requestId))
     for (const view of fresh) seen.add(view.requestId)
-    const target = state.dialog === null ? status.interrupted.find(item => !offeredRecovery.has(item.moveId)) : undefined
     const matching = new Set()
-    if (target !== undefined) {
-      offeredRecovery.add(target.moveId)
-      for (const view of fresh) {
-        if (view.outcome === 'interrupted' && view.moveId === target.moveId) matching.add(view.requestId)
-      }
-      open({ type: 'recover', target, requestIds: [...matching] })
+    for (const id of recoveries.keys()) {
+      if (!status.interrupted.some(item => item.moveId === id)) recoveries.delete(id)
     }
+    for (const target of status.interrupted) {
+      if (offeredRecovery.has(target.moveId)) continue
+      const requestIds = recoveries.get(target.moveId)?.requestIds ?? []
+      for (const view of fresh) {
+        if (view.outcome === 'interrupted' && view.moveId === target.moveId) {
+          matching.add(view.requestId)
+          requestIds.push(view.requestId)
+        }
+      }
+      recoveries.set(target.moveId, { type: 'recover', target, requestIds })
+    }
+    if (state.dialog === null && recoveries.size) nextRecovery()
     set({ kind: status.kind, reveal: status.reveal })
     for (const view of fresh) {
       if (!matching.has(view.requestId)) set({ toasts: [...state.toasts, { ...view, seq: state.seq + 1 }], seq: state.seq + 1 })

@@ -200,7 +200,7 @@ function fakeContext(services) {
 }
 const post = (route, body) => route.fetch(new Request('http://x/api', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) }))
 
-test('宿主端接口：四个路由都注册；凭据按 credentials.resolve(ref).value 取；凭据服务缺省时回答 noCredentials', async () => {
+test('宿主端接口：模型设置与能力路由都注册；凭据按 credentials.resolve(ref).value 取；凭据服务缺省时回答 noCredentials', async () => {
   const resolved = []
   const discovered = []
   const llm = {
@@ -213,6 +213,7 @@ test('宿主端接口：四个路由都注册；凭据按 credentials.resolve(re
   registerRoutes(ctx, {})
   assert.deepEqual([...routes.keys()].sort(), [
     '/api/dsh-workbench.model-capabilities',
+    '/api/dsh-workbench.model-capabilities/open',
     '/api/dsh-workbench.model-capabilities/refresh',
     '/api/dsh-workbench.model-settings.catalog-protocols',
     '/api/dsh-workbench.model-settings.check',
@@ -240,6 +241,7 @@ test('宿主端接口在任何输入下都回答 JSON：坏请求体、不合法
   for (const body of ['not json', { provider: '../x' }, { provider: 'google' }]) {
     const response = await post(route, body)
     assert.match(response.headers.get('content-type'), /application\/json/)
+    assert.equal(response.headers.get('cache-control'), null)
     const answer = await response.json()
     assert.equal(answer.ok, false, JSON.stringify(body))
   }
@@ -247,4 +249,26 @@ test('宿主端接口在任何输入下都回答 JSON：坏请求体、不合法
 
 test('凭据名的规则：路由名大写、非字母数字换成下划线，再加 _API_KEY（media look 按这个名字找密钥）', () => {
   assert.equal(hostDeriveKeyRef('minimax-cn'), 'MINIMAX_CN_API_KEY')
+})
+
+test('FW2-16 检查准备中取消后不再启动模型流', async () => {
+  const entered = Promise.withResolvers(), pending = Promise.withResolvers()
+  let streams = 0
+  const llm = { async prepareCall(_, signal) {
+    entered.resolve(signal)
+    await pending.promise
+    return { config: {}, async *stream() { streams++ } }
+  } }
+  const { ctx, routes } = fakeContext({ llm })
+  registerRoutes(ctx, { createUserMessage: m => m, BlockAssembler: class {} })
+  const stop = new AbortController()
+  const promise = routes.get('/api/dsh-workbench.model-settings.check').fetch(new Request('http://localhost/check', {
+    method: 'POST', signal: stop.signal, body: JSON.stringify({ provider: 'p', model: 'm' }),
+  }))
+  const signal = await entered.promise
+  stop.abort()
+  pending.resolve()
+  assert.equal((await (await promise).json()).ok, false)
+  assert.ok(signal.aborted)
+  assert.equal(streams, 0)
 })

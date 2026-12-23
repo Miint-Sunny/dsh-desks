@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "按需加载工具",
+    "description": "默认用于代码模式。首次请求只提供常用工具和工具搜索工具 workbench_discover_tools，其他工具由模型按需搜索并加载。"
+  }
+}

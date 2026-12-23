@@ -1,11 +1,27 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { REPLY_ZH, REPLY_EN, replyMessageText, replyKeyAction, replyMenuOf } from '../src/client/reply.js'
+import { replyMessageText } from '../lib/reply-text.js'
+import { REPLY_ZH, REPLY_EN, replyKeyAction, replyMenuOf } from '../src/client/reply.js'
+import { loadClient, textOf } from './react-harness.mjs'
+
+const CLIENT = new URL('../lib/client.js', import.meta.url)
 
 test('回复发出去的文字：引用每行加 >，空一行，再是回复', () => {
   assert.equal(replyMessageText('第 16 件要下次重启才生效', ' 可以重启 \n'), '> 第 16 件要下次重启才生效\n\n可以重启')
   assert.equal(replyMessageText('第一行\r\n第二行', '好'), '> 第一行\n> 第二行\n\n好')
 })
+
+const longQuestion = '很长的问题'.repeat(2000) + '？'
+for (const [name, question, quoted] of [
+  ['多行和空行', '第一行\r\n\r第二行\n第三行', '> 第一行\n> \n> 第二行\n> 第三行'],
+  ['原文以 > 开头', '> 旧问题\n>> 更早的问题', '> > 旧问题\n> >> 更早的问题'],
+  ['代码围栏', '看这里\n```js\na > b\n```', '> 看这里\n> ```js\n> a > b\n> ```'],
+  ['长问题', longQuestion, '> ' + longQuestion],
+]) {
+  test(`引用拼接：${name}的每行都有前缀，空行之后的回答独立`, () => {
+    assert.equal(replyMessageText(question, '不用\n请留在这里。'), quoted + '\n\n不用\n请留在这里。')
+  })
+}
 
 test('回复框的按键：Enter 添加到输入框，⌘Enter 或 Ctrl+Enter 发送，Shift+Enter 换行，组词时不算', () => {
   assert.equal(replyKeyAction({ key: 'Enter' }), 'add')
@@ -65,7 +81,7 @@ test('只收拢消息末尾的空白越界，不改变真正跨来源的选区',
   assert.equal(reply.shouldClampReplySelection({...base,startsInSource:false}),false)
 })
 
-test('挂载：盖住官方选区按钮和引用显示；撤销后样式、监听、覆盖都收干净', () => {
+test('挂载：增加选区回复动作并覆盖发送后的引用显示；撤销后样式、监听、贡献都收干净', () => {
   const live = { style: 0, listeners: 0, entries: [] }
   globalThis.document = {
     createElement: () => ({ dataset: {}, remove() { live.style -= 1 } }),
@@ -88,8 +104,8 @@ test('挂载：盖住官方选区按钮和引用显示；撤销后样式、监�
       },
     }
     const dispose = reply.applyReply({ ctx, t: key => key })
-    assert.deepEqual(live.entries.map(entry => [entry.name, entry.key, entry.priority]), [
-      ['conversation.chat.text-interaction', 'quote', -1],
+    assert.deepEqual(live.entries.map(entry => [entry.name, entry.id ?? entry.key, entry.order ?? entry.priority]), [
+      ['conversation.chat.selection-actions', 'dsh-workbench-reply', -100],
       ['conversation.user.text.node', 'quote', -1],
     ])
     assert.equal(live.style, 1)
@@ -99,6 +115,58 @@ test('挂载：盖住官方选区按钮和引用显示；撤销后样式、监�
   } finally {
     delete globalThis.document
     delete globalThis.window
+  }
+})
+
+test('reply action 注册到官方 selection-actions 子插槽，保留「回复」「引用文本」及其行为', () => {
+  const styles = []
+  const document = {
+    createElement: () => ({ dataset: {}, remove() { styles.pop() } }),
+    head: { appendChild(style) { styles.push(style) } },
+  }
+  const window = { addEventListener() {}, removeEventListener() {} }
+  const client = loadClient(CLIENT, { document, window })
+  const entries = []
+  const ctx = {
+    effect: body => body(),
+    slots: {
+      inject(_name, mount) { return mount() },
+      register(definition, component) {
+        const entry = { ...definition, component }
+        entries.push(entry)
+        return () => { entries.splice(entries.indexOf(entry), 1) }
+      },
+    },
+  }
+  const dispose = client.get('applyReply')({ ctx, t: key => key })
+  try {
+    const selection = entries.find(entry => entry.name === 'conversation.chat.selection-actions')
+    assert.equal(selection.id, 'dsh-workbench-reply')
+    assert.equal(selection.order, -100)
+
+    const readText = () => '选中文字'
+    let cleared = 0
+    let dismissed = 0
+    const dismiss = () => { dismissed++ }
+    const insertions = []
+    client.react.mount(client.react.React.createElement(selection.component, {
+      dismiss,
+      readText,
+      clearSelection: () => { cleared++ },
+      inputActions: { insertQuote: text => { insertions.push(text); return true } },
+      useSession: select => select({ removed: false, subagent: null }),
+      useSessionStatus: select => select(new Map()),
+      sessionId: 'session-1',
+    }))
+    const buttons = client.react.all(node => node.type === 'button' && node.props.className === 'dwb-reply-action')
+    assert.deepEqual(buttons.map(textOf), ['reply.action', 'reply.quote'])
+    buttons[1].props.onClick()
+    assert.deepEqual(insertions, ['选中文字'])
+    assert.equal(cleared, 1)
+    assert.equal(dismissed, 1)
+  } finally {
+    client.react.unmount()
+    dispose()
   }
 })
 

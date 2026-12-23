@@ -12,6 +12,8 @@ import { CURATED_CAPABILITIES } from '../lib/model-settings/capabilities.js'
 import { GENERATED_CAPABILITIES } from '../lib/model-settings/capabilities-generated.js'
 import {
   CAPABILITY_SOURCES,
+  validIsoDate,
+  MAKER_PLATFORMS,
   TRACKED_PROVIDERS,
   buildCapabilityData,
   curatedConflicts,
@@ -21,11 +23,15 @@ import {
   modelsDevCapabilities,
   normalizeModel,
   normalizeOpenRouterModel,
+  officialPrice,
+  officialPrices,
   openRouterCapabilities,
+  priceTuple,
 } from '../lib/model-settings/capabilities-source.js'
 
 export {
   CAPABILITY_SOURCES,
+  MAKER_PLATFORMS,
   TRACKED_PROVIDERS,
   buildCapabilityData,
   curatedConflicts,
@@ -34,7 +40,10 @@ export {
   modelsDevCapabilities,
   normalizeModel,
   normalizeOpenRouterModel,
+  officialPrice,
+  officialPrices,
   openRouterCapabilities,
+  priceTuple,
 }
 
 const OUTPUT = join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'model-settings', 'capabilities-generated.js')
@@ -56,7 +65,7 @@ export function moduleText(sections, date) {
     '  },',
   ]
   return [
-    `/** 由 scripts/model-capabilities.mjs 从 models.dev 和 OpenRouter 生成（${date}），请勿手动修改；按官方文档核对的条目写在 capabilities.js 的 CURATED_CAPABILITIES。 */`,
+    `/** 由 scripts/model-capabilities.mjs 从 models.dev 和 OpenRouter 生成（${date}），请勿手动修改；按官方文档核对的能力与价格写在 capabilities.js 的 CURATED_CAPABILITIES。price 只取原厂自己平台的标价（cur 币种、rates 为 [输入, 缓存读取, 输出, 缓存写入?] 每百万 token、tiers 为长上下文档位 [起点, rates]、from 为取价提供商）。 */`,
     'export const GENERATED_CAPABILITIES = {',
     `  generated: ${JSON.stringify(date)},`,
     ...section('modelsDev'),
@@ -71,6 +80,9 @@ export function moduleText(sections, date) {
     ]),
     '    },',
     '  },',
+    ...(sections.sourceSnapshots === undefined ? [] : [
+      `  sourceSnapshots: ${JSON.stringify(sections.sourceSnapshots)},`,
+    ]),
     '}',
     '',
   ].join('\n')
@@ -83,7 +95,8 @@ async function main(argv) {
   const load = async (file, url, label) => file !== undefined
     ? JSON.parse(readFileSync(file, 'utf8'))
     : fetchJsonBounded(url, { label, userAgent: 'model-capabilities-script' })
-  const date = option('--date') ?? new Date().toISOString().slice(0, 10)
+  const date = rest.includes('--date') ? option('--date') : new Date().toISOString().slice(0, 10)
+  if (!validIsoDate(date)) throw new Error('请按 YYYY-MM-DD 指定有效的 --date 日期。')
   const modelsDevOrigin = option('--input') ?? CAPABILITY_SOURCES.modelsDev
   const openRouterOrigin = option('--openrouter') ?? CAPABILITY_SOURCES.openRouter
   const modelsDevApi = await load(option('--input'), CAPABILITY_SOURCES.modelsDev, 'models.dev')
@@ -102,13 +115,16 @@ async function main(argv) {
     modelsDev: dataset.modelsDev.models,
     openRouter: dataset.openRouter.models,
     endpoints: dataset.endpoints.narrowed,
+    sourceSnapshots: dataset.sourceSnapshots,
+    sourceCounts: dataset.sourceCounts,
   }
   const before = { ...GENERATED_CAPABILITIES.openRouter.models, ...GENERATED_CAPABILITIES.modelsDev.models }
   const after = { ...sections.openRouter, ...sections.modelsDev }
   const diff = diffCapabilities(before, after)
   writeFileSync(OUTPUT, moduleText(sections, date))
   const from = key => Object.hasOwn(sections.modelsDev, key) ? 'models.dev' : 'OpenRouter'
-  console.log(`${Object.keys(after).length} 个模型（models.dev ${Object.keys(sections.modelsDev).length}，OpenRouter 补 ${Object.keys(sections.openRouter).length}）；新增 ${diff.added.length}，移除 ${diff.removed.length}，字段变更 ${diff.changed.length}`)
+  const pricedCount = Object.values(sections.modelsDev).filter(item => item.price !== undefined).length
+  console.log(`${Object.keys(after).length} 个模型（models.dev ${Object.keys(sections.modelsDev).length}，含原厂官方价 ${pricedCount}；OpenRouter 补 ${Object.keys(sections.openRouter).length}）；新增 ${diff.added.length}，移除 ${diff.removed.length}，字段变更 ${diff.changed.length}`)
   for (const key of diff.added) console.log(`  新增 ${key}（${from(key)}）`)
   for (const key of diff.removed) console.log(`  移除 ${key}`)
   for (const item of diff.changed) console.log(`  变更 ${item.key}：${item.fields.join('、')}（${from(item.key)}）`)

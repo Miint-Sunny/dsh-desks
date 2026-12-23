@@ -72,36 +72,40 @@ export const BROWSER_VIEWPORT_CSS = `
 :where(.dwb-bv-btn){display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
 :where(.dwb-bv-btn):hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-bv-btn[data-active]{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-active)}
-.dwb-bv-btn:focus-visible{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
+.dwb-bv-btn:focus-visible{outline:1px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-1px}
 .dwb-bv-icon{display:block;flex:none}
-.dwb-bv-status{flex:0 0 auto;box-sizing:border-box;padding:5px 10px;overflow:hidden;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;text-overflow:ellipsis;white-space:nowrap;background:var(--dsw-alias-bg-layer-1);border-bottom:.5px solid var(--dsw-alias-border-l3)}
-[data-dwb-bv=fixed]{background:repeating-linear-gradient(45deg,transparent 0 6px,color-mix(in srgb,var(--dsw-alias-border-l2) 35%,transparent) 6px 7px)}
+.dwb-bv-status{flex:0 0 auto;box-sizing:border-box;padding:5px 10px;overflow:hidden;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;text-overflow:ellipsis;white-space:nowrap;border-bottom:.5px solid var(--dsw-alias-border-l3)}
+[data-dwb-bv=fixed]{background:repeating-linear-gradient(45deg,transparent 0 6px,var(--dsw-alias-border-l2) 6px 7px)}
 [data-dwb-bv=fixed]>[data-sidebar-browser-frame]{box-shadow:0 0 0 calc(1px / var(--dwb-bv-scale,1)) var(--dsw-alias-border-l2)}
-.dwb-bv-menu{position:fixed;z-index:1100;box-sizing:border-box;display:grid;gap:2px;width:236px;max-width:calc(100vw - 16px);overflow:auto;padding:4px;border:0;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-2);box-shadow:var(--dsw-elevation-panel),0 8px 24px rgba(0,0,0,.24);color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px}
+/* 盖在任意网页上：底色不透明、不用磨砂（背后是浅色网页时次要文字看不清） */
+.dwb-bv-menu{position:fixed;z-index:1100;box-sizing:border-box;display:grid;gap:2px;width:236px;max-width:calc(100vw - 16px);overflow:auto;padding:4px;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-2);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px}
 .dwb-bv-list{display:grid;gap:2px}
-.dwb-bv-item{display:flex;align-items:center;gap:8px;box-sizing:border-box;width:100%;height:30px;padding:0 8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.dwb-bv-item{display:flex;align-items:center;gap:8px;box-sizing:border-box;width:100%;height:30px;padding:0 8px;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .dwb-bv-item:hover{background:var(--dsw-alias-interactive-bg-hover)}
-.dwb-bv-item[aria-checked=true]{background:var(--dsw-alias-interactive-bg-active)}
-.dwb-bv-item:focus-visible{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
+.dwb-bv-item[aria-checked=true]{background:var(--dsw-alias-interactive-bg-hover)}
+.dwb-bv-item:focus-visible{outline:1px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-1px}
 .dwb-bv-item>svg{flex:none}
 .dwb-bv-size{margin-left:auto;color:var(--dsw-alias-label-secondary);font-size:12px;font-variant-numeric:tabular-nums}
 .dwb-bv-check{flex:none;width:16px;height:16px;margin-left:4px}
 .dwb-bv-sep{height:0;margin:4px 0;border-top:.5px solid var(--dsw-alias-border-l3)}
 .dwb-bv-label{padding:4px 8px 2px;color:var(--dsw-alias-label-secondary);font-size:12px}
-.dwb-bv-seg{display:flex;margin:0 8px 6px;overflow:hidden;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm)}
+.dwb-bv-seg{display:flex;margin:0 8px 6px;background:var(--dsw-alias-interactive-bg-hover);border-radius:var(--dsw-radius-md)}
 .dwb-bv-seg button{flex:1;height:26px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
-.dwb-bv-seg button[data-on]{background:var(--dsw-alias-interactive-bg-active);color:var(--dsw-alias-label-primary)}
-.dwb-bv-seg button:focus-visible{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
+.dwb-bv-seg button[data-on]{background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-elevation-soft);color:var(--dsw-alias-label-primary)}
+.dwb-bv-seg button:focus-visible{outline:1px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-1px}
 .dwb-bv-seg button:disabled{opacity:.55;cursor:default}
 .dwb-bv-custom{display:grid;gap:6px;padding:4px 8px 8px}
 .dwb-bv-fields{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:var(--dsw-alias-label-secondary);font-size:12px}
 .dwb-bv-fields label{display:flex;align-items:center;gap:4px}
-.dwb-bv-input{box-sizing:border-box;width:56px;height:26px;padding:0 6px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;font-variant-numeric:tabular-nums}
+.dwb-bv-input{box-sizing:border-box;width:56px;height:26px;padding:0 6px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;font-variant-numeric:tabular-nums}
 .dwb-bv-input:focus{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
 .dwb-bv-input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}
 .dwb-bv-input[aria-invalid=true]:focus{outline-color:var(--dsw-alias-state-error-primary)}
 .dwb-bv-apply{flex:none;white-space:nowrap}
 .dwb-bv-error{color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px}
+/* 分段轨道不再用 overflow 裁切（否则选中滑块的阴影被裁掉）：首尾按钮贴边的那两角自己跟上轨道的圆角 */
+.dwb-bv-seg button:first-child{border-top-left-radius:var(--dsw-radius-md);border-bottom-left-radius:var(--dsw-radius-md)}
+.dwb-bv-seg button:last-child{border-top-right-radius:var(--dsw-radius-md);border-bottom-right-radius:var(--dsw-radius-md)}
 `
 
 // ---------- 控制器（状态、缩放比例、通知界面；DOM 的部分由适配器负责） ----------
@@ -281,7 +285,7 @@ function createBrowserViewportHandle(doc, form, key) {
   /** 最近一次套上样式的网页框容器。还原时直接用它，不再按结构去找：官方结构对不上时也能还原干净。 */
   let styled
   const restoreAll = () => {
-    const viewport = styled ?? browserViewportParts(form)?.viewport
+    const viewport = styled
     if (viewport === undefined) return
     const frame = viewport.querySelector(BROWSER_VIEWPORT_FRAME)
     if (frame !== null) restore(frame, BROWSER_VIEWPORT_FRAME_KEYS)
@@ -348,7 +352,7 @@ function createBrowserViewportHandle(doc, form, key) {
 }
 
 /**
- * 真实页面的适配器：找页面上的官方工具栏，每个工具栏配一个卡片柄（同一个工具栏始终是同一个柄）。
+ * 真实页面的适配器：找页面上的官方工具栏，每个工具栏配一个卡片柄（工具栏与网页容器均未更换时复用）。
  * @param {Document} [doc] 页面。
  * @returns {{ findCards: () => object[] }} 适配器。
  */
@@ -365,11 +369,12 @@ export function browserViewportDom(doc = globalThis.document) {
         const parts = browserViewportParts(form)
         if (parts === undefined) continue
         let handle = handles.get(form)
-        if (handle === undefined) {
+        if (handle === undefined || handle.viewport !== parts.viewport) {
           const occurrence = form.closest(BROWSER_VIEWPORT_OCCURRENCE)?.dataset.sidebarRightOccurrence
           if (!anonymous.has(parts.viewport)) anonymous.set(parts.viewport, ++counter)
           const key = occurrence ? `occurrence:${occurrence}` : `viewport:${parts.viewport.id || anonymous.get(parts.viewport)}`
-          handle = createBrowserViewportHandle(doc, form, key)
+          handle = createBrowserViewportHandle(doc, form, handle?.key ?? key)
+          handle.viewport = parts.viewport
           handles.set(form, handle)
         }
         found.push(handle)
@@ -628,12 +633,54 @@ function BrowserViewportHost({ controller, app }) {
  * @param {{ ctx: object, t: (key: string, params?: object) => string }} app 入口上下文。
  * @returns {() => void} 撤销函数。
  */
+const BROWSER_VIEWPORT_MUTATION_SELECTOR = `${BROWSER_VIEWPORT_TOOLBAR},${BROWSER_VIEWPORT_OCCURRENCE},[class*="_viewport"]`
+
+/** 判断一批 DOM 变动是否可能涉及浏览器工具栏；聊天流式输出的文本和普通叶子节点直接跳过，避免反复全页 querySelectorAll。 */
+function browserViewportMutationRelevant(records) {
+  if (!Array.isArray(records) || records.length === 0) return true
+  const relevantNode = (node) => {
+    if (node === null || node === undefined || node.nodeType !== 1) return false
+    if (node.classList?.contains?.('dwb-bv-host') || node.classList?.contains?.('dwb-bv-status')) return false
+    if (typeof node.matches !== 'function') return true
+    if (node.matches(BROWSER_VIEWPORT_MUTATION_SELECTOR)) return true
+    if (node.childElementCount === 0) return false
+    return typeof node.querySelector !== 'function' || node.querySelector(BROWSER_VIEWPORT_MUTATION_SELECTOR) !== null
+  }
+  for (const record of records) {
+    if (record === null || record === undefined) return true
+    const target = record.target
+    if (target?.nodeType === 1) {
+      if (typeof target.closest !== 'function') return true
+      if (target.closest(BROWSER_VIEWPORT_MUTATION_SELECTOR) !== null) return true
+    }
+    for (const node of record.addedNodes ?? []) if (relevantNode(node)) return true
+    for (const node of record.removedNodes ?? []) if (relevantNode(node)) return true
+  }
+  return false
+}
+
 export function applyBrowserViewport(app) {
   const { ctx } = app
   const removeStyle = mountModuleStyle('dsh-workbench-browser-viewport', BROWSER_VIEWPORT_CSS)
   const controller = createBrowserViewportController(browserViewportDom(document))
-  // 官方重新渲染、网页端换标签都会增删节点：同步扫一遍，补回丢掉的、给新出现的工具栏插上，赶在绘制之前。
-  const observer = new MutationObserver(() => { controller.scan() })
+  // 官方重新渲染、网页端换标签都会增删节点：过滤无关节点并合帧扫一遍，补回丢掉的、给新出现的工具栏插上。
+  let scheduled = false
+  let frameId
+  let disposed = false
+  const scheduleScan = () => {
+    if (scheduled || disposed) return
+    scheduled = true
+    const run = () => {
+      scheduled = false
+      frameId = undefined
+      if (!disposed) controller.scan()
+    }
+    if (typeof requestAnimationFrame === 'function') frameId = requestAnimationFrame(run)
+    else queueMicrotask(run)
+  }
+  const observer = new MutationObserver((records) => {
+    if (browserViewportMutationRelevant(records)) scheduleScan()
+  })
   observer.observe(document.body, { childList: true, subtree: true })
   controller.scan()
   const disposeHost = ctx.effect(
@@ -641,6 +688,8 @@ export function applyBrowserViewport(app) {
     '@miint-sunny/dsh-workbench/browser-viewport: host',
   )
   return () => {
+    disposed = true
+    if (frameId !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameId)
     disposeHost?.()
     observer.disconnect()
     controller.dispose()

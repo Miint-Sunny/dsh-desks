@@ -104,10 +104,11 @@ function catalogDiscover(app, ns, provider, providerName, companion) {
  * @returns {() => Promise<object>} 给 ModelsEditor 的 discover。
  */
 function endpointDiscover(app, ns, request, order, onDetected) {
-  return async () => {
+  return async (current = () => true) => {
     let first
     for (const api of order) {
       const answer = await app.ops.discoverModels(ns, { ...request, api })
+      if (!current()) return
       if (answer.kind === 'found') {
         onDetected?.(api)
         return {
@@ -183,14 +184,15 @@ function ModelPicker({ app, picker, setPicker, rows, disabled, onAdd, onAddAll, 
 function ModelsEditor(props) {
   const { app, family, rows, inherited, overridePending = false, onChange, onReset, reasoningLevels = [], levelsOnly = false, reasoningOf, inputDefaults, reasoningIds, defaultModel,
     discover, discoverBlocked, catalogIds, savedIds, onSetDefault, isDefault: isDefaultOf, defaultPendingFor, disabled, title = true, showSource = true,
-    heading, headingMeta, hideAdd = false, newRow, protocolOptions, protocolBlocked, extraRows = [], onAddCompanion, onRemoveExtra, endpoint, capabilities } = props
+    heading, headingMeta, hideAdd = false, newRow, protocolOptions, protocolBlocked, extraRows = [], onAddCompanion, onRemoveExtra, endpoint, capabilities,
+    catalogFollowStatus, onFollowCatalog } = props
   const [expanded, setExpanded] = useState(() => new Set())
   const [buffers, setBuffers] = useState(() => new Map())
   const [picker, setPicker] = useState(undefined)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState(undefined)
   const [menu, setMenu] = useState(undefined)
-  const [drag, setDrag] = useState(undefined)
+  const [dragSource, setDrag] = useState(undefined)
   const preview = useRowDragPreview('dms-drag-preview') ?? NO_DRAG_PREVIEW
   // 每行一个稳定的键：移动、删除时跟着行走，动画靠它认出同一行；展开状态和写到一半的容量文字也按这个键记，不按下标。
   // 这里自己的增删、移动在动手时就改好键；行数从外面变了（在选择器里删目录外的模型、恢复默认、取消）时，
@@ -210,6 +212,9 @@ function ModelsEditor(props) {
     keys.current = alignRowKeys(keyedRows.current, keys.current, rows, nextKey)
   }
   keyedRows.current = rows
+  const menuIndex = menu ? keys.current.indexOf(menu.key) : -1
+  const from = dragSource ? keys.current.indexOf(dragSource.key) : -1
+  const drag = from < 0 ? undefined : { ...dragSource, from }
   const emit = (next) => {
     emittedIds.current = rowIds(next)
     onChange(next)
@@ -252,16 +257,27 @@ function ModelsEditor(props) {
     emit(next)
   }
 
+  const discovery = useRef(0)
+  useEffect(() => {
+    setBusy(false)
+    setFailure(undefined)
+    setPicker(undefined)
+    return () => { discovery.current++ }
+  }, [endpoint, props.discoveryInput])
   const fetchModels = async () => {
+    const request = ++discovery.current
+    const current = () => request === discovery.current
     setBusy(true)
     setFailure(undefined)
     try {
-      const answer = await discover()
+      const answer = await discover(current)
+      if (!current()) return
       if (answer.kind === 'refused') { setFailure(answer.text); return }
       if (answer.candidates.length === 0) { setFailure(app.t('fetchEmpty')); return }
       setPicker({ candidates: answer.candidates, source: answer.source, query: '', tab: defaultModelPickerTab(modelPickerEntries(answer.candidates, pickerRows)) })
+
     } finally {
-      setBusy(false)
+      if (current()) setBusy(false)
     }
   }
   // 选择器里「已添加」也算上目录外的模型（伴随条目里的）；要走伴随条目的行交给 onAddCompanion。
@@ -310,9 +326,9 @@ function ModelsEditor(props) {
     return items
   }
   const selectMenu = (id) => {
-    const index = menu?.index
+    const index = menuIndex
     setMenu(undefined)
-    if (index === undefined) return
+    if (index < 0 || disabled) return
     if (id === 'default') onSetDefault?.(rows[index].id, rows[index])
     else if (id === 'first') move(index, 0)
     else if (id === 'last') move(index, rows.length - 1)
@@ -322,13 +338,13 @@ function ModelsEditor(props) {
   const rowMenuProps = index => ({
     onContextMenu: (event) => {
       event.preventDefault()
-      setMenu({ index, x: event.clientX, y: event.clientY })
+      setMenu({ key: keys.current[index], x: event.clientX, y: event.clientY })
     },
     onKeyDown: (event) => {
       if (!(event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))) return
       event.preventDefault()
       const rect = event.currentTarget.getBoundingClientRect?.()
-      setMenu({ index, x: rect?.left ?? 0, y: rect?.bottom ?? 0 })
+      setMenu({ key: keys.current[index], x: rect?.left ?? 0, y: rect?.bottom ?? 0 })
     },
   })
   /** 拖动把手：一直看得见；拖动或聚焦后用上下方向键移动。 */
@@ -338,7 +354,7 @@ function ModelsEditor(props) {
     onDragStart: (event) => {
       event.dataTransfer?.setData?.('application/x-dms-model-order', String(index))
       if (event.dataTransfer !== undefined) event.dataTransfer.effectAllowed = 'move'
-      setDrag({ from: index })
+      setDrag({ key: keys.current[index] })
       // 拖起来的是整行（把手所在的那一行），不是把手这个小按钮。
       preview.start(event, event.currentTarget?.closest?.('[data-row-key]') ?? undefined)
     },
@@ -375,7 +391,7 @@ function ModelsEditor(props) {
       if (drag === undefined || drag.over !== index) return
       const next = event.relatedTarget
       if (next != null && typeof event.currentTarget?.contains === 'function' && event.currentTarget.contains(next)) return
-      setDrag({ from: drag.from })
+      setDrag({ key: drag.key })
     },
     'data-drop': drag !== undefined && drag.over === index && drag.from !== index ? drag.half : undefined,
     'data-dragging': drag?.from === index ? 'true' : undefined,
@@ -387,6 +403,11 @@ function ModelsEditor(props) {
     heading !== undefined ? h('div', { className: 'dms-sec' }, h('span', null, heading, ' ', h('span', { className: 'dms-meta' }, headingMeta ?? '')))
       : title ? h('div', { className: 'dms-sec' }, h('span', null, app.t('models'), ' ',
         h('span', { className: 'dms-meta' }, [app.t('modelsCount', { count: rows.length }), ...showSource ? [sourceText] : []].join(' · ')))) : null,
+    catalogFollowStatus?.fixed === true ? h('div', { className: 'dms-fixed-models' },
+      h('p', { className: 'dms-note' }, catalogFollowStatus.messageKey === undefined
+        ? app.t('fixedModelsCount', { count: catalogFollowStatus.missing }) : app.t(catalogFollowStatus.messageKey)),
+      h(ui.Button, { variant: 'outline', size: 'sm', disabled: disabled || catalogFollowStatus.available !== true || onFollowCatalog === undefined, onClick: onFollowCatalog }, app.t('followCatalog')))
+      : null,
     rows.length === 0 && !inherited && showSource ? h('p', { className: 'dms-hint' }, app.t('modelsEmpty')) : null,
     // 外面这层给 AnimatedRows 退场动画的浮层定位（它要求父元素是定位元素）。
     rows.length === 0 ? null : h('div', { className: 'dms-models-wrap' }, h(RowsList, {
@@ -462,10 +483,10 @@ function ModelsEditor(props) {
         rowFailure === undefined || (failureOfRows.key === 'modelReasoningLevelsOnly' && reasoning.levels.length > 0) ? null
           : h('p', { className: 'dms-note dms-err', role: 'alert' }, rowFailure))
     }))),
-    menu === undefined ? null : h(ui.Menu, {
+    menuIndex < 0 ? null : h(ui.Menu, {
       open: true, anchor: null, anchorPoint: { x: menu.x, y: menu.y }, portal: true, autoFocus: true, contextual: true,
-      'aria-label': app.t('rowMenu', { model: rows[menu.index]?.id ?? '' }),
-      items: menuItems(menu.index), onSelect: selectMenu, onClose: () => setMenu(undefined),
+      'aria-label': app.t('rowMenu', { model: rows[menuIndex]?.id ?? '' }),
+      items: menuItems(menuIndex), onSelect: selectMenu, onClose: () => setMenu(undefined),
     }),
     picker === undefined ? null : h(ModelPicker, {
       app, picker, setPicker, rows: pickerRows, disabled, onClose: () => setPicker(undefined),
@@ -475,7 +496,7 @@ function ModelsEditor(props) {
     h('div', { className: 'dms-row' },
       hideAdd ? null : h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: addRow }, app.t('addModel')),
       discover === undefined ? null : h(ui.Button, { variant: 'outline', size: 'sm', disabled: disabled || busy || discoverBlocked !== undefined, onClick: () => { void fetchModels() } }, busy ? app.t('fetching') : app.t('fetchModels')),
-      inherited || onReset === undefined ? null : h(ui.Button, { variant: 'ghost', size: 'sm', disabled, onClick: onReset }, app.t('resetModels'))),
+      (inherited && !props.resetAvailable) || onReset === undefined ? null : h(ui.Button, { variant: 'ghost', size: 'sm', disabled, onClick: onReset }, app.t(props.resetLabel ?? 'resetModels'))),
     discoverBlocked === undefined || discoverBlocked === '' ? null : h('p', { className: 'dms-hint' }, discoverBlocked),
     failure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, failure))
 }

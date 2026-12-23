@@ -1,14 +1,15 @@
 /**
- * 切换模型提示（dsh-workbench/model-switch 的网页部分，feat#325）：会话中途换模型时，输入框上方滑出一张垫在输入框
- * 下面一层的圆角卡片（抽屉），说明新模型没有这段对话的缓存、要重新读取前面的内容，可以先压缩或换回原模型。
+ * 切换模型提示（dsh-workbench/model-switch 的网页部分，feat#325；feat#345 改成 DSH 原生排队抽屉的样子）：会话中途
+ * 换模型时，输入框上方滑出一张抽屉，说明新模型没有这段对话的缓存、要重新读取前面的内容，可以先压缩或换回原模型。
  *
  * 抽屉是 conversation.input.dock 的一个条目。这是 list 插槽，注册必须用 id；写成 key 整个客户端入口会激活失败。
  * order 给 200：list 插槽按 order 升序从上到下排，dock 条目排在输入框前面，所以 order 越大越靠近输入框。
  *
- * 宽度是输入框卡片的宽度减 12 像素（每边 6），圆角 --dsw-radius-panel，底色比 --dsw-specific-input-major 深一档，描边和输入框
- * 一样淡；负的下边距 = 条目间隔 6 像素 + 藏在输入框后面的 56 像素。底色用 --dsw-specific-login-input：DSH 里和主输入框
- * 成对的那个深一档的输入面，浅色是比白色输入框略深的浅灰、深色是 rgb(27,27,28)。不能用 --dsw-static-*：那是不随主题变的
- * 固定色，浅色主题下会在白色输入框后面垫出一整块黑。
+ * 样子照抄 DSH 原生排队抽屉（dsh-client-ui-conversation/src/client/queue/QueueDock.module.css）：外壳的宽度是输入框卡片
+ * 的宽度减两个 --dsh-composer-dock-inset，负的下边距 = 条目间隔 + 压进输入框的 3 像素；面板只有上面两个角是
+ * --dsw-radius-lg 圆角，底色 --dsw-specific-menu 加 --dsw-menu-backdrop-filter，0.5 像素 --dsw-alias-border-l1、没有下边
+ * （输入框卡片自己的上边把它收口）。文字、按钮、出现和收起的规则不变。
+ * 面板收起时（刚挂上、正在收回）整块不画：它自己上下各有 2 像素的内边距，不藏起来会在输入框上面露出一条。
  * 输入框卡片（[data-composer-card]）的样式一点不改，也不用 :has()：输入框卡片是 position: relative 且排在抽屉后面，
  * 重叠时它自然盖在上面。
  *
@@ -19,7 +20,7 @@ import { mountModuleStyle } from './style.js'
 import { MODEL_SWITCH_HINT_KEY, MODEL_SWITCH_MS, MODEL_SWITCH_SHORT_NOTICE_MS, modelSwitchBodyText, modelSwitchCachedView, modelSwitchCatalogName, modelSwitchCompactOutcome, modelSwitchCompactionEnd, modelSwitchCompactionSinceUsage, modelSwitchCorrectedReload, modelSwitchErrorText, modelSwitchFailureText, modelSwitchHintOff, modelSwitchPairKey, modelSwitchReloadTokens, modelSwitchRemoteReason, modelSwitchRunCompact, modelSwitchShouldShow, modelSwitchWriteHintOff } from './model-switch-model.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。 */
-const MODEL_SWITCH_INJECT = ['slots', 'remote', 'remote.session', 'remote.commands', 'sessions']
+const MODEL_SWITCH_INJECT = ['slots', 'remote', 'remote.session', 'remote.models', 'remote.commands', 'sessions']
 
 /** 抽屉在 conversation.input.dock 里的顺序：排在任务面板（0）、队列（20）和工作台别的条目（1、100、101）之后，紧贴输入框。 */
 const MODEL_SWITCH_ORDER = 200
@@ -27,7 +28,7 @@ const MODEL_SWITCH_ORDER = 200
 /** 本功能的中文界面文字；键以 `modelSwitch.` 开头。 */
 const MODEL_SWITCH_ZH = {
   'modelSwitch.label': '切换模型提示',
-  'modelSwitch.body': '{model} 没有这段对话的缓存，需要重新读取前面约 {N} token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。',
+  'modelSwitch.body': '{model} 没有这段对话的缓存，需要重新读取前面约 {N} Token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。',
   'modelSwitch.bodyBare': '{model} 没有这段对话的缓存，需要重新读取前面的全部内容，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。',
   'modelSwitch.compactableTooShort': '前面可压缩的内容短于压缩所需长度，无需压缩。',
   'modelSwitch.compact': '压缩',
@@ -57,17 +58,19 @@ const MODEL_SWITCH_EN = {
 }
 
 /**
- * 抽屉的样式。颜色、圆角用 DSH 的 --dsw-* 变量，跟着深浅色走；宽度照输入框卡片算。
+ * 抽屉的样式。外壳和面板照 DSH 原生排队抽屉的变量和尺寸；颜色用 DSH 的 --dsw-* 变量，跟着深浅色走。
  * 不放关闭用的小叉，不做悬停才出现的东西。
  */
 const MODEL_SWITCH_CSS = `
-.dwb-msw-drawer{flex:none;box-sizing:border-box;container-type:inline-size;margin:0 auto calc(0px - var(--dsh-composer-stack-gap,6px) - 56px);width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - 12px);max-width:calc(var(--dsh-composer-card-max-width,952px) - 12px);border-radius:var(--dsw-radius-panel);background:var(--dsw-specific-login-input);box-shadow:0 0 0 .5px var(--dsw-alias-border-l2)}
+.dwb-msw-drawer{box-sizing:border-box;flex:none;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));max-width:calc(var(--dsh-composer-card-max-width) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto calc(0px - var(--dsh-composer-stack-gap) - 3px);padding:0 var(--dsh-composer-dock-inset)}
+.dwb-msw-panel{position:relative;isolation:isolate;overflow:hidden;container-type:inline-size;width:100%;padding:2px 0;border-radius:var(--dsw-radius-lg) var(--dsw-radius-lg) 0 0;visibility:hidden;transition:visibility 0s linear 180ms}
+.dwb-msw-drawer[data-open] .dwb-msw-panel{visibility:visible;transition-delay:0s}
+.dwb-msw-panel::before{position:absolute;z-index:-1;inset:0;border-radius:inherit;background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);content:'';pointer-events:none}
+.dwb-msw-panel::after{position:absolute;inset:0;border:.5px solid var(--dsw-alias-border-l1);border-bottom:none;border-radius:inherit;content:'';pointer-events:none}
 .dwb-msw-grow{display:grid;grid-template-rows:0fr;transition:grid-template-rows 180ms ease-out}
 .dwb-msw-drawer[data-open] .dwb-msw-grow{grid-template-rows:1fr}
-.dwb-msw-clip{overflow:hidden;min-height:0;visibility:hidden;transition:visibility 0s linear 180ms}
-.dwb-msw-drawer[data-open] .dwb-msw-clip{visibility:visible;transition-delay:0s}
+.dwb-msw-clip{overflow:hidden;min-height:0}
 .dwb-msw-body{display:grid;gap:8px;align-content:center;padding:10px 12px}
-.dwb-msw-tail{height:56px}
 .dwb-msw-text{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .dwb-msw-status{display:flex;align-items:center;gap:6px;margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .dwb-msw-status[data-tone=error]{color:var(--dsw-alias-state-error-primary)}
@@ -109,14 +112,17 @@ function modelSwitchHintOnStorage(event) {
 /**
  * 「不再提示」的读写：抽屉里的按钮和模型页的开关共用这一个。读同一个 localStorage 键，点一下立刻生效，不进「保存」。
  */
+function modelSwitchStorage() {
+  try { return globalThis.localStorage } catch { return undefined }
+}
 const modelSwitchHint = {
-  getSnapshot: () => modelSwitchHintMemory ?? modelSwitchHintOff(globalThis.localStorage),
+  getSnapshot: () => modelSwitchHintMemory ?? modelSwitchHintOff(modelSwitchStorage()),
   subscribe: (listener) => {
     modelSwitchHintListeners.add(listener)
     return () => { modelSwitchHintListeners.delete(listener) }
   },
   set: (off) => {
-    const written = modelSwitchWriteHintOff(globalThis.localStorage, off)
+    const written = modelSwitchWriteHintOff(modelSwitchStorage(), off)
     modelSwitchHintMemory = written ? undefined : off
     modelSwitchHintNotify()
   },
@@ -135,6 +141,7 @@ let modelSwitchConfigSnapshot = { ready: false, minReloadTokens: undefined }
 
 /** 正在读配置。 */
 let modelSwitchConfigLoading = false
+let modelSwitchConfigGeneration = 0
 
 /** 通知订阅者：门槛读到了。 */
 function modelSwitchConfigNotify() {
@@ -153,6 +160,7 @@ const modelSwitchConfig = {
   },
   load: () => {
     if (modelSwitchConfigLoading || modelSwitchConfigSnapshot.ready) return
+    const generation = ++modelSwitchConfigGeneration
     modelSwitchConfigLoading = true
     void (async () => {
       let minReloadTokens
@@ -166,6 +174,7 @@ const modelSwitchConfig = {
       } catch {
         // 读不到配置：不知道门槛，抽屉照旧出现。
       }
+      if (generation !== modelSwitchConfigGeneration) return
       modelSwitchConfigLoading = false
       modelSwitchConfigSnapshot = { ready: true, minReloadTokens }
       modelSwitchConfigNotify()
@@ -177,6 +186,12 @@ const modelSwitchConfig = {
 
 /** 按会话记「这一对已经不再显示」（压缩成功过，或压缩不了）；只记在内存里，刷新后可能再出现一次。 */
 const modelSwitchDismissed = new Map()
+const modelSwitchOperations = new Map()
+const modelSwitchWatchers = new Set()
+function watchModelSwitchOperation(listener) {
+  modelSwitchWatchers.add(listener)
+  return () => modelSwitchWatchers.delete(listener)
+}
 
 /**
  * 这个会话里已经不再显示的那些对。
@@ -286,26 +301,48 @@ function modelSwitchAfterPaint(callback) {
 const modelSwitchNoopSubscribe = () => () => {}
 
 /**
- * 模型菜单里显示的名字：读一次模型目录，读不到就用模型 ID。
- * @param {{ctx: object}} app 入口上下文。
- * @returns {unknown} 目录的 value；还没读到是 undefined。
+ * 同一连接里打开的抽屉共享目录，跟随 DSH 模型菜单的通知刷新。最后一个抽屉收回后丢掉目录。
+ * @param {object} ctx 客户端上下文。remote.models 每次读取都可能是新代理。
+ * @returns {object} 给 useSyncExternalStore 的目录订阅。
  */
-function useModelSwitchCatalog(app) {
-  const [catalog, setCatalog] = useState(undefined)
-  useEffect(() => {
-    let live = true
-    const load = async () => {
-      try {
-        const result = await app.ctx.remote.session.modelCatalog()
-        if (live && result !== null && typeof result === 'object' && result.ok === true) setCatalog(result.value)
-      } catch {
-        // 读不到目录：模型名用模型 ID。
+function createModelSwitchCatalog(ctx) {
+  const listeners = new Set()
+  let disposers = []
+  let generation = 0
+  let catalog
+  async function refresh() {
+    const request = ++generation
+    let result
+    try { result = await ctx.remote.models.catalog() } catch { /* 读不到时仍可按模型 ID 换回。 */ }
+    if (request !== generation) return
+    catalog = result?.ok === true ? result.value : undefined
+    for (const listener of listeners) listener()
+  }
+  return {
+    getSnapshot: () => catalog,
+    subscribe(listener) {
+      listeners.add(listener)
+      if (listeners.size === 1) {
+        disposers = [
+          ctx.on('connection/reset', refresh),
+          ctx.remote.$on('llm/adapters-updated', refresh),
+          ctx.remote.$on('llm/models-updated', refresh),
+          ctx.remote.$on('settings/document-updated', refresh),
+          ctx.remote.$on('credentials/record-updated', refresh),
+          ctx.remote.$on('credentials/reference-updated', refresh),
+        ]
+        void refresh()
       }
-    }
-    void load()
-    return () => { live = false }
-  }, [app])
-  return catalog
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size) return
+        generation++
+        catalog = undefined
+        for (const dispose of disposers) dispose()
+        disposers = []
+      }
+    },
+  }
 }
 
 /**
@@ -341,11 +378,15 @@ function ModelSwitchDrawer({ app, sessionId, view, reloadTokens }) {
   const t = app.t
   const hintOff = useSyncExternalStore(modelSwitchHint.subscribe, modelSwitchHint.getSnapshot)
   const config = useSyncExternalStore(modelSwitchConfig.subscribe, modelSwitchConfig.getSnapshot)
-  const catalog = useModelSwitchCatalog(app)
   const dismissed = modelSwitchDismissedOf(sessionId)
   const [, bump] = useState(0)
   // idle | compacting | reverting
-  const [phase, setPhase] = useState('idle')
+  const phase = useSyncExternalStore(watchModelSwitchOperation, () => modelSwitchOperations.get(sessionId) ?? 'idle')
+  const setPhase = value => {
+    if (value === 'idle') modelSwitchOperations.delete(sessionId)
+    else modelSwitchOperations.set(sessionId, value)
+    for (const listener of modelSwitchWatchers) listener()
+  }
   const [failure, setFailure] = useState(undefined)
   // 正在显示「压缩不了」那句说明的那一对；说明显示约 4 秒后收起。
   const [notice, setNotice] = useState(null)
@@ -362,6 +403,8 @@ function ModelSwitchDrawer({ app, sessionId, view, reloadTokens }) {
   // shown：抽屉还在页面上（收回动画放完才卸载）；open：data-open，滑出还是收回。
   const [shown, setShown] = useState(wanted)
   const [open, setOpen] = useState(false)
+  const directory = app.modelSwitchCatalog
+  const catalog = useSyncExternalStore(shown || present ? directory.subscribe : modelSwitchNoopSubscribe, directory.getSnapshot)
 
   // 出现：先挂上 DOM（收起状态），下一帧再打开，滑出的过渡才会跑。
   useEffect(() => {
@@ -375,7 +418,6 @@ function ModelSwitchDrawer({ app, sessionId, view, reloadTokens }) {
   useEffect(() => {
     if (present) return undefined
     setOpen(false)
-    setPhase('idle')
     setFailure(undefined)
     if (modelSwitchMotionOff()) {
       setShown(false)
@@ -397,10 +439,10 @@ function ModelSwitchDrawer({ app, sessionId, view, reloadTokens }) {
 
   const busy = phase !== 'idle'
   const nextName = modelSwitchCatalogName(catalog, next)
-  const lastName = modelSwitchCatalogName(catalog, lastUsed)
+  const lastName = modelSwitchCatalogName(catalog, lastUsed, { hideMissing: true })
 
   const onCompact = async () => {
-    if (busy) return
+    if (modelSwitchOperations.has(sessionId)) return
     setPhase('compacting')
     setFailure(undefined)
     // 按下之前最近一次 compaction/end：之后只认比它新的结束事件，免得把上一次留下的错误当这次的原因。
@@ -429,7 +471,7 @@ function ModelSwitchDrawer({ app, sessionId, view, reloadTokens }) {
   }
 
   const onRevert = async () => {
-    if (busy || lastUsed === null) return
+    if (modelSwitchOperations.has(sessionId) || lastUsed === null) return
     setPhase('reverting')
     setFailure(undefined)
     let failed = false
@@ -463,28 +505,28 @@ function ModelSwitchDrawer({ app, sessionId, view, reloadTokens }) {
     className: 'dwb-msw-drawer', 'data-open': open ? '' : undefined,
     'data-testid': 'dwb-model-switch', 'aria-label': t('modelSwitch.label'),
   },
-    h('div', { className: 'dwb-msw-grow' },
-      h('div', { className: 'dwb-msw-clip' },
-        h('div', { className: 'dwb-msw-body' },
-          // 压缩不了：只显示这一句，没有正文和按钮。
-          holding
-            ? h('p', { className: 'dwb-msw-status', role: 'status' }, t('modelSwitch.compactableTooShort'))
-            : h(Fragment, null,
-              h('p', { className: 'dwb-msw-text' }, modelSwitchBodyText(t, { model: nextName, reloadTokens, lang: modelSwitchLang(app) })),
-              phase === 'compacting'
-                ? h('p', { className: 'dwb-msw-status', role: 'status' },
-                  h('span', { className: 'dwb-msw-spin', 'aria-hidden': true }, h(ui.IconLoadingOutlineRegular, { size: 14 })),
-                  t('modelSwitch.compacting'))
-                : failure !== undefined && failure.pair === pair
-                  ? h('p', { className: 'dwb-msw-status', 'data-tone': 'error', role: 'alert' },
-                    modelSwitchFailureText(t, failure.kind, failure.reason))
-                  : null,
-              h('div', { className: 'dwb-msw-actions' },
-                h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: onCompact }, t('modelSwitch.compact')),
-                h(ui.Button, { variant: 'outline', size: 'sm', className: 'dwb-msw-swap', disabled: busy, onClick: onRevert },
-                  t('modelSwitch.revert'), ' ', h('span', { className: 'dwb-msw-swap-model' }, lastName)),
-                h(ui.Button, { variant: 'ghost', size: 'sm', disabled: busy, onClick: onNever }, t('modelSwitch.never'))))))),
-    h('div', { className: 'dwb-msw-tail', 'aria-hidden': true }))
+    h('div', { className: 'dwb-msw-panel' },
+      h('div', { className: 'dwb-msw-grow' },
+        h('div', { className: 'dwb-msw-clip' },
+          h('div', { className: 'dwb-msw-body' },
+            // 压缩不了：只显示这一句，没有正文和按钮。
+            holding
+              ? h('p', { className: 'dwb-msw-status', role: 'status' }, t('modelSwitch.compactableTooShort'))
+              : h(Fragment, null,
+                h('p', { className: 'dwb-msw-text' }, modelSwitchBodyText(t, { model: nextName, reloadTokens, lang: modelSwitchLang(app) })),
+                phase === 'compacting'
+                  ? h('p', { className: 'dwb-msw-status', role: 'status' },
+                    h('span', { className: 'dwb-msw-spin', 'aria-hidden': true }, h(ui.IconLoadingOutlineRegular, { size: 14 })),
+                    t('modelSwitch.compacting'))
+                  : failure !== undefined && failure.pair === pair
+                    ? h('p', { className: 'dwb-msw-status', 'data-tone': 'error', role: 'alert' },
+                      modelSwitchFailureText(t, failure.kind, failure.reason))
+                    : null,
+                h('div', { className: 'dwb-msw-actions' },
+                  h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: onCompact }, t('modelSwitch.compact')),
+                  lastName === '' ? null : h(ui.Button, { variant: 'outline', size: 'sm', className: 'dwb-msw-swap', disabled: busy, onClick: onRevert },
+                    t('modelSwitch.revert'), ' ', h('span', { className: 'dwb-msw-swap-model' }, lastName)),
+                  h(ui.Button, { variant: 'ghost', size: 'sm', disabled: busy, onClick: onNever }, t('modelSwitch.never')))))))))
 }
 
 // ---------- dock 条目 ----------
@@ -571,11 +613,17 @@ function ModelSwitchToggle({ app }) {
  */
 function applyModelSwitch(app) {
   const { ctx } = app
+  const dockApp = { ...app, modelSwitchCatalog: createModelSwitchCatalog(ctx) }
   modelSwitchConfig.load()
   const disposers = [
+    () => {
+      modelSwitchConfigGeneration++
+      modelSwitchConfigLoading = false
+      modelSwitchConfigSnapshot = { ready: false, minReloadTokens: undefined }
+    },
     ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
       { name: 'conversation.input.dock', id: 'dsh-workbench-model-switch', order: MODEL_SWITCH_ORDER, locale: '@miint-sunny/dsh-workbench' },
-      (props) => h(ModelSwitchDock, { ...props, app }))),
+      (props) => h(ModelSwitchDock, { ...props, app: dockApp }))),
     mountModuleStyle('dsh-workbench-model-switch', MODEL_SWITCH_CSS),
   ]
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

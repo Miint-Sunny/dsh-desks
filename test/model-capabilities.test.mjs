@@ -5,9 +5,9 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { capabilityKey, capabilityKeys } from '../lib/model-key.js'
-import { CURATED_CAPABILITIES, diffModelCapabilities, endpointKey, generalCapabilities, knownCapabilities, withKnownCapabilities } from '../lib/model-settings/capabilities.js'
+import { CURATED_CAPABILITIES, diffModelCapabilities, endpointKey, generalCapabilities, knownCapabilities, officialPriceFor, withKnownCapabilities } from '../lib/model-settings/capabilities.js'
 import { GENERATED_CAPABILITIES } from '../lib/model-settings/capabilities-generated.js'
-import { curatedConflicts, diffCapabilities, endpointNarrowings, moduleText, modelsDevCapabilities, normalizeModel, normalizeOpenRouterModel, openRouterCapabilities } from '../scripts/model-capabilities.mjs'
+import { MAKER_PLATFORMS, buildCapabilityData, curatedConflicts, diffCapabilities, endpointNarrowings, moduleText, modelsDevCapabilities, normalizeModel, normalizeOpenRouterModel, officialPrice, officialPrices, openRouterCapabilities, priceTuple } from '../scripts/model-capabilities.mjs'
 import { addPickedModels, adoptCandidate } from '../src/client/model-settings/models.js'
 import { officialLine } from '../lib/compaction-policy.js'
 
@@ -218,7 +218,7 @@ test('每周比对：任何一个来源没有取到模型时不算成功，已�
   // 脚本按自己的位置找数据文件，所以在临时目录里照仓库的相对位置摆一份，跑真正的入口。
   const dir = mkdtempSync(join(tmpdir(), 'dwb-capabilities-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const files = ['scripts/model-capabilities.mjs', 'lib/model-key.js', 'lib/model-settings/capabilities.js', 'lib/model-settings/capabilities-generated.js', 'lib/model-settings/capabilities-source.js']
+  const files = ['scripts/model-capabilities.mjs', 'lib/data-dir.js', 'lib/model-key.js', 'lib/model-settings/capabilities.js', 'lib/model-settings/capabilities-generated.js', 'lib/model-settings/capabilities-source.js']
   for (const path of files) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     copyFileSync(new URL(`../${path}`, import.meta.url), join(dir, path))
@@ -243,6 +243,13 @@ test('每周比对：任何一个来源没有取到模型时不算成功，已�
     assert.equal(readFileSync(data, 'utf8'), before, label)
     assert.match(result.stderr, /没有取到任何模型/, label)
   }
+  for (const extra of [[], ['2026-14-12'], ['2026-02-29']]) {
+    writeFileSync(modelsDevFile, JSON.stringify(tracked))
+    writeFileSync(openRouterFile, JSON.stringify(listed))
+    const result = spawnSync(process.execPath, ['scripts/model-capabilities.mjs', 'update', '--input', modelsDevFile, '--openrouter', openRouterFile, '--date', ...extra], { cwd: dir, encoding: 'utf8' })
+    assert.notEqual(result.status, 0)
+    assert.equal(readFileSync(data, 'utf8'), before)
+  }
   const ok = update(tracked, listed)
   assert.equal(ok.status, 0, ok.stderr)
   const written = readFileSync(data, 'utf8')
@@ -251,9 +258,10 @@ test('每周比对：任何一个来源没有取到模型时不算成功，已�
   assert.match(written, /"relay\.example": \{\n {8}"deepseek-x": \{"input":\["text"\]\}/, '这家中转只收文本，按地址记下')
 })
 
-test('chore#295 kimi-k3.1-pro-prime 按 K3 系列的官方档位预填，不带官方没有的 medium', () => {
-  assert.deepEqual(knownCapabilities('kimi-k3.1-pro-prime').reasoningEfforts, { low: 'low', high: 'high', max: 'max' })
-  assert.equal(knownCapabilities('kimi-k3.1-pro-prime').contextWindow, 1000000)
+test('kimi-k3.1-pro-prime 的同系列暂定值在生成表收录时让位', () => {
+  const generated = GENERATED_MODELS['kimi-k3.1-pro-prime']
+  assert.deepEqual(knownCapabilities('kimi-k3.1-pro-prime').reasoningEfforts, generated.reasoningEfforts)
+  assert.equal(knownCapabilities('kimi-k3.1-pro-prime').contextWindow, generated.contextWindow)
 })
 
 test('feat#298 中转站的变体按原模型查：去掉厂商前缀、冒号后的路由标记和 -abliterated、-free 这类标记，-flash、-highspeed 这类型号不去掉', () => {
@@ -406,6 +414,51 @@ test('feat#301 手写官方条目：Muse 全系（ember 1.1/1.0、wonder、spark
     assert.equal(glimmer.contextWindow, 131072, id)
     assert.deepEqual(glimmer.input, ['text', 'image'], id)
     assert.deepEqual(glimmer.reasoningEfforts, openFour, id)
+  }
+})
+
+test('feat#356 gpt-6.3-astra 暂按 gpt-6.2-astra 的能力和官方价格记录', () => {
+  const cap = knownCapabilities('gpt-6.3-astra')
+  assert.ok(cap, 'gpt-6.3-astra 应命中手写能力条目')
+  assert.deepEqual({
+    contextWindow: cap.contextWindow,
+    maxTokens: cap.maxTokens,
+    input: cap.input,
+    reasoningEfforts: cap.reasoningEfforts,
+  }, {
+    contextWindow: 1050000,
+    maxTokens: 128000,
+    input: ['text', 'image'],
+    reasoningEfforts: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
+  })
+  assert.deepEqual(officialPriceFor('gpt-6.3-astra'), {
+    cur: 'USD', rates: [8, 0.4, 40, 10], tiers: [[272000, [16, 0.8, 60, 20]]],
+    from: 'openai', source: 'https://developers.openai.com/api/docs/models/gpt-6.3-astra',
+  })
+  const curated = CURATED_CAPABILITIES.find(entry => entry.ids?.includes('gpt-6.3-astra'))
+  assert.equal(curated.checked, '2026-12-12')
+  assert.equal(curated.source, 'https://developers.openai.com/api/docs/models/gpt-6.3-astra')
+  const comparable = capability => ({
+    contextWindow: capability.contextWindow,
+    maxTokens: capability.maxTokens,
+    input: capability.input,
+    reasoningEfforts: capability.reasoningEfforts,
+    price: { cur: capability.price.cur, rates: capability.price.rates, tiers: capability.price.tiers, from: capability.price.from },
+  })
+  assert.deepEqual(comparable(knownCapabilities('gpt-6.3-astra')), comparable(knownCapabilities('gpt-6.2-astra')))
+})
+
+test('feat#356 gpt-6.2-astra 的渠道收窄不串到 gpt-6.3-astra', () => {
+  const legacyEndpoints = Object.entries(NARROWED).filter(([, models]) => Object.hasOwn(models, 'gpt-6.2-astra'))
+  assert.deepEqual(legacyEndpoints.map(([endpoint, models]) => [endpoint, models['gpt-6.2-astra']]), [
+    ['api.kunavo.com', { input: ['text'] }],
+    ['api.llmgateway.io', { contextWindow: 921600 }],
+    ['nano-gpt.com/api', { contextWindow: 922000 }],
+  ])
+  const general = knownCapabilities('gpt-6.3-astra')
+  for (const [endpoint] of legacyEndpoints) {
+    const url = `https://${endpoint}/v1`
+    assert.deepEqual(knownCapabilities('gpt-6.3-astra', url), general, `${endpoint} 的 6.2 覆盖不能影响 6.3`)
   }
 })
 
@@ -670,4 +723,262 @@ test('feat#301 审查修复：diffModelCapabilities 的 inputKey 限定为 input
   const filled = withKnownCapabilities({ id: 'MiniMax-M4' }, 'pi-ai', 'maxTokens')
   assert.equal('maxTokens' in filled, false, 'withKnownCapabilities 也不得写入 maxTokens')
   assert.deepEqual(filled.input, ['text', 'image'])
+})
+
+test('feat#338 第一步：原厂标价提取规则（MAKER_PLATFORMS、国内优先、非 deprecated 优先、长上下文档位递增、缓存写入第四位）', () => {
+  const mk = (id, cost, extra = {}) => ({ id, cost, ...extra })
+  assert.equal(MAKER_PLATFORMS['minimax-cn'], 'minimax')
+  assert.equal(MAKER_PLATFORMS.deepseek, 'deepseek')
+
+  const api = {
+    'alibaba-cn': { models: {
+      'deepseek-v4.1-flash': mk('deepseek-v4.1-flash', { input: 0.29, output: 1.19 }, { canonical_model_id: 'deepseek/deepseek-v4.1-flash' }),
+      'qwen-long': mk('qwen-long', { input: 0.07, output: 0.28 }),
+      // 阿里云在 TRACKED_PROVIDERS[0] 中排在 stepfun 前面，但它托管的 stepfun/step-5 绝不能抢原厂标价。
+      'step-5': mk('step-5', { input: 9.9, output: 19.9 }, { canonical_model_id: 'stepfun/step-5' }),
+    } },
+    stepfun: { models: { 'step-5': mk('step-5', { input: 0.5, output: 2, cache_read: 0.1 }, { canonical_model_id: 'stepfun/step-5' }) } },
+    deepseek: { models: { 'deepseek-flash': mk('deepseek-flash', { input: 0.15, output: 0.6, cache_read: 0.003 }, { canonical_model_id: 'deepseek/deepseek-flash' }) } },
+    anthropic: { models: { 'claude-opus-5-5': mk('claude-opus-5-5', { input: 4, output: 20, cache_read: 0.2, cache_write: 5 }) } },
+    'minimax-cn': { models: { 'MiniMax-M4': mk('MiniMax-M4', { input: 0.7491, output: 2.9963, cache_read: 0.0449 }, { canonical_model_id: 'minimax/MiniMax-M4' }) } },
+    minimax: { models: {
+      'MiniMax-M4': mk('MiniMax-M4', { input: 0.8, output: 3.1 }, { canonical_model_id: 'minimax/MiniMax-M4' }),
+      'MiniMax-M2': mk('MiniMax-M2', { input: 0.3, output: 1.2 }),
+    } },
+    zhipuai: { models: { 'glm-old': mk('glm-old', { input: 9, output: 9 }, { status: 'deprecated' }) } },
+    zai: { models: { 'glm-old': mk('glm-old', { input: 1, output: 2 }) } },
+    'opencode-go': { models: { 'free-only': mk('free-only', { input: 0, output: 0 }) } },
+    openrouter: { models: { 'muse-x': mk('muse-x', { input: 1, output: 2 }) } },
+  }
+  const prices = officialPrices(api)
+  assert.deepEqual(Object.keys(prices), ['claude-opus-5.5', 'deepseek-flash', 'glm-old', 'minimax-m2', 'minimax-m4', 'qwen-long', 'step-5'])
+  assert.deepEqual(prices['deepseek-flash'], { cur: 'USD', rates: [0.15, 0.003, 0.6], from: 'deepseek' })
+  assert.deepEqual(prices['claude-opus-5.5'], { cur: 'USD', rates: [4, 0.2, 20, 5], from: 'anthropic' })
+  assert.deepEqual(prices['minimax-m4'], { cur: 'USD', rates: [0.7491, 0.0449, 2.9963], from: 'minimax-cn' })
+  assert.deepEqual(prices['minimax-m2'], { cur: 'USD', rates: [0.3, 0.3, 1.2], from: 'minimax' })
+  assert.deepEqual(prices['glm-old'], { cur: 'USD', rates: [1, 1, 2], from: 'zai' })
+  assert.deepEqual(prices['step-5'], { cur: 'USD', rates: [0.5, 0.1, 2], from: 'stepfun' })
+
+  const tiered = officialPrice(mk('muse-ember-1.0', {
+    input: 0.1, output: 0.5, cache_read: 0.004,
+    tiers: [
+      { input: 0.6, output: 3, tier: { type: 'context', size: 500000 } },
+      { input: 0.3, output: 1.5, cache_read: 0.012, tier: { type: 'context', size: 200000 } },
+      { input: 9, output: 9, tier: { type: 'time', size: 1 } },
+    ],
+  }), 'meta')
+  assert.deepEqual(tiered, { cur: 'USD', rates: [0.1, 0.004, 0.5], tiers: [[200000, [0.3, 0.012, 1.5]], [500000, [0.6, 0.6, 3]]], from: 'meta' })
+  assert.equal(priceTuple({ input: 1 }), undefined)
+  assert.equal(priceTuple(undefined), undefined)
+  assert.deepEqual(priceTuple({ input: 1, output: 2, cache_write: 0 }), [1, 1, 2])
+  assert.deepEqual(officialPrices({ anthropic: { models: { a: mk('a', undefined), 'b:x': mk('b:x', { input: 1, output: 1 }) } } }), {})
+})
+
+test('feat#338 第一步：buildCapabilityData 合入原厂价、查表支持变体回退原模型价，且预填/diff 永不把 price 写入模型行', () => {
+  const modelsDevApi = {
+    'alibaba-cn': {
+      api: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      models: {
+        // 阿里云托管的 step-5 窗口更小且标价不同，但原厂价必须仍取 stepfun。
+        'step-5': { id: 'step-5', canonical_model_id: 'stepfun/step-5', limit: { context: 128000 }, modalities: { input: ['text', 'image'] }, cost: { input: 9.9, output: 19.9 } },
+      },
+    },
+    stepfun: {
+      api: 'https://api.stepfun.com/v1',
+      models: {
+        'step-5': { id: 'step-5', canonical_model_id: 'stepfun/step-5', limit: { context: 256000 }, modalities: { input: ['text', 'image'] }, cost: { input: 0.5, output: 2, cache_read: 0.1 } },
+        // 只有价格没有能力字段的原厂模型也不应被丢弃。
+        'step-price-only': { id: 'step-price-only', cost: { input: 0.2, output: 0.8 } },
+      },
+    },
+    'opencode-go': {
+      api: 'https://opencode.ai/inference/go/v1',
+      models: {
+        // 变体条目只限了窗口，没有原厂标价；查表时保留 64000 窗口，并沿 capabilityKeys 回退到原模型 step-5 的价格。
+        'step-5-free': { id: 'step-5-free', limit: { context: 64000 }, modalities: { input: ['text'] }, cost: { input: 0, output: 0 } },
+      },
+    },
+    relay: {
+      api: 'https://relay.example/v1',
+      models: {
+        'step-5': { id: 'step-5', limit: { context: 64000 }, modalities: { input: ['text'] }, cost: { input: 77, output: 88 } },
+      },
+    },
+  }
+  const openRouterList = {
+    data: [{ id: 'vendor/or-only-z', context_length: 100000, pricing: { prompt: '0.000001', completion: '0.000002' } }],
+  }
+  const dataset = buildCapabilityData(modelsDevApi, openRouterList, { generated: '2026-12-10' })
+
+  assert.deepEqual(dataset.modelsDev.models['step-5'].price, { cur: 'USD', rates: [0.5, 0.1, 2], from: 'stepfun' })
+  assert.deepEqual(dataset.modelsDev.models['step-price-only'], { price: { cur: 'USD', rates: [0.2, 0.2, 0.8], from: 'stepfun' } })
+  assert.equal('price' in dataset.modelsDev.models['step-5-free'], false, 'OpenCode Go 非原厂平台不写入价格')
+  assert.equal('price' in dataset.openRouter.models['or-only-z'], false, 'OpenRouter 不写入原厂价格')
+
+  // 查表返回完整 price（附带 source），且返回克隆副本不被调用方篡改。
+  const cap = knownCapabilities('step-5', 'https://relay.example/v1', dataset)
+  assert.equal(cap.contextWindow, 64000, '按地址收窄窗口照旧生效')
+  assert.deepEqual(cap.input, ['text'])
+  assert.deepEqual(cap.price, { cur: 'USD', rates: [0.5, 0.1, 2], from: 'stepfun', source: 'https://models.dev/api.json' }, '按地址收窄不丢原厂价')
+  cap.price.rates[0] = 999
+  assert.equal(officialPriceFor('step-5', dataset).rates[0], 0.5, '修改返回值不得污染数据集')
+
+  // 变体保留自己的窗口，价格回退到原模型。
+  const freeCap = generalCapabilities('step-5-free', dataset)
+  assert.equal(freeCap.contextWindow, 64000)
+  assert.deepEqual(freeCap.price, { cur: 'USD', rates: [0.5, 0.1, 2], from: 'stepfun', source: 'https://models.dev/api.json' })
+  assert.deepEqual(officialPriceFor('vendor/step-5-free:nitro', dataset), freeCap.price)
+  assert.equal(officialPriceFor('or-only-z', dataset), undefined)
+  assert.equal(officialPriceFor('constructor', dataset), undefined)
+  assert.equal(officialPriceFor('', dataset), undefined)
+
+  // 预填和 diff 永不把 price / cost 写进模型行。
+  const filled = withKnownCapabilities({ id: 'step-5' }, 'pi-ai', 'input', undefined, dataset)
+  assert.equal('price' in filled, false)
+  assert.equal('cost' in filled, false)
+  const plan = diffModelCapabilities([{ id: 'step-5', contextWindow: 128000, input: ['text', 'image'] }], dataset, { provider: 'stepfun', family: 'pi-ai' })
+  assert.equal(plan.changes.some(item => item.field === 'price' || item.field === 'cost'), false)
+
+  // curatedConflicts 比对价格差异时忽略 source/checked/freeUntil 元数据。
+  const curatedSample = [
+    { ids: ['step-5'], price: { cur: 'USD', rates: [0.5, 0.1, 2], from: 'stepfun', source: 'https://stepfun.com/pricing', checked: '2026-12-10', freeUntil: '2026-12-15' }, source: 'https://stepfun.com', checked: '2026-12-10' },
+    { ids: ['step-price-only'], price: { cur: 'USD', rates: [0.3, 0.3, 0.9], from: 'stepfun', source: 'https://stepfun.com/pricing', checked: '2026-12-10' }, source: 'https://stepfun.com', checked: '2026-12-10' },
+  ]
+  assert.deepEqual(curatedConflicts(dataset.modelsDev.models, curatedSample).map(item => `${item.key} ${item.field}`), ['step-price-only price'])
+})
+
+test('feat#338 第二步：随包数据含原厂价且结构全部合格，手写官方价格覆盖两台在用缺失模型、免费期与人民币币种，无公开价模型明确留空', () => {
+  const pricedInGenerated = Object.entries(GENERATED_CAPABILITIES.modelsDev.models).filter(([, fields]) => fields.price !== undefined)
+  assert.ok(pricedInGenerated.length >= 260, `modelsDev 随包原厂价只有 ${pricedInGenerated.length} 条`)
+  const validTuple = value => Array.isArray(value) && (value.length === 3 || value.length === 4) && value.every(x => typeof x === 'number' && Number.isFinite(x) && x >= 0)
+  for (const [key, fields] of pricedInGenerated) {
+    const p = fields.price
+    assert.ok(p.cur === 'USD' || p.cur === 'CNY', key)
+    assert.ok(validTuple(p.rates), key)
+    assert.equal(typeof p.from, 'string', key)
+    assert.ok(p.from.length > 0, key)
+    const starts = (p.tiers ?? []).map(([size, tuple]) => { assert.ok(validTuple(tuple), key); return size })
+    for (let i = 1; i < starts.length; i++) assert.ok(starts[i] > starts[i - 1], key)
+  }
+  // OpenRouter 段不带原厂价。
+  assert.deepEqual(Object.keys(GENERATED_CAPABILITIES.openRouter.models).filter(key => GENERATED_CAPABILITIES.openRouter.models[key].price !== undefined), [])
+
+  // CURATED_CAPABILITIES 里凡是手写价格的条目都必须带合法 source、checked，且解析结果不泄露 checked。
+  for (const entry of CURATED_CAPABILITIES) {
+    if (entry.price === undefined || entry.price === null) continue
+    assert.ok(entry.price.cur === 'USD' || entry.price.cur === 'CNY', entry.source)
+    assert.ok(validTuple(entry.price.rates), entry.source)
+    assert.match(entry.price.source, /^https:\/\//, entry.source)
+    assert.match(String(entry.price.checked), /^\d{4}-\d{2}-\d{2}$/, entry.source)
+    if (entry.price.freeUntil !== undefined) assert.match(entry.price.freeUntil, /^\d{4}-\d{2}-\d{2}$/, entry.source)
+    for (const id of entry.ids ?? []) {
+      const p = officialPriceFor(id)
+      assert.ok(p, `${id} 应解析出价格`)
+      assert.equal('checked' in p, false, `${id} price 不得暴露 checked`)
+      assert.match(p.source, /^https:\/\//, `${id} price 应带出处`)
+    }
+  }
+
+  // 1) 免费期模型：记正式版原厂价并标免费期截止日。
+  for (const id of ['muse-ember-1.1', 'muse-ember-1.1-free', 'opencode/muse-ember-1.1-free']) {
+    const p = officialPriceFor(id)
+    assert.deepEqual(p.rates, [0.07, 0.002, 0.35], id)
+    assert.equal(p.cur, 'USD', id)
+    assert.equal(p.freeUntil, '2026-12-15', id)
+    assert.equal(p.source, 'https://dev.meta.ai/docs/pricing-rate-limits', id)
+  }
+  for (const id of ['subq-savant-1.4-free', 'subq-savant-1.4']) {
+    const p = officialPriceFor(id)
+    assert.deepEqual(p.rates, [0.1, 0.01, 0.5], id)
+    assert.equal(p.cur, 'USD', id)
+    assert.equal(p.freeUntil, '2026-12-13', id)
+    assert.equal(p.source, 'https://subq.ai/', id)
+  }
+  // muse-ember 裸别名（OpenRouter 指向 1.0）保留 1.0 的长上下文分档价，无免费期。
+  assert.deepEqual(officialPriceFor('muse-ember').rates, [0.1, 0.004, 0.5])
+  assert.deepEqual(officialPriceFor('muse-ember').tiers, [[200000, [0.3, 0.012, 1.5]]])
+  assert.equal(officialPriceFor('muse-ember').freeUntil, undefined)
+  assert.deepEqual(officialPriceFor('muse-wonder').rates, [4, 0.2, 20])
+
+  // 2) DeepSeek V4.1 Flash 及其中转/免费变体（deepseek-v4.1-flash-free 仍保留 200K 窗口）。
+  for (const id of ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-free', 'deepseek/deepseek-v4.1-flash-abliterated:nitro']) {
+    assert.deepEqual(officialPriceFor(id).rates, [0.15, 0.003, 0.6], id)
+  }
+  assert.equal(knownCapabilities('deepseek-v4.1-flash-free').contextWindow, 200000)
+
+  // 3) OpenAI Cyber / chat-latest。
+  assert.deepEqual(officialPriceFor('gpt-6-cyber').rates, [20, 2, 100, 25])
+  assert.deepEqual(officialPriceFor('gpt-6-cyber').tiers, [[272000, [40, 4, 150, 50]]])
+  assert.deepEqual(officialPriceFor('gpt-5.6-cyber').rates, [12.5, 1.25, 75, 15.625])
+  assert.deepEqual(officialPriceFor('openai/chat-latest').rates, [5, 0.5, 30])
+
+  // 4) 阿里云千问 qwen3.8-27b（官方人民币价，同时不破坏 prefixes: ['qwen'] 的 reasoningEfforts: null）。
+  for (const id of ['qwen3.8-27b', 'qwen/qwen3.8-27b-abliterated', 'qwen/qwen3.8-27b-abliterated:nitro']) {
+    const cap = knownCapabilities(id)
+    assert.equal(cap.reasoningEfforts, undefined, `${id} 仍不得预填推理档位`)
+    assert.equal(cap.price.cur, 'CNY', id)
+    assert.deepEqual(cap.price.rates, [3, 0.6, 12, 3.75], id)
+  }
+
+  // 5) Kimi Coding Plan 别名对应月之暗面国内官方人民币原价（不经 USD 折算）。
+  for (const [id, rates] of [
+    ['k3', [20, 2, 100, 20]],
+    ['k3-256k', [20, 2, 100, 20]],
+    ['k3.1-pro', [13, 1.3, 68, 13]],
+    ['k3.1-pro-highspeed', [26, 1.3, 136, 26]],
+    ['kimi-for-coding-highspeed', [13, 2.6, 54]],
+  ]) {
+    const p = officialPriceFor(id)
+    assert.equal(p.cur, 'CNY', id)
+    assert.deepEqual(p.rates, rates, id)
+  }
+  assert.equal(knownCapabilities('k3-256k').contextWindow, 262144, 'k3-256k 保留自己的 256K 窗口')
+
+  // 6) Venice 官方无审查变体。
+  assert.deepEqual(officialPriceFor('deepseek-v4-1-flash-1017-uncensored').rates, [0.33, 0.00825, 1.32])
+  assert.deepEqual(officialPriceFor('deepseek-v4-1-flash-uncensored').rates, [0.33, 0.00825, 1.32])
+  assert.deepEqual(officialPriceFor('glm-5-3-flash-uncensored').rates, [0.165, 0.033, 0.55])
+
+  // 7) 确认无公开原厂 API 价格的模型绝不臆填价格。
+  for (const id of ['glm-5.3-highspeed', 'kimi-for-coding', 'kimi-k3.1-pro-prime', 'beam-contributor', 'iceman-contributor-free', 'muse-spark-open', 'muse-glimmer-30b', 'muse-image-1.0']) {
+    assert.equal(officialPriceFor(id), undefined, `${id} 无公开原厂 API 价格，不应返回价格`)
+  }
+})
+
+test('千问路由变体继承原模型的窗口和输入类型，保留无推理档位规则', () => {
+  const id = 'qwen/qwen3.8-27b-abliterated:nitro'
+  const base = knownCapabilities('qwen3.8-27b')
+  const variant = knownCapabilities(id)
+  assert.equal(variant.contextWindow, base.contextWindow)
+  assert.deepEqual(variant.input, ['text', 'image'])
+  assert.equal(variant.reasoningEfforts, undefined)
+  assert.equal(diffModelCapabilities([{ id }]).changes.length, diffModelCapabilities([{ id: 'qwen3.8-27b' }]).changes.length)
+})
+
+test('FW2-14 主机与路径中完整占位段匹配地址限制，不能跨段', () => {
+  const id = 'claude-sonnet-4.5'
+  assert.equal(knownCapabilities(id, 'https://sample.snowflakecomputing.com/api/cortex/v1').contextWindow, 200000)
+  for (const host of ['extra.sample.snowflakecomputing.com', 'sample.snowflakecomputing.com.other']) {
+    assert.deepEqual(knownCapabilities(id, 'https://' + host + '/api/cortex'), knownCapabilities(id))
+  }
+  assert.equal(knownCapabilities('gemma-4-31b-it', 'https://api.infomaniak.com/2/ai/1234/v1').contextWindow, 100000)
+})
+
+test('FW2-18 只有来源或价格的模型仍列入能力未知项', () => {
+  for (const id of ['qwen-local-z', 'subq-savant-1.4']) {
+    assert.deepEqual(diffModelCapabilities([{ id }]).unknown, [{ provider: '', model: id }])
+  }
+  assert.ok(officialPriceFor('subq-savant-1.4'))
+})
+
+test('FW2-19 保留原厂价同时补录另一来源的能力', () => {
+  const data = buildCapabilityData({ stepfun: { models: { x: { id: 'x', cost: { input: 1, output: 3 } } } } },
+    { data: [{ id: 'x', context_length: 54321, architecture: { input_modalities: ['text', 'image'] } }] },
+    { generated: '2026-12-10', minModels: 1 })
+  const found = generalCapabilities('x', data)
+  assert.equal(found.contextWindow, 54321)
+  assert.deepEqual(found.input, ['text', 'image'])
+  assert.equal(officialPriceFor('x', data).from, 'stepfun')
+  assert.ok(found.sources.includes(data.modelsDev.source))
+  assert.ok(found.sources.includes(data.openRouter.source))
 })

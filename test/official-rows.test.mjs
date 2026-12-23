@@ -25,6 +25,7 @@ async function startGuard(rows, name = full) {
   const ctx = {
     fiber: { entry: { parent } },
     logger: { warn() {} },
+    get: () => undefined,
     on(event, callback) { assert.equal(event, 'internal/update'); update = callback },
     effect(body) { const dispose = body(); disposers.push(dispose); return dispose },
     provide(key, value) {

@@ -1,16 +1,17 @@
 /**
- * 拆包的测试：清单生成七个小包目录（行、导出、共用片段、LICENSE 和 README），漏行、重行、
- * 漏文件、没有名字的行在写入前报错；`npm run packs` 一条命令出八个 tgz（整包和七个小包），
- * 每个 tgz 里正好是运行要的文件加 LICENSE、README，版本、engines、许可跟整包一样；出包前后
- * 整包的 lib/client.js 和直接 `npm pack` 的 tgz 逐字节不变。
+ * 拆包的测试：清单生成四个台和合集（行归属、导出、宿主文件、语言文件、README、补丁），漏行、重行、漏文件、
+ * 没有名字的行在写入前报错；装到一起按包名能解析到每一行，生成的补丁合在一起混装检查放行、和整包一起时拦下；
+ * `npm run packs` 一条命令出六个 tgz（整包、四个台、合集），每个 tgz 里正好是该带的文件，版本、engines、许可跟
+ * 整包一样；出包前后整包的 lib/client.js 和直接 `npm pack` 的 tgz 逐字节不变。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { dirname, join, posix } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { workbenchBundleConflict } from '../lib/bundle-guard.js'
 import { buildPacks, listTarball, verifyTarball } from '../scripts/build-packs.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -18,7 +19,20 @@ const load = path => readFileSync(join(root, path), 'utf8')
 const manifest = JSON.parse(load('scripts/packs.json'))
 const full = JSON.parse(load('package.json'))
 const configurationDocs = ['docs/configuration.md', 'docs/configuration.en.md']
-const smallNames = Object.keys(manifest.packs).map(slug => '@miint-sunny/dsh-workbench-' + slug)
+const deskEntries = Object.values(manifest.packs)
+const deskNames = deskEntries.map(entry => entry.package)
+const collection = manifest.collection.package
+const allEntries = [...deskEntries, manifest.collection]
+const rowPrefix = 'dsh-workbench-'
+
+/** 每个功能行归哪个台。首次发布以后行不能跨台挪动（只更新一个台的用户会被混装检查拦下），改这里等于发一次不兼容版本。 */
+const OWNERSHIP = {
+  'dsh-session-desk': ['tasks', 'session-cards', 'ask', 'reply', 'organize', 'attention', 'find', 'turn-nav', 'session-title',
+    'session-keys', 'command-palette', 'checkpoints', 'rerun', 'notify', 'keep-awake', 'busy'],
+  'dsh-review-desk': ['review', 'plan', 'git-commands', 'pages', 'browser-viewport'],
+  'dsh-usage-desk': ['model-settings', 'model-switch', 'opencode-session', 'usage', 'quota', 'context', 'compaction'],
+  'dsh-guard-desk': ['approval-rules', 'workspace-trust', 'workspace-folders', 'workspace-guard', 'mcp', 'memory', 'tool-discovery', 'presets'],
+}
 
 function scratch(t) {
   const path = mkdtempSync(join(tmpdir(), 'dwb-packs-'))
@@ -26,156 +40,360 @@ function scratch(t) {
   return path
 }
 
-/** 仓库里一个目录下的全部文件（相对仓库根），npm 总会丢掉的 .DS_Store 不算。 */
-function walk(dir) {
-  return readdirSync(join(root, dir), { recursive: true })
-    .map(path => dir + '/' + path)
-    .filter(path => !path.endsWith('.DS_Store') && statSync(join(root, path)).isFile())
+/** 生成一遍五个包：包名 → 目录。 */
+function generate(t, options = {}) {
+  const output = join(scratch(t), 'packs')
+  return new Map(buildPacks({ output, ...options }).map(({ name, dir }) => [name, dir]))
 }
+
+/** 一个目录下的全部文件（相对那个目录），npm 总会丢掉的 .DS_Store 不算。 */
+function walkIn(base, dir = '') {
+  return readdirSync(join(base, dir), { recursive: true })
+    .map(path => posix.join(dir, path.split('\\').join('/')))
+    .filter(path => !path.endsWith('.DS_Store') && statSync(join(base, path)).isFile())
+}
+const walk = dir => walkIn(root, dir)
+const readIn = (dir, path) => readFileSync(join(dir, path), 'utf8')
+const jsonIn = (dir, path) => JSON.parse(readIn(dir, path))
 const pathsOf = entries => entries.map(entry => entry.path.replace(/^package\//, '')).sort()
 const fileOf = (entries, path) => entries.find(entry => entry.path === 'package/' + path)?.data.toString('utf8')
-/** 功能行在插件页上的名字：有语言文件取 meta.title，没有的取清单 titles。 */
-const rowTitle = (row, lang) => existsSync(join(root, `locale/${row}/${lang}.json`))
-  ? JSON.parse(load(`locale/${row}/${lang}.json`)).meta.title
-  : manifest.shared.titles[row][lang].title
 
-test('小包在插件页上的名字和说明只讲自己的功能行，不照抄整包', t => {
-  const output = join(scratch(t), 'packs')
-  const fullMeta = lang => JSON.parse(load(`locale/${lang}.json`)).meta
-  for (const { name, dir } of buildPacks({ output })) {
-    const pack = manifest.packs[name.slice('@miint-sunny/dsh-workbench-'.length)]
-    for (const lang of ['zh', 'en']) {
-      const { title, description } = JSON.parse(readFileSync(join(dir, `locale/${lang}.json`), 'utf8')).meta
-      assert.equal(title, `${fullMeta(lang).title} · ${pack.title[lang]}`)
-      assert.notEqual(description, fullMeta(lang).description, `${name} ${lang}`)
-      for (const row of pack.rows) assert(description.includes(rowTitle(row, lang)), `${name} ${lang} ${row}`)
+/** 补丁里功能组下的行（不含根行）。 */
+const featureRows = patch => [...patch.split('\n  insert:\n')[1].matchAll(/^    - id: (\S+)$/gm)].slice(1).map(match => match[1])
+
+/** 补丁里插入的行：id 和模块名。 */
+const insertedRows = patch => [...patch.matchAll(/^ {4}- id: (\S+)\n {6}name: '?([^'\n]+)'?$/gm)].map(([, id, name]) => ({ id, name }))
+
+/** 按 DSH 合并补丁的方式（插到顶层；`id` 加 `insert` 插进最后一个同名分组）把几份补丁合成守卫看到的行。 */
+function compose(...patches) {
+  const rows = []
+  const groups = new Map()
+  for (const patch of patches) {
+    for (const block of patch.split(/^(?=- )/m).filter(part => part.startsWith('- '))) {
+      const target = block.match(/^- id: (\S+)\n {2}insert:\n/)?.[1]
+      if (!target && !block.startsWith('- insert:\n')) continue
+      const list = target ? groups.get(target).config : rows
+      for (const item of block.split(/^(?= {4}- id: )/m).slice(1)) {
+        const id = item.match(/- id: (\S+)/)[1]
+        const row = { id, name: item.match(/\n {6}name: '?([^'\n]+)'?/)[1] }
+        const inject = item.match(/\n {6}inject: \[([^\]]+)\]/)?.[1]
+        if (inject) row.inject = [inject]
+        if (/\n {6}group: true/.test(item)) {
+          row.config = []
+          groups.set(id, row)
+        }
+        list.push(row)
+      }
     }
-    assert.match(JSON.parse(readFileSync(join(dir, 'locale/zh.json'), 'utf8')).meta.description, /不能和整包同时装。$/)
-    assert.match(JSON.parse(readFileSync(join(dir, 'locale/en.json'), 'utf8')).meta.description, /Cannot be installed together with the full Workbench package\.$/)
+  }
+  return rows
+}
+
+test('清单写着五个包：包名、中英名字和说明、npm 说明和关键词', () => {
+  assert.deepEqual(deskNames, Object.keys(OWNERSHIP))
+  assert.equal(collection, 'dsh-desks')
+  for (const entry of allEntries) {
+    for (const field of ['title', 'description']) {
+      for (const lang of ['zh', 'en']) assert.ok(entry[field][lang].trim(), `${entry.package} ${field} ${lang}`)
+    }
+    assert.equal(entry.npmDescription, `${entry.description.en} ${entry.description.zh}`, entry.package)
+    assert.deepEqual(entry.keywords.slice(0, 3), ['dsh-plugin', 'deepseek-harness', 'dsh'], entry.package)
+    assert.ok(entry.keywords.length >= 5 && entry.keywords.length <= 6, entry.package)
+    assert.equal(new Set(entry.keywords).size, entry.keywords.length, entry.package)
   }
 })
 
-test('builds seven standalone packages from every row and preserves disabled flags', t => {
-  const output = join(scratch(t), 'packs')
-  const products = buildPacks({ output })
-  assert.deepEqual(products.map(({ name }) => name), smallNames)
-  const featureRows = patch => [...patch.split('\n  insert:\n')[1].matchAll(/^    - id: (\S+)$/gm)].slice(1).map(match => match[1])
-  const fullRows = featureRows(load('cordis.patch.yml'))
-  const fullOnlyRows = ['dsh-workbench-presets', 'dsh-workbench-preset-switch']
-  assert.deepEqual(manifest.fullOnlyRows, fullOnlyRows)
-  const packedRows = []
-  for (const { name, dir } of products) {
-    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+test('每一行属于哪个台固定不变，四个台合起来正好是整包的功能行', t => {
+  const products = generate(t)
+  const owned = Object.fromEntries(deskNames.map(name => [name, featureRows(readIn(products.get(name), 'cordis.patch.yml')).sort()]))
+  assert.deepEqual(owned, Object.fromEntries(Object.entries(OWNERSHIP).map(([name, rows]) => [name, rows.map(row => rowPrefix + row).sort()])))
+  assert.deepEqual(Object.values(owned).flat().sort(), featureRows(load('cordis.patch.yml')).sort())
+})
+
+test('四个台的 package.json、导出、补丁和网页只认自己的名字', t => {
+  const products = generate(t)
+  assert.deepEqual([...products.keys()], [...deskNames, collection])
+  for (const entry of deskEntries) {
+    const name = entry.package
+    const dir = products.get(name)
+    const pkg = jsonIn(dir, 'package.json')
     assert.equal(pkg.name, name)
     assert.equal(pkg.version, full.version)
     assert.deepEqual(pkg.engines, full.engines)
     assert.equal(pkg.license, full.license)
-    assert.deepEqual(pkg.files, full.files.filter(entry => !configurationDocs.includes(entry)))
-    assert.deepEqual(pkg.repository, full.repository)
+    assert.equal(pkg.private, undefined)
+    assert.equal(pkg.description, entry.npmDescription)
+    assert.deepEqual(pkg.keywords, entry.keywords)
+    assert.deepEqual(pkg.files, full.files.filter(path => !configurationDocs.includes(path)
+      && (entry.thirdPartyNotice || !['NOTICE', 'LICENSES'].includes(path))))
+    for (const lang of ['zh', 'en']) assert.ok(pkg.exports[`./bundle-guard/locale/${lang}.json`], name)
+    assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/Miint-Sunny/dsh-desks.git', directory: `packages/${name}` })
     assert.deepEqual(pkg.bugs, full.bugs)
     assert.equal(pkg.homepage, full.homepage)
     assert.equal(pkg.publishConfig.access, 'public')
-    assert.match(pkg.description, /不能和整包 @miint-sunny\/dsh-workbench 同时装/)
     assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
-    assert.equal(readFileSync(join(dir, 'LICENSE'), 'utf8'), load('LICENSE'))
-    assert(existsSync(join(dir, 'README.md')))
-    assert(existsSync(join(dir, 'README.en.md')))
-    for (const value of Object.values(pkg.exports)) assert(existsSync(join(dir, value.default ?? value)))
-    for (const row of fullOnlyRows) {
-      const feature = row.slice('dsh-workbench-'.length)
-      assert(!Object.keys(pkg.exports).some(key => key.split('/')[1] === feature), name + ' exports ' + feature)
-      assert(!existsSync(join(dir, 'locale', feature)), name + ' includes locale/' + feature)
-      assert(!readdirSync(join(dir, 'lib')).some(file => file === feature + '.js' || file.startsWith(feature + '-')), name + ' includes lib/' + feature)
-    }
-    const patch = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8')
-    assert.match(patch, new RegExp('id: ' + name.split('/').at(-1) + '-root\\n      name: \'' + name + '\'\\n'))
-    assert.match(patch, new RegExp('name: cordis:group\n      group: true\n      inject: \\[' + name.split('/').at(-1) + '\\.bundle-allowed\\]'))
-    assert.equal(pkg.exports['./bundle-guard'].default, './lib/bundle-guard.js')
-    packedRows.push(...featureRows(patch))
-    const client = readFileSync(join(dir, 'lib/client.js'), 'utf8')
-    const host = readFileSync(join(dir, 'lib/index.js'), 'utf8')
-    assert(client.includes("id: '" + name + "'"))
-    assert(client.includes("register('" + name + "'"))
-    assert(client.includes("style.dataset.plugin = '" + name.split('/').at(-1) + "-shared'"))
-    assert(client.includes("'api/" + name.split('/').at(-1) + ".features'"))
-    assert(host.includes("path: '/api/" + name.split('/').at(-1) + ".features'"))
+    for (const value of Object.values(pkg.exports)) assert(existsSync(join(dir, value.default ?? value)), `${name} ${value}`)
+    const patch = readIn(dir, 'cordis.patch.yml')
+    assert.match(patch, new RegExp(`- id: ${name}-bundle-guard\\n      name: '${name}/bundle-guard'\\n      group: true\\n      config: \\[\\]`))
+    assert.match(patch, new RegExp(`id: ${name}-single-root\\n      name: '${name}'\\n`))
+    assert.match(patch, new RegExp(`name: cordis:group\\n      group: true\\n      inject: \\[${name}\\.bundle-allowed\\]`))
+    assert.doesNotMatch(patch, /@miint-sunny\//, name)
+    const client = readIn(dir, 'lib/client.js')
+    const host = readIn(dir, 'lib/index.js')
+    assert(client.includes(`id: '${name}'`))
+    assert(client.includes(`registerClientCopy(ctx, '${name}'`))
+    assert(client.includes(`style.dataset.plugin = '${name}-shared'`))
+    assert(client.includes(`'api/${name}.features'`))
+    assert(host.includes(`path: '/api/${name}.features'`))
+    assert(host.includes(`name = '${name}'`))
     assert(!client.includes("'api/dsh-workbench.features'"))
-    // 单装包的网页只认自己的名字：行的键、locale、打开插件页都要换成小包名（换法见 build-packs.mjs 的 clientBundle）。
+    // 插件页的行键、locale、打开插件页都用自己的名字（换法见 build-packs.mjs 的 clientBundle）。
     assert.deepEqual(client.match(/@miint-sunny\/dsh-workbench(?=['#`])/g) ?? [], [], name + ' 的网页里还留着整包的名字')
     assert.equal([...client.matchAll(/function fetchJson\(/g)].length, 1)
     execFileSync(process.execPath, ['--check', join(dir, 'lib/client.js')])
   }
-  assert.deepEqual(packedRows.sort(), fullRows.filter(id => !fullOnlyRows.includes(id)).sort())
-  const essentials = join(output, '@miint-sunny/dsh-workbench-essentials')
-  assert.match(readFileSync(join(essentials, 'cordis.patch.yml'), 'utf8'),
-    /id: dsh-workbench-tool-discovery\n      name: '@miint-sunny\/dsh-workbench-essentials\/tool-discovery'\n      disabled: true/)
-  const checks = readFileSync(join(output, '@miint-sunny/dsh-workbench-checkpoints/lib/client.js'), 'utf8')
-  assert(checks.includes('dsh-workbench-checkpoints#dsh-workbench-checkpoints'))
-  assert(!checks.includes('function applyUsage('))
-  assert(existsSync(join(output, '@miint-sunny/dsh-workbench-review/lib/git-commands.js')))
 })
 
-test('「设置」小包带模型设置和 OpenCode 会话 ID 两行、lib/model-settings 的全部宿主文件和网页部分；别的小包都没有', t => {
-  const output = join(scratch(t), 'packs')
-  const hosts = walk('lib/model-settings')
-  // feat#290 加了 capabilities.js、capabilities-generated.js；feat#301 加了共享抓取与缓存模块 capabilities-source.js、capabilities-store.js。
-  assert.equal(hosts.length, 12)
-  for (const { name, dir } of buildPacks({ output })) {
-    const settings = name === '@miint-sunny/dsh-workbench-settings'
-    const patch = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8')
-    for (const row of ['model-settings', 'opencode-session']) {
-      assert.equal(patch.includes(`    - id: dsh-workbench-${row}\n      name: '${name}/${row}'\n`), settings, `${name} ${row}`)
-      for (const lang of ['zh', 'en']) assert.equal(existsSync(join(dir, `locale/${row}/${lang}.json`)), settings, `${name} ${row} ${lang}`)
+test('六个有配置页的行，台的网页同时按本包名和合集名登记', t => {
+  const products = generate(t)
+  const configured = { 'dsh-session-desk': ['ask', 'checkpoints', 'notify', 'rerun', 'session-cards', 'turn-nav'] }
+  for (const name of deskNames) {
+    const keys = [...readIn(products.get(name), 'lib/client.js').matchAll(/'([^'\n]*#dsh-workbench-[\w-]+)'/g)].map(match => match[1])
+    assert.deepEqual(keys.sort(), [name, collection].flatMap(pkg => (configured[name] ?? []).map(row => `${pkg}#${rowPrefix}${row}`)).sort(), name)
+  }
+})
+
+test('权限台带预设和内部模块：工作区信任默认停用，其余行（含按需加载工具）沿用整包默认值', t => {
+  const products = generate(t)
+  const rowBlock = (patch, row) => patch.match(new RegExp(`    - id: ${rowPrefix}${row}\\n      name: [^\\n]*\\n((?:      (?!name)[^\\n]*\\n)*)`))?.[1]
+  const source = load('cordis.patch.yml')
+  for (const name of deskNames) {
+    const patch = readIn(products.get(name), 'cordis.patch.yml')
+    for (const row of OWNERSHIP[name]) {
+      const expected = name === 'dsh-guard-desk' && row === 'workspace-trust' ? '      disabled: true\n' : rowBlock(source, row)
+      assert.equal(rowBlock(patch, row), expected, `${name} ${row}`)
     }
-    for (const path of hosts) assert.equal(existsSync(join(dir, path)), settings, `${name} ${path}`)
-    const client = readFileSync(join(dir, 'lib/client.js'), 'utf8')
-    assert.equal(client.includes('function applyModelSettings('), settings, name)
-    assert.equal(client.includes("'model-settings': (app) => applyModelSettings(app)"), settings, name)
+  }
+  assert.deepEqual(manifest.packs.guard.disabled, ['workspace-trust'])
+  const guard = jsonIn(products.get('dsh-guard-desk'), 'package.json')
+  for (const key of ['./presets', './preset-mcp', './lsp', './lsp/locale/zh.json', './lsp/locale/en.json']) assert.ok(guard.exports[key], key)
+  for (const name of deskNames.filter(name => name !== 'dsh-guard-desk')) {
+    const exports = jsonIn(products.get(name), 'package.json').exports
+    for (const key of ['./presets', './preset-mcp', './lsp']) assert.equal(exports[key], undefined, `${name} ${key}`)
   }
 })
 
-test('整包补丁在组外让 DSH 自带的首条起名（session-title-llm）等工作台的许可，「导航」小包写自己的许可，别的小包没有这一段', t => {
-  assert.deepEqual(manifest.officialRows, { 'session-title': ['session-title-llm'] })
-  assert.match(load('cordis.patch.yml'), /^- id: session-title-llm\n {2}inject: \[dsh-workbench\.session-title-llm-allowed\]$/m)
-  assert.doesNotMatch(load('cordis.patch.yml'), /^- id: session-title-llm\n {2}disabled: true$/m)
-  const output = join(scratch(t), 'packs')
-  for (const { name, dir } of buildPacks({ output })) {
-    const patch = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8')
-    const navigation = name === '@miint-sunny/dsh-workbench-navigation'
-    assert.equal(/^- id: session-title-llm$/m.test(patch), navigation, name)
-    if (navigation) assert.match(patch, /^- id: session-title-llm\n {2}inject: \[dsh-workbench-navigation\.session-title-llm-allowed\]$/m)
+test('每个台带的宿主文件正好是各行和内部模块引用到的那些：缺一个、多一个都不行', t => {
+  const products = generate(t)
+  for (const name of deskNames) {
+    const dir = products.get(name)
+    const exports = jsonIn(dir, 'package.json').exports
+    // 入口：导出的每个宿主模块；另起进程或按路径启动的文件由 new URL('./…', import.meta.url) 指到，也算引用。
+    const todo = Object.values(exports).map(value => (value.default ?? value).slice(2)).filter(path => path.startsWith('lib/') && path !== 'lib/client.js')
+    const seen = new Set()
+    while (todo.length) {
+      const path = todo.pop()
+      if (seen.has(path)) continue
+      assert(existsSync(join(dir, path)), `${name} 缺 ${path}`)
+      seen.add(path)
+      const source = readIn(dir, path)
+      const specs = [
+        ...source.matchAll(/^(?:import|export)(?=[\s{*'"])(?:\s*['"]([^'"]+)['"]|[\s\S]*?\bfrom\s*['"]([^'"]+)['"])/gm),
+        ...source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g),
+        ...source.matchAll(/new URL\(\s*['"](\.\/[^'"]+)['"]\s*,\s*import\.meta\.url/g),
+      ].map(match => match[1] ?? match[2]).filter(spec => spec.startsWith('.'))
+      for (const spec of specs) todo.push(posix.normalize(posix.join(posix.dirname(path), spec)))
+    }
+    const packed = walkIn(dir, 'lib').filter(path => path !== 'lib/client.js')
+    assert.deepEqual(packed.sort(), [...seen].sort(), name)
+  }
+  // 更换主文件夹的小进程和它的核对脚本只按路径启动，不经 import。
+  for (const path of ['lib/workspace-move-helper.mjs', 'lib/workspace-move-appcheck.mjs', 'lib/workspace-move-check.js']) {
+    assert(existsSync(join(products.get('dsh-guard-desk'), path)), path)
   }
 })
 
-test('组外等许可的那一段：少了、多了、写成 disabled、许可名字不对，或清单里写了不存在的行，都在写入前报错', t => {
+test('插件页的名字、说明和详情文档：meta.detail 指向本语言的 README，README 原样拷自 packs/<包名>/', t => {
+  const products = generate(t)
+  for (const entry of allEntries) {
+    const dir = products.get(entry.package)
+    for (const [lang, file] of [['zh', 'README.md'], ['en', 'README.en.md']]) {
+      const { meta } = jsonIn(dir, `locale/${lang}.json`)
+      assert.equal(meta.title, entry.title[lang])
+      assert.equal(meta.description, entry.description[lang])
+      // DSH 只接受包内相对路径的 Markdown（plugin-detail 的 detailPath），找不到文件会报错。
+      assert.equal(meta.detail, file)
+      assert(existsSync(join(dir, meta.detail)))
+      assert.equal(readIn(dir, file), load(`packs/${entry.package}/${file}`), `${entry.package} ${file}`)
+    }
+  }
+})
+
+const repoBlob = 'https://github.com/Miint-Sunny/dsh-desks/blob/main/'
+const repoRaw = 'https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/'
+const readmeLanguages = [['zh', 'README.md', 'README.en.md', '.md', '## 功能'], ['en', 'README.en.md', 'README.md', '.en.md', '## Features']]
+const deskDoc = name => name.slice('dsh-'.length)
+const targetsOf = text => [...text.matchAll(/(!?)\[[^\]]*\]\(([^)\s]+)\)/g)].map(([, image, target]) => ({ image: image === '!', target }))
+const rowTitle = (row, lang) => JSON.parse(load(`locale/${row}/${lang}.json`)).meta.title
+
+test('各包 README：包名和版本范围一致，链接和图片都是指向公开仓库的绝对地址', () => {
+  for (const entry of allEntries) {
+    const name = entry.package
+    for (const [lang, file, other, suffix] of readmeLanguages) {
+      const where = `${name} ${file}`
+      const text = load(`packs/${name}/${file}`)
+      for (const part of [name, full.engines.dsh]) assert.ok(text.includes(part), `${where}: ${part}`)
+      const targets = targetsOf(text)
+      for (const { target } of targets) assert.match(target, /^https:\/\//, `${where}: ${target}`)
+      const links = targets.filter(item => !item.image).map(item => item.target)
+      assert.ok(links.includes(`${repoBlob}packages/${name}/${other}`), `${where}: 另一种语言`)
+      assert.ok(links.includes(`${repoBlob}packages/${name}/LICENSE`), `${where}: LICENSE`)
+      // docs/workspace-trust*.md 不属于这几份说明，这里只核对其余的 docs 链接有对应文件。
+      for (const link of links.filter(link => link.startsWith(repoBlob + 'docs/') && !link.includes('/workspace-trust'))) {
+        assert.ok(existsSync(join(root, link.slice(repoBlob.length).split('#')[0])), `${where}: ${link}`)
+      }
+      const desk = deskNames.includes(name)
+      if (desk) assert.ok(links.includes(`${repoBlob}docs/${deskDoc(name)}${suffix}`), `${where}: 详细说明`)
+      const images = targets.filter(item => item.image).map(item => item.target)
+      const expected = desk
+        ? [1, 2, 3].map(index => `${repoRaw}packages/${name}/screenshots/${deskDoc(name).replace('-desk', '')}-${index}.${lang}.webp`)
+        : [`${repoRaw}docs/media/demo.${lang}.gif`]
+      assert.deepEqual(images.sort(), expected, `${where}: 图片`)
+      assert.equal(text.includes('NOTICE'), name === 'dsh-usage-desk', `${where}: NOTICE`)
+    }
+  }
+})
+
+test('各台 README 的功能清单和插件页的行一一对应，详细说明提到每一行，中英图片齐全', () => {
+  for (const [name, rows] of Object.entries(OWNERSHIP)) {
+    for (const [lang, file, , suffix, heading] of readmeLanguages) {
+      const section = load(`packs/${name}/${file}`).split(`\n${heading}\n`)[1].split('\n## ')[0]
+      const listed = [...section.matchAll(/^- \*\*(.+?)\*\*/gm)].map(match => match[1])
+      assert.deepEqual(listed.sort(), rows.map(row => rowTitle(row, lang)).sort(), `${name} ${file}`)
+      const detail = load(`docs/${deskDoc(name)}${suffix}`)
+      for (const row of rows) assert.ok(detail.toLowerCase().includes(rowTitle(row, lang).toLowerCase()), `${name} ${suffix}: ${row}`)
+      for (const index of [1, 2, 3]) {
+        assert.ok(detail.includes(`${repoRaw}packages/${name}/screenshots/${deskDoc(name).replace('-desk', '')}-${index}.${lang}.webp`), `${name} ${suffix} 图 ${index}`)
+      }
+    }
+  }
+})
+
+test('合集依赖四个台的精确版本，带自己的语言文件和 README，不带代码', t => {
+  const products = generate(t)
+  const dir = products.get(collection)
+  const pkg = jsonIn(dir, 'package.json')
+  assert.equal(pkg.name, collection)
+  assert.equal(pkg.version, full.version)
+  assert.deepEqual(pkg.engines, full.engines)
+  assert.equal(pkg.license, full.license)
+  assert.equal(pkg.private, undefined)
+  assert.equal(pkg.description, manifest.collection.npmDescription)
+  assert.deepEqual(pkg.keywords, manifest.collection.keywords)
+  assert.equal(pkg.repository.directory, `packages/${collection}`)
+  assert.deepEqual(pkg.bugs, full.bugs)
+  assert.equal(pkg.homepage, full.homepage)
+  assert.equal(pkg.publishConfig.access, 'public')
+  assert.deepEqual(pkg.dsh, { bundle: { patch: './cordis.patch.yml' } })
+  assert.deepEqual(pkg.dependencies, Object.fromEntries(deskNames.map(name => [name, full.version])))
+  assert.equal(readIn(dir, 'LICENSE'), load('LICENSE'))
+  assert.deepEqual(walkIn(dir).sort(), ['LICENSE', 'README.en.md', 'README.md', 'cordis.patch.yml', 'locale/en.json', 'locale/zh.json', 'package.json'])
+  for (const value of Object.values(pkg.exports)) assert(existsSync(join(dir, value)), value)
+})
+
+test('合集和单装的补丁里，同一 id 不能同名，功能行和中英文说明仍指向同一文件', t => {
+  const products = generate(t)
+  const rows = name => insertedRows(readIn(products.get(name), 'cordis.patch.yml'))
+  const bundled = new Map(rows(collection).map(row => [row.id, row.name]))
+  for (const name of deskNames) {
+    const { exports } = jsonIn(products.get(name), 'package.json')
+    assert.equal(bundled.get(name + '-root'), name)
+    assert.equal(bundled.get(name + '-bundle'), '@deepseek-ai/cordis-plugin-group')
+    for (const row of rows(name)) {
+      const other = bundled.get(row.id)
+      assert.notEqual(other, row.name, row.id)
+      if (!row.name.startsWith(name + '/')) continue
+      assert.ok(other?.startsWith(name + '/'), row.id)
+      for (const suffix of ['', '/locale/zh.json', '/locale/en.json']) {
+        const target = exports['.' + row.name.slice(name.length) + suffix]
+        assert.ok(target, row.name + suffix)
+        assert.deepEqual(exports['.' + other.slice(name.length) + suffix], target, other + suffix)
+      }
+    }
+  }
+})
+
+test('装到一起按包名解析：每一行、行的语言文件、包的语言文件和预设内部模块都找得到', t => {
+  const products = generate(t)
+  const consumer = scratch(t)
+  writeFileSync(join(consumer, 'package.json'), '{"name":"pack-consumer","type":"module","private":true}\n')
+  for (const [name, dir] of products) cpSync(dir, join(consumer, 'node_modules', name), { recursive: true })
+  const specifiers = new Set(['dsh-guard-desk/preset-mcp', 'dsh-guard-desk/lsp'])
+  for (const name of [...deskNames, collection]) for (const lang of ['zh', 'en']) specifiers.add(`${name}/locale/${lang}.json`)
+  for (const name of deskNames) specifiers.add(name + '/client')
+  for (const dir of products.values()) {
+    for (const { name } of insertedRows(readIn(dir, 'cordis.patch.yml'))) {
+      if (name === 'cordis:group' || name === '@deepseek-ai/cordis-plugin-group') continue
+      specifiers.add(name)
+      for (const lang of ['zh', 'en']) specifiers.add(`${name}/locale/${lang}.json`)
+    }
+  }
+  const resolved = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '--eval',
+    `import { existsSync } from 'node:fs'; import { fileURLToPath } from 'node:url'
+     console.log(JSON.stringify(${JSON.stringify([...specifiers])}.filter(value => {
+       try { return !existsSync(fileURLToPath(import.meta.resolve(value))) } catch { return true } })))`], { cwd: consumer, encoding: 'utf8' }))
+  assert.deepEqual(resolved, [])
+})
+
+test('生成的补丁合在一起：四个台单装、合集加单装、同一个台装两份都放行；旧整包和任何一个台一起时拦下', t => {
+  const products = generate(t)
+  const patch = name => readIn(products.get(name), 'cordis.patch.yml')
+  const conflicts = rows => deskNames.map(name => workbenchBundleConflict(rows, name)).filter(Boolean)
+  assert.deepEqual(conflicts(compose(...deskNames.map(patch))), [])
+  assert.deepEqual(conflicts(compose(patch(collection))), [])
+  for (const name of deskNames) {
+    assert.deepEqual(conflicts(compose(patch(collection), patch(name))), [], `合集 + ${name}`)
+    assert.deepEqual(conflicts(compose(patch(name), patch(collection))), [], `${name} + 合集`)
+    assert.deepEqual(conflicts(compose(patch(name), patch(name))), [], `${name} 两份`)
+    const mixed = compose(load('cordis.patch.yml'), patch(name))
+    for (const owner of ['dsh-workbench', name]) assert.ok(workbenchBundleConflict(mixed, owner)?.includes('@miint-sunny/dsh-workbench'), `旧整包 + ${name}: ${owner}`)
+  }
+  assert.equal(conflicts(compose(load('cordis.patch.yml'), patch(collection))).length, deskNames.length)
+  for (const old of ['usage', 'checkpoints', 'review', 'navigation', 'pages', 'settings', 'essentials']) {
+    const owner = rowPrefix + old
+    const legacy = { id: owner + '-bundle', name: 'cordis:group', inject: [owner + '.bundle-allowed'], config: [] }
+    const mixed = [...compose(patch(collection), patch('dsh-session-desk')), legacy]
+    for (const name of deskNames) assert.ok(workbenchBundleConflict(mixed, name)?.includes('@miint-sunny/' + owner), name + ' + ' + owner)
+  }
+})
+
+test('各台和整包都保留 DSH 自带的首条消息起名行', t => {
+  assert.equal(manifest.officialRows, undefined)
+  assert.doesNotMatch(load('cordis.patch.yml'), /session-title-llm/)
+  for (const [name, dir] of generate(t)) assert.doesNotMatch(readIn(dir, 'cordis.patch.yml'), /session-title-llm/, name)
+})
+
+test('包构建拒绝未声明的官方标题行注入和无效官方行清单', t => {
   const output = join(scratch(t), 'packs')
   const patch = load('cordis.patch.yml')
-  const segment = /^- id: session-title-llm\n {2}inject: \[dsh-workbench\.session-title-llm-allowed\]\n/m
-  assert.match(patch, segment)
-  assert.throws(() => buildPacks({ output, patch: patch.replace(segment, '') }), /unknown official row: session-title-llm/)
-  assert.throws(() => buildPacks({ output, patch: patch + '- id: agent-default-model\n  inject: [dsh-workbench.agent-default-model-allowed]\n' }), /missing official row: agent-default-model/)
-  assert.throws(() => buildPacks({ output, patch: patch.replace(segment, '- id: session-title-llm\n  disabled: true\n') }), /unsupported Workbench patch structure/)
-  assert.throws(() => buildPacks({ output, patch: patch.replace(segment, '- id: session-title-llm\n  inject: [dsh-workbench.bundle-allowed]\n') }), /unsupported Workbench patch structure/)
-  assert.throws(() => buildPacks({ output, patch: patch.replace(segment, '- id: session-title-llm\n  config: {}\n') }), /unsupported Workbench patch structure/)
+  const row = '- id: session-title-llm\n  inject: [dsh-workbench.session-title-llm-allowed]\n'
+  assert.throws(() => buildPacks({ output, patch: patch + row }), /missing official row: session-title-llm/)
+  assert.throws(() => buildPacks({ output, patch: patch + '- id: session-title-llm\n  disabled: true\n' }), /unsupported Workbench patch structure/)
+  assert.throws(() => buildPacks({ output, patch: patch + '- id: session-title-llm\n  inject: [dsh-workbench.bundle-allowed]\n' }), /unsupported Workbench patch structure/)
+  assert.throws(() => buildPacks({ output, patch: patch + '- id: session-title-llm\n  config: {}\n' }), /unsupported Workbench patch structure/)
   const unknownRow = structuredClone(manifest)
   unknownRow.officialRows = { 'session-titles': ['session-title-llm'] }
   assert.throws(() => buildPacks({ output, manifest: unknownRow }), /official rows for unknown row: session-titles/)
-  const unlisted = structuredClone(manifest)
-  delete unlisted.officialRows
-  assert.throws(() => buildPacks({ output, manifest: unlisted }), /missing official row: session-title-llm/)
+  const stillDeclared = structuredClone(manifest)
+  stillDeclared.officialRows = { 'session-title': ['session-title-llm'] }
+  assert.throws(() => buildPacks({ output, manifest: stillDeclared }), /unknown official row: session-title-llm/)
   assert(!existsSync(output))
 })
 
-test('feat#217 工作台 0.2.0：套件 r12b 已装 0.1.0，插件同步只比版本号，同号不更新；README 的安装示例和迁移说明跟着改', () => {
-  // 套件 r12b 装的是 0.1.0；插件同步只比版本号，版本号要比它新才会更新过去。
+test('feat#217 版本号比套件装过的 0.1.0 新（插件同步只比版本号），安装说明保留从独立插件迁移的说明', () => {
   assert.ok(full.version.localeCompare('0.1.0', undefined, { numeric: true }) > 0, full.version)
-  for (const file of ['README.md', 'README.en.md']) {
-    const versions = [...load(file).matchAll(/miint-sunny-dsh-workbench-(\d+\.\d+\.\d+)\.tgz/g)].map(match => match[1])
-    assert.ok(versions.length >= 2, file)
-    assert.deepEqual([...new Set(versions)], [full.version], file)
-  }
   const migration = (file, heading) => load(file).split(heading)[1]?.split('\n## ')[0] ?? ''
-  for (const [file, heading] of [['README.md', '## 从独立插件迁移'], ['README.en.md', '## Migrating from the standalone plugins']]) {
+  for (const [file, heading] of [['docs/installation.md', '## 从独立插件迁移'], ['docs/installation.en.md', '## Migrating from the standalone plugins']]) {
     const section = migration(file, heading)
     for (const part of ['@miint-sunny/dsh-model-settings', '@miint-sunny/dsh-session-title-headtail', 'session-title-headtail', 'dsh-workbench-model-settings', 'dsh-workbench-session-title']) {
       assert.ok(section.includes(part), `${file}: ${part}`)
@@ -183,90 +401,82 @@ test('feat#217 工作台 0.2.0：套件 r12b 已装 0.1.0，插件同步只比�
   }
 })
 
-test('fix#226 说明跟着改：停用「会话标题」后 DSH 自带的首条消息生成标题回来，不再写「不会回到」', () => {
+test('根 README 写的 DSH 版本范围和 engines 一致', () => {
+  for (const file of ['README.md', 'README.en.md']) {
+    const readme = load(file)
+    assert.ok(readme.includes(full.engines.dsh), `${file} DSH range`)
+    assert.doesNotMatch(readme, /0\.2\.2-rc\.2 <0\.3\.0-0|22\.19\.0/, file)
+  }
+})
+
+test('会话标题说明明确保留 DSH 自带首条起名，不暗示工作台接管官方标题行', () => {
   // docs/development.md 不进公开仓库（public-files.json），只在有它的检出里一起核对。
   const files = ['README.md', 'README.en.md', 'scripts/packs.json', 'locale/session-title/zh.json', 'locale/session-title/en.json', 'docs/development.md']
   const texts = Object.fromEntries(files.filter(file => existsSync(join(root, file))).map(file => [file, load(file)]))
   for (const [file, text] of Object.entries(texts)) {
     assert.doesNotMatch(text, /不会回到 DSH 自带的模型起名|不会自己回来|does not bring back DSH's built-in model naming/, file)
   }
-  assert.match(JSON.parse(texts['locale/session-title/zh.json']).meta.description, /关闭后恢复 DSH 自带的首条消息生成标题。$/)
-  assert.match(JSON.parse(texts['locale/session-title/en.json']).meta.description, /Turn it off to restore DSH's built-in first-message titles\.$/)
-  assert.match(texts['README.md'], /停用这一行后，DSH 自带的首条消息生成标题随即回来/)
-  assert.match(texts['README.en.md'], /When this row is off, DSH's built-in first-message titles come back right away/)
+  assert.match(JSON.parse(texts['locale/session-title/zh.json']).meta.description, /保留 DSH 自带的首条消息/)
+  assert.match(JSON.parse(texts['locale/session-title/en.json']).meta.description, /Keeps DSH’s built-in first-message titles/)
+  assert.doesNotMatch(texts['README.md'], /这一行开着时顶替 DSH 自带|停用这一行后.*标题随即回来/)
+  assert.doesNotMatch(texts['README.en.md'], /takes the place of DSH's built-in first-message|When this row is off.*titles come back/)
 })
 
 test('an omitted or repeated feature row fails before generating packages', t => {
   const output = join(scratch(t), 'packs')
   const missing = structuredClone(manifest)
-  missing.packs.essentials.rows = missing.packs.essentials.rows.filter(row => row !== 'tool-discovery')
+  missing.packs.guard.rows = missing.packs.guard.rows.filter(row => row !== 'tool-discovery')
   assert.throws(() => buildPacks({ output, manifest: missing }), /missing row.*dsh-workbench-tool-discovery/)
   const duplicate = structuredClone(manifest)
-  duplicate.packs.settings.rows.push('context')
+  duplicate.packs.guard.rows.push('context')
   assert.throws(() => buildPacks({ output, manifest: duplicate }), /duplicate row.*dsh-workbench-context/)
   assert(!existsSync(output))
 })
 
-test('漏了宿主文件、网页文件，或者功能行没有名字：写入前报错，不生成半套包', t => {
+test('漏了宿主文件、网页文件，功能行没有名字，停用或内部模块写错：写入前报错，不生成半套包', t => {
   const output = join(scratch(t), 'packs')
   const noStore = structuredClone(manifest)
   noStore.packs.usage.lib = noStore.packs.usage.lib.filter(path => path !== 'lib/usage-store.js')
   assert.throws(() => buildPacks({ output, manifest: noStore }),
-    /dsh-workbench-usage missing lib dependency: lib\/\w+(-\w+)*\.js imports lib\/usage-store\.js/)
+    /dsh-usage-desk missing lib dependency: lib\/[\w/-]+\.js imports lib\/usage-store\.js/)
+  const noInternal = structuredClone(manifest)
+  noInternal.packs.guard.lib = noInternal.packs.guard.lib.filter(path => path !== 'lib/preset-mcp.js')
+  assert.throws(() => buildPacks({ output, manifest: noInternal }), /dsh-guard-desk missing export file: lib\/preset-mcp\.js/)
   const noClient = structuredClone(manifest)
   noClient.packs.usage.client = noClient.packs.usage.client.filter(path => path !== 'src/client/usage.js')
   assert.throws(() => buildPacks({ output, manifest: noClient }), /missing client file: src\/client\/usage\.js/)
-  // git-commands 没有自己的语言文件，README 里的名字只能来自清单的 titles。
-  const untitled = structuredClone(manifest)
-  delete untitled.shared.titles['git-commands']
-  assert.throws(() => buildPacks({ output, manifest: untitled }), /no title for row: git-commands/)
-  // 单装包 README 的「做什么」列取说明，英文缺说明或说明只有空白，都要在写入前报错。
-  const noEnglish = structuredClone(manifest)
-  noEnglish.shared.titles['git-commands'].en = { title: 'Commit commands' }
-  assert.throws(() => buildPacks({ output, manifest: noEnglish }), /no description for row: git-commands \(en\)/)
-  const blank = structuredClone(manifest)
-  blank.shared.titles['git-commands'].zh.description = '  '
-  assert.throws(() => buildPacks({ output, manifest: blank }), /no description for row: git-commands \(zh\)/)
-  const stale = structuredClone(manifest)
-  stale.shared.titles.usage = { title: '用量', description: '多余的名字' }
-  assert.throws(() => buildPacks({ output, manifest: stale }), /title for usage is already in locale\/usage\/zh\.json/)
+  const unnamed = structuredClone(manifest)
+  unnamed.packs.guard.rows.push('nameless')
+  const patch = load('cordis.patch.yml') + "    - id: dsh-workbench-nameless\n      name: '@miint-sunny/dsh-workbench/nameless'\n"
+  assert.throws(() => buildPacks({ output, manifest: unnamed, patch }), /no title for row: nameless/)
+  const wrongDisabled = structuredClone(manifest)
+  wrongDisabled.packs.guard.disabled = ['usage']
+  assert.throws(() => buildPacks({ output, manifest: wrongDisabled }), /dsh-guard-desk disables a row it does not carry: usage/)
+  const wrongInternal = structuredClone(manifest)
+  wrongInternal.packs.guard.internal = ['preset-mpc']
+  assert.throws(() => buildPacks({ output, manifest: wrongInternal }), /unknown internal export: preset-mpc/)
   assert(!existsSync(output))
-})
-
-test('功能行说明里有竖线：单装包 README 转义成 \\|，表格仍是四列', t => {
-  const output = join(scratch(t), 'packs')
-  const piped = structuredClone(manifest)
-  piped.shared.titles['git-commands'].zh.description = '提交 | 推送'
-  piped.shared.titles['git-commands'].en.description = 'Commit | push'
-  const products = buildPacks({ output, manifest: piped })
-  const owner = products.find(({ dir }) => readFileSync(join(dir, 'README.md'), 'utf8').includes('`dsh-workbench-git-commands`'))
-  assert(owner, 'a pack carries git-commands')
-  for (const [file, text] of [['README.md', '提交 \\| 推送'], ['README.en.md', 'Commit \\| push']]) {
-    const line = readFileSync(join(owner.dir, file), 'utf8').split('\n').find(row => row.startsWith('| `dsh-workbench-git-commands` |'))
-    assert(line?.includes(' | ' + text + ' | '), file)
-    assert.equal(line.split(/(?<!\\)\|/).length, 6, file + ' has four cells')
-  }
 })
 
 test('tgz 里的文件和预期对不上、名字或版本不一致、有包外路径，都报错', () => {
   const entry = (path, data = '') => ({ path: 'package/' + path, data: Buffer.from(data) })
   const manifestOf = (name, version) => entry('package.json', JSON.stringify({ name, version }))
-  const expected = { name: 'dsh-workbench-usage', version: full.version, files: ['package.json', 'LICENSE', 'README.md', 'lib/index.js'] }
-  const good = [manifestOf('dsh-workbench-usage', full.version), entry('LICENSE'), entry('README.md'), entry('lib/index.js')]
+  const expected = { name: 'dsh-usage-desk', version: full.version, files: ['package.json', 'LICENSE', 'README.md', 'lib/index.js'] }
+  const good = [manifestOf('dsh-usage-desk', full.version), entry('LICENSE'), entry('README.md'), entry('lib/index.js')]
   assert.doesNotThrow(() => verifyTarball(expected, good))
   assert.throws(() => verifyTarball(expected, good.filter(item => item.path !== 'package/LICENSE')),
-    /dsh-workbench-usage.*missing.*LICENSE/)
+    /dsh-usage-desk.*missing.*LICENSE/)
   assert.throws(() => verifyTarball(expected, [...good, entry('test/usage.test.mjs')]),
-    /dsh-workbench-usage.*unexpected.*test\/usage\.test\.mjs/)
-  assert.throws(() => verifyTarball(expected, [manifestOf('dsh-workbench-usage', '0.0.9'), ...good.slice(1)]),
-    new RegExp(`dsh-workbench-usage.*version 0\\.0\\.9.*${full.version.replaceAll('.', '\\.')}`))
+    /dsh-usage-desk.*unexpected.*test\/usage\.test\.mjs/)
+  assert.throws(() => verifyTarball(expected, [manifestOf('dsh-usage-desk', '0.0.9'), ...good.slice(1)]),
+    new RegExp(`dsh-usage-desk.*version 0\\.0\\.9.*${full.version.replaceAll('.', '\\.')}`))
   assert.throws(() => verifyTarball(expected, [manifestOf('dsh-workbench', full.version), ...good.slice(1)]),
-    /dsh-workbench-usage.*name dsh-workbench\b/)
+    /dsh-usage-desk.*name dsh-workbench\b/)
   assert.throws(() => verifyTarball(expected, [...good, { path: 'other/x.js', data: Buffer.from('') }]),
-    /dsh-workbench-usage.*outside package\/: other\/x\.js/)
+    /dsh-usage-desk.*outside package\/: other\/x\.js/)
 })
 
-test('npm run packs：一条命令出八个 tgz；npm run build 的产物和整包 tgz 逐字节不变', async t => {
+test('npm run packs：一条命令出六个 tgz；npm run build 的产物和整包 tgz 逐字节不变', async t => {
   const path = scratch(t)
   const npm = args => execFileSync('npm', args, {
     cwd: root,
@@ -285,22 +495,21 @@ test('npm run packs：一条命令出八个 tgz；npm run build 的产物和整�
   const output = join(path, 'packs')
   npm(['run', 'packs', '--', output])
   const archive = name => `${name.replace(/^@/, '').replace('/', '-')}-${full.version}.tgz`
-  const tarballs = Object.fromEntries(['@miint-sunny/dsh-workbench', ...smallNames].map(name =>
-    [name, listTarball(readFileSync(join(output, archive(name))))]))
+  const names = [full.name, ...deskNames, collection]
+  const tarballs = Object.fromEntries(names.map(name => [name, listTarball(readFileSync(join(output, archive(name))))]))
 
   await t.test('出包前后 npm run build 的产物和整包 tgz 逐字节不变，出来的整包就是直接 npm pack 的那份', () => {
     assert.equal(load('scripts/build-client.mjs'), existingBuild)
     assert.deepEqual(readFileSync(join(root, 'lib/client.js')), beforeClient)
     assert.deepEqual(makeTarball(join(path, 'after')), beforeTarball)
-    assert.deepEqual(readFileSync(join(output, archive('@miint-sunny/dsh-workbench'))), beforeTarball)
+    assert.deepEqual(readFileSync(join(output, archive(full.name))), beforeTarball)
   })
 
-  await t.test('输出目录里正好八个 tgz，名字都带整包的版本', () => {
-    assert.deepEqual(readdirSync(output).filter(file => !file.startsWith('.')).sort(),
-      ['@miint-sunny/dsh-workbench', ...smallNames].map(archive).sort())
+  await t.test('输出目录里正好六个 tgz，名字都带整包的版本', () => {
+    assert.deepEqual(readdirSync(output).filter(file => !file.startsWith('.')).sort(), names.map(archive).sort())
   })
 
-  await t.test('每个包的 package.json：名字、版本、engines、许可、补丁和整包一致，LICENSE 同一份，只带整包配置文档，不带测试、内部文档或截图', () => {
+  await t.test('每个包的 package.json：名字、版本、engines、许可、补丁和整包一致，LICENSE 同一份，只有整包带配置文档，不带测试、源码或截图', () => {
     for (const [name, entries] of Object.entries(tarballs)) {
       const pkg = JSON.parse(fileOf(entries, 'package.json'))
       assert.equal(pkg.name, name)
@@ -312,86 +521,95 @@ test('npm run packs：一条命令出八个 tgz；npm run build 的产物和整�
       assert(entries.every(item => item.path.startsWith('package/')), name)
       const docs = entries.filter(item => item.path.startsWith('package/docs/')).map(item => item.path.slice('package/'.length)).sort()
       assert.deepEqual(docs, name === full.name ? [...configurationDocs].sort() : [], name)
-      const extra = entries.filter(item => /^package\/(?:test|scripts|src)\//.test(item.path) || item.path.endsWith('.png'))
+      const extra = entries.filter(item => /^package\/(?:test|scripts|src|packs)\//.test(item.path) || item.path.endsWith('.png'))
       assert.deepEqual(extra.map(item => item.path).sort(), [], name)
     }
   })
 
-  await t.test('每个小包里正好是清单里的宿主文件、网页脚本和各行的语言文件，加补丁、LICENSE、NOTICE、README', () => {
-    for (const [slug, pack] of Object.entries(manifest.packs)) {
-      const name = '@miint-sunny/dsh-workbench-' + slug
-      const expected = new Set(['package.json', 'LICENSE', 'NOTICE', 'README.md', 'README.en.md', 'cordis.patch.yml', 'lib/client.js',
-        ...manifest.shared.lib, ...pack.lib, 'locale/en.json', 'locale/zh.json'])
-      for (const row of pack.rows) {
-        for (const lang of ['en', 'zh']) if (row === 'tool-discovery' || existsSync(join(root, `locale/${row}/${lang}.json`))) expected.add(`locale/${row}/${lang}.json`)
+  await t.test('每个台的 tgz 里正好是清单里的宿主文件、网页脚本和各行的语言文件，加补丁、许可、README', () => {
+    for (const pack of deskEntries) {
+      const expected = new Set(['package.json', 'LICENSE', 'README.md', 'README.en.md', 'cordis.patch.yml', 'lib/client.js',
+        ...manifest.shared.lib, ...pack.lib, 'locale/en.json', 'locale/zh.json', ...pack.thirdPartyNotice ? ['NOTICE', 'LICENSES/Apache-2.0.txt'] : []])
+      for (const row of [...pack.rows, ...pack.internal ?? [], 'bundle-guard']) {
+        for (const lang of ['en', 'zh']) if (existsSync(join(root, `locale/${row}/${lang}.json`))) expected.add(`locale/${row}/${lang}.json`)
       }
-      assert.deepEqual(pathsOf(tarballs[name]), [...expected].sort(), name)
+      assert.deepEqual(pathsOf(tarballs[pack.package]), [...expected].sort(), pack.package)
     }
   })
 
-  await t.test('整包 tgz 包含运行文件、双语配置文档、package.json、README、LICENSE 和补丁', () => {
-    const expected = ['package.json', 'README.md', 'README.en.md', 'LICENSE', 'NOTICE', 'cordis.patch.yml', ...configurationDocs, ...walk('lib'), ...walk('locale')].sort()
-    assert.deepEqual(pathsOf(tarballs['@miint-sunny/dsh-workbench']), expected)
+  await t.test('整包 tgz 包含运行文件、双语配置文档、package.json、README、许可和补丁', () => {
+    const expected = ['package.json', 'README.md', 'README.en.md', 'LICENSE', 'NOTICE', 'cordis.patch.yml', ...configurationDocs, ...walk('LICENSES'), ...walk('lib'), ...walk('locale')].sort()
+    assert.deepEqual(pathsOf(tarballs[full.name]), expected)
   })
 
-  await t.test('整包和七个小包都带同一份 NOTICE：模型设置里改写自 DSH 的代码的出处和 MIT 许可', () => {
-    for (const [name, entries] of Object.entries(tarballs)) assert.equal(fileOf(entries, 'NOTICE'), load('NOTICE'), name)
+  await t.test('第三方声明只随含有那些代码的包分发：NOTICE 点名的文件都在带声明的包里，不带声明的包里一个都没有', () => {
+    const noticed = [...new Set(load('NOTICE').match(/(?<![\w/.-])(?:lib|src)\/[\w./-]+\.js/g))]
+    assert(noticed.length > 10, noticed.join(' '))
+    const carried = []
+    for (const [name, entries] of Object.entries(tarballs)) {
+      const client = fileOf(entries, 'lib/client.js') ?? ''
+      const has = path => path.startsWith('src/') ? client.includes(`// ---- ${path} ----`) : fileOf(entries, path) !== undefined
+      if (fileOf(entries, 'NOTICE') === undefined) {
+        assert.deepEqual(noticed.filter(has), [], `${name} 带了第三方代码却没有声明`)
+        assert.equal(fileOf(entries, 'LICENSES/Apache-2.0.txt'), undefined, name)
+      } else {
+        carried.push(name)
+        assert.deepEqual(noticed.filter(path => !has(path)), [], `${name} 的声明点到了包里没有的文件`)
+        assert.equal(fileOf(entries, 'NOTICE'), load('NOTICE'), name)
+        assert.equal(fileOf(entries, 'LICENSES/Apache-2.0.txt'), load('LICENSES/Apache-2.0.txt'), name)
+      }
+    }
+    assert.deepEqual(carried.sort(), [full.name, 'dsh-usage-desk'].sort())
     assert.match(load('NOTICE'), /Copyright \(c\) 2026 DeepSeek/)
+    assert.match(load('NOTICE'), /Copyright \(c\) 2021 Basten Gao/)
+    assert.match(load('NOTICE'), /LICENSES\/Apache-2\.0\.txt/)
+    // 第三方代码的文件都在 NOTICE 里点名。
+    for (const path of ['lib/quota-adapters.js', 'lib/quota.js', 'lib/usage-holidays.js', 'lib/model-settings/key-ref.js']) assert(load('NOTICE').includes(path), path)
+    assert.match(load('LICENSES/Apache-2.0.txt'), /Apache License\s+Version 2\.0, January 2004/)
+    for (const path of walk('lib').concat(walk('src')).filter(path => path !== 'lib/client.js')) assert.doesNotMatch(load(path), /README「第三方来源」/, path)
   })
 
   await t.test('整包导出的所有运行时入口都在实际 tgz 内，无需安装时构建', () => {
-    const entries = tarballs['@miint-sunny/dsh-workbench']
+    const entries = tarballs[full.name]
     const pkg = JSON.parse(fileOf(entries, 'package.json'))
     for (const value of Object.values(pkg.exports)) assert(fileOf(entries, (value.default ?? value).replace(/^\.\//, '')), String(value))
   })
+})
 
-  await t.test('小包的 README 列出每个功能行，写明不能和整包同时装；带改写代码的用量包、设置包附上第三方来源', () => {
-    const notice = load('README.md').split('\n').find(line => line.startsWith('- `lib/quota-adapters.js`'))
-    assert(notice)
-    const modelNotice = load('README.md').split('\n').find(line => line.startsWith('- 「模型设置」'))
-    assert(modelNotice)
-    const credited = slug => slug === 'usage' || slug === 'settings'
-    for (const [slug, pack] of Object.entries(manifest.packs)) {
-      const name = '@miint-sunny/dsh-workbench-' + slug
-      const readme = fileOf(tarballs[name], 'README.md')
-      for (const row of pack.rows) assert(readme.includes('| `dsh-workbench-' + row + '` |'), name + ' ' + row)
-      assert.match(readme, /不能和整包 `@miint-sunny\/dsh-workbench` 同时装/)
-      assert.equal(readme.includes('## 第三方来源'), credited(slug), name)
-      assert.equal(readme.includes(notice), credited(slug), name)
-      assert.equal(readme.includes(modelNotice), credited(slug), name)
-      const english = fileOf(tarballs[name], 'README.en.md')
-      assert.match(readme, /\[English\]\(README.en.md\)/)
-      assert.match(english, /\[中文\]\(README.md\)/)
-      assert.match(readme, /支持 macOS 和 Windows/)
-      assert.match(english, /Supports macOS and Windows/)
-      assert.equal(english.includes('## Third-party sources'), credited(slug), name)
-      for (const row of pack.rows) assert(english.includes('| `dsh-workbench-' + row + '` |'), name + ' en ' + row)
-      for (const [lang, document] of [['zh', readme], ['en', english]]) {
-        const meta = JSON.parse(fileOf(tarballs[name], `locale/${lang}.json`)).meta
-        const rootId = name.split('/').at(-1) + '-root'
-        const rootLine = document.split('\n').find(line => line.includes('`' + rootId + '`'))
-        assert(rootLine?.includes(meta.title), name + ' ' + lang + ' root name')
-        assert(document.includes('`' + name.split('/').at(-1) + '-bundle-status`'), name + ' status row')
-        for (const row of pack.rows) {
-          const entry = existsSync(join(root, `locale/${row}/${lang}.json`))
-            ? JSON.parse(load(`locale/${row}/${lang}.json`)).meta : manifest.shared.titles[row][lang]
-          const description = entry.description.replaceAll('|', '\\|')
-          const tableLine = document.split('\n').find(line => line.startsWith('| `dsh-workbench-' + row + '` |'))
-          assert(tableLine?.includes(' | ' + description + ' | '), name + ' ' + lang + ' ' + row + ' description')
-        }
-      }
-    }
-    assert.match(fileOf(tarballs['@miint-sunny/dsh-workbench-essentials'], 'README.md'), /\| `dsh-workbench-tool-discovery` \| 工具按需出现 \| .+ \| 停用 \|/)
-  })
+test('FW2-37 编程入口相对路径能生成整包、四个台和合集', async t => {
+  const { buildTarballs } = await import('../scripts/build-packs.mjs')
+  const { relative } = await import('node:path')
+  const output = join(scratch(t), 'relative-artifacts')
+  const archives = buildTarballs({ output: relative(process.cwd(), output) })
+  assert.equal(archives.length, 6)
+  for (const item of archives) assert.ok(existsSync(item.file))
+})
 
-  await t.test('八个包的中英 README 都写到 GitHub Releases 下载 tgz、到 GitHub Issues 报告问题，不再写等公开仓库开放', () => {
-    for (const [name, entries] of Object.entries(tarballs)) {
-      for (const file of ['README.md', 'README.en.md']) {
-        const document = fileOf(entries, file)
-        assert(document.includes('](https://github.com/Miint-Sunny/dsh-workbench/releases)'), name + ' ' + file + ' Releases')
-        assert(document.includes('](https://github.com/Miint-Sunny/dsh-workbench/issues)'), name + ' ' + file + ' Issues')
-        assert.doesNotMatch(document, /收到 tgz|After receiving a tgz|公开仓库开放后|Once the public repository opens/, name + ' ' + file)
-      }
-    }
-  })
+test('FW2-42 客户端语法错误不能覆盖先前可用产物', async t => {
+  const dir = scratch(t)
+  mkdirSync(join(dir, 'scripts'))
+  for (const file of ['scripts/build-client.mjs', 'src', 'lib']) cpSync(join(root, file), join(dir, file), { recursive: true })
+  const build = () => execFileSync(process.execPath, ['scripts/build-client.mjs'], { cwd: dir, stdio: 'pipe' })
+  build()
+  const output = join(dir, 'lib/client.js')
+  const before = readFileSync(output)
+  writeFileSync(join(dir, 'src/client/features.js'), 'const invalid =\n;\n', { flag: 'a' })
+  assert.throws(build)
+  assert.ok(readFileSync(output).equals(before))
+})
+
+test('FW2-43 拒绝归档长度不足、错误大小和重复路径', async () => {
+  const { gzipSync } = await import('node:zlib')
+  const make = size => {
+    const header = Buffer.alloc(512)
+    header.write('package/file')
+    header.write(size, 124)
+    return header
+  }
+  const entry = Buffer.concat([make('10'), Buffer.alloc(512)])
+  for (const tar of [entry.subarray(0, 515), entry.subarray(0, 520), make('2xx'), Buffer.concat([entry, entry])]) {
+    assert.throws(() => listTarball(gzipSync(tar)))
+  }
+  const item = { path: 'package/package.json', data: Buffer.from(JSON.stringify(full)) }
+  assert.throws(() => verifyTarball({ name: full.name, version: full.version, files: ['package.json'] }, [item, item]))
 })

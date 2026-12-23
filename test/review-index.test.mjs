@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { keepDaysOf, reviewDataDir } from '../lib/review/index.js'
+import { parseGitReviewConfig, rowLocale } from '../lib/git-review/config.js'
 
 test('keepDays：缺省 30，给了就必须是正整数，否则报错（行加载失败）', () => {
   assert.equal(keepDaysOf(undefined), 30)
@@ -78,7 +79,7 @@ test('applyReview：注册三个路由，state 能答；撤销时路由收走、
 test('功能登记：review 报到后 features 回答里有它', () => {
   const dispose = registerFeature('review')
   try {
-    assert.ok(enabledFeatures().some(feature => feature.id === 'review' && feature.title === '改动审阅'))
+    assert.ok(enabledFeatures().some(feature => feature.id === 'review' && feature.title === '代码评审'))
   } finally {
     dispose()
   }
@@ -127,4 +128,20 @@ test('apply(ctx, config)：给了 dataDir，回退记录就写到那里', async 
       else await dispose
     }
   }
+})
+
+const HAN = /\p{Script=Han}/u
+
+test('review 行配置报错按界面语言', () => {
+  const context = preference => ({ get: () => ({ *entries() { yield { options: { id: 'locale', config: { preference } } } } }) })
+  assert.equal(rowLocale(context('en')), 'en')
+  assert.equal(rowLocale(context('zh')), 'zh')
+  assert.equal(rowLocale(context('en'), 'zh'), 'zh')
+  assert.equal(rowLocale({}), 'zh')
+  const bad = [null, { other: 1 }, { keepDays: 0 }, { dataDir: '' }, { commitModel: 1 }, { locale: 'ja' }]
+  for (const config of bad) {
+    assert.throws(() => parseGitReviewConfig(config, 'en'), error => !HAN.test(error.message), JSON.stringify(config))
+    assert.throws(() => parseGitReviewConfig(config), error => HAN.test(error.message), JSON.stringify(config))
+  }
+  assert.throws(() => keepDaysOf(0, 'en'), error => !HAN.test(error.message))
 })

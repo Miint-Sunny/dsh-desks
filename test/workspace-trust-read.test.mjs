@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, renameSync } from 'node:fs'
+import { appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
 import { decodePreviewRoute, classifyPreviewResource } from '../lib/workspace-trust-route.js'
@@ -85,7 +85,7 @@ function fixture(t) {
   const trusted = new Set([realpathSync(ws)])
   const read = (resource, options = {}) => readTrustedResource({
     root: options.root ?? ws, documentPath: options.document ?? join(ws, 'index.html'), resourcePath: resource,
-    isTrusted: path => trusted.has(path), home: options.home ?? base, maxBytes: options.maxBytes, onChecked: options.onChecked, onOpened: options.onOpened,
+    isTrusted: path => trusted.has(path), home: options.home ?? base, maxBytes: options.maxBytes, maxReadableBytes: options.maxReadableBytes, onChecked: options.onChecked, onOpened: options.onOpened, admitBytes: options.admitBytes,
   })
   return { base, ws, outside, trusted, read }
 }
@@ -133,11 +133,44 @@ test('指向工作区外的文件和目录的符号链接都拦下', async (t) =
   assert.equal((await read(join(ws, 'link-dir', 'secret.css'))).reason, 'outside')
 })
 
+test('工作区内指向工作区外文件的硬链接不交出内容', async t => {
+  const { ws, outside, read } = fixture(t)
+  const link = join(ws, 'hardlinked.css')
+  linkSync(join(outside, 'secret.css'), link)
+  const result = await read(link)
+  assert.deepEqual([result.ok, result.reason], [false, 'changed'])
+})
+
+test('打开后、读文件前新增外部硬链接时不交出内容', async t => {
+  const { ws, outside, read } = fixture(t)
+  const result = await read(join(ws, 'style.css'), {
+    onOpened: () => linkSync(join(ws, 'style.css'), join(outside, 'late-hardlink.css')),
+  })
+  assert.deepEqual([result.ok, result.reason], [false, 'changed'])
+})
+
 test('类型不在白名单里的拦下，链接伪装的扩展名也拦下', async (t) => {
   const { ws, read } = fixture(t)
   for (const path of ['notes.txt', 'data.json', 'sub/page.html', 'disguised.css']) {
     assert.equal((await read(join(ws, path))).reason, 'type', path)
   }
+})
+
+test('W1-04：文档额度不足时在打开资源前预检拒绝', async t => {
+  const { ws, read } = fixture(t)
+  let opened = 0, charged = 0
+  const results = []
+  for (const remaining of [10, 0]) {
+    for (let i = 0; i < 4; i++) results.push(await read(join(ws, 'style.css'), {
+      maxBytes: 16 * 1024 * 1024,
+      maxReadableBytes: () => remaining,
+      onOpened: () => { opened++ },
+      admitBytes: () => { charged++; return false },
+    }))
+  }
+  assert.deepEqual(results.map(result => result.reason), Array(8).fill('limit'))
+  assert.equal(opened, 0)
+  assert.equal(charged, 0)
 })
 
 test('不存在、不是普通文件、超过上限的分别回答', async (t) => {
@@ -226,6 +259,18 @@ test('打开之后、读完之前文件变大超过上限时不交出内容（�
   })
   assert.deepEqual([result.ok, result.reason], [false, 'too-large'])
 })
+
+test('打开后文件变大时只读到上限再多一个字节，并按实际读到的字节计额度', async (t) => {
+  const { ws, read } = fixture(t)
+  const charged = []
+  const result = await read(join(ws, 'style.css'), {
+    maxBytes: 64,
+    onOpened: () => { appendFileSync(join(ws, 'style.css'), 'x'.repeat(200)) },
+    admitBytes: size => { charged.push(size); return true },
+  })
+  assert.deepEqual([result.ok, result.reason, charged], [false, 'too-large', [65]])
+})
+
 
 test('检查之后中间目录被移出工作区、原处换成指过去的链接时不交出内容（读后的 realpath 复核）', async (t) => {
   // 同一个文件被整个目录搬到工作区外：inode 不变，只有读完再 realpath 一次才看得出它已经不在工作区里。

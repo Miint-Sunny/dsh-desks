@@ -1,6 +1,7 @@
 /**
- * 拆包：从现有整包的行和源码生成按用途拆分的七个小包，再连同整包打成八个 tgz（`npm run packs`）。
- * 整包仍由 scripts/build-client.mjs 单独构建，它的 tgz 就是在仓库根直接 `npm pack` 的那份。
+ * 拆包：从现有整包的行和源码生成四个台和一个合集，再连同整包打成六个 tgz（`npm run packs`）。
+ * 清单是 scripts/packs.json，各包的 README 放在 packs/<包名>/。整包只在开发和测试时使用，仍由
+ * scripts/build-client.mjs 单独构建，它的 tgz 就是在仓库根直接 `npm pack` 的那份。
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -15,23 +16,28 @@ const fullName = '@miint-sunny/dsh-workbench'
 const rowPrefix = 'dsh-workbench'
 const bundleId = name => name.split('/').at(-1)
 const generated = '.workbench-packs'
+/** 每个台都有的导出；其余导出按本台的功能行和内部模块筛。 */
+const packageExports = ['.', './client', './bundle-guard', './cordis.patch.yml', './package.json', './locale/en.json', './locale/zh.json']
+const readmeFiles = { zh: 'README.md', en: 'README.en.md' }
+/** 第三方声明和许可全文：只进清单里标了 `thirdPartyNotice`（含有那些代码）的包。 */
+const thirdPartyFiles = ['NOTICE', 'LICENSES']
 const read = path => readFileSync(join(root, path), 'utf8')
 const readJson = path => JSON.parse(read(path))
 const json = value => JSON.stringify(value, null, 2) + '\n'
 
-function bundlePatchHeader(name, rootId) {
+function bundlePatchHeader(name, rootId, modules = name, group = 'cordis:group') {
   const id = bundleId(name)
   return `- insert:
     - id: ${id}-bundle-guard
-      name: '${name}/bundle-guard'
+      name: '${modules}/bundle-guard'
       group: true
-      config: { bundle: ${id} }
+      config: []
     - id: ${id}-bundle-status
-      name: '${name}/bundle-guard'
+      name: '${modules}/bundle-guard'
       inject: [${id}.bundle-state]
       config: { bundle: ${id}, report: true }
     - id: ${id}-bundle
-      name: cordis:group
+      name: ${group}
       group: true
       inject: [${id}.bundle-allowed]
       config: []
@@ -92,30 +98,20 @@ function exactCoverage(actual, claimed, kind) {
 }
 
 /**
- * 每个功能行在插件页上的名字和说明：取这一行语言文件 `locale/<行>/<语言>.json` 的 meta；没有语言文件的行
- * 取清单 `shared.titles`。中英文的名字和说明都要是非空字符串，因为单装包 README 的「做什么」列取说明。
- * 两边都有、两边都没有、给不存在的行写名字、缺名字或缺说明都报错。
- * @returns {Map<string, {zh: {title: string, description: string}, en: {title: string, description: string}}>} 行（不带包名前缀）到名字和说明。
+ * 每个功能行在插件页上的名字和说明来自 `locale/<行>/<语言>.json`。缺名字、缺说明，或整包没有导出这两个文件时
+ * 写入前报错：拆出的包按整包的导出带语言文件，漏了会让这一行在 DSH 里挂载失败。
  */
-function resolveTitles(manifest) {
-  const titles = manifest.shared.titles ?? {}
-  const features = Object.values(manifest.packs).flatMap(pack => pack.rows)
-  for (const row of Object.keys(titles)) {
-    if (!features.includes(row)) throw new Error(`title for unknown row: ${row}`)
-  }
-  return new Map(features.map(row => {
-    const path = `locale/${row}/zh.json`
-    const hasLocale = existsSync(join(root, path))
-    if (hasLocale && titles[row]) throw new Error(`title for ${row} is already in ${path}`)
-    const meta = lang => hasLocale ? readJson(`locale/${row}/${lang}.json`).meta : titles[row]?.[lang]
-    const entry = { zh: meta('zh'), en: meta('en') }
-    const filled = value => typeof value === 'string' && value.trim() !== ''
+function checkRowLocales(features, full) {
+  const filled = value => typeof value === 'string' && value.trim() !== ''
+  for (const row of features) {
     for (const lang of ['zh', 'en']) {
-      if (!filled(entry[lang]?.title)) throw new Error(`no title for row: ${row}`)
-      if (!filled(entry[lang].description)) throw new Error(`no description for row: ${row} (${lang})`)
+      const path = `locale/${row}/${lang}.json`
+      const meta = existsSync(join(root, path)) ? readJson(path).meta : undefined
+      if (!filled(meta?.title)) throw new Error(`no title for row: ${row} (${lang})`)
+      if (!filled(meta.description)) throw new Error(`no description for row: ${row} (${lang})`)
+      if (full.exports[`./${row}/locale/${lang}.json`] !== `./${path}`) throw new Error(`missing locale export for row: ${row} (${lang})`)
     }
-    return [row, entry]
-  }))
+  }
 }
 
 function clientOrder() {
@@ -172,6 +168,7 @@ function clientBundle(order, sources, pack, name, helpers) {
     return [path, source.replaceAll('api/dsh-workbench.features', `api/${bundleId(name)}.features`)
       .replaceAll("style.dataset.plugin = 'dsh-workbench'", `style.dataset.plugin = '${bundleId(name)}-shared'`)
       .replaceAll("locale: '@miint-sunny/dsh-workbench'", `locale: '${name}'`)
+      .replaceAll("entry.module !== '@miint-sunny/dsh-workbench'", `entry.module !== '${name}'`)
       .replaceAll("'@miint-sunny/dsh-workbench#", `'${name}#`)]
   })
   parts.unshift(['shared helpers', helpers])
@@ -205,6 +202,10 @@ function staticImports(source) {
   return [...imports, ...reexports]
 }
 
+function dynamicImports(source) {
+  return [...source.matchAll(/\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g)].map(match => match[2])
+}
+
 function hostFiles(pack, full, name) {
   const assets = new Map()
   const peers = new Set(['@deepseek-ai/cordis'])
@@ -212,7 +213,7 @@ function hostFiles(pack, full, name) {
     // .mjs：会话迁移的小进程和核对脚本，由宿主另起进程运行，不经 import
     if (!/^lib\/(?:[\w-]+\/)*[\w-]+\.m?js$/u.test(path)) throw new Error(`invalid lib path: ${path}`)
     let source = read(path)
-    for (const spec of staticImports(source)) {
+    for (const spec of [...staticImports(source), ...dynamicImports(source)]) {
       if (spec.startsWith('.')) {
         const target = posix.normalize(posix.join(posix.dirname(path), spec))
         if (!pack.lib.has(target)) throw new Error(`${name} missing lib dependency: ${path} imports ${target}`)
@@ -234,135 +235,28 @@ function hostFiles(pack, full, name) {
   return { assets, peerDependencies, peerDependenciesMeta }
 }
 
-/** 带有改写代码的小包，沿用整包对应语言的第三方声明。 */
-function thirdPartyNotice(assets) {
-  if (![...assets.values()].some(source => source.includes('README「第三方来源」'))) return undefined
-  const zh = read('README.md').match(/^## 第三方来源\n[\s\S]*?(?=^## |(?![\s\S]))/m)?.[0]
-  const en = read('README.en.md').match(/^## Third-party sources\n[\s\S]*?(?=^## |(?![\s\S]))/m)?.[0]
-  if (!zh || !en) throw new Error('README files have no 第三方来源 or Third-party sources section')
-  return { zh: zh.trimEnd(), en: en.trimEnd() }
+/** 台和合集共用的发布字段；仓库里每个包在 packages/<包名>/。 */
+function publicFields(entry, full) {
+  return {
+    name: entry.package, version: full.version, publishConfig: full.publishConfig,
+    description: entry.npmDescription, keywords: entry.keywords, license: full.license,
+    repository: { ...full.repository, directory: `packages/${entry.package}` },
+    bugs: full.bugs, homepage: full.homepage,
+  }
 }
 
-/** 小包的双语安装文档：功能行由拆包清单生成，设置和限制取清单中的用户说明。 */
-function packReadme({ name, pack, full, rows, titles, rootMeta, notice, lang }) {
-  const zh = lang === 'zh'
-  const docs = pack.readme[lang]
-  const repository = full.homepage.replace(/#.*$/, '')
-  const off = row => rows.get(`${rowPrefix}-${row}`).flags.includes('disabled: true')
-  const cell = text => text.replaceAll('|', '\\|')
-  const table = pack.rows.map(row => {
-    const { title, description } = titles.get(row)[lang]
-    return `| \`${rowPrefix}-${row}\` | ${cell(title)} | ${cell(description)} | ${off(row) ? zh ? '停用' : 'Disabled' : zh ? '启用' : 'Enabled'} |`
-  })
-  const lines = [
-    `# ${name}`, '',
-    zh ? '[English](README.en.md)' : '[中文](README.md)', '',
-    zh ? `DSH 工作台的「${pack.title.zh}」单装包，在「插件」页显示为「${rootMeta.title}」。版本 ${full.version}，仅包含下表中的功能。`
-      : `The ${pack.title.en} package of DSH Workbench, shown as “${rootMeta.title}” on the Plugins page. Version ${full.version}; includes only the features below.`, '',
-    zh ? '## 使用要求' : '## Requirements', '',
-    zh ? `要求 DSH 桌面端 \`${full.engines.dsh}\`。支持 macOS 和 Windows（Windows 验证的是整包，平台限制与还没在 Windows 上验过的功能见工作台整包 README）；部分功能只在 macOS 可用（见下方「已知限制」）。安装 tgz 无需构建。`
-      : `Requires DSH desktop \`${full.engines.dsh}\`. Supports macOS and Windows (Windows verification covered the full package; see the full Workbench README for platform limits and items not yet verified on Windows); some features are macOS only (see Known limitations below). Installing a tgz requires no build.`, '',
-    zh ? '## 安装' : '## Installation', '',
-    zh ? `目前尚未发布到 npm。到 [GitHub Releases](${repository}/releases) 下载 tgz，保存到本机后，在 DSH「插件」页选择「添加插件」，填写文件的绝对路径。也可完全退出 DSH 后使用 App 自带的 dsh：`
-      : `Not published to npm yet. Download the tgz from [GitHub Releases](${repository}/releases) and save it locally, then open Plugins → Add plugin in DSH and enter its absolute path. Alternatively, fully quit DSH and use the App-bundled dsh:`, '',
-    '```sh', `dsh plugin --profile desktop add /absolute/path/${name.replace(/^@/, '').replace('/', '-')}-${full.version}.tgz`, '```', '',
-    zh ? `发布到 npm 后，在同一入口填写 \`${name}\`，或执行 \`dsh plugin --profile desktop add ${name}\`。安装后确认「插件」页中的行已加载。`
-      : `After npm publication, enter \`${name}\` in the same dialog, or run \`dsh plugin --profile desktop add ${name}\`. Confirm that its rows have loaded on the Plugins page.`, '',
-    zh ? '## 更新和卸载' : '## Updating and uninstalling', '',
-    zh ? '按 npm 包名安装后可在「插件」页更新。本地 tgz 没有版本更新按钮：先卸载，再添加新版 tgz 的绝对路径。'
-      : 'An installation by npm name can be updated on the Plugins page. A local tgz has no version update button: remove it, then add the absolute path of the new tgz.', '',
-    zh ? `在「插件」页移除此包，或完全退出 DSH 后执行 \`dsh plugin --profile desktop remove ${name}\`。更换前备份 profile 和工作台数据；卸载不等于删除已有数据。`
-      : `Remove the package on the Plugins page, or fully quit DSH and run \`dsh plugin --profile desktop remove ${name}\`. Back up your profile and workbench data first; uninstalling does not mean deleting stored data.`, '',
-    zh ? '## 功能行' : '## Feature rows', '',
-    zh ? '每项功能可单独启用或停用。'
-      : 'Each feature can be enabled separately.', '',
-    zh ? '| 行 ID | 名称 | 做什么 | 默认行开关 |' : '| Row ID | Name | What it does | Default row switch |',
-    '| --- | --- | --- | --- |', ...table, '',
-    zh ? `另有两行不是功能：「${rootMeta.title}」（\`${bundleId(name)}-root\`）加载此包的界面；\`${bundleId(name)}-bundle-status\` 在「插件」页报告混装冲突。`
-      : `Two other rows are not features: “${rootMeta.title}” (\`${bundleId(name)}-root\`) loads this package’s interfaces; \`${bundleId(name)}-bundle-status\` reports installation conflicts on the Plugins page.`, '',
-    zh ? '## 设置' : '## Settings', '',
-    zh ? '在「插件」页相应行的「配置」中设置；部分功能也提供独立设置页。'
-      : 'Use Configure on the relevant plugin row; some features also have their own settings page.', '',
-    ...docs.settings.map(value => '- ' + value), '',
-    zh ? '## 已知限制' : '## Known limitations', '',
-    zh ? `不能和整包 \`${fullName}\` 同时装。它们使用相同的功能行 ID；混装时相关功能行不加载，请移除冲突包后重新加载 profile。七个单装包之间可以组合安装。`
-      : `Cannot be installed with the full package \`${fullName}\`: they share feature row IDs. Conflicting packages do not load their feature rows. Remove the conflict and reload the profile. The seven smaller packages can be combined with each other.`, '',
-    ...docs.limitations.map(value => '- ' + value), '',
-    zh ? '完整功能说明见工作台整包随附的 README。'
-      : 'For full feature details, see the README supplied with the full Workbench package.', '',
-    zh ? '## 问题反馈' : '## Feedback', '',
-    zh ? `在 [GitHub Issues](${full.bugs.url}) 报告问题。熟人试用时，也可以直接联系提供插件的人。请附 DSH App 版本、包名和版本、系统版本与架构（macOS 版本及芯片，或 Windows 版本）、操作步骤、实际与预期结果，以及未加载的行和完整报错或截图。不要提交密钥、令牌、凭据或私人聊天。`
-      : `Report problems through [GitHub Issues](${full.bugs.url}). During private testing, you can also contact the person who provided the plugin. Include the DSH App version, package name and version, OS version and architecture (macOS version and chip, or Windows version), steps, actual and expected results, unloaded rows and full errors or screenshots. Do not include keys, tokens, credentials or private conversations.`, '',
-    zh ? '## 许可证' : '## License', '',
-    `${full.license}; [LICENSE](LICENSE).`,
-  ]
-  if (notice) lines.push('', notice[lang])
-  return lines.join('\n') + '\n'
-}
-
-function createProduct(pack, rows, full, order, sources, helpers, titles, officialRows) {
-  const { name } = pack
-  // Small packages do not own Code mode; preserve their opt-in discovery row.
-  rows = new Map(rows)
-  const discovery = rows.get('dsh-workbench-tool-discovery')
-  if (discovery) rows.set(discovery.id, { ...discovery, flags: '      disabled: true\n      config: { presets: [standard] }\n' })
-  if (!full.license) throw new Error('the whole package has no license')
-  const { assets, peerDependencies, peerDependenciesMeta } = hostFiles(pack, full, name)
-  assets.set('lib/client.js', clientBundle(order, sources, pack, name, helpers))
-  const exports = Object.fromEntries(Object.entries(full.exports).filter(([key]) =>
-    ['.', './client', './bundle-guard', './cordis.patch.yml', './package.json', './locale/en.json', './locale/zh.json'].includes(key) ||
-    pack.rows.includes(key.split('/')[1])))
-  // 插件页上这个包的名字和说明：名字是整包的名字加小包的用途，说明只列自己的功能行。
-  const fullMeta = lang => readJson(`locale/${lang}.json`).meta
-  const rowList = lang => pack.rows.map(row => titles.get(row)[lang].title).join(lang === 'zh' ? '、' : ', ')
-  const packMeta = {
-    zh: { title: `${fullMeta('zh').title} · ${pack.title.zh}`, description: `${fullMeta('zh').title}按用途拆出的小包：${rowList('zh')}。不能和整包同时装。` },
-    en: {
-      title: `${fullMeta('en').title} · ${pack.title.en}`,
-      description: `${fullMeta('en').title} split package: ${rowList('en')}. Cannot be installed together with the full ${fullMeta('en').title} package.`,
-    },
+/** 插件页上这个包的名字、说明和详情文档（DSH 按界面语言读 `meta.detail` 指的文件）。 */
+function addPackageDocuments(assets, entry) {
+  for (const [lang, file] of Object.entries(readmeFiles)) {
+    const locale = readJson(`locale/${lang}.json`)
+    const meta = { ...locale.meta, title: entry.title[lang], description: entry.description[lang], detail: file }
+    assets.set(`locale/${lang}.json`, json({ ...locale, meta }))
+    assets.set(file, read(`packs/${entry.package}/${file}`))
   }
-  for (const value of Object.values(exports)) {
-    const path = (value.default ?? value).slice(2)
-    if (!path.startsWith('locale/')) continue
-    const locale = readJson(path)
-    const lang = path.match(/\/(en|zh)\.json$/)?.[1]
-    if (path === `locale/${lang}.json`) locale.meta = { ...locale.meta, ...packMeta[lang] }
-    assets.set(path, json(locale))
-  }
-  if (pack.rows.includes('tool-discovery')) for (const lang of ['zh', 'en']) {
-    const path = `locale/tool-discovery/${lang}.json`
-    exports[`./tool-discovery/locale/${lang}.json`] = './' + path
-    assets.set(path, json({ meta: titles.get('tool-discovery')[lang] }))
-  }
-  const description = `DSH 工作台的「${pack.title.zh}」小包：${rowList('zh')}。不能和整包 ${fullName} 同时装。`
-  // Small packages contain their generated client; preset configuration docs belong to the full package.
-  const files = readJson('public-files.json').packageFiles['.'].filter(entry => !entry.startsWith('docs/'))
-  assets.set('package.json', json({
-    name, version: full.version, publishConfig: full.publishConfig, description, license: full.license,
-    repository: full.repository, bugs: full.bugs, homepage: full.homepage,
-    type: full.type, main: full.main, exports, files, engines: full.engines, dsh: full.dsh, peerDependencies,
-    ...Object.keys(peerDependenciesMeta).length ? { peerDependenciesMeta } : {},
-  }))
-  const patch = [bundlePatchHeader(name, bundleId(name) + '-root')]
-  for (const row of rows.values()) {
-    const feature = row.id.slice(rowPrefix.length + 1)
-    if (!pack.rows.includes(feature)) continue
-    if (row.module !== `${fullName}/${feature}` || !exports['./' + feature]) throw new Error(`missing export for row: ${row.id}`)
-    patch.push(`    - id: ${row.id}\n      name: '${name}/${feature}'\n${row.flags}`)
-  }
-  // 顶替 DSH 自带行的功能行在这个包里时，组外照整包让那一行等许可，许可用这个包自己的名字。
-  for (const [feature, ids] of Object.entries(officialRows)) {
-    if (pack.rows.includes(feature)) for (const id of ids) patch.push(`- id: ${id}\n  inject: [${officialRowGrant(bundleId(name), id)}]\n`)
-  }
-  assets.set('cordis.patch.yml', patch.join(''))
   assets.set('LICENSE', read('LICENSE'))
-  assets.set('NOTICE', read('NOTICE'))
-  const notice = thirdPartyNotice(assets)
-  for (const [lang, path] of [['zh', 'README.md'], ['en', 'README.en.md']]) {
-    const rootMeta = JSON.parse(assets.get(`locale/${lang}.json`)).meta
-    assets.set(path, packReadme({ name, pack, full, rows, titles, rootMeta, notice, lang }))
-  }
+}
+
+function checkExports(name, assets, exports, files) {
   for (const value of Object.values(exports)) {
     const path = (value.default ?? value).slice(2)
     if (!assets.has(path)) throw new Error(`${name} missing export file: ${path}`)
@@ -370,6 +264,90 @@ function createProduct(pack, rows, full, order, sources, helpers, titles, offici
   for (const entry of files) {
     if (!assets.has(entry) && ![...assets.keys()].some(path => path.startsWith(entry + '/'))) throw new Error(`${name} has nothing for files entry: ${entry}`)
   }
+}
+
+// DSH 按 id 和 name 判断行是否仍在使用。分组和功能行共用 id，合集用同一模块的另一个名字。
+// 根行必须用裸包名才能加载网页，单装另用一个 id。Loader 只挂载最后一个同 id 分组里的根行。
+function deskPatches(pack, rows, officialRows, exports) {
+  const name = pack.package
+  const id = bundleId(name)
+  const modules = name + '/collection'
+  const single = [bundlePatchHeader(name, id + '-single-root')]
+  // cordis:group 是宿主给这个分组模块登记的内置名。
+  const collection = [bundlePatchHeader(name, id + '-root', modules, "'@deepseek-ai/cordis-plugin-group'")]
+  for (const row of rows.values()) {
+    const feature = row.id.slice(rowPrefix.length + 1)
+    if (!pack.rows.includes(feature)) continue
+    if (row.module !== `${fullName}/${feature}` || !exports['./' + feature]) throw new Error(`missing export for row: ${row.id}`)
+    const flags = pack.disabled?.includes(feature) ? '      disabled: true\n' : row.flags
+    const entry = base => `    - id: ${row.id}\n      name: '${base}/${feature}'\n${flags}`
+    single.push(entry(name))
+    collection.push(entry(modules))
+  }
+  // 顶替 DSH 自带行的功能行在这个包里时，组外照整包让那一行等许可，许可用这个包自己的名字。
+  const grants = []
+  for (const [feature, ids] of Object.entries(officialRows)) {
+    if (pack.rows.includes(feature)) for (const row of ids) grants.push(`- id: ${row}\n  inject: [${officialRowGrant(id, row)}]\n`)
+  }
+  return { single: single.concat(grants).join(''), collection: collection.concat(grants).join('') }
+}
+
+function createDesk(pack, { rows, full, order, sources, helpers, officialRows, shared }) {
+  const name = pack.package
+  const internal = pack.internal ?? []
+  for (const row of pack.disabled ?? []) if (!pack.rows.includes(row)) throw new Error(`${name} disables a row it does not carry: ${row}`)
+  for (const item of internal) if (!full.exports['./' + item] || pack.rows.includes(item)) throw new Error(`${name} has an unknown internal export: ${item}`)
+  if (!full.license) throw new Error('the whole package has no license')
+  const build = { ...pack, lib: new Set([...shared.lib, ...pack.lib]), client: new Set([...shared.client, ...pack.client]) }
+  const { assets, peerDependencies, peerDependenciesMeta } = hostFiles(build, full, name)
+  assets.set('lib/client.js', clientBundle(order, sources, build, name, helpers))
+  const owned = new Set([...pack.rows, ...internal])
+  const exports = Object.fromEntries(Object.entries(full.exports).filter(([key]) =>
+    packageExports.includes(key) || owned.has(key.split('/')[1])))
+  // 冲突检查行在插件页上的名字和说明。
+  for (const lang of ['zh', 'en']) exports[`./bundle-guard/locale/${lang}.json`] = `./locale/bundle-guard/${lang}.json`
+  // DSH 按完整模块名读行的语言文件。两种入口共用文件，预设内部模块不参与行的切换。
+  for (const feature of [...pack.rows, 'bundle-guard']) {
+    for (const suffix of ['', '/locale/en.json', '/locale/zh.json']) {
+      exports['./collection/' + feature + suffix] = exports['./' + feature + suffix]
+    }
+  }
+  const patches = deskPatches(pack, rows, officialRows, exports)
+  addPackageDocuments(assets, pack)
+  for (const value of Object.values(exports)) {
+    const path = (value.default ?? value).slice(2)
+    if (path.startsWith('locale/') && !assets.has(path)) assets.set(path, read(path))
+  }
+  // 整包的配置文档不随包带出；设置和限制写在各包自己的 README 里。
+  const files = readJson('public-files.json').packageFiles['.']
+    .filter(entry => !entry.startsWith('docs/') && (pack.thirdPartyNotice || !thirdPartyFiles.includes(entry)))
+  assets.set('package.json', json({
+    ...publicFields(pack, full), type: full.type, main: full.main, exports, files, engines: full.engines, dsh: full.dsh, peerDependencies,
+    ...Object.keys(peerDependenciesMeta).length ? { peerDependenciesMeta } : {},
+  }))
+  assets.set('cordis.patch.yml', patches.single)
+  if (pack.thirdPartyNotice) {
+    assets.set('NOTICE', read('NOTICE'))
+    assets.set('LICENSES/Apache-2.0.txt', read('LICENSES/Apache-2.0.txt'))
+  }
+  checkExports(name, assets, exports, files)
+  return { name, assets, collectionPatch: patches.collection }
+}
+
+/** 合集不带代码，依赖同版本的四个台。 */
+function createCollection(collection, desks, full) {
+  const name = collection.package
+  const assets = new Map()
+  addPackageDocuments(assets, collection)
+  assets.set('cordis.patch.yml', desks.map(desk => desk.collectionPatch).join(''))
+  const exports = Object.fromEntries(['./cordis.patch.yml', './package.json', './locale/en.json', './locale/zh.json']
+    .map(key => [key, full.exports[key]]))
+  const files = ['locale', 'cordis.patch.yml', ...Object.values(readmeFiles), 'LICENSE']
+  assets.set('package.json', json({
+    ...publicFields(collection, full), type: full.type, exports, files, engines: full.engines, dsh: { bundle: full.dsh.bundle },
+    dependencies: Object.fromEntries(desks.map(desk => [desk.name, full.version])),
+  }))
+  checkExports(name, assets, exports, files)
   return { name, assets }
 }
 
@@ -407,10 +385,34 @@ function writeProducts(products, output) {
   }
 }
 
+function checkClientCoverage(order, manifest, groups) {
+  const all = new Set(order)
+  const pending = new Set(all)
+  const exclusive = new Set()
+  const claim = (item, allowSharedLib) => {
+    if (!all.has(item)) throw new Error(`unknown client file: ${item}`)
+    pending.delete(item)
+    if (!allowSharedLib || !item.startsWith('lib/')) {
+      if (exclusive.has(item)) throw new Error(`duplicate client file: ${item}`)
+      exclusive.add(item)
+    }
+  }
+  for (const item of manifest.shared.client) claim(item, false)
+  for (const [, pack] of groups) {
+    const seen = new Set()
+    for (const item of pack.client) {
+      if (seen.has(item) || exclusive.has(item)) throw new Error(`duplicate client file: ${item}`)
+      seen.add(item)
+      claim(item, true)
+    }
+  }
+  if (pending.size) throw new Error(`missing client file: ${[...pending].join(', ')}`)
+}
+
 /**
- * 校验清单并把七个小包写成目录，整包的构建入口和文件不参与写入。
+ * 校验清单并把四个台和合集写成目录，整包的构建入口和文件不参与写入。
  * @param {{output: string, manifest?: object, patch?: string}} options 输出目录（不存在，或是以前生成的）、拆包清单和整包补丁的内容（默认读仓库里的 cordis.patch.yml）。
- * @returns {{name: string, dir: string}[]} 七个小包的名字和目录，按清单顺序。
+ * @returns {{name: string, dir: string}[]} 五个包的名字和目录：四个台按清单顺序，合集在后。
  */
 export function buildPacks({ output, manifest = readJson('scripts/packs.json'), patch = read('cordis.patch.yml') }) {
   if (!output) throw new Error('buildPacks needs an output directory')
@@ -420,20 +422,19 @@ export function buildPacks({ output, manifest = readJson('scripts/packs.json'), 
   checkOfficialRows(official, rows, officialRows)
   const order = clientOrder()
   const groups = Object.entries(manifest.packs)
-  exactCoverage(rows.keys(), [...manifest.shared.rows, ...(manifest.fullOnlyRows ?? []), ...groups.flatMap(([, pack]) => pack.rows.map(row => rowPrefix + '-' + row))], 'row')
-  // 只在整包里的行（fullOnlyRows）自己的网页文件列在 fullOnlyClient：算作已归属，不进任何单装包。
-  exactCoverage(order, [...manifest.shared.client, ...(manifest.fullOnlyClient ?? []), ...groups.flatMap(([, pack]) => pack.client)], 'client file')
-  const titles = resolveTitles(manifest)
+  const features = groups.flatMap(([, pack]) => pack.rows)
+  exactCoverage(rows.keys(), [...manifest.shared.rows, ...features.map(row => rowPrefix + '-' + row)], 'row')
+  // lib/* 纯共享模块允许被多个台同时带上；src/client 下的文件只归一个台。
+  checkClientCoverage(order, manifest, groups)
+  checkRowLocales(features, full)
   const sources = new Map(order.map(path => [path, read(path)]))
   const helpers = extractHelpers(sources, manifest.shared.helpers)
-  const products = groups.map(([slug, pack]) => {
-    if (!/^[a-z0-9-]+$/u.test(slug)) throw new Error(`invalid pack name: ${slug}`)
-    return createProduct({
-      ...pack, name: fullName + '-' + slug,
-      lib: new Set([...manifest.shared.lib, ...pack.lib]),
-      client: new Set([...manifest.shared.client, ...pack.client]),
-    }, rows, full, order, sources, helpers, titles, officialRows)
-  })
+  const context = { rows, full, order, sources, helpers, officialRows, shared: manifest.shared }
+  for (const entry of [...groups.map(([, pack]) => pack), manifest.collection]) {
+    if (!/^[a-z0-9-]+$/u.test(entry.package)) throw new Error(`invalid package name: ${entry.package}`)
+  }
+  const desks = groups.map(([, pack]) => createDesk(pack, context))
+  const products = [...desks, createCollection(manifest.collection, desks, full)]
   writeProducts(products, output)
   return products.map(({ name }) => ({ name, dir: join(output, name) }))
 }
@@ -445,18 +446,24 @@ export function buildPacks({ output, manifest = readJson('scripts/packs.json'), 
  */
 export function listTarball(archive) {
   const tar = gunzipSync(archive)
+  const seen = new Set()
   const entries = []
   for (let offset = 0; offset + 512 <= tar.length;) {
     const header = tar.subarray(offset, offset + 512)
     if (header.every(byte => byte === 0)) break
     const text = (start, length) => header.toString('utf8', start, start + length).replace(/\0[\s\S]*$/, '')
-    const size = Number.parseInt(text(124, 12).trim() || '0', 8)
+    const octal = header.toString('latin1', 124, 136).replace(/[\0 ]+$/, '').trimStart()
+    if (!/^[0-7]+$/.test(octal)) throw new Error('invalid tar entry size')
+    const size = Number.parseInt(octal, 8)
     if (!Number.isSafeInteger(size)) throw new Error('unsupported tar entry size')
     const type = text(156, 1) || '0'
     const prefix = text(345, 155)
     const path = (prefix ? prefix + '/' : '') + text(0, 100)
     const start = offset + 512
     offset = start + Math.ceil(size / 512) * 512
+    if (offset > tar.length || start + size > tar.length) throw new Error(`truncated tar entry: ${path}`)
+    if (seen.has(path)) throw new Error(`duplicate tar entry: ${path}`)
+    seen.add(path)
     if (type === '5') continue
     if (type !== '0') throw new Error(`unsupported tar entry type ${type}: ${path}`)
     entries.push({ path, data: tar.subarray(start, start + size) })
@@ -473,6 +480,7 @@ export function verifyTarball({ name, version, files }, entries) {
   const outside = entries.filter(entry => !entry.path.startsWith('package/')).map(entry => entry.path)
   if (outside.length) throw new Error(`${name}.tgz has entries outside package/: ${outside.join(', ')}`)
   const actual = new Set(entries.map(entry => entry.path.slice('package/'.length)))
+  if (actual.size !== entries.length) throw new Error(`${name}.tgz has duplicate files`)
   const missing = files.filter(path => !actual.has(path))
   if (missing.length) throw new Error(`${name}.tgz is missing files: ${missing.join(', ')}`)
   const wanted = new Set(files)
@@ -514,12 +522,13 @@ function npmPack(dir, destination, home) {
 }
 
 /**
- * `npm run packs`：按 src/client 重新生成整包的 lib/client.js，生成七个小包，把整包和小包离线打成八个 tgz，
+ * `npm run packs`：按 src/client 重新生成整包的 lib/client.js，生成四个台和合集，连同整包离线打成六个 tgz，
  * 逐个核对文件、名字和版本，全部对上才整体换进 output。
  * @param {{output?: string, manifest?: object}} [options] 输出目录（默认 .local/packs；不存在，或是以前生成的）和拆包清单。
- * @returns {{name: string, file: string, bytes: number, files: number}[]} 八个 tgz：整包在前，小包按清单顺序。
+ * @returns {{name: string, file: string, bytes: number, files: number}[]} 六个 tgz：整包在前，然后是四个台（清单顺序）和合集。
  */
 export function buildTarballs({ output = join(root, '.local/packs'), manifest = readJson('scripts/packs.json') } = {}) {
+  output = resolve(output)
   assertGenerated(output)
   execFileSync(process.execPath, [join(root, 'scripts/build-client.mjs')], { stdio: ['ignore', 'ignore', 'inherit'] })
   const full = readJson('package.json')

@@ -95,3 +95,11 @@ test('数据日期：随包的 YYYY-MM-DD 和现抓的 ISO 时间都写成 MM-DD
   assert.equal(capabilityDate('2026-12-10T08:30:00.000Z'), `${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`)
   assert.equal(capabilityDate('12 月 10 日'), '12 月 10 日')
 })
+
+test('FW3-45 重名时能力差异写回实际有变化的行', () => {
+  const rows = [128000, 2000].map(contextWindow => ({ id: 'plain-chat', input: ['text'], contextWindow }))
+  const plan = planCapabilityUpdate([{ provider: 'p', rows }], DATA)
+  const next = applyCapabilityChanges(rows, plan.groups[0].changes)
+  assert.deepEqual(next.map(x => x.contextWindow), [128000, 128000])
+  assert.equal(next[0], rows[0])
+})

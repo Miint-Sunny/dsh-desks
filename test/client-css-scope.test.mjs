@@ -9,11 +9,11 @@ function declaredClasses(file) {
   return new Set([...styles.matchAll(/\.(dwb-[\w-]+)/g)].map(match => match[1]))
 }
 
-test('新标签页和命令面板的样式类不覆盖其他功能的样式表', () => {
+test('命令面板的样式类不覆盖其他功能的样式表', () => {
   const files = readdirSync(directory).filter(file => file.endsWith('.js'))
   const classes = new Map(files.map(file => [file, declaredClasses(file)]))
   const collisions = []
-  for (const owner of ['new-tab.js', 'command-palette.js']) {
+  for (const owner of ['command-palette.js']) {
     for (const [file, names] of classes) {
       if (file === owner) continue
       for (const name of classes.get(owner)) if (names.has(name)) collisions.push({ owner, file, name })

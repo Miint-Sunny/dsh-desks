@@ -61,14 +61,3 @@ test('相同匹配档中精确名称的组优先，组内会话仍按最近更�
   assert.deepEqual(groups.map(group=>group.id),['panel','session'])
   assert.deepEqual(groups[1].items.map(row=>row.name),['a','b'])
 })
-
-test('⌘/ 焦点在侧边栏时也进命令面板，设置页和快捷键窗口里仍走官方', async () => {
-  const { shortcutsCommandOwner } = await import('../src/client/command-palette-model.js')
-  assert.equal(shortcutsCommandOwner(null, false), 'palette')
-  assert.equal(shortcutsCommandOwner(undefined, false), 'palette')
-  assert.equal(shortcutsCommandOwner('sidebar', false), 'palette')
-  assert.equal(shortcutsCommandOwner('settings', false), 'official')
-  assert.equal(shortcutsCommandOwner('shortcuts', true), 'official')
-  assert.equal(shortcutsCommandOwner('other', false), 'official')
-  assert.equal(shortcutsCommandOwner('other', true), 'palette')
-})

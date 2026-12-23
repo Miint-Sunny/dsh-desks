@@ -1,0 +1,32 @@
+- insert:
+    - id: dsh-usage-desk-bundle-guard
+      name: 'dsh-usage-desk/bundle-guard'
+      group: true
+      config: []
+    - id: dsh-usage-desk-bundle-status
+      name: 'dsh-usage-desk/bundle-guard'
+      inject: [dsh-usage-desk.bundle-state]
+      config: { bundle: dsh-usage-desk, report: true }
+    - id: dsh-usage-desk-bundle
+      name: cordis:group
+      group: true
+      inject: [dsh-usage-desk.bundle-allowed]
+      config: []
+- id: dsh-usage-desk-bundle
+  insert:
+    - id: dsh-usage-desk-single-root
+      name: 'dsh-usage-desk'
+    - id: dsh-workbench-usage
+      name: 'dsh-usage-desk/usage'
+    - id: dsh-workbench-quota
+      name: 'dsh-usage-desk/quota'
+    - id: dsh-workbench-context
+      name: 'dsh-usage-desk/context'
+    - id: dsh-workbench-compaction
+      name: 'dsh-usage-desk/compaction'
+    - id: dsh-workbench-model-settings
+      name: 'dsh-usage-desk/model-settings'
+    - id: dsh-workbench-opencode-session
+      name: 'dsh-usage-desk/opencode-session'
+    - id: dsh-workbench-model-switch
+      name: 'dsh-usage-desk/model-switch'

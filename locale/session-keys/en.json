@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session shortcuts",
-    "description": "Shows a letter next to the existing items of a session menu (U mark as unread or clear unread mark, R rename, F fork, A archive, D delete); press the letter while the menu is open to run that item. Also adds shortcuts for the previous and next session, the first nine sessions in the sidebar and focusing the input."
+    "description": "Open a session in the right sidebar from its session menu. Adds shortcuts for the previous and next session, the first nine sessions in the sidebar and focusing the input. With the official side chat plugin installed, also adds /btw to open a side chat."
   }
 }

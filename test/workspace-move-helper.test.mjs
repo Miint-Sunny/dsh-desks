@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { dshProcessFacts, pendingWorkspaceMoveRequests, startWorkspaceMoveHelper } from '../lib/workspace-move-launch.js'
+import { dshProcessFacts, requestsDir, startWorkspaceMoveHelper } from '../lib/workspace-move-launch.js'
 import { applyWorkspaceMove, pendingWorkspaceMoves, planWorkspaceMove } from '../lib/workspace-move.js'
 import { APP_BINARY, appCheck, NEEDS_APP, seedHome, treeHashes } from './helpers/dsh-app.mjs'
 import { emptyWorkspace } from './helpers/workspace-move-empty.mjs'
@@ -122,7 +122,6 @@ test('小进程：等不到 DSH 进程退出就放弃，什么都不改，留下
     assert.deepEqual([status.phase, status.outcome], ['gave-up', 'not-quit'])
     assert.equal(alive(dsh.pid), true)
     assert.deepEqual(treeHashes(home, MOVES), before)
-    assert.deepEqual((await pendingWorkspaceMoveRequests(home)).map(item => [item.requestId, item.outcome]), [[requestId, 'not-quit']])
   } finally {
     dsh.kill('SIGKILL')
   }
@@ -238,8 +237,9 @@ const offline = { wait: { pids: [] }, quit: { kind: 'none' }, relaunch: { kind: 
 test('小进程启动失败直接报错，留下明确的失败结果', async () => {
   const home = await tempDir('dwb-move-launch-')
   await assert.rejects(startWorkspaceMoveHelper({ home, ...offline, nodePath: join(home, 'missing-node') }), { code: 'ENOENT' })
-  const [request] = await pendingWorkspaceMoveRequests(home)
-  assert.deepEqual([request.phase, request.outcome], ['failed', 'error'])
+  const [requestId] = readdirSync(requestsDir(home))
+  const status = JSON.parse(readFileSync(join(requestsDir(home), requestId, 'status.json'), 'utf8'))
+  assert.deepEqual([status.phase, status.outcome], ['failed', 'error'])
 })
 
 test('重开命令不存在时保留迁移结果，记录启动错误', async () => {
@@ -317,18 +317,6 @@ test('不同宿主的小进程共享排他权，已有小进程活动时不会�
   assert.equal(registry.tables.workspaces.w1.path, old)
 })
 
-test('重开失败的迁移在下次检查时保留，即使会话已搬好', async () => {
-  const home = await tempDir('dwb-move-launch-')
-  const { requestsDir } = await import('../lib/workspace-move-launch.js')
-  const { mkdirSync } = await import('node:fs')
-  const dir = join(requestsDir(home), '20261119T090000-00000001')
-  mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'status.json'), JSON.stringify({ phase: 'finished', outcome: 'moved', relaunched: 'failed: ENOENT' }))
-  const [request] = await pendingWorkspaceMoveRequests(home)
-  assert.equal(request?.outcome, 'moved')
-  assert.match(request?.relaunched, /failed/)
-})
-
 test('从相对 DSH_HOME 启动时，小进程在自己的工作目录也能完成迁移', async () => {
   const { relative } = await import('node:path')
   const { home, id, work } = await emptyWorkspace()
@@ -384,4 +372,18 @@ require('node:module').syncBuiltinESMExports()
   assert.equal(status.outcome, 'moved', status.message)
   await until(() => existsSync(marker) && readFileSync(marker, 'utf8').includes(String(status.relaunchedPid)))
   assert.deepEqual(readFileSync(marker, 'utf8').trim().split('\n'), [String(status.relaunchedPid)])
+})
+
+test('FW1-44 独立迁移进程复查保留预览的自定义记忆上限', async () => {
+  const { memoryHeader, memoryKey } = await import('../lib/memory-store.js')
+  const { mkdirSync } = await import('node:fs')
+  const { home, old, work, id } = await emptyWorkspace()
+  const dir = join(home, 'dsh-workbench', 'memory', memoryKey('workspace', old))
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'MEMORY.md'), memoryHeader({ kind: 'workspace', path: old }) + 'x'.repeat(17500) + '\n')
+  const plan = await planWorkspaceMove({ home, workspaceId: id, targetPath: work, memoryMaxBytes: 32768, appRunning: NOT_RUNNING })
+  assert.deepEqual(plan.blockers, [])
+  const request = await startWorkspaceMoveHelper({ home, plan, wait: { pids: [], timeoutMs: 5000 }, quit: { kind: 'none' }, relaunch: { kind: 'none' } })
+  const result = await finished(request.dir)
+  assert.equal(result.outcome, 'moved', result.message)
 })

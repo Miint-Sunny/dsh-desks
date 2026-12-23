@@ -17,15 +17,17 @@ function agentsService(list) {
 }
 
 /** 假的官方 agent：mounted 记下在它的 ctx 里注册的命令。 */
-function fakeAgent(id, { origin } = {}) {
+function fakeAgent(id, header = {}) {
+  const events = [{ type: 'turn/end', data: { reason: { kind: 'completed' } }, time: Date.now() }]
   const agent = {
     id,
     status: 'idle',
     mounted: [],
     session: {
-      header: origin === undefined ? {} : { origin },
-      seq: 1,
-      eventAt: () => ({ type: 'turn/end', data: { reason: { kind: 'completed' } }, time: Date.now() }),
+      header: { ...header },
+      get seq() { return events.length },
+      eventAt: seq => events[seq],
+      append: (type, data, time = Date.now()) => events.push({ type, data, time }),
       requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
     },
   }
@@ -39,17 +41,76 @@ function fakeAgent(id, { origin } = {}) {
   return agent
 }
 
-test('host：agents 服务没有 roots 时，按会话头认主会话，子智能体和已换掉的 agent 不算', () => {
+test('host：parentSession 和 rewind 不取代 origin 的会话分类', () => {
   const root = fakeAgent('root')
-  const child = fakeAgent('child', { origin: 'subagent' })
-  const host = createHost({ agents: agentsService([root, child]) }, parseCompactionConfig())
-  assert.deepEqual(host.roots(), [root])
+  const historical = fakeAgent('historical-fork', { parentSession: 'archived-source' })
+  const rewind = fakeAgent('rewind', { origin: 'rewind', parentSession: 'archived-source' })
+  const children = ['subagent', 'side'].map(origin => fakeAgent(origin, { origin, parentSession: 'parent' }))
+  const host = createHost({ agents: agentsService([root, historical, rewind, ...children]) }, parseCompactionConfig())
+  assert.deepEqual(host.roots(), [root, historical, rewind])
   assert.equal(host.root(root), true)
-  assert.equal(host.root(child), false)
+  assert.equal(host.root(historical), true)
+  assert.equal(host.root(rewind), true)
+  for (const child of children) assert.equal(host.root(child), false, child.session.header.origin)
   assert.equal(host.root(fakeAgent('root')), false, '同 id 但不是当前活着的那个 agent')
 })
 
-test('整行挂载：agents 服务没有 roots 时，空闲压缩、带说明的 /compact、提示词替换照常挂上', async () => {
+test('stopped context and inbox projections do not authorize compaction from stale prefix values', () => {
+  const agent = fakeAgent('stopped-projections')
+  const host = createHost({
+    agents: agentsService([agent]),
+    agentPresets: { serviceFor: () => undefined },
+    llm: {},
+    sessionProjections: { snapshot: () => ({
+      values: {
+        contextPressure: { projectedTokens: 900_000, contextWindow: 1_000_000 },
+        inbox: { 'next-turn': [], 'next-step': [] },
+      },
+      meta: { contextPressure: { error: true }, inbox: { error: true } },
+    }) },
+  }, parseCompactionConfig())
+
+  assert.equal(host.used(agent), null)
+  assert.equal(host.inbox(agent), 1)
+})
+
+test('host：增量追加的后续 system/message 留在可压缩区域之外', () => {
+  const events = [
+    { type: 'system/message' },
+    { type: 'user/message', data: { source: { kind: 'user' } } },
+    { type: 'system/message' },
+    { type: 'user/message', data: { source: { kind: 'user' } } },
+    { type: 'assistant/message', data: { message: { content: [] } } },
+  ]
+  const agent = fakeAgent('incremental', { origin: 'side' })
+  agent.session = {
+    header: { origin: 'side' },
+    seq: events.length,
+    surface: { nodes: events.map((_, seq) => seq) },
+    eventAt: seq => events[seq],
+    requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
+  }
+  const host = createHost({
+    agents: { get: () => agent, list: () => [agent] },
+    agentPresets: { serviceFor: () => undefined },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 8_000 }) },
+    sessionProjections: { snapshot: () => ({ values: { contextPressure: { contextWindow: 1_000_000 } } }) },
+    tokenMeter: { measure: () => ({ totalTokens: 240, nodes: events.map((_, seq) => ({ seq, tokens: [100, 30, 50, 40, 20][seq] })) }) },
+  }, parseCompactionConfig())
+  const measured = host.measure(agent)
+  assert.equal(measured.firstIndex, 1)
+  assert.equal(measured.compactable, 70)
+})
+
+const previous = { provider: 'old', model: 'alpha' }
+const selected = { provider: 'new', model: 'beta' }
+const summaryRequest = (sessionId = 'root') => ({
+  ...previous, purpose: 'compaction', sessionId,
+  messages: [{ role: 'user', content: [{ type: 'text', text: `${OFFICIAL_HEAD} for this assistant.` }] }],
+})
+
+/** 让重发也经过同一个监听，模拟官方在读完流后才从原请求记下总结的模型。 */
+function mountCompaction(t, adapter = () => []) {
   const dir = mkdtempSync(join(tmpdir(), 'dwb-compaction-host-'))
   const root = fakeAgent('root')
   const child = fakeAgent('child', { origin: 'subagent' })
@@ -57,51 +118,198 @@ test('整行挂载：agents 服务没有 roots 时，空闲压缩、带说明的
   const routes = new Map()
   const disposers = []
   const streamed = []
+  const warnings = []
+  root.model = { current: () => selected }
+  const stream = request => listeners.get('llm/stream')(request, () => {
+    streamed.push({ ...request })
+    return adapter(request)
+  })
   const official = {
     definitionId: 'official-compact',
     description: 'Compact',
-    handler: async ({ agent }) => {
-      const request = { purpose: 'compaction', sessionId: agent.id, messages: [{ role: 'user', content: [{ type: 'text', text: `${OFFICIAL_HEAD} for this assistant.` }] }] }
-      return listeners.get('llm/stream')(request, () => streamed.push(request.messages))
+    handler: async ({ agent, signal, commandId }) => {
+      agent.session.append('compaction/start', { turn: null, sourceCommandId: commandId })
+      const request = { ...summaryRequest(agent.id), signal }
+      const chunks = await Array.fromAsync(stream(request))
+      agent.session.append('compaction/end', { turn: null, sourceCommandId: commandId })
+      return { chunks, provider: request.provider, model: request.model }
     },
   }
   const scope = {
     agents: agentsService([root, child]),
     agentPresets: { composedPreset: () => 'standard', serviceFor: (_agent, kind) => kind === 'compaction' ? { config: { thresholdRatio: 0.8, headroomTokens: 20_000 } } : undefined, defaultId: 'standard' },
     tokenMeter: {},
-    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 8_000 }), stream: request => { streamed.push(request.messages) } },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 8_000 }), stream },
     commands: { find: (_agent, name) => name === 'compact' ? official : undefined },
     sessionProjections: { snapshot: () => ({ values: { contextPressure: { projectedTokens: 300_000, contextWindow: 1_000_000 } } }) },
-    logger: { warn: message => assert.fail(message) },
+    logger: { warn: message => warnings.push(message) },
     on: (name, listener) => { listeners.set(name, listener) },
     effect: body => { disposers.push(body()) },
     inject: (_names, body) => body({ ...scope, effect: inner => { disposers.push(inner()) }, connection: { fetch: { register: route => { routes.set(route.path, route); return () => {} } } } }),
   }
   const ctx = { effect: body => { disposers.push(body()) }, inject: (_names, body) => body(scope) }
-  try {
-    apply(ctx, { dir })
-
-    assert.deepEqual(root.mounted.map(command => command.name), ['compact'], '主会话挂上带说明的 /compact')
-    assert.deepEqual(child.mounted, [], '子智能体不挂')
-    for (const name of ['agent/created', 'agent/pre-step', 'llm/stream']) assert.ok(listeners.has(name), name)
-
-    const settings = routes.get('/api/dsh-workbench.compaction.settings')
-    const saved = await settings.fetch(new Request('http://dsh/api/dsh-workbench.compaction.settings', { method: 'POST', body: JSON.stringify({ defaults: { idle: 100_000 } }) }))
-    assert.equal(saved.status, 200)
-    const view = async id => (await routes.get('/api/dsh-workbench.compaction').fetch(new Request(`http://dsh/api/dsh-workbench.compaction?sessionId=${id}`))).json()
-    const rootView = await view('root')
-    assert.equal(rootView.root, true)
-    assert.equal(rootView.runtime.state, 'armed', '改了默认后主会话的空闲压缩排上')
-    const childView = await view('child')
-    assert.equal(childView.root, false)
-    assert.equal(childView.runtime.state, 'inactive', '挂载和改默认都只算主会话')
-
-    await root.mounted[0].handler({ agent: root, signal: AbortSignal.timeout(1_000), commandId: 'c', rawInput: ' 保留改过的文件列表 ' })
-    const sent = streamed.at(-1).at(-1).content[0].text
-    assert.ok(sent.startsWith(OFFICIAL_HEAD))
-    assert.match(sent, /保留改过的文件列表/, '/compact 的说明文字进了压缩提示词')
-  } finally {
+  t.after(async () => {
     for (const dispose of disposers.reverse()) await dispose?.()
     rmSync(dir, { recursive: true, force: true })
+  })
+  apply(ctx, { dir })
+  return { root, child, listeners, routes, streamed, warnings, scope, stream }
+}
+
+test('整行挂载：agents 服务没有 roots 时，空闲压缩、带说明的 /compact、提示词替换照常挂上', async t => {
+  const { root, child, listeners, routes, streamed, warnings } = mountCompaction(t)
+  assert.deepEqual(root.mounted.map(command => command.name), ['compact'], '主会话挂上带说明的 /compact')
+  assert.deepEqual(child.mounted, [], '子智能体不挂')
+  for (const name of ['agent/created', 'llm/stream']) assert.ok(listeners.has(name), name)
+
+  const settings = routes.get('/api/dsh-workbench.compaction.settings')
+  const invalid = await settings.fetch(new Request('http://dsh/settings', { method: 'POST',
+    body: JSON.stringify({ prompt: { selection: 'seven' }, defaults: { work: null } }) }))
+  assert.equal(invalid.status, 400)
+  const unchanged = await settings.fetch(new Request('http://dsh/settings'))
+  assert.equal((await unchanged.json()).prompt.selection, 'official')
+  const saved = await settings.fetch(new Request('http://dsh/api/dsh-workbench.compaction.settings', { method: 'POST', body: JSON.stringify({ defaults: { idle: 100_000 } }) }))
+  assert.equal(saved.status, 200)
+  const view = async id => (await routes.get('/api/dsh-workbench.compaction').fetch(new Request(`http://dsh/api/dsh-workbench.compaction?sessionId=${id}`))).json()
+  const rootView = await view('root')
+  assert.equal(rootView.root, true)
+  assert.equal(rootView.runtime.state, 'armed', '改了默认后主会话的空闲压缩排上')
+  const childView = await view('child')
+  assert.equal(childView.root, false)
+  assert.equal(childView.runtime.state, 'inactive', '挂载和改默认都只算主会话')
+
+  await root.mounted[0].handler({ agent: root, signal: AbortSignal.timeout(1_000), commandId: 'c', rawInput: ' 保留改过的文件列表 ' })
+  const sent = streamed.at(-1).messages.at(-1).content[0].text
+  assert.ok(sent.startsWith(OFFICIAL_HEAD))
+  assert.match(sent, /保留改过的文件列表/, '/compact 的说明文字进了压缩提示词')
+  assert.deepEqual(warnings, [])
+})
+
+const failed = (status, code = 'PI_AI_ERROR') => ({ type: 'finish', reason: { kind: 'error', failure: { code, status, message: '不该写进日志的错误内容' } } })
+const gone = failed(410)
+const success = [{ type: 'text-delta', index: 0, text: '总结' }, { type: 'finish', reason: { kind: 'stop' } }]
+
+test('旧模型 410：/compact 的自定义提示词和说明只换一次，记录真正写总结的模型', async t => {
+  const { root, routes, streamed, warnings } = mountCompaction(t, req => req.provider === previous.provider ? [gone] : success)
+  const custom = `${OFFICIAL_HEAD} 只留进度`
+  const settings = routes.get('/api/dsh-workbench.compaction.settings')
+  const saved = await settings.fetch(new Request('http://dsh/settings', { method: 'POST', body: JSON.stringify({ prompt: { selection: 'custom', custom } }) }))
+  assert.equal(saved.status, 200)
+  const result = await root.mounted[0].handler({ agent: root, signal: AbortSignal.timeout(1000), commandId: 'c', rawInput: ' 记下文件名 ' })
+  assert.deepEqual(result, { ...selected, chunks: success })
+  assert.equal(streamed.length, 2)
+  assert.equal(streamed[0].messages.at(-1).content[0].text, `${custom}\n\n这次压缩的补充要求：记下文件名`)
+  assert.deepEqual(streamed[1], { ...streamed[0], ...selected })
+  assert.equal(warnings.length, 1)
+  for (const fact of ['old/alpha', 'new/beta', '410', 'PI_AI_ERROR']) assert.ok(warnings[0].includes(fact))
+  assert.doesNotMatch(warnings[0], /错误内容|只留进度|文件名/)
+})
+
+test('只有提供商或模型 ID 变化也接手，不限失败类型；用量和空块不能混进新总结', async t => {
+  const empty = [{ type: 'block-start', index: 0, blockType: 'text' }, { type: 'usage', usage: { inputTokens: 20 } }]
+  for (const [status, choice] of [[401, { ...previous, provider: 'new' }], [404, { ...previous, model: 'beta' }], [429, selected], [503, selected]]) {
+    const { root, stream } = mountCompaction(t, req => req.provider === 'old' && req.model === 'alpha' ? [...empty, failed(status)] : success)
+    root.model.current = () => choice
+    const request = summaryRequest()
+    assert.deepEqual(await Array.fromAsync(stream(request)), success)
+    assert.deepEqual(request, { ...summaryRequest(), ...choice })
   }
+})
+
+test('压缩没有接手时原样返回，不改记录的模型', async t => {
+  const aborted = { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED' } } }
+  for (const [label, chunks, patch, current = () => selected] of [
+    ['正常结束', success],
+    ['用户停止', [aborted]],
+    ['信号已取消', [gone], { signal: AbortSignal.abort() }],
+    ['图片由官方恢复', [failed(400, 'IMAGE_OFFLOAD_REQUIRED')]],
+    ['已经有文字', [success[0], gone]],
+    ['已经有推理', [{ type: 'reasoning-delta', index: 0, text: '思路' }, gone]],
+    ['只改推理等级', [gone], {}, () => ({ ...previous, reasoningEffort: 'high' })],
+    ['没有选择', [gone], {}, () => undefined],
+    ['读取选择报错', [gone], {}, () => { throw new Error('unavailable') }],
+    ['会话已关闭', [gone], { sessionId: 'closed' }],
+    ['没有会话', [gone], { sessionId: undefined }],
+    ['不是压缩', [gone], { purpose: 'agent' }],
+  ]) {
+    const { root, stream, streamed, warnings } = mountCompaction(t, () => chunks)
+    root.model.current = current
+    const request = { ...summaryRequest(), ...patch }
+    assert.deepEqual(await Array.fromAsync(stream(request)), chunks, label)
+    assert.deepEqual(streamed, [{ ...summaryRequest(), ...patch }], label)
+    assert.equal(request.model, previous.model, label)
+    assert.deepEqual(warnings, [], label)
+  }
+})
+
+test('新模型也失败时原样交回，即使用户又换了模型也不再接手', async t => {
+  const second = failed(502)
+  const { root, stream, streamed, warnings } = mountCompaction(t, request => {
+    if (request.model === 'alpha') return [gone]
+    root.model.current = () => ({ provider: 'third', model: 'gamma' })
+    return [second]
+  })
+  const chunks = await Array.fromAsync(stream(summaryRequest()))
+  assert.deepEqual(chunks, [second])
+  assert.equal(chunks[0], second)
+  assert.equal(streamed.length, 2)
+  assert.equal(warnings.length, 1)
+})
+
+test('流直接抛错也能接手；原请求冻结时照样发，第二次的异常保持原样', async t => {
+  const refused = new Error('第二次报错')
+  const { stream, streamed } = mountCompaction(t, request => {
+    if (request.model === 'alpha') throw Object.assign(new Error('gone'), { failure: gone.reason.failure })
+    throw refused
+  })
+  await assert.rejects(async () => Array.fromAsync(stream(Object.freeze(summaryRequest()))), error => error === refused)
+  assert.deepEqual(streamed.map(req => req.model), ['alpha', 'beta'])
+})
+
+for (const preset of ['standard', 'external']) test(`直接从后台压缩（${preset}），旧模型失败后不向新模型发送历史`, async t => {
+  const { root, scope, stream, streamed, warnings } = mountCompaction(t, req => req.model === 'alpha' ? [gone] : success)
+  scope.agentPresets.composedPreset = () => preset
+  root.session.append('compaction/start', { turn: null, sourceCommandId: 'previous' })
+  root.session.append('compaction/end', { turn: null, sourceCommandId: 'previous' })
+  root.session.append('compaction/start', { turn: null })
+  root.session.append('model/selection', selected)
+  const chunks = await Array.fromAsync(stream(summaryRequest()))
+  assert.deepEqual(streamed.map(req => req.model), ['alpha'])
+  assert.deepEqual(chunks, [gone])
+  assert.deepEqual(warnings, [])
+})
+
+test('后台压缩结束后，带命令编号的空参数 /compact 和回合内的压缩照常由新模型接手', async t => {
+  const { root, stream, streamed } = mountCompaction(t, req => req.model === 'alpha' ? [gone] : success)
+  root.session.append('compaction/start', { turn: null })
+  root.session.append('compaction/end', { turn: null })
+  const manual = await root.mounted[0].handler({ agent: root, commandId: 'manual', rawInput: '' })
+  assert.deepEqual(manual, { ...selected, chunks: success })
+  root.session.append('compaction/start', { turn: 2 })
+  assert.deepEqual(await Array.fromAsync(stream(summaryRequest())), success)
+  assert.deepEqual(streamed.map(req => req.model), ['alpha', 'beta', 'alpha', 'beta'])
+})
+
+test('工作台闲时压缩仍换提示词，失败后不使用新选模型', async t => {
+  const { root, scope, routes, stream, streamed } = mountCompaction(t, () => [gone])
+  root.session.append('turn/end', { reason: { kind: 'completed' } }, Date.now() - 31 * 60_000)
+  root.session.surface = { nodes: [0, 1] }
+  scope.tokenMeter.measure = () => ({ totalTokens: 300_000, nodes: [{ seq: 0, tokens: 200_000 }, { seq: 1, tokens: 100_000 }] })
+  scope.waterfall = async () => []
+  const done = Promise.withResolvers()
+  scope.agentPresets.serviceFor = () => ({
+    config: { thresholdRatio: 0.8, headroomTokens: 20_000 },
+    async compactNow(agent) {
+      agent.session.append('compaction/start', { turn: null })
+      done.resolve(await Array.fromAsync(stream(summaryRequest(agent.id))))
+    },
+  })
+  const settings = routes.get('/api/dsh-workbench.compaction.settings')
+  const timer = setTimeout(() => done.reject(new Error('闲时压缩未启动')), 2000)
+  t.after(() => clearTimeout(timer))
+  const prompt = { selection: 'custom', custom: '保留未完成的事项' }
+  await settings.fetch(new Request('http://dsh/settings', { method: 'POST', body: JSON.stringify({ defaults: { idle: 100_000 }, prompt }) }))
+  assert.deepEqual(await done.promise, [gone])
+  assert.deepEqual(streamed.map(req => req.model), ['alpha'])
+  assert.equal(streamed[0].messages.at(-1).content[0].text, prompt.custom)
 })

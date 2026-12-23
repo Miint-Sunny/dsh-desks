@@ -10,10 +10,19 @@ import { createFoldersStore } from '../lib/workspace-folders-store.js'
 import { createTrustStore } from '../lib/workspace-trust-store.js'
 import { appCheck, NEEDS_APP, seedHome, treeHashes } from './helpers/dsh-app.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
-import { undoTree, done, MEMORY, MOVES, NOT_RUNNING, setup } from './helpers/workspace-move-fixture.mjs'
+import { undoTree, done, MEMORY, MOVES, NOT_RUNNING, setup, T0 } from './helpers/workspace-move-fixture.mjs'
 
 const groupsOf = report => Object.fromEntries(report.workspaces.map(item => [item.path, { id: item.id, title: item.title, sessionIds: item.sessionIds }]))
 const sessionDirs = home => readdirSync(join(home, 'sessions')).sort()
+
+test('rewind sessions keep ordinary migration classification while side sessions remain forks', async () => {
+  const { sessionRoleForMove } = await import('../lib/workspace-move.js')
+  assert.equal(sessionRoleForMove({ origin: 'subagent' }), 'subagent')
+  assert.equal(sessionRoleForMove({ origin: 'side', parentSession: 'parent' }), 'fork')
+  assert.equal(sessionRoleForMove({ origin: 'rewind', parentSession: 'parent', isSeeded: true }), 'session')
+  assert.equal(sessionRoleForMove({ parentSession: 'historical-source', isSeeded: true }), 'fork')
+  assert.equal(sessionRoleForMove({}), 'session')
+})
 
 test('预览：列出要搬的会话、分叉、子代理、归档和工作台数据，算出搬后的分组；不改任何文件', { skip: NEEDS_APP }, async () => {
   const { home, work, id } = await setup()
@@ -26,10 +35,30 @@ test('预览：列出要搬的会话、分叉、子代理、归档和工作台�
   ])
   assert.deepEqual(plan.counts, { sessions: 3, forks: 1, subagents: 1, archived: 1 })
   assert.deepEqual(plan.result, { workspaceId: id, title: 'work', path: work, sessionIds: ['session-c', 'session-b', 'session-a'] })
-  assert.deepEqual(plan.workbench.checkpoints, [{ sessionId: 'session-a', files: 2, fields: 3 }])
+  assert.deepEqual(plan.workbench.checkpoints, [])
+  assert.equal(plan.warnings.find(item => item.code === 'checkpoints-retained')?.count, 1)
   assert.equal(plan.workbench.memory.action, 'move')
   assert.equal(plan.workbench.trust.action, 'replace')
   assert.deepEqual(treeHashes(home), before)
+})
+
+test('预览：side 作为分叉会话分类，rewind 按普通会话分类', { skip: NEEDS_APP }, async t => {
+  const home = await tempDir('dwb-move-origins-')
+  const { folders } = seedHome(home, {
+    folders: ['Documents/old', 'Documents/work'],
+    sessions: [
+      { id: 'parent', folder: 'Documents/old', createdAt: T0, events: done(1) },
+      { id: 'side-child', folder: 'Documents/old', createdAt: T0 + 1, parent: 'parent', origin: 'side', depth: 1, events: done(1) },
+      { id: 'rewind-child', folder: 'Documents/old', createdAt: T0 + 2, parent: 'parent', origin: 'rewind', depth: 1, events: done(1) },
+    ],
+    workspaces: [{ folder: 'Documents/old', sessions: ['rewind-child', 'side-child', 'parent'] }],
+  })
+  const registry = JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
+  const workspace = Object.entries(registry.tables.workspaces).find(([, row]) => row.path === folders['Documents/old'])
+  const plan = await planWorkspaceMove({ home, workspaceId: workspace[0], targetPath: folders['Documents/work'], appRunning: NOT_RUNNING })
+  assert.deepEqual(plan.sessions.map(session => [session.id, session.role]).sort(), [
+    ['parent', 'session'], ['rewind-child', 'session'], ['side-child', 'fork'],
+  ])
 })
 
 test('搬到新文件夹：App 启动后只剩新位置一组，会话头目录是新文件夹，事件一条不差，工作台数据跟过去', { skip: NEEDS_APP }, async () => {
@@ -53,9 +82,22 @@ test('搬到新文件夹：App 启动后只剩新位置一组，会话头目录�
   assert.equal(sessionDirs(home).filter(dir => readdirSync(join(home, 'sessions', dir)).includes('session-a')).length, 1)
   assert.equal((await MEMORY(data).view(work)).content, '记住：课程笔记在这个文件夹里\n')
   const checkpoints = createCheckpointsStore(join(data, 'checkpoints'))
-  assert.deepEqual(await checkpoints.readMeta('session-a'), { cwd: work, root: work, kind: 'files' })
-  assert.deepEqual((await checkpoints.readEntries('session-a')).map(entry => entry.root), [work])
+  assert.deepEqual(await checkpoints.readMeta('session-a'), { cwd: old, root: old, kind: 'files' })
+  assert.deepEqual((await checkpoints.readEntries('session-a')).map(entry => entry.root), [old])
   assert.deepEqual([createTrustStore(data).isTrusted(work), createTrustStore(data).isTrusted(old)], [true, false])
+})
+
+test('搬到另一个文件夹时，缺少身份的撤销记录和已清空的记录原样保留', { skip: NEEDS_APP }, async () => {
+  const { home, data, old, work, id } = await setup()
+  const checkpoints = createCheckpointsStore(join(data, 'checkpoints'))
+  await checkpoints.writeRestore('session-a', { time: T0, turn: 1, kind: 'files', root: old, captures: {} })
+  await checkpoints.clearRestore('session-b')
+  const plan = await planWorkspaceMove({ home, workspaceId: id, targetPath: work, appRunning: NOT_RUNNING })
+  assert.deepEqual(plan.blockers, [])
+  await applyWorkspaceMove({ home, plan, appRunning: NOT_RUNNING })
+  assert.equal((await checkpoints.readRestore('session-a')).root, old)
+  assert.equal(await checkpoints.readRestore('session-b'), undefined)
+  assert.equal(readFileSync(join(data, 'checkpoints', 'session-b', 'restore-v2.jsonl'), 'utf8'), 'null\n')
 })
 
 test('并进已有的工作区：两组各自的顺序不变，按创建时间交错；旧组的登记删掉', { skip: NEEDS_APP }, async () => {

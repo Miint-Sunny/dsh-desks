@@ -1,0 +1,108 @@
+# 推送 v<版本> 标签后：检查、生成四个台和合集的 npm 包，发到 npm，再建 GitHub Release。
+# npm 用 Trusted Publishing（OIDC），仓库里不存令牌。新的包名要先由所有者手动发布一个测试版，
+# 再用 npm trust 把本仓库和 release.yml 登记为 trusted publisher；登记后 2 天内要由这里成功发布一次，否则作废。
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'Miint-Sunny/dsh-desks'
+    runs-on: macos-26
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: 标签与版本号一致，更新说明里有这一版
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          test "$GITHUB_REF_NAME" = "v$version"
+          mkdir -p notes
+          awk -v version="$version" '/^## / { on = ($2 == version || index($2, version "（") == 1); next } on' CHANGELOG.md > notes/notes.md
+          test -s notes/notes.md
+      - name: 安装依赖
+        run: npm ci --legacy-peer-deps --ignore-scripts
+      - name: 检查
+        run: |
+          node scripts/build-client.mjs
+          node --test --test-concurrency=4 test/{build-packs,release-assets,scoped-packages,public-release,client-bundle,legacy-plugins,bundle-guard,official-rows,patch-ids,pack-client,feature-meta,features}.test.mjs
+      - name: 仓库里的 packages/ 与源码生成的一致
+        run: node scripts/public-release.mjs verify-packages
+      - name: 生成五个包
+        run: node scripts/release-assets.mjs out
+      - name: 发到 npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          V="${GITHUB_REF_NAME#v}"
+          case "$V" in *-*) TAG=beta ;; *) TAG=latest ;; esac
+          desks="dsh-session-desk dsh-review-desk dsh-usage-desk dsh-guard-desk"
+          # 先检查全部五个包。用 npm 自带的 semver 比较正式版和预发布版。
+          semver="$(npm root -g)/npm/node_modules/semver"
+          for name in $desks dsh-desks; do
+            latest=$(npm view "$name" dist-tags.latest --prefer-online)
+            [ -n "$latest" ] || continue
+            newer=$(node -p 'require(process.argv[1]).gt(process.argv[2], process.argv[3])' "$semver" "$latest" "$V")
+            if [ "$newer" = true ]; then
+              echo "$name 的 latest 已指向更新的版本 ${latest}。已停止发布 ${V}。"
+              exit 1
+            fi
+          done
+          seen() { [ "$(npm view "$1@$V" version --prefer-online 2> /dev/null || true)" = "$V" ]; }
+          publish() {
+            if seen "$1"; then echo "$1@$V 已在 npm 上，跳过"; return 0; fi
+            if npm publish "./out/$1-$V.tgz" --access public --tag "$TAG" 2>&1 | tee out/publish.log; then return 0; fi
+            # 上一次运行已经发出、npm 还查不到的版本，再发会报版本已存在：按已发出处理，由后面的等待确认。
+            if grep -qiE 'cannot publish over|previously published|EPUBLISHCONFLICT' out/publish.log; then
+              echo "$1@$V 此前已提交给 npm，等它能查到"
+              return 0
+            fi
+            echo "$1@$V 发布失败"
+            return 1
+          }
+          # 新版本发出后要过几分钟才能查到；tries 是一批包共用的等待次数（每次 30 秒）。
+          wait_for() {
+            until seen "$1"; do
+              tries=$((tries - 1))
+              if [ "$tries" -le 0 ]; then echo "$1@$V 在等待时间内查不到，稍后重新运行本工作流"; return 1; fi
+              sleep 30
+            done
+            echo "$1@$V 已能查到"
+          }
+          for name in $desks; do publish "$name"; done
+          tries=80
+          for name in $desks; do wait_for "$name"; done
+          # 合集依赖四个台的这一版，四个台都能查到以后才发。
+          publish dsh-desks
+          tries=80
+          wait_for dsh-desks
+      - name: 建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          case "$version" in *-*) pre=true ;; *) pre=false ;; esac
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [ "$draft" = true ]; then
+              gh release upload "$tag" out/*.tgz out/SHA256SUMS.txt --clobber
+              gh release edit "$tag" --draft=false --prerelease="$pre"
+            fi
+          else
+            gh release create "$tag" --title "DSH Desks $version" --notes-file notes/notes.md --verify-tag --prerelease="$pre" \
+              out/*.tgz out/SHA256SUMS.txt
+          fi

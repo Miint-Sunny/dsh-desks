@@ -205,6 +205,7 @@ function rerunDeps(overrides = {}) {
       if (overrides.archiveError !== undefined) throw overrides.archiveError
     },
     inputFor: () => ({
+      state: { getSnapshot: () => overrides.input ?? { phase: 'plain', draft: '' } },
       setDraft: text => { calls.drafts.push(text) },
       notify: (level, text) => { calls.notices.push({ level, text }) },
     }),
@@ -269,11 +270,20 @@ test('forkAndResend: waits for the inbox projection to load before looking for i
   assert.deepEqual(calls.order, ['remove', 'prompt'])
 })
 
-test('forkAndResend: an inbox projection that never loads counts as an empty queue', async () => {
+test('forkAndResend: an inbox timeout keeps the draft and original session', async () => {
   const { deps, calls } = rerunDeps({ inbox: INHERITED_ORIGINAL, inboxDelayMs: 10_000, inboxWaitMs: 10 })
-  const result = await forkAndResend(deps, REQUEST)
-  assert.equal(result.outcome, 'sent')
-  assert.deepEqual(calls.order, ['prompt'])
+  const result = await forkAndResend(deps, { ...REQUEST, archiveOriginal: true })
+  assert.equal(result.outcome, 'send-failed')
+  assert.deepEqual(calls.drafts, [REQUEST.text])
+  assert.deepEqual(calls.prompts, [])
+  assert.deepEqual(calls.archive, [])
+})
+
+test('forkAndReplay: an inbox timeout is distinct from a missing user message', async () => {
+  const { deps, calls } = rerunDeps({ inbox: {}, inboxWaitMs: 5 })
+  await forkAndReplay(deps, { ...REPLAY_REQUEST, archiveOriginal: true })
+  assert.match(calls.notices[0].text, /queueTimeout/)
+  assert.deepEqual(calls.archive, [])
 })
 
 test('forkAndResend: a refused removal sends nothing and puts the text back', async () => {
@@ -378,17 +388,18 @@ test('applyRerun: registers the assistant-actions entry and the row config, disp
   const app = { ctx, t: key => key }
   const dispose = applyRerun(app)
   assert.ok(app.rerunConfig)
-  assert.equal(registered.length, 2)
+  assert.equal(registered.length, 4)
+  assert.ok(registered.some(entry => entry.name === 'conversation.input.dock'))
   const actions = registered.find(options => options.name === 'conversation.chat.assistant-actions')
   assert.deepEqual(
     { id: actions.id, order: actions.order },
     { id: 'dsh-workbench-rerun', order: 20 },
   )
-  const config = registered.find(options => options.name === 'plugins.row.config')
-  assert.equal(config.key, '@miint-sunny/dsh-workbench#dsh-workbench-rerun')
+  assert.deepEqual(registered.filter(options => options.name === 'plugins.row.config').map(options => options.key),
+    ['@miint-sunny/dsh-workbench#dsh-workbench-rerun', 'dsh-desks#dsh-workbench-rerun'])
   dispose()
   assert.equal(registered.length, 0)
-  assert.deepEqual(disposed.sort(), ['conversation.chat.assistant-actions', 'plugins.row.config'])
+  assert.deepEqual(disposed.sort(), ['conversation.chat.assistant-actions', 'conversation.input.dock', 'plugins.row.config', 'plugins.row.config'])
 })
 
 // ---------- placeRerunPopover：浮层按对话容器定位 ----------
@@ -487,4 +498,177 @@ test('feat#299 forkAndReplay: without the inherited message, or when the host ca
   const kept = rerunDeps({ inbox: INHERITED_ORIGINAL, replayResult: { ok: false, reason: 'notLoaded' } })
   await forkAndReplay(kept.deps, { ...REPLAY_REQUEST, archiveOriginal: true })
   assert.deepEqual(kept.calls.archive, [])
+})
+
+// ---------- fix#353 RerunActions hooks order ----------
+
+test('fix#353 RerunActions: turn/start 从不在已加载段变成在段内（及切回段外）重渲染时不触发 React #310/#300', async (t) => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document: {
+      querySelector: () => null,
+      createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+      head: { appendChild() {} },
+      documentElement: { getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }) },
+    },
+  })
+  let SlotEntry
+  const dispose = client.get('applyRerun')({
+    ctx: {
+      slots: {
+        inject: (name, reg) => { reg(); return () => {} },
+        register: (spec, comp) => { if (spec.name === 'conversation.chat.assistant-actions') SlotEntry = comp; return () => {} },
+      },
+    },
+    t: key => key,
+  })
+  t.after(() => { dispose() })
+
+  const { react } = client
+  const withoutStart = snapshotOf([turnOf(1, { tailMessageId: 'm1' })], new Map([[1, ['u1']]]), new Map([
+    ['u1', chatNode('user', { seq: 6, content: [{ type: 'text', text: '把登录页的表单校验改成边输入边提示' }] })],
+  ]))
+  const withStart = plainSnapshot()
+
+  let current = withoutStart
+  const props = {
+    sessionId: 's1',
+    messageId: 'm1',
+    useChat: selector => selector(current),
+    useSession: selector => selector({ running: false, removed: false }),
+    useAccess: () => true,
+  }
+
+  // 初始渲染：turn/start 在已加载段外（notFound），返回 null 不显示按钮。
+  react.mount(react.React.createElement(SlotEntry, props))
+  t.after(() => { react.unmount() })
+  await react.settle()
+  assert.equal(react.all(node => node.props?.className === 'dwb-rr-act').length, 0)
+
+  // 点「加载更早」后 turn/start 进入窗口：重新渲染不得触发 React #310，并恢复两个按钮。
+  current = withStart
+  react.update(react.React.createElement(SlotEntry, props))
+  await react.settle()
+  assert.equal(react.all(node => node.props?.className === 'dwb-rr-act').length, 2)
+
+  // 反向切回 notFound：不得触发 React #300，按钮消失且无残留监听。
+  current = withoutStart
+  react.update(react.React.createElement(SlotEntry, props))
+  await react.settle()
+  assert.equal(react.all(node => node.props?.className === 'dwb-rr-act').length, 0)
+  assert.equal(client.window.listenerCount('resize'), 0)
+  assert.equal(client.window.listenerCount('scroll'), 0)
+})
+
+test('FW4-12 重发失败时保留子会话新草稿、引用和附件，原文另存', async () => {
+  for (const input of [{ draft: 'new text' }, { occurrences: ['quote'] }, { attachmentIds: ['a'] }]) {
+    const { deps, calls } = rerunDeps({ input: { phase: 'plain', draft: '', ...input }, promptResult: { ok: false } })
+    const kept = []
+    deps.keepUnsent = (...args) => kept.push(args)
+    assert.equal((await forkAndResend(deps, REQUEST)).outcome, 'send-failed')
+    assert.deepEqual(calls.drafts, [])
+    assert.deepEqual(kept, [['child-1', REQUEST.text]])
+  }
+})
+
+test('FW4-13 保存关闭归档后，迟到和失败读取不复活旧值', async t => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const old = Promise.withResolvers()
+  let gets = 0
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: (_, init) => init.method === 'POST' ? Response.json({ ok: true, config: JSON.parse(init.body) })
+      : ++gets === 1 ? Response.json({ archiveOriginal: true }) : gets === 2 ? old.promise : new Response(null, { status: 503 }),
+  })
+  const { react } = client, store = client.get('createRerunConfig')()
+  react.mount(react.React.createElement(client.get('RerunConfigPage'), { app: { t: k => k, rerunConfig: store } }))
+  t.after(() => react.unmount())
+  await react.settle()
+  const early = store.load()
+  react.one(n => n.type === 'ui.Checkbox').props.onChange(false)
+  await react.settle()
+  react.one(n => n.type === 'ui.SettingsForm').props.onSave()
+  await react.settle()
+  old.resolve(Response.json({ archiveOriginal: true }))
+  await early
+  assert.equal(store.get().archiveOriginal, false)
+  assert.equal((await store.load()).archiveOriginal, false)
+})
+
+for (const accepted of [false, true]) test('FW1-33 补 只读队列重试复用原子会话，接收后异常不重复 ' + accepted, async t => {
+  const { applyRerunReplayRoute } = await import('../lib/rerun-state.js')
+  const { loadClient, textOf } = await import('./react-harness.mjs')
+  const original = { id: 'img', source: { kind: 'user' }, content: [{ type: 'image', data: 'fixture' }] }
+  const queue = [original], sent = [], posts = []
+  let attempts = 0, forks = 0, route, Dock
+  const agent = { status: 'idle', inbox: {
+    get nextTurn() { return Object.freeze([...queue]) },
+    remove(id) { if (queue[0]?.id !== id) return false; queue.shift(); return true },
+  }, followup(message) {
+    if (++attempts === 1 && !accepted) throw new Error('offline')
+    queue.push(message)
+    sent.push(message)
+    if (accepted) throw new Error('late')
+  } }
+  applyRerunReplayRoute({ connection: { fetch: { register: r => { route = r } } }, agents: { get: id => id === 'child' ? agent : undefined } })
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async (_, init) => {
+    if (!init.body) return Response.json({ archiveOriginal: false })
+    posts.push(JSON.parse(init.body))
+    return route.fetch(new Request('http://localhost/', init))
+  } })
+  const session = { projections: { faceOf: () => ({ getSnapshot: () => ({ 'next-turn': agent.inbox.nextTurn }) }) } }
+  const app = { t: key => key, ctx: {
+    sessions: { fork() { forks++; return 'child' }, using(id, _, run) {
+      assert.equal(id, 'child')
+      return run({ ready: Promise.resolve(), binding: { session, ctx: {} } })
+    } },
+    get: () => ({ input: { for: () => ({ notify() {} }) } }),
+    slots: { inject: (_, enter) => enter(), register(spec, fn) {
+      if (spec.name === 'conversation.input.dock') Dock = fn
+      return () => {}
+    } },
+  } }
+  const dispose = client.get('applyRerun')(app)
+  const { react } = client
+  t.after(() => { react.unmount(); dispose() })
+  react.mount(react.React.createElement(Dock, { sessionId: 'child' }))
+  await client.get('forkAndReplay')(client.get('rerunDepsOf')(app), REPLAY_REQUEST)
+  await react.settle()
+  const retries = () => react.all(n => n.type === 'ui.Button' && textOf(n) === 'rerun.retry')
+  assert.equal(retries().length, accepted ? 0 : 1)
+  if (!accepted) {
+    assert.deepEqual(queue, [])
+    const retry = retries()[0].props.onClick
+    retry()
+    retry()
+    await react.settle()
+    assert.equal(retries().length, 0)
+    assert.equal(posts.length, 2)
+    assert.equal(posts[1].messageId, original.id)
+    assert.ok(posts[1].retryId)
+    assert.equal((await (await route.fetch(new Request('http://localhost/', { method: 'POST', body: JSON.stringify(posts[1]) }))).json()).ok, false)
+  }
+  assert.equal(forks, 1)
+  assert.deepEqual(sent, [original])
+})
+
+for (const order of ['failure-first', 'old-first', 'newer-success', 'local-save']) test('FW4-13 补 并发读不能用过期缓存决定归档 ' + order, async () => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const old = Promise.withResolvers(), next = Promise.withResolvers()
+  const response = archiveOriginal => Response.json({ archiveOriginal })
+  const reads = [response(true), old.promise, next.promise, response(true)]
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: () => reads.shift() })
+  const store = client.get('createRerunConfig')()
+  assert.equal((await store.load()).archiveOriginal, true)
+  const first = store.load(), second = store.load()
+  if (order === 'local-save') store.set({ archiveOriginal: false })
+  if (order === 'old-first') {
+    old.resolve(response(false))
+    assert.equal((await first).archiveOriginal, false)
+  }
+  next.resolve(order === 'newer-success' ? response(false) : new Response(null, { status: 503 }))
+  assert.equal((await second).archiveOriginal, false)
+  if (order !== 'old-first') old.resolve(response(order !== 'failure-first'))
+  assert.equal((await first).archiveOriginal, false)
+  assert.equal(store.get().archiveOriginal, false)
+  assert.equal((await store.load()).archiveOriginal, true)
 })

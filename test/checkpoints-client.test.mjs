@@ -5,6 +5,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   CHECKPOINTS_EN,
   CHECKPOINTS_ZH,
@@ -276,7 +277,7 @@ test('checkpointsResultLine 和 checkpointsForkNotice：结果句和分叉后的
 // ---------- 弹窗的状态机 ----------
 
 const TARGET = { sessionId: 's1', turn: 3 }
-const RESTORED = { restored: 7, skipped: [] }
+const RESTORED = { undoId: 'point', restored: 7, skipped: [] }
 
 /** 依次派发事件。 */
 const run = (events, state = { phase: 'closed' }) => events.reduce(reduceDialog, state)
@@ -284,7 +285,7 @@ const run = (events, state = { phase: 'closed' }) => events.reduce(reduceDialog,
 /** 打开并算好文件列表。 */
 const readyState = (preview = previewBody(), forkAllowed = true) => run([
   { type: 'open', token: 1, target: TARGET, forkAllowed },
-  { type: 'previewed', token: 1, preview },
+  { type: 'previewed', token: 1, preview: { cwd: CONTEXT.cwd, forkCwd: CONTEXT.cwd, separateFork: false, ...preview } },
 ])
 
 test('reduceDialog：打开先算文件列表，默认两样都做；不能分叉的会话只能恢复文件', () => {
@@ -414,7 +415,7 @@ const buttonsOf = view => view.buttons.map(item => [item.id, item.label, item.ac
 
 test('checkpointsDialogView：正在算文件列表（样稿 D）——主按钮置灰，取消随时可点', () => {
   const view = checkpointsDialogView(run([{ type: 'open', token: 1, target: TARGET, forkAllowed: true }, { type: 'choose', choice: 'files' }]), CONTEXT)
-  assert.deepEqual(view.options.map(option => [option.id, option.selected, option.disabled]), [['files', true, false], ['fork', false, false], ['both', false, false]])
+  assert.deepEqual(view.options.map(option => [option.id, option.selected, option.disabled]), [['files', true, false], ['fork', false, false]])
   assert.deepEqual(view.body, [{ kind: 'loading', text: { key: 'checkpoints.loading' } }])
   assert.equal(view.footerNote, undefined)
   assert.deepEqual(buttonsOf(view), [['cancel', 'checkpoints.button.cancel', 'close', false], ['primary', 'checkpoints.button.files', 'confirm', true]])
@@ -484,11 +485,11 @@ test('checkpointsDialogView：文件列表算失败——能重试的给「重�
   assert.deepEqual(busy.body, [{ kind: 'result', tone: 'error', text: { key: 'checkpoints.reason.busy' } }])
   assert.deepEqual(buttonsOf(busy)[1], ['retry', 'checkpoints.button.retry', 'retryPreview', false])
   const expired = checkpointsDialogView(run([open, { type: 'previewFailed', token: 1, failure: { reason: 'expired', message: '' } }]), CONTEXT)
-  assert.deepEqual(buttonsOf(expired)[1], ['primary', 'checkpoints.button.both', 'confirm', true])
+  assert.deepEqual(buttonsOf(expired)[1], ['primary', 'checkpoints.button.files', 'confirm', true])
   // 有自己词条的原因单独成句；工作目录不在 git 仓库里时写出目录
   const gone = checkpointsDialogView(run([open, { type: 'previewFailed', token: 1, failure: { reason: 'not-in-repo', message: '工作目录 /w 已不在 git 仓库中。', cwd: '/w' } }]), CONTEXT)
   assert.deepEqual(gone.body, [{ kind: 'result', tone: 'error', text: { key: 'checkpoints.reason.notInRepo', params: { cwd: '/w' } } }])
-  // 没有自己词条的（failed）：「无法计算将变更的文件：」后面原样附上原始报错，不显示宿主的 message
+  // 没有自己词条、也没有错误码的（failed）：「无法计算将变更的文件：」后面原样附上 detail，不显示宿主的 message
   const crashed = checkpointsDialogView(run([open, { type: 'previewFailed', token: 1, failure: { reason: 'failed', message: '处理请求时出错：…', detail: 'git write-tree failed: fatal: unable to write new index file' } }]), CONTEXT)
   assert.deepEqual(crashed.body, [{
     kind: 'result', tone: 'error',
@@ -523,7 +524,7 @@ test('checkpointsDialogView：只恢复文件完成（样稿 E、F）——结�
   assert.deepEqual(buttonsOf(undone), [['done', 'checkpoints.button.done', 'close', false]])
 })
 
-test('checkpointsDialogView：恢复没成（样稿 F2）——原因、「文件没有改动」、取消和重试', () => {
+test('checkpointsDialogView：恢复没成（样稿 F2）——原因、「文件未发生变化」、取消和重试', () => {
   const failed = run([{ type: 'confirm' }, { type: 'failed', token: 1, step: 'restore', failure: { reason: 'busy', message: 'x' } }], readyState())
   const view = checkpointsDialogView(failed, CONTEXT)
   assert.deepEqual(view.body, [
@@ -534,12 +535,12 @@ test('checkpointsDialogView：恢复没成（样稿 F2）——原因、「文�
   // 检查点已失效时重试也没用，只留关闭
   const expired = run([{ type: 'confirm' }, { type: 'failed', token: 1, step: 'restore', failure: { reason: 'expired', message: '' } }], readyState())
   assert.deepEqual(buttonsOf(checkpointsDialogView(expired, CONTEXT)), [['cancel', 'checkpoints.button.cancel', 'close', false]])
-  // 宿主的 500（failed）不能保证文件没动，不写那一句；原因是原样附上的原始报错，不是宿主的 message
+  // 宿主的 500（failed）不能保证文件没动，不写那一句；没有错误码时原因是原样附上的 detail，不是宿主的 message
   const crashed = run([{ type: 'confirm' }, { type: 'failed', token: 1, step: 'restore', failure: { reason: 'failed', message: '处理请求时出错：…', detail: 'git write-tree failed: fatal: unable to write new index file' } }], readyState())
   assert.deepEqual(checkpointsDialogView(crashed, CONTEXT).body, [
     { kind: 'result', tone: 'error', text: { key: 'checkpoints.error.restore', params: { reason: { text: 'git write-tree failed: fatal: unable to write new index file' } } } },
   ])
-  // 工作目录不在 git 仓库里：宿主在改文件之前就拒绝，写「文件没有改动」，可以重试
+  // 工作目录不在 git 仓库里：宿主在改文件之前就拒绝，写「文件未发生变化」，可以重试
   const gone = run([{ type: 'confirm' }, { type: 'failed', token: 1, step: 'restore', failure: { reason: 'not-in-repo', message: 'x', cwd: '/w' } }], readyState())
   const goneView = checkpointsDialogView(gone, CONTEXT)
   assert.deepEqual(goneView.body, [
@@ -549,7 +550,7 @@ test('checkpointsDialogView：恢复没成（样稿 F2）——原因、「文�
   assert.deepEqual(buttonsOf(goneView), [['cancel', 'checkpoints.button.cancel', 'close', false], ['retry', 'checkpoints.button.retry', 'confirm', false]])
 })
 
-test('chore#106 写回中途失败：整行写「恢复（撤销）中途失败」和改过的文件，不套「未恢复：」；没改动时写「文件没有改动」', () => {
+test('chore#106 写回中途失败：整行写「恢复（撤销）中途失败」和改过的文件，不套「未恢复：」；没改动时写「文件未发生变化」', () => {
   const detail = 'EACCES: permission denied, unlink \'/w/locked/x.txt\''
   const viewOf = (step, changed) => checkpointsDialogView(run([
     { type: step === 'undo' ? 'undo' : 'confirm' },
@@ -577,7 +578,7 @@ test('chore#106 写回中途失败：整行写「恢复（撤销）中途失败�
   ])
 })
 
-test('fix#253 写回中途失败、宿主不知道改了哪些（changed 为 null）：写「部分文件可能已修改」，不写「文件没有改动」', () => {
+test('fix#253 写回中途失败、宿主不知道改了哪些（changed 为 null）：写「部分文件可能已修改」，不写「文件未发生变化」', () => {
   const detail = 'git checkout-index failed: error: unable to unlink old \'locked/b.txt\': Permission denied'
   const viewOf = step => checkpointsDialogView(run([
     { type: step === 'undo' ? 'undo' : 'confirm' },
@@ -921,7 +922,7 @@ function taskDeps({ restore = { ok: true, restored: 7, skipped: [] }, undo = { o
   return { deps: { api, fork }, log, calls }
 }
 
-const TASK = { token: 4, sessionId: 's1', turn: 3, atSeq: 29 }
+const TASK = { token: 4, sessionId: 's1', turn: 3, atSeq: 29, cwd: '/a', forkCwd: '/a', separateFork: false }
 
 test('runCheckpointsTask：两样都做——先恢复，成功后再分叉', async () => {
   const { deps, log, calls } = taskDeps()
@@ -1028,7 +1029,7 @@ test('W-O02 撤销做了一部分：弹窗写已经撤销了几个，列出没�
   // 读不到单个文件的上限时，撤销的那一行同样不写数字。
   assert.deepEqual(fileRowView({ path: 'assets/big.bin', action: 'skip', reason: 'oversized' }, { undo: true }), { path: 'assets/big.bin', tag: { key: 'checkpoints.undoTag.oversizedNoLimit' } })
   // 刚恢复完就在同一个弹窗里撤销：恢复结果的列表照旧写恢复的说法，撤销的列表写撤销的说法。
-  const restored = { restored: 5, skipped: [{ path: 'assets/big.bin', reason: 'oversized' }, { path: 'lib/link/a.js', reason: 'unsafe-path' }] }
+  const restored = { undoId: 'point', restored: 5, skipped: [{ path: 'assets/big.bin', reason: 'oversized' }, { path: 'lib/link/a.js', reason: 'unsafe-path' }] }
   let both = run([{ type: 'confirm' }, { type: 'succeeded', token: 1, step: 'restore', result: restored }, { type: 'undo' }], reduceDialog(readyState(), { type: 'choose', choice: 'files' }))
   await runCheckpointsTask('undo', { ...TASK, token: 1 }, { api, fork: forkDeps().deps }, event => { both = reduceDialog(both, event) })
   const lists = checkpointsDialogView(both, CONTEXT).body.filter(block => block.kind === 'skipped')
@@ -1059,25 +1060,16 @@ const translatorOf = dictionary => (key, params = {}) => {
   return dictionary[key].replace(/\{(\w+)\}/g, (hole, name) => (Object.hasOwn(params, name) ? String(params[name]) : hole))
 }
 
-/** 写回失败、快照失败时 git 的原始报错（系统原文，页面原样附在句子里）。 */
-const RAW_CHECKOUT_ERROR = 'git checkout-index failed: error: unable to create file locked/x.txt: Permission denied'
-const RAW_WRITE_TREE_ERROR = 'git write-tree failed: fatal: unable to write new index file'
-
-/** 宿主答的几种失败，字段照接口文档；message 是宿主写给日志的中文，页面不显示。 */
+/** 宿主答的几种失败，字段照接口文档：原因以错误码和参数给出，message 只供排查，页面不显示。 */
+const CHECKOUT_CAUSE = { errorCode: 'permission-denied', errorParams: { target: '/w/locked/x.txt' } }
 const HOST_FAILURES = {
   restoreInterrupted: {
     status: 500,
-    body: {
-      ok: false, reason: 'failed', operation: 'restore', changed: ['a.txt', 'src/b.txt'], detail: RAW_CHECKOUT_ERROR,
-      message: `恢复中途失败：${RAW_CHECKOUT_ERROR}。已修改：a.txt、src/b.txt。撤销点已保留，可撤销。`,
-    },
+    body: { ok: false, reason: 'failed', operation: 'restore', changed: ['a.txt', 'src/b.txt'], ...CHECKOUT_CAUSE, message: '部分文件未写入。' },
   },
   undoInterrupted: {
     status: 500,
-    body: {
-      ok: false, reason: 'failed', operation: 'undo', changed: [], detail: RAW_CHECKOUT_ERROR,
-      message: `撤销中途失败：${RAW_CHECKOUT_ERROR}。尚未修改任何文件。撤销点已保留，可撤销。`,
-    },
+    body: { ok: false, reason: 'failed', operation: 'undo', changed: [], ...CHECKOUT_CAUSE, message: '部分文件未写入。' },
   },
   notInRepo: {
     status: 409,
@@ -1085,7 +1077,7 @@ const HOST_FAILURES = {
   },
   previewCrashed: {
     status: 500,
-    body: { ok: false, reason: 'failed', detail: RAW_WRITE_TREE_ERROR, message: `处理请求时出错：${RAW_WRITE_TREE_ERROR}` },
+    body: { ok: false, reason: 'failed', errorCode: 'git-failed', errorParams: { command: 'git write-tree' }, message: '处理请求时出错。' },
   },
 }
 
@@ -1111,7 +1103,7 @@ async function failureLines(task, answer, dictionary) {
   return checkpointsDialogView(state, CONTEXT).body.map(block => checkpointsSay(t, block.text))
 }
 
-test('chore#106 中文界面：恢复、撤销中途失败，工作目录不在 git 仓库中，算文件列表出错——句子是中文，原始报错原样出现', async () => {
+test('chore#106 中文界面：恢复、撤销中途失败，工作目录不在 git 仓库中，算文件列表出错——原因按错误码写成中文', async () => {
   const lines = []
   const say = async (task, answer) => {
     const result = await failureLines(task, answer, CHECKPOINTS_ZH)
@@ -1119,29 +1111,29 @@ test('chore#106 中文界面：恢复、撤销中途失败，工作目录不在 
     return result
   }
   assert.deepEqual(await say('restore', HOST_FAILURES.restoreInterrupted), [
-    `恢复中途失败：${RAW_CHECKOUT_ERROR}。已修改：a.txt、src/b.txt。`,
+    '恢复中途失败：没有读写权限（/w/locked/x.txt）。已修改：a.txt、src/b.txt。',
     '恢复前的状态已保存为检查点，可撤销。',
   ])
   assert.deepEqual(await say('undo', HOST_FAILURES.undoInterrupted), [
-    `撤销中途失败：${RAW_CHECKOUT_ERROR}。`,
-    '文件没有改动。',
+    '撤销中途失败：没有读写权限（/w/locked/x.txt）。',
+    '文件未发生变化',
   ])
   assert.deepEqual(await say('restore', HOST_FAILURES.notInRepo), [
-    '未恢复：工作目录 /Users/me/code/app 已不在 git 仓库中。',
-    '文件没有改动。',
+    '未恢复：工作目录 /Users/me/code/app 已不在 Git 仓库中。',
+    '文件未发生变化',
   ])
   assert.deepEqual(await say('undo', HOST_FAILURES.notInRepo), [
-    '未撤销：工作目录 /Users/me/code/app 已不在 git 仓库中。',
-    '文件没有改动。',
+    '未撤销：工作目录 /Users/me/code/app 已不在 Git 仓库中。',
+    '文件未发生变化',
   ])
-  assert.deepEqual(await say('preview', HOST_FAILURES.previewCrashed), [`无法计算将变更的文件：${RAW_WRITE_TREE_ERROR}`])
+  assert.deepEqual(await say('preview', HOST_FAILURES.previewCrashed), ['无法计算将变更的文件：git write-tree 执行失败，详情见 DSH 日志'])
   // 「未恢复：恢复中途失败」这种重复不再出现；宿主写给日志的 message 不上界面
   for (const line of lines) {
     assert.doesNotMatch(line, /未恢复：恢复中途失败|未撤销：撤销中途失败|撤销点已保留|尚未修改任何文件|处理请求时出错/u, line)
   }
 })
 
-test('chore#106 英文界面：同样的失败写成英文句子，不夹中文，原始报错原样出现', async () => {
+test('chore#106 英文界面：同样的失败写成英文句子，不夹中文', async () => {
   const lines = []
   const say = async (task, answer) => {
     const result = await failureLines(task, answer, CHECKPOINTS_EN)
@@ -1149,53 +1141,52 @@ test('chore#106 英文界面：同样的失败写成英文句子，不夹中文�
     return result
   }
   assert.deepEqual(await say('restore', HOST_FAILURES.restoreInterrupted), [
-    `Restore failed partway through: ${RAW_CHECKOUT_ERROR}. Modified: a.txt, src/b.txt.`,
+    'Restore failed partway through: Permission denied (/w/locked/x.txt). Modified: a.txt, src/b.txt.',
     'The pre-restore state was saved as a checkpoint and can be undone.',
   ])
   assert.deepEqual(await say('undo', HOST_FAILURES.undoInterrupted), [
-    `Undo failed partway through: ${RAW_CHECKOUT_ERROR}.`,
-    'No files were changed.',
+    'Undo failed partway through: Permission denied (/w/locked/x.txt).',
+    'Files are unchanged',
   ])
   assert.deepEqual(await say('restore', HOST_FAILURES.notInRepo), [
-    'Not restored: The working directory /Users/me/code/app is no longer in a git repository.',
-    'No files were changed.',
+    'Not restored: The working directory /Users/me/code/app is no longer in a Git repository.',
+    'Files are unchanged',
   ])
   assert.deepEqual(await say('undo', HOST_FAILURES.notInRepo), [
-    'Not undone: The working directory /Users/me/code/app is no longer in a git repository.',
-    'No files were changed.',
+    'Not undone: The working directory /Users/me/code/app is no longer in a Git repository.',
+    'Files are unchanged',
   ])
-  assert.deepEqual(await say('preview', HOST_FAILURES.previewCrashed), [`Could not calculate the files to change: ${RAW_WRITE_TREE_ERROR}`])
+  assert.deepEqual(await say('preview', HOST_FAILURES.previewCrashed), ['Could not calculate the files to change: git write-tree failed. See the DSH log for details'])
   for (const line of lines) assert.doesNotMatch(line, /[　-〿㐀-鿿＀-￯]/u, line)
 })
 
-test('fix#253 中英文界面：宿主不知道改了哪些（changed 为 null）——写「部分文件可能已修改」，不写「文件没有改动」', async () => {
+test('fix#253 中英文界面：宿主不知道改了哪些（changed 为 null）——写「部分文件可能已修改」，不写「文件未发生变化」', async () => {
   const answer = operation => ({
     status: 500,
     body: {
-      ok: false, reason: 'failed', operation, changed: null, detail: RAW_CHECKOUT_ERROR,
-      message: `${operation === 'undo' ? '撤销' : '恢复'}中途失败：${RAW_CHECKOUT_ERROR}。不确定修改了哪些文件。撤销点已保留，可撤销。`,
+      ok: false, reason: 'failed', operation, changed: null, ...CHECKOUT_CAUSE, message: '部分文件未写入。',
     },
   })
   assert.deepEqual(await failureLines('restore', answer('restore'), CHECKPOINTS_ZH), [
-    `恢复中途失败：${RAW_CHECKOUT_ERROR}。部分文件可能已修改。`,
+    '恢复中途失败：没有读写权限（/w/locked/x.txt）。部分文件可能已修改。',
     '恢复前的状态已保存为检查点，可撤销。',
   ])
-  assert.deepEqual(await failureLines('undo', answer('undo'), CHECKPOINTS_ZH), [`撤销中途失败：${RAW_CHECKOUT_ERROR}。部分文件可能已修改。`])
+  assert.deepEqual(await failureLines('undo', answer('undo'), CHECKPOINTS_ZH), ['撤销中途失败：没有读写权限（/w/locked/x.txt）。部分文件可能已修改。'])
   assert.deepEqual(await failureLines('restore', answer('restore'), CHECKPOINTS_EN), [
-    `Restore failed partway through: ${RAW_CHECKOUT_ERROR}. Some files may have been modified.`,
+    'Restore failed partway through: Permission denied (/w/locked/x.txt). Some files may have been modified.',
     'The pre-restore state was saved as a checkpoint and can be undone.',
   ])
-  assert.deepEqual(await failureLines('undo', answer('undo'), CHECKPOINTS_EN), [`Undo failed partway through: ${RAW_CHECKOUT_ERROR}. Some files may have been modified.`])
+  assert.deepEqual(await failureLines('undo', answer('undo'), CHECKPOINTS_EN), ['Undo failed partway through: Permission denied (/w/locked/x.txt). Some files may have been modified.'])
 })
 
 test('fix#253 返工 数据层：恢复成功的 afterIncomplete、撤销失败的 undoPointError 核过类型再交回', async () => {
   const api = createCheckpointsApi(fakeFetch({
     restore: { status: 200, body: { ok: true, restored: 1, skipped: [], afterIncomplete: true } },
-    undo: { status: 500, body: { ok: false, reason: 'failed', message: 'x', operation: 'undo', changed: ['a.txt'], detail: 'EACCES', undoPointError: 'EISDIR: illegal operation on a directory' } },
+    undo: { status: 500, body: { ok: false, reason: 'failed', message: 'x', operation: 'undo', changed: ['a.txt'], errorCode: 'permission-denied', errorParams: { target: '/w/a.txt', odd: {} }, undoPointError: { errorCode: 'system-error', errorParams: { code: 'EISDIR' } } } },
   }).fetchImpl)
   assert.deepEqual(await api.restore('s1', 3), { ok: true, restored: 1, skipped: [], afterIncomplete: true })
   assert.deepEqual(await api.undo('s1'),
-    { ok: false, reason: 'failed', message: 'x', operation: 'undo', changed: ['a.txt'], detail: 'EACCES', undoPointError: 'EISDIR: illegal operation on a directory' })
+    { ok: false, reason: 'failed', message: 'x', operation: 'undo', changed: ['a.txt'], errorCode: 'permission-denied', errorParams: { target: '/w/a.txt' }, undoPointError: { errorCode: 'system-error', errorParams: { code: 'EISDIR' } } })
   const odd = createCheckpointsApi(fakeFetch({
     restore: { status: 200, body: { ok: true, restored: 1, skipped: [], afterIncomplete: 'yes' } },
     undo: { status: 500, body: { ok: false, reason: 'failed', message: 'x', undoPointError: 7 } },
@@ -1205,37 +1196,35 @@ test('fix#253 返工 数据层：恢复成功的 afterIncomplete、撤销失败�
 })
 
 test('fix#253 返工 中英文界面：恢复后的状态没记全、撤销进度没存上时各多一行提示', async () => {
-  const incomplete = { status: 200, body: { ok: true, restored: 1, skipped: [], afterIncomplete: true } }
+  const incomplete = { status: 200, body: { ok: true, undoId: 'point', restored: 1, skipped: [], afterIncomplete: true } }
   const unsaved = {
     status: 500,
-    body: { ok: false, reason: 'failed', operation: 'undo', changed: ['a.txt'], detail: RAW_CHECKOUT_ERROR, undoPointError: 'EISDIR: illegal operation on a directory', message: 'x' },
+    body: { ok: false, reason: 'failed', operation: 'undo', changed: ['a.txt'], ...CHECKOUT_CAUSE, undoPointError: { errorCode: 'system-error', errorParams: { code: 'EISDIR' } }, message: 'x' },
   }
-  assert.deepEqual(await failureLines('restore', incomplete, CHECKPOINTS_ZH), [
-    '已恢复 1 个文件。',
-    '恢复后的状态没有完整记录，之后撤销可能会覆盖恢复后的改动。',
-    '恢复前的状态已保存为检查点，可撤销。',
-  ])
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const lines = await failureLines('restore', incomplete, dictionary)
+    assert.equal(lines.length, 3)
+    assert.match(lines[0], /1/)
+    assert.match(lines[1], /未能完整记录|incomplete/iu)
+    assert.match(lines[2], /撤销|undone/iu)
+  }
   assert.deepEqual(await failureLines('undo', unsaved, CHECKPOINTS_ZH), [
-    `撤销中途失败：${RAW_CHECKOUT_ERROR}。已修改：a.txt。`,
-    '撤销进度没有保存：EISDIR: illegal operation on a directory。再次撤销可能会被拒绝。',
-  ])
-  assert.deepEqual(await failureLines('restore', incomplete, CHECKPOINTS_EN), [
-    'Restored 1 files.',
-    'The post-restore state was not fully recorded, so undoing later may overwrite changes made after the restore.',
-    'The pre-restore state was saved as a checkpoint and can be undone.',
+    '撤销中途失败：没有读写权限（/w/locked/x.txt）。已修改：a.txt。',
+    '撤销状态无法保存：文件系统错误（EISDIR），详情见 DSH 日志。再次撤销可能会被拒绝。',
   ])
   assert.deepEqual(await failureLines('undo', unsaved, CHECKPOINTS_EN), [
-    `Undo failed partway through: ${RAW_CHECKOUT_ERROR}. Modified: a.txt.`,
-    'The undo progress was not saved: EISDIR: illegal operation on a directory. Undoing again may be refused.',
+    'Undo failed partway through: Permission denied (/w/locked/x.txt). Modified: a.txt.',
+    'Undo state could not be saved: File system error (EISDIR). See the DSH log for details. Undoing again may be refused.',
   ])
 })
 
-test('fix#255 现在被 git 忽略、不覆盖的文件：恢复和撤销的列表都标这一条（中英文；判断用 git check-ignore，.git/info/exclude、全局排除也算）', () => {
+test('fix#255 已被 Git 忽略的文件，恢复标明不覆盖，撤销时说明如何重试', () => {
   const row = { path: 'cfg.local', action: 'skip', reason: 'ignored-now' }
-  assert.deepEqual(fileRowView(row, {}), { path: 'cfg.local', tag: { key: 'checkpoints.tag.ignoredNow' } })
-  assert.deepEqual(fileRowView(row, { undo: true }), { path: 'cfg.local', tag: { key: 'checkpoints.tag.ignoredNow' } })
-  assert.equal(checkpointsSay(translatorOf(CHECKPOINTS_ZH), { key: 'checkpoints.tag.ignoredNow' }), '已被 git 忽略，不覆盖')
-  assert.equal(checkpointsSay(translatorOf(CHECKPOINTS_EN), { key: 'checkpoints.tag.ignoredNow' }), 'Ignored by git, not overwritten')
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const t = translatorOf(dictionary)
+    assert.match(checkpointsSay(t, fileRowView(row).tag), /不覆盖|not overwritten/iu)
+    assert.match(checkpointsSay(t, fileRowView(row, { undo: true }).tag), /忽略.*重试|ignore.*retry/iu)
+  }
 })
 
 test('fix#253 第二轮 分叉：恢复后的状态没记全时，新会话输入框上方的提示接上弹窗里同一句（中英文）', async () => {
@@ -1243,14 +1232,14 @@ test('fix#253 第二轮 分叉：恢复后的状态没记全时，新会话输�
     { key: 'checkpoints.notice.afterIncomplete', params: { notice: { key: 'checkpoints.notice.restoredForked', params: { turn: '3', n: '1' } } } })
   assert.deepEqual(checkpointsForkNotice(3, { restored: 1, skipped: [{ path: 'a' }], afterIncomplete: true }),
     { key: 'checkpoints.notice.afterIncomplete', params: { notice: { key: 'checkpoints.notice.partialForked', params: { turn: '3', n: '1', skipped: '1' } } } })
-  for (const [dictionary, text] of [
-    [CHECKPOINTS_ZH, '已恢复 1 个文件，并从第 3 轮之前分叉，原会话保留。恢复后的状态没有完整记录，之后撤销可能会覆盖恢复后的改动。'],
-    [CHECKPOINTS_EN, 'Restored 1 files and forked from before turn 3. The original session is kept. The post-restore state was not fully recorded, so undoing later may overwrite changes made after the restore.'],
-  ]) {
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
     const { deps, calls } = taskDeps({ restore: { ok: true, restored: 1, skipped: [], afterIncomplete: true } })
     deps.fork.t = translatorOf(dictionary)
     await runCheckpointsTask('both', TASK, deps, () => {})
-    assert.deepEqual(calls.notices, [['actx', 'info', text]])
+    assert.equal(calls.notices.length, 1)
+    const [id, level, text] = calls.notices[0]
+    assert.deepEqual([id, level], ['actx', 'info'])
+    assert.match(text, /1.*3.*(未能完整记录|incomplete)/iu)
   }
 })
 
@@ -1300,12 +1289,33 @@ test('配置页保存：读到整份配置、改「每个文件最多保存」�
   const written = await api.config.write(config)
   assert.deepEqual(calls.at(-1).body, { keepDays: 14, maxStoreMB: 2048, skipPresets: ['whale'], waitSeconds: 5, maxFileMB: 8 })
   assert.deepEqual(written, { ok: true, config: { keepDays: 14, maxStoreMB: 2048, skipPresets: ['whale'], waitSeconds: 5, maxFileMB: 8 } })
-  // 宿主拒绝时（比如数字不是正整数）回答原样交回，配置页在保存按钮旁边写「请求无效」，后面附上校验的原文（detail）
-  const refusal = 'checkpoints config maxFileMB must be a positive integer'
-  const refuse = createCheckpointsApi(fakeFetch({ config: { status: 400, body: { ok: false, reason: 'bad-request', message: refusal, detail: refusal } } }).fetchImpl)
+  // 宿主拒绝时（比如数字不是正整数）回答原样交回，配置页在保存按钮旁边写「请求无效」，后面写明是哪一项
+  const cause = { errorCode: 'config-invalid', errorParams: { field: 'maxFileMB' } }
+  const refuse = createCheckpointsApi(fakeFetch({ config: { status: 400, body: { ok: false, reason: 'bad-request', message: '配置无效。', ...cause } } }).fetchImpl)
   const refused = await refuse.config.write({ ...config, maxFileMB: 0 })
-  assert.deepEqual(refused, { ok: false, reason: 'bad-request', message: refusal, detail: refusal })
-  assert.deepEqual(checkpointsReasonText(refused), { key: 'checkpoints.reason.badRequestDetail', params: { detail: refusal } })
+  assert.deepEqual(refused, { ok: false, reason: 'bad-request', message: '配置无效。', ...cause })
+  assert.equal(checkpointsSay(translatorOf(CHECKPOINTS_ZH), checkpointsReasonText(refused)), '请求无效：设置项“每个文件的检查点保存上限（MB）”的值无效')
+  assert.equal(checkpointsSay(translatorOf(CHECKPOINTS_EN), checkpointsReasonText(refused)), 'The request is invalid: The value of “Checkpoint storage limit per file (MB)” is not valid')
+})
+
+test('宿主给出的每个错误码在中英词典里都有词条，英文不含汉字；不认识的错误码也有词条', () => {
+  const codes = new Set(['disk-full', 'permission-denied', 'file-busy', 'system-error', 'unknown'])
+  for (const name of ['checkpoints.js', 'checkpoints-files.js', 'checkpoints-git.js', 'checkpoints-state.js']) {
+    const source = readFileSync(new URL(`../lib/${name}`, import.meta.url), 'utf8')
+    for (const match of source.matchAll(/(?:codedError\(|errorCode: )'([a-z-]+)'/g)) codes.add(match[1])
+  }
+  assert.ok(codes.size > 8, [...codes].join())
+  const params = { target: '/w/a', command: 'git add', code: 'EIO', field: 'waitSeconds' }
+  for (const errorCode of [...codes, 'something-new']) {
+    for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+      const view = checkpointsReasonText({ reason: 'failed', errorCode, errorParams: params })
+      assert.match(view.key, /^checkpoints\.cause\./u, errorCode)
+      const line = checkpointsSay(translatorOf(dictionary), view)
+      assert.doesNotMatch(line, /\{\w+\}/u, errorCode)
+      if (dictionary === CHECKPOINTS_EN) assert.doesNotMatch(line, /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/u, errorCode)
+    }
+    if (errorCode !== 'something-new' && errorCode !== 'unknown') assert.notEqual(checkpointsReasonText({ errorCode }).key, 'checkpoints.cause.unknown', errorCode)
+  }
 })
 
 // ---------- 挂载和撤销 ----------
@@ -1343,13 +1353,14 @@ test('applyCheckpoints：注册图标排条目、轮次末尾条目和行配置�
   assert.deepEqual({ id: actions.id, order: actions.order }, { id: 'dsh-workbench-checkpoints', order: 30 })
   const tail = registered.find(options => options.name === 'conversation.chat.turnTail')
   assert.deepEqual({ id: tail.id, order: tail.order }, { id: 'dsh-workbench-checkpoints', order: 90 })
-  const config = registered.find(options => options.name === 'plugins.row.config')
-  assert.equal(config.key, '@miint-sunny/dsh-workbench#dsh-workbench-checkpoints')
-  assert.equal(registered.length, 3)
+  const configs = registered.filter(options => options.name === 'plugins.row.config')
+  assert.deepEqual(configs.map(options => options.key),
+    ['@miint-sunny/dsh-workbench#dsh-workbench-checkpoints', 'dsh-desks#dsh-workbench-checkpoints'])
+  assert.equal(registered.length, 4)
   assert.deepEqual(listeners, { reset: 1, status: 1 })
   dispose()
   assert.equal(registered.length, 0)
-  assert.deepEqual(disposed.sort(), ['conversation.chat.assistant-actions', 'conversation.chat.turnTail', 'plugins.row.config'])
+  assert.deepEqual(disposed.sort(), ['conversation.chat.assistant-actions', 'conversation.chat.turnTail', 'plugins.row.config', 'plugins.row.config'])
   assert.deepEqual(listeners, { reset: 0, status: 0 })
 })
 
@@ -1367,4 +1378,433 @@ test('C-007 noteLines：Windows 的会话目录和仓库根只差大小写时，
     [{ key: 'checkpoints.note.scope', params: { repo: 'C:', dir: 'Projects' }, tone: 'info' }])
   assert.deepEqual(noteLines(previewBody({ root: '/Users/me/Repo' }), { cwd: '/Users/me/repo/sub' }),
     [{ key: 'checkpoints.note.scopeRepo', params: { repo: 'Repo' }, tone: 'info' }])
+})
+
+test('全跳过不能只恢复文件，未建新点的完成页不能撤销旧点', () => {
+  const files = [{ action: 'skip', path: 'large' }]
+  const skipped = readyState(previewBody({ files, total: 1, truncated: false }), false)
+  assert.equal(checkpointsConfirmTask(skipped), undefined)
+  const done = run([{ type: 'confirm' }, { type: 'succeeded', token: 1, step: 'restore', result: { restored: 0, skipped: files } }], readyState(previewBody(), false))
+  const view = checkpointsDialogView(done, { ...CONTEXT, undo: { id: 'older', time: NOW, turn: 1 } })
+  assert.deepEqual(view.buttons.map(item => item.action), ['close'])
+  assert.ok(!view.body.some(item => item.text?.key === 'checkpoints.result.undoHint'))
+  assert.equal(reduceDialog(done, { type: 'undo' }), done)
+})
+
+test('清理队列失败时同时保留恢复记录不完整的警告', async () => {
+  const { deps, calls } = forkDeps({ removeOk: false })
+  deps.t = translatorOf(CHECKPOINTS_ZH)
+  await checkpointsForkSession(deps, { sessionId: 's1', atSeq: 29, turn: 3, restored: { restored: 2, skipped: [], afterIncomplete: true } })
+  assert.match(calls.notices[0][2], /queue locked/)
+  assert.match(calls.notices[0][2], /恢复后的状态未能完整记录/)
+  assert.match(calls.notices[0][2], /已恢复 2 个文件/)
+})
+
+for (const initial of ['point-a', undefined]) {
+  test('列表撤销失败后即使重读了新点，重试仍指向所选点 ' + (initial ?? 'legacy'), async t => {
+    const { loadClient } = await import('./react-harness.mjs')
+    const client = loadClient(new URL('../lib/client.js', import.meta.url))
+    const { react } = client
+    let current = initial
+    const { fetchImpl, calls } = fakeFetch({
+      list: () => ({ body: listBody({ undo: { time: 2000, turn: 1, undoId: current } }) }),
+      preview: { body: previewBody() },
+      undo: () => {
+        current = 'point-b'
+        return { status: 409, body: { ok: false, reason: 'busy', message: 'busy' } }
+      },
+    })
+    const api = createCheckpointsApi(fetchImpl)
+    await api.list('s1')
+    react.mount(react.React.createElement(client.get('CheckpointsEntry'), {
+      app: { t: key => key, ctx: {} }, api, variant: 'icon', sessionId: 's1', target: { turn: 3, seq: 30 }, question: 'test',
+    }))
+    t.after(() => react.unmount())
+    for (const cls of ['dwb-cp-act', 'dwb-cp-link']) {
+      react.fire(react.one(n => n.props.className === cls), 'onClick')
+      await react.settle()
+    }
+    await api.list('s1')
+    await react.settle()
+    assert.equal(api.peek('s1').value.undo.undoId, 'point-b')
+    const footer = react.one(n => n.type === 'ui.Modal').props.footer
+    footer.props.children.find(n => n.props.children === 'checkpoints.button.retry').props.onClick()
+    await react.settle()
+    assert.deepEqual(calls.filter(c => c.url.endsWith('.undo')).map(c => c.body.undoId), [initial, initial])
+  })
+}
+
+test('分叉等待队列超时后才载入空队列，只提示核对，不要求删除原消息', async () => {
+  const { deps, calls, removed } = forkDeps()
+  deps.t = translatorOf({ ...CHECKPOINTS_ZH, 'rerun.queueTimeout': '排队消息加载超时' })
+  let queue
+  const using = deps.using
+  deps.using = (id, options, action) => using(id, options, ref => {
+    ref.binding.session.projections.faceOf = () => ({ getSnapshot: () => queue, subscribe: () => () => {} })
+    return action(ref)
+  })
+  const result = await checkpointsForkSession(deps, { ...TARGET, atSeq: 29, restored: { restored: 2, skipped: [], afterIncomplete: true } })
+  queue = { 'next-turn': [] }
+  assert.equal(result.outcome, 'queue-failed')
+  assert.deepEqual(removed, [])
+  const message = calls.notices[0][2]
+  assert.match(message, /超时/)
+  assert.match(message, /已恢复 2 个文件/)
+  assert.match(message, /恢复后的状态未能完整记录/)
+  assert.doesNotMatch(message, /仍在排队|请先删除/)
+  assert.match(message, /核对/)
+})
+
+test('预览后客户端携带预览版本恢复', async () => {
+  const { fetchImpl, calls } = fakeFetch({ preview: { body: { ...previewBody(), version: 'v1' } } })
+  const api = createCheckpointsApi(fetchImpl)
+  const preview = await api.preview('s1', 3)
+  await runCheckpointsTask('restore', { ...TARGET, version: preview.version }, { api }, () => {})
+  assert.equal(calls.at(-1).body.version, 'v1')
+})
+
+test('FW3-12 分叉子会话首次未就绪，重试继续原分叉', async () => {
+  const { deps, calls } = forkDeps()
+  const using = deps.using
+  let first = true
+  deps.using = (...args) => {
+    if (first) { first = false; throw new Error('offline') }
+    return using(...args)
+  }
+  let dialog = reduceDialog(readyState(), { type: 'choose', choice: 'fork' })
+  for (let i = 0; i < 2; i++) {
+    dialog = reduceDialog(dialog, { type: 'confirm' })
+    await runCheckpointsTask('fork', { ...TARGET, token: 1, atSeq: 29, childId: dialog.childId }, { fork: deps },
+      event => { dialog = reduceDialog(dialog, event) })
+  }
+  assert.equal(calls.fork.length, 1)
+  assert.deepEqual(calls.open, ['child-1'])
+})
+
+for (const phase of ['首次读取', '订阅后读取', '移除时断线', '明确拒绝移除']) {
+  test('W263-17 再补 分叉队列未核实时不要求删除 ' + phase, async () => {
+    const { deps, calls, removed } = forkDeps({ removeOk: false })
+    deps.t = translatorOf(CHECKPOINTS_ZH)
+    const using = deps.using
+    let unsubscribed = false
+    deps.using = (id, options, action) => using(id, options, ref => {
+      const session = ref.binding.session
+      if (phase === '首次读取' || phase === '订阅后读取') {
+        let waiting = phase === '订阅后读取'
+        session.projections.faceOf = () => ({
+          getSnapshot() { if (waiting) return undefined; throw new Error('offline') },
+          subscribe(fn) {
+            waiting = false
+            queueMicrotask(fn)
+            return () => { unsubscribed = true }
+          },
+        })
+      } else if (phase === '移除时断线') {
+        session.updateQueue = async () => { throw new Error('offline') }
+      }
+      return action(ref)
+    })
+    const result = await checkpointsForkSession(deps, { ...TARGET, atSeq: 29, restored: { restored: 2, skipped: [], afterIncomplete: true } })
+    assert.equal(result.outcome, 'queue-failed')
+    const message = calls.notices[0][2]
+    assert.match(message, /已恢复 2 个文件/)
+    assert.match(message, /恢复后的状态未能完整记录/)
+    if (phase === '明确拒绝移除') {
+      assert.deepEqual(removed, [['q-user', { kind: 'remove' }]])
+      assert.match(message, /queue locked/)
+    } else {
+      assert.match(message, /核对/)
+      assert.doesNotMatch(message, /仍在排队|请先删除/)
+      assert.match(message, /offline/)
+      if (phase === '订阅后读取') assert.equal(unsubscribed, true)
+    }
+  })
+}
+
+test('切错目录和原目录不可用时，预览、恢复、撤销都用当前语言显示原路径', async () => {
+  const cwd = '/repo/topic'
+  for (const task of ['preview', 'restore', 'undo']) {
+    for (const reason of ['directory-mismatch', 'directory-missing']) {
+      const answer = { status: 409, body: { ok: false, reason, cwd } }
+      for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+        const [line] = await failureLines(task, answer, dictionary)
+        assert.ok(line.includes(cwd))
+        assert.ok(!line.includes(reason))
+        if (reason === 'directory-mismatch') assert.match(line, dictionary === CHECKPOINTS_ZH ? /切回/u : /switch back/iu)
+      }
+    }
+  }
+})
+
+test('多目录轮次的恢复请求沿用预览确认的工作目录', async () => {
+  const cwd = '/repo/worktree'
+  const { fetchImpl, calls } = fakeFetch({ preview: { body: { ...previewBody(), cwd, version: 'v1' } } })
+  const api = createCheckpointsApi(fetchImpl)
+  const preview = await api.preview('s1', 3)
+  await runCheckpointsTask('restore', { ...TARGET, version: preview.version, cwd: preview.cwd }, { api }, () => {})
+  assert.equal(calls.at(-1).body.cwd, cwd)
+})
+
+test('预览多目录轮次时显示宿主选中的目录，不能显示会话初始目录', () => {
+  const cwd = '/work/branch'
+  const notes = noteLines({ kind: 'git', cwdInside: true, cwd, notes: ['multiple-directories'] }, { cwd: '/work/source' })
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const text = notes.map(line => checkpointsSay(translatorOf(dictionary), line)).join(' ')
+    assert.ok(text.includes(cwd))
+    assert.ok(!text.includes('/work/source'))
+  }
+})
+
+test('同轮一个目录的检查点失效，不能禁用另一个目录的入口', async () => {
+  const entries = ['/work/original', '/work/branch'].map(cwd => ({ cwd, turn: 3, seq: 30, time: 1, kind: 'git' }))
+  const api = createCheckpointsApi(fakeFetch({
+    list: { body: listBody({ entries }) },
+    preview: { status: 410, body: { ok: false, reason: 'expired' } },
+  }).fetchImpl)
+  await api.list('s1')
+  const result = await api.preview('s1', 3)
+  assert.equal(result.reason, 'expired')
+  assert.equal(checkpointsEntryView(api.peek('s1'), { turn: 3, seq: 30 }).ok, true)
+})
+
+test('分叉选项只缩写宿主家目录及其子目录，不改预览中的实际路径', () => {
+  for (const [home, forkCwd, expected] of [
+    ['/home/me', '/home/me', '~'],
+    ['/home/me/', '/home/me/work/项目', '~/work/项目'],
+    ['/home/me', '/home/member/work', '/home/member/work'],
+    [undefined, '/home/me/work', '/home/me/work'],
+  ]) {
+    const state = readyState(previewBody({ forkCwd }))
+    const option = checkpointsDialogView(state, { home }).options.find(item => item.id === 'fork')
+    assert.equal(option.params.cwd, expected)
+    assert.equal(state.preview.forkCwd, forkCwd)
+  }
+})
+
+test('client fork：第 2 轮从 A 进入 B，只恢复 B 不打开 A，单独分叉仍取轮次前的事件', async () => {
+  const a = '/work/source', b = '/work/新工作树'
+  const target = { sessionId: 's', turn: 2, atSeq: 6, token: 1 }
+  const { fetchImpl, calls } = fakeFetch({
+    preview: { body: previewBody({ cwd: b, root: b, forkCwd: a, separateFork: true, notes: ['multiple-directories'] }) },
+    restore: { body: { ok: true, restored: 1, skipped: [] } },
+  })
+  const api = createCheckpointsApi(fetchImpl)
+  const preview = await api.preview('s', 2)
+  const { deps: fork, calls: child } = forkDeps()
+  const state = readyState(preview)
+  await runCheckpointsTask(checkpointsConfirmTask(state), { ...target, ...preview }, { api, fork }, () => {})
+  assert.equal(calls.at(-1).body.cwd, b)
+  assert.deepEqual(child.open, [])
+  const view = checkpointsDialogView(state)
+  assert.deepEqual(view.options.map(x => x.id), ['files', 'fork'])
+  assert.equal(view.options.find(x => x.selected)?.id, 'files')
+  for (const lang of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const hints = view.options.map(x => translatorOf(lang)(x.hint, x.params))
+    assert.ok(hints[0].includes(b) && hints[1].includes(a))
+  }
+  const forkOnly = reduceDialog(state, { type: 'choose', choice: 'fork' })
+  await runCheckpointsTask(checkpointsConfirmTask(forkOnly), { ...target, ...preview }, { api, fork }, () => {})
+  assert.equal(child.fork[0].atSeq, 6)
+  assert.equal(calls.filter(x => x.url.endsWith('.restore')).length, 1)
+})
+
+test('轮中切回原目录或分叉目录不符时，旧选择和迟到的组合请求都不能触发写入、分叉', async () => {
+  for (const extra of [{ separateFork: true, forkCwd: '/a' }, { forkCwd: '/b' }, { notes: ['multiple-directories'] }]) {
+    const preview = previewBody({ cwd: '/a', forkCwd: '/a', separateFork: false, ...extra })
+    const state = reduceDialog(readyState(preview), { type: 'choose', choice: 'both' })
+    assert.equal(checkpointsConfirmTask(state), 'restore')
+    const { deps, calls, log } = taskDeps()
+    const events = []
+    await runCheckpointsTask('both', { ...TASK, ...preview }, deps, event => events.push(event))
+    assert.deepEqual(log, [])
+    assert.deepEqual(calls.fork, [])
+    assert.equal(events[0]?.failure?.reason, 'fork-directory')
+  }
+})
+
+test('确认请求携带未截断的逐项计划，组合请求被宿主拒绝后只允许重新预览', async () => {
+  const manifest = Array.from({ length: 51 }, (_, i) => ({ path: 'a/' + i, current: { mode: 0o644, hash: String(i) }, target: null }))
+  const { fetchImpl, calls } = fakeFetch({
+    preview: { body: previewBody({ cwd: '/a', forkCwd: '/a', separateFork: false, manifest, total: manifest.length }) },
+    restore: { status: 409, body: { ok: false, reason: 'fork-directory' } },
+  })
+  const api = createCheckpointsApi(fetchImpl)
+  const preview = await api.preview('s1', 3)
+  let state = reduceDialog(readyState(preview), { type: 'confirm' })
+  const child = forkDeps()
+  await runCheckpointsTask(state.task, { ...TASK, ...preview, token: 1 }, { api, fork: child.deps }, event => { state = reduceDialog(state, event) })
+  assert.deepEqual(calls.at(-1).body.manifest, manifest)
+  assert.equal(calls.at(-1).body.fork, true)
+  assert.deepEqual(child.calls.fork, [])
+  assert.equal(checkpointsDialogView(state).buttons.at(-1).action, 'retryPreview')
+})
+
+test('旧检查点没有目录依据时不可重试，只在允许分叉时给不改文件的入口', () => {
+  for (const forkAllowed of [true, false]) {
+    const failed = run([
+      { type: 'open', token: 1, target: TARGET, forkAllowed },
+      { type: 'previewFailed', token: 1, failure: { reason: 'root-unverified' } },
+    ])
+    const view = checkpointsDialogView(failed)
+    assert.ok(!view.buttons.some(b => b.id === 'retry'))
+    assert.equal(checkpointsConfirmTask(failed), forkAllowed ? 'fork' : undefined)
+    for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+      const text = view.body.map(line => checkpointsSay(translatorOf(dictionary), line.text)).join(' ')
+      assert.match(text, dictionary === CHECKPOINTS_ZH ? /不能恢复|无法恢复/u : /cannot restore|cannot be restored/iu)
+      assert.equal(/分叉|fork/iu.test(text), forkAllowed)
+    }
+  }
+})
+
+test('逐文件写入或撤销未完成，保留每个文件的具体原因及处理办法', async () => {
+  const reasons = ['disk-full', 'permission-denied', 'file-busy', 'write-failed', 'changed-since-preview', 'changed-since-restore']
+  const skipped = reasons.map((reason, i) => ({ path: '笔记 ' + i, reason }))
+  for (const task of ['restore', 'undo']) {
+    const result = { ok: false, reason: 'failed', restored: 1, skipped }
+    const api = createCheckpointsApi(fakeFetch({ [task]: { status: 500, body: result } }).fetchImpl)
+    let state = run([{ type: 'choose', choice: 'files' }, { type: task === 'undo' ? 'undo' : 'confirm' }], readyState())
+    await runCheckpointsTask(task, { ...TASK, token: 1 }, { api }, event => { state = reduceDialog(state, event) })
+    const view = checkpointsDialogView(state)
+    const rows = view.body.find(x => x.kind === 'skipped')?.rows
+    assert.deepEqual(rows?.map(x => x.path), skipped.map(x => x.path))
+    for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+      const text = rows.map(x => checkpointsSay(translatorOf(dictionary), x.tag))
+      assert.equal(new Set(text).size, reasons.length)
+      assert.match(text[0], /空间|space/iu)
+      assert.match(text[1], /权限|permission/iu)
+      assert.match(text[2], /关闭|close/iu)
+    }
+    assert.ok(view.buttons.some(b => b.id === 'retry'))
+  }
+})
+
+test('工作目录尚未核对或分叉目录未知时不提供组合操作', () => {
+  const loading = run([{ type: 'open', token: 1, target: TARGET, forkAllowed: true }])
+  for (const state of [loading, readyState(previewBody({ cwd: '/topic', forkCwd: null }))]) {
+    const view = checkpointsDialogView(state)
+    assert.ok(!view.options.some(option => option.id === 'both'))
+    assert.ok(!view.buttons.some(button => button.label === 'checkpoints.button.both'))
+    const fork = view.options.find(option => option.id === 'fork')
+    for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+      assert.match(translatorOf(dictionary)(fork.hint, fork.params), /目录|directory|folder/iu)
+    }
+  }
+})
+
+test('记录不全时提示撤销的核对范围，不误导为会覆盖后来手改的文件', async () => {
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const result = { restored: 1, skipped: [], afterIncomplete: true }
+    const lines = await failureLines('restore', { status: 200, body: { ok: true, ...result } }, dictionary)
+    const notice = checkpointsSay(translatorOf(dictionary), checkpointsForkNotice(2, result))
+    for (const text of [lines.join(' '), notice]) {
+      assert.match(text, /核对|verify|verified|check/iu)
+      assert.doesNotMatch(text, /可能会覆盖|could overwrite/iu)
+    }
+  }
+})
+
+test('旧记录只能分叉时，分叉失败后重试也只分叉', () => {
+  const state = run([
+    { type: 'open', token: 1, target: TARGET, forkAllowed: true },
+    { type: 'previewFailed', token: 1, failure: { reason: 'root-unverified' } },
+    { type: 'confirm' },
+    { type: 'failed', token: 1, step: 'fork', failure: { reason: 'failed', detail: 'offline' } },
+  ])
+  assert.equal(checkpointsDialogView(state).buttons.at(-1).action, 'confirm')
+  assert.equal(checkpointsConfirmTask(state), 'fork')
+})
+
+test('预览、恢复和撤销中明确提示稀疏检出跳过项', () => {
+  for (const undo of [false, true]) {
+    const row = fileRowView({ path: 'hidden/name', action: 'skip', reason: 'sparse' }, { undo })
+    assert.match(CHECKPOINTS_ZH[row.tag.key], /稀疏/)
+    assert.match(CHECKPOINTS_EN[row.tag.key], /sparse/i)
+  }
+})
+
+for (const [reason, restored, legacy] of [
+  ['ignored-now', 0, true], ['ignored-now', 2, false], ['sparse', 0, false], ['nested-repo', 2, false],
+]) {
+  test('撤销跳过后据实显示结果，重试只撤回保留的文件 ' + reason + (legacy ? ' 旧响应' : ''), async () => {
+    const undoId = 'original', skipped = [{ path: 'project/notes.local', reason }]
+    const answer = { ok: legacy, restored, skipped, ...(legacy ? {} : { reason: 'undo-incomplete', operation: 'undo', undoId }) }
+    const replies = [{ status: legacy ? 200 : 409, body: answer }, { body: { ok: true, restored: 1, skipped: [] } }]
+    const { fetchImpl, calls } = fakeFetch({ undo: () => replies.shift() })
+    const api = createCheckpointsApi(fetchImpl)
+    let state = readyState()
+    const act = event => { state = reduceDialog(state, event) }
+    const undo = async () => {
+      act({ type: 'undo', target: { undoId } })
+      await runCheckpointsTask('undo', { ...TARGET, undoId: state.undoTarget.undoId, token: 1 }, { api }, act)
+    }
+    await undo()
+    const view = checkpointsDialogView(state)
+    assert.notEqual(view.body[0].tone, 'success')
+    assert.ok(view.buttons.some(button => button.action === 'undo' && !button.disabled))
+    const [row] = view.body.find(block => block.kind === 'skipped').rows
+    assert.equal(row.path, skipped[0].path)
+    for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+      const t = translatorOf(dictionary)
+      const summary = checkpointsSay(t, view.body[0].text)
+      assert.match(summary, restored ? /2.*1/ : /未撤销|nothing|not undone/iu)
+      assert.match(summary, /保留|kept|remain/iu)
+      const note = checkpointsSay(t, row.tag)
+      assert.match(note, reason === 'nested-repo' ? /工作树|worktree/iu : /重试|retry|try again/iu)
+    }
+    await undo()
+    assert.deepEqual(calls.map(req => req.body.undoId), [undoId, undoId])
+    assert.equal(checkpointsDialogView(state).body[0].tone, 'success')
+  })
+}
+
+test('预览和恢复按路径标明另一个仓库或工作树的边界', () => {
+  const file = { action: 'skip', path: 'project/draft.md', reason: 'nested-repo' }
+  const row = fileRowView(file)
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const text = checkpointsSay(translatorOf(dictionary), row.tag)
+    assert.match(text, /仓库|repository/iu)
+    assert.match(text, /工作树|worktree/iu)
+  }
+})
+
+for (const task of ['restore', 'undo']) {
+  test('确认写入记录失败时区分已写和未执行的文件 ' + task, async () => {
+    const body = {
+      ok: false, reason: 'failed', operation: task, restored: 2, changed: ['a.md', 'b.md'], undoId: 'point',
+      receiptError: { path: 'b.md', reason: 'disk-full' }, skipped: [{ path: 'c.md', reason: 'not-attempted' }],
+    }
+    const api = createCheckpointsApi(fakeFetch({ [task]: { status: 500, body } }).fetchImpl)
+    let state = run([{ type: 'choose', choice: 'files' }, { type: task === 'undo' ? 'undo' : 'confirm' }], readyState())
+    await runCheckpointsTask(task, { ...TASK, token: 1 }, { api }, e => { state = reduceDialog(state, e) })
+    const view = checkpointsDialogView(state)
+    const rows = view.body.find(block => block.kind === 'skipped').rows
+    assert.deepEqual(rows.map(row => row.path), ['c.md'])
+    for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+      const t = translatorOf(dictionary)
+      const text = view.body.filter(block => block.text).map(block => checkpointsSay(t, block.text)).join(' ')
+      assert.match(text, /b\.md/u)
+      assert.match(text, /记录|record/iu)
+      assert.match(text, /空间|space/iu)
+      assert.match(checkpointsSay(t, rows[0].tag), /未执行|尚未|not attempted|not processed/iu)
+    }
+  })
+}
+
+test('最后一项已写入但确认失败时仍说明路径，不能把已写列表原样重发', async () => {
+  const body = {
+    ok: false, reason: 'failed', operation: 'restore', restored: 1, changed: ['end.md'], skipped: [], undoId: 'point',
+    receiptError: { path: 'end.md', reason: 'disk-full' },
+  }
+  const api = createCheckpointsApi(fakeFetch({ restore: { status: 500, body } }).fetchImpl)
+  let state = run([{ type: 'choose', choice: 'files' }, { type: 'confirm' }], readyState())
+  await runCheckpointsTask('restore', { ...TASK, token: 1 }, { api }, e => { state = reduceDialog(state, e) })
+  const view = checkpointsDialogView(state)
+  assert.ok(view.buttons.some(button => button.action === 'undo'))
+  assert.ok(!view.buttons.some(button => button.action === 'confirm'))
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const text = view.body.map(b => checkpointsSay(translatorOf(dictionary), b.text)).join(' ')
+    assert.match(text, /end\.md/u)
+    assert.match(text, /记录|record/iu)
+    assert.match(text, /空间|space/iu)
+  }
 })

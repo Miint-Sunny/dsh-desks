@@ -6,7 +6,7 @@
 const NS = 'dshModelSettings'
 
 /** 模型设置页要用的 DSH 服务：设置页的槽位、语言、远程接口、设置镜像和 schema。只给这一行的子 fiber，不进工作台共用的 INJECT。DeepSeek 账号的登录另在 applyModelSettingsClient 里按需接（账号功能可以不在）。 */
-const MODEL_SETTINGS_INJECT = ['slots', 'locale', 'remote', 'remote.credentials', 'remote.llm', 'remote.settings', 'remote.session', 'configForms', 'settingsSchema']
+const MODEL_SETTINGS_INJECT = ['slots', 'locale', 'remote', 'remote.credentials', 'remote.llm', 'remote.settings', 'remote.models', 'configForms', 'settingsSchema']
 
 /** 登录用的官方服务：账号的远程接口、账号插件给的账号状态、深浅色。都在时才列出 DeepSeek 账号的「登录」。 */
 const ACCOUNT_INJECT = ['remote.account', 'accountUi', 'theme']
@@ -15,7 +15,7 @@ const ACCOUNT_INJECT = ['remote.account', 'accountUi', 'theme']
  * 填写页：按 family 从当前目录找这一家（已添加的标记跟着目录变）。目录里已经没有这一家时只写明、给返回。
  */
 function FillRoute({ app, snapshot, family, route, go }) {
-  const candidates = pickerEntries(catalogRows(snapshot)).filter(candidate => candidate.kind === 'catalog' || candidate.kind === 'other')
+  const candidates = pickerEntries(catalogRows(snapshot), { lang: catalogLang(app) }).filter(candidate => candidate.kind === 'catalog' || candidate.kind === 'other')
   const entry = candidates.find(candidate => candidate.family.id === family && candidate.variants.some(variant => variant.route === route))
     ?? candidates.find(candidate => candidate.family.id === family)
   if (entry === undefined) {
@@ -27,15 +27,15 @@ function FillRoute({ app, snapshot, family, route, go }) {
 }
 
 /** 这一页的路由：模型页（list）、填写页（fill）、自定义模型 API（custom）、某一条线路的详情（detail）。每次打开设置都从模型页开始。 */
-function ModelsPage({ app }) {
+function ModelsPage({ app, renderSlot }) {
   useLocaleRevision(app)
   const snapshot = useSnapshot(app)
   const [route, setRoute] = useState({ page: 'list' })
   const [saved, setSaved] = useState(undefined)
   const rootRef = useRef(null)
   useEffect(() => { if (snapshot.status === 'idle') void app.store.load() }, [snapshot.status])
-  // 页面打开时读一次能力数据（不联网）：「获取可用模型」新加的行按它预填。
-  useEffect(() => { void app.store.loadCapabilities?.() }, [])
+  // 打开时通知宿主一次，由宿主判断能力数据是否过期并在后台刷新。
+  useEffect(() => { void app.store.openCapabilities?.() }, [])
   useEffect(() => {
     if (saved === undefined) return undefined
     const timer = setTimeout(() => setSaved(undefined), 6000)
@@ -45,8 +45,8 @@ function ModelsPage({ app }) {
     setSaved(next.saved)
     setRoute(next)
   }
-  // 填写页要等目录读完才知道这一家有哪些线路；读的时候先显示模型页。
-  const shown = route.page === 'detail' || (route.page !== 'list' && snapshot.status === 'ready') ? route.page : 'list'
+  // 首次读取从列表开始。进入填写页后重读失败仍保留原组件及其内存中的草稿。
+  const shown = route.page
   useEffect(() => {
     for (let node = rootRef.current?.parentElement; node != null; node = node.parentElement) {
       if (node.getAttribute?.('role') === 'dialog') break
@@ -56,7 +56,7 @@ function ModelsPage({ app }) {
   const page = shown === 'detail' ? h(DetailPage, { app, snapshot, provider: route.provider, go, saved })
     : shown === 'fill' ? h(FillRoute, { app, snapshot, family: route.family, route: route.route, go })
       : shown === 'custom' ? h(CustomStep, { key: route.preset ?? route.name ?? '', app, snapshot, initialName: route.name, preset: PRESETS.find(preset => preset.route === route.preset), go })
-        : h(ListPage, { app, snapshot, go, saved, notice: route.notice })
+        : h(ListPage, { app, snapshot, go, saved, notice: route.notice, renderSlot })
   // 模型页占满设置的内容区，只有右边的提供商列表滚动；别的页面照常整页滚动。
   return h('div', { ref: rootRef, className: shown === 'list' ? 'dms dms-fill' : 'dms' }, page)
 }
@@ -67,9 +67,8 @@ function ModelsPage({ app }) {
  * @param {{ store?: object }} [workbench] 工作台网页端的入口上下文；它的 store 是功能清单，模型页的「切换模型时提示」开关用它判断那一行开没开。
  */
 function applyModelSettingsClient(ctx, workbench) {
-  ctx.effect(() => ctx.locale.register(NS, { zh: MODEL_SETTINGS_ZH, en: MODEL_SETTINGS_EN }), 'dsh-model-settings: dictionaries')
+  const t = registerClientCopy(ctx, NS, { zh: { ...MODEL_SETTINGS_ZH }, en: { ...MODEL_SETTINGS_EN } }, 'dsh-model-settings: dictionaries')
   mountModelSettingsStyle(ctx)
-  const t = ctx.locale.bind(NS)
   const store = createModelsStore(ctx)
   const account = createAccountLink({
     desktop: () => 'dshDesktop' in globalThis,
@@ -83,10 +82,11 @@ function applyModelSettingsClient(ctx, workbench) {
   // 别处改了设置、凭据或提供商时自动刷新，不轮询。
   ctx.effect(() => {
     const refresh = () => { store.refreshIfLoaded() }
+    const refreshCredentials = () => { store.refreshIfLoaded(true) }
     const disposers = [
       ctx.remote.$on('settings/document-updated', refresh),
-      ctx.remote.$on('credentials/record-updated', refresh),
-      ctx.remote.$on('credentials/reference-updated', refresh),
+      ctx.remote.$on('credentials/record-updated', refreshCredentials),
+      ctx.remote.$on('credentials/reference-updated', refreshCredentials),
       ctx.remote.$on('llm/adapters-updated', refresh),
       ctx.on('connection/reset', refresh),
     ]
@@ -108,9 +108,13 @@ function applyModelSettingsClient(ctx, workbench) {
     inner.effect(() => () => { account.unbind() }, 'dsh-model-settings: account sign-in')
   })
   hideDuplicateNav(ctx, () => t('nav'))
-  const Section = () => h(ModelsPage, { app })
+  const Section = props => h(ModelsPage, { app, ...props })
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'models', order: 10, priority: -1, label: () => t('nav'),
+    // This lower-priority entry shadows the official Models entry. The Renderer grants
+    // renderSlot only from this entry's own children declaration; the official child keys
+    // do not transfer to a shadow. Current upstream and inspected third-party sources do
+    // not register these two keys, and Slots exposes no supported child-declaration inherit API.
   }, Section))
 }
 

@@ -1,11 +1,11 @@
 /** 项目记忆工具行：原生 DisclosureRow，展开查看日志里的正文和版本。 */
 const MEMORY_ZH = {
   'memory.read': '读取项目记忆', 'memory.write': '写入项目记忆',
-  'memory.empty': '还没有项目记忆', 'memory.size': '{bytes} 字节', 'memory.failed': '项目记忆操作失败',
+  'memory.empty': '还没有项目记忆', 'memory.size': '{bytes} 字节', 'memory.failed': '无法完成项目记忆操作',
 }
 const MEMORY_EN = {
   'memory.read': 'Read project memory', 'memory.write': 'Write project memory',
-  'memory.empty': 'No project memory yet', 'memory.size': '{bytes} bytes', 'memory.failed': 'Project memory failed',
+  'memory.empty': 'No project memory yet', 'memory.size': '{bytes} bytes', 'memory.failed': 'Could not complete the project memory operation',
 }
 
 /** 两个工具共用一行结构，正文按纯文本显示，不执行记忆里的 HTML。 */

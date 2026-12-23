@@ -1,12 +1,14 @@
-# Preset configuration
+# Configuration
 
 [中文](configuration.md) · [Back to README](../README.en.md)
 
-The full package provides Code mode and Full mode, using the tools from the current DSH App's Standard mode. Code mode loads some tools on demand; Full mode includes all tool definitions from the first request. The smaller packages do not provide these presets.
+Most feature rows need no configuration. This page covers the settings you can change. Row IDs start with `dsh-workbench-` and are the same whether you install the collection or single desks.
 
-## Basic configuration
+Guard Desk (part of the collection) provides two presets, Code mode and Full mode, using the tools from the current DSH App's Standard mode. Code mode loads some tools on demand; Full mode includes all tool definitions from the first request.
 
-Configure the preset row on the Plugins page, or address its row ID in the profile's `cordis.patch.yml`:
+## Presets
+
+Configure the Code mode and Full mode row by its row ID in the profile's `cordis.patch.yml`:
 
 ```yaml
 - id: dsh-workbench-presets
@@ -16,13 +18,13 @@ Configure the preset row on the Plugins page, or address its row ID in the profi
     mcpConfigFile: /absolute/path/mcp.json
 ```
 
-`locale` accepts `zh` or `en`. When omitted, it follows the DSH interface language, falling back to the system language when unavailable. Both file paths are optional. Paths must be absolute; `~` and environment variables are not expanded. Configuration files are read only and remain unchanged.
+`locale` accepts `zh` or `en`. When omitted, it follows the DSH interface language, falling back to the system language when unavailable. Both file paths are optional. Paths must be absolute; `~` and environment variables are not expanded. The plugin only reads these two files and does not change them.
 
-When LSP or MCP is unavailable, both base presets remain available and their descriptions show why an optional component is disabled.
+If LSP or MCP fails to load, both base presets remain available. Their descriptions show the loading status.
 
 ## LSP
 
-LSP requires `@deepseek-ai/dsh-lsp`, `@deepseek-ai/dsh-lsp-stdio` and `@deepseek-ai/dsh-tool-lsp` at exactly the current App version, plus a language server that you provide. Workbench does not scan your home directory or download servers.
+LSP requires `@deepseek-ai/dsh-lsp`, `@deepseek-ai/dsh-lsp-stdio` and `@deepseek-ai/dsh-tool-lsp` at exactly the current App version, plus a language server that you provide. The plugin does not scan your home directory or download servers.
 
 Fully quit DSH, then use the App-bundled `dsh`. Replace `<DSH-version>` with the full App version, including its rc suffix:
 
@@ -72,20 +74,38 @@ You can also put the `lsp` object directly in the preset row configuration. Miss
 
 Each entry's `name` must be `@deepseek-ai/dsh-mcp-client`. `serverName` must be unique and contain 1–32 ASCII letters, digits, underscores or hyphens. `transport` accepts `stdio` and `streamable-http`; other fields follow the current App's official MCP client configuration. `disabled` is optional and must be a boolean when present.
 
-Workbench preserves server order and disabled states, and adds only explicitly configured servers to these two presets. With no configuration, no servers are added. Invalid configuration or startup failure leaves the base presets available and shows the component as not loaded. These files can contain credentials; do not commit them to GitHub or attach them to issue reports.
+For both presets the plugin loads only the enabled servers you list, in order. An invalid file structure, server name or transport prevents the entire file from loading. If one server fails to start, the others can still connect. Both cases show “Shared MCP not loaded” and leave the base presets available. See [shared MCP configuration](guard-desk.en.md#mcp-file) to stop all servers. The file may contain credentials. Keep it out of commits and issue reports.
 
-## Tool discovery
+## On-demand tool loading
 
-The full package enables the tool discovery row by default, with `presets` containing only `dsh-workbench-coding`. It does not change Full mode or official presets. The Essentials package leaves this row disabled; when enabled, its default target is `standard`.
+The on-demand tool loading row in Guard Desk is on by default, with `presets` containing only `dsh-workbench-coding` (Code mode). It does not change Full mode or official presets.
 
-## New session cards
+## DSH data and workspace protection
+
+The `dsh-workbench-workspace-guard` row protects `sessions/` and `storages/` under the active data directory. This directory defaults to `~/.dsh` when `DSH_HOME` is unset. Choosing a custom directory leaves the old default unprotected. The plugin also checks attempts to move, rename or delete a registered workspace root.
+
+A main session in Read Only, Workspace Write or Auto review asks for manual approval if an action would change a protected target or a command names a protected folder but its effect is unclear. Approval rules cannot answer this request. Full access and subagents block these actions. Handle files yourself in Finder. To move a workspace, choose “Change folder…” in workspace settings.
+
+The plugin remembers explicit `cd` targets separately for each terminal in each session when checking relative paths. An unclear target clears the previous location. Extraction checks cover the destination folder only. It does not inspect archive contents. Recognized reads and ordinary commands that do not involve protected folders follow the usual permission rules.
+
+### Known limitations
+
+This check helps prevent mistakes. It cannot prevent deliberate bypasses. It may miss abbreviated commands or options, escape sequences, paths assembled in an interpreter and uncommon tools. A failed directory change or input split across calls may leave the terminal in a different directory from the one recorded.
+
+## New session proposals
 
 The `dsh-workbench-session-cards` row accepts an optional `locale` option (`zh` or `en`), following the DSH interface language when omitted.
 
+The row also accepts an optional `autoWakeLimit` positive integer, defaulting to `10`. It limits consecutive automatic parent-session wakeups caused by child-session notices without a new user message. A user message in the parent session resets the count.
+
+Pending new-session cards are kept for 7 days by default. The optional `proposalExpiryDays` setting must be a positive integer. Cards expire after that many days, checked when cards are read or the session is active, with no polling timer.
+
 The `propose_session` tool accepts an optional boolean parameter `ask`:
 
-- When omitted or `false`, it shows a proposal card at the end of the turn or starts a session immediately under the `userQuote` rules.
-- When `true`, only `title` and `brief` may be provided (passing `options` or `userQuote` is rejected); at most one call is allowed per turn, counting toward the three-card per-turn limit and duplicate-task deduplication; the tool returns immediately without waiting for user input. When prompting, it shows a question card at the end of the turn with no options panel and no close action. A started session reuses this session's workspace, agent preset, model, reasoning effort and permission without creating a worktree or updating `lastModel` in `$DSH_HOME/dsh-workbench/session-cards.json`.
+- If omitted or `false`, the tool shows a regular proposal at the end of the turn or starts a session immediately under the `userQuote` rules. If no model is specified, it prefers the last model used to start a session from a regular proposal. See [New session proposals](session-desk.en.md#new-session-proposals).
+- With `true`, the model can supply only `title` and `brief`. It cannot prefill `options` or `userQuote`. It can ask once per turn, subject to the three-card limit and the duplicate-title check. The tool returns immediately using your preference. By default a question card appears at the end of the turn. You can edit **Options** on the card. This type of proposal neither uses nor updates the last model saved for regular proposals.
+
+The model can call `propose_session({ title, withdraw: true })` to withdraw a pending card it proposed in this session, omitting `brief`. Withdrawal is recorded as a `plugin:dsh-workbench/session-card` event. If the card was started, closed, expired or cannot be found, the result explains why and tells the model not to propose the same task again. Pending cards expire after 7 days by default, configurable with `proposalExpiryDays`.
 
 The preference for handling `ask: true` proposals is stored in `$DSH_HOME/dsh-workbench/session-cards-prefs.json`:
 
@@ -97,9 +117,14 @@ The preference for handling `ask: true` proposals is stored in `$DSH_HOME/dsh-wo
 
 Valid values for `ownSession` are `ask` (ask each time, default), `always-new` (always create a new session) and `always-here` (always handle in this session). A missing or invalid file defaults to `ask`. The host reads the file on each `ask: true` call without caching. Under `always-new`, the session starts automatically only when the current session options pass validation and stay within the current workspace and permission; otherwise the tool falls back to a pending question card at the end of the turn. Under `always-here`, the tool returns handle-here directly so the model continues in the same turn.
 
-When the user chooses New session or Always create a new session on the turn-end question card, the action route ignores `options` from the request, uses this session's current settings, and rechecks the parent session before delivering the first message. If the settings cannot be inherited safely, no session is started and the route returns `409 ask-not-inheritable` with a `reason` (`options`, `workspace` or `permission`) for the card to display. Choosing Handle in this session or Always handle in this session sends a user message to continue here.
+When you select **New session** or **Always create a new session** on a question card, the settings depend on whether you edited **Options**.
 
-An "Always" choice first tries to save the preference. If that write fails, the previous preference stays in effect and the workbench still attempts this action. When the action succeeds, HTTP 200 includes `notSaved: true` at the top level. For example, handling the task in this session returns `{"ok":true,"notSaved":true}`. If a new session cannot inherit the settings, HTTP 409 gives the reason, for example `{"ok":false,"error":{"code":"ask-not-inheritable","reason":"workspace"}}`. This response omits `notSaved` and the card remains available for another choice.
+- With no edits, the request omits `options`. The new session inherits the current workspace, agent preset, model, reasoning effort and permissions without creating a worktree. The plugin checks again before sending the brief. If it cannot reuse the settings, the card explains why. Edit the options and try again.
+- With edits, the request includes `options`. The plugin validates your choices and applies them, including changes to the workspace, worktree, model and permissions. Invalid options prevent the session from starting.
+
+**Handle in this session** and **Always handle in this session** send a user message to continue in the current session.
+
+An “Always” choice first tries to save the preference. If that fails, your previous preference stays in effect and the plugin still attempts the action. If the action succeeds but the preference was not saved, the response is `{"ok":true,"notSaved":true}`. If the settings cannot be inherited, the response gives the reason, for example `{"ok":false,"error":{"code":"ask-not-inheritable","reason":"workspace"}}`, without `notSaved`, and the card stays available.
 
 If the action succeeds but the session log cannot record it, the action route returns `503 record-pending`. A retry first records the action that already happened. Repeating the same choice returns the original result. Trying the other choice returns `409 card-decided` to avoid sending a second message or starting another session. Until the record is written, the executed action is kept in `$DSH_HOME/dsh-workbench/session-card-receipts/`; it is deleted once the record is written.
 
@@ -110,7 +135,7 @@ The host exposes the authenticated preference route `GET/POST /api/dsh-workbench
 
 ## Session titles
 
-Every option of the `dsh-workbench-session-title` row has a default, and the full package patch sets none explicitly. To change one, use Configure on this row in Plugins, or configure it by row ID in the profile `cordis.patch.yml`:
+Every option of the `dsh-workbench-session-title` row has a default, and none is set explicitly by default. To change one, use Configure on this row in Plugins, or configure it by row ID in the profile `cordis.patch.yml`:
 
 ```yaml
 - id: dsh-workbench-session-title
@@ -121,7 +146,7 @@ Every option of the `dsh-workbench-session-title` row has a default, and the ful
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `tailMessages` | 6 | How many recent messages (user and assistant) to sample when the title uses context |
-| `refreshEveryPrompts` | 0 | After this many new messages since the last title, recompute it with context at the end of a turn; 0 turns this off |
+| `refreshEveryPrompts` | 0 | Update the title at the end of a turn after this many new user messages. `0` disables periodic updates. A temporary first title still gets one retry at the end of a turn after a new user message |
 | `headMaxChars` | 2000 | Characters kept from the first user message |
 | `messageMaxChars` | 1500 | Characters kept from each recent message |
 | `maxInputChars` | 8000 | Total characters of conversation in one request; older messages in the middle go first, the first and the latest are always kept |
@@ -131,29 +156,59 @@ Every option of the `dsh-workbench-session-title` row has a default, and the ful
 | `timeoutMs` | 60000 | Timeout of one title request in milliseconds, at most 600000 |
 | `provider`, `model` | Not set | Pins the model of the title request; set both together. When not set, the title follows the model of the session's latest request |
 
-Everything sent to the model is first logged as DSH's `session/title-llm-request` event, with the title provider recorded as `dsh-session-title-headtail`. The standalone dsh-session-title-headtail plugin used the row ID `session-title-headtail`; configuration written in the profile under the old row ID does not carry over, so use the new row ID.
+Everything sent to the model is first logged as DSH's `session/title-llm-request` event, with the title provider recorded as `dsh-session-title-headtail`. For moving from the standalone plugin, see the [installation guide](installation.en.md#migrating-from-the-standalone-plugins).
 
 ## Model settings
 
-The `dsh-workbench-model-settings` row accepts optional settings that bound live capability fetches triggered by Update capability data. Configure them via Configure on this row in Plugins, or by row ID in the profile `cordis.patch.yml`:
+The `dsh-workbench-model-settings` row accepts optional settings for the automatic model capability refresh interval and fetch limits. Configure them via Configure on this row in Plugins, or by row ID in the profile `cordis.patch.yml`.
 
 ```yaml
 - id: dsh-workbench-model-settings
   config:
+    capabilitiesRefreshDays: 7
     capabilitiesTimeoutMs: 20000
     capabilitiesMaxBytes: 16777216
     capabilitiesMinModels: 1
+    capabilitiesMaxModelDropPercent: 30
+    capabilitiesMaxPriceRatio: 10
+    capabilitiesMaxContextRatio: 4
 ```
 
 | Option | Default | Allowed range | Meaning |
 | --- | --- | --- | --- |
+| `capabilitiesRefreshDays` | `7` | `0` or a positive integer | Refresh in the background when opening Models or Usage after this many days, with `0` disabling automatic refresh |
 | `capabilitiesTimeoutMs` | `20000` | `100`–`300000` (integer) | Timeout per source fetch in milliseconds |
 | `capabilitiesMaxBytes` | `16777216` (16 MiB) | `1024`–`67108864` (64 MiB, integer) | Maximum response size per source in bytes |
 | `capabilitiesMinModels` | `1` | `1`–`100000` (integer) | Minimum valid models parsed from tracked providers on `models.dev` |
+| `capabilitiesMaxModelDropPercent` | `30` | `0`–`100` (number) | Retain the previous source when its count drops by more than this percentage, with `0` applying this rule to any decrease |
+| `capabilitiesMaxPriceRatio` | `10` | `1` or greater (number) | Keep the previous price when a model price changes by this ratio or more |
+| `capabilitiesMaxContextRatio` | `4` | `1` or greater (number) | Keep the previous context window when it changes by this ratio or more, including endpoint narrowing |
 
-Unknown fields, non-integers or out-of-range values fail validation. `GET /api/dsh-workbench.model-capabilities` attempts to read `$DSH_HOME/dsh-workbench/model-capabilities.json` and uses it only when schema validation passes, `source` is `"live"` and its `generated` timestamp is strictly newer than the bundled dataset date; missing, corrupted, invalid or non-newer files fall back to the bundled dataset. Neither plugin startup nor `GET` makes network requests.
+The first four settings require integers. The model count drop percentage and the price and context window ratios accept decimals. Unknown fields and out-of-range values fail validation.
 
-Only when the user clicks Update capability data on the Models page or an editable provider's detail page (`POST /api/dsh-workbench.model-capabilities/refresh`) does the host fetch from the fixed allowlisted endpoints `https://models.dev/api.json` and `https://openrouter.ai/api/v1/models` (rejecting HTTP redirects and merging concurrent clicks into one request). A single-source request or stream/JSON read failure cancels the other in-flight request; dataset validation runs after both sources return. Only when validation succeeds is the cache file written atomically; a failed POST returns an error without replacing the previous cache (504 on timeout; 502 on upstream HTTP status, size limit, malformed JSON, disallowed redirect or validation failure; 500 on internal errors such as cache write failure). The UI separately falls back to `GET`, using the bundled dataset if `GET` also fails; Fetch available models prefill also reads the active dataset via `GET` when the Models page opens.
+Startup and reads of the capability table make no network requests. `GET /api/dsh-workbench.model-capabilities` merges a valid `live` cache from `$DSH_HOME/dsh-workbench/model-capabilities.json` with the bundled data for each source. Models and prices found only in the cache remain available even if the cache is older. For a matching model from the same source, the cache takes precedence only if its last refresh is newer than the bundled data. If the refresh time is missing, the plugin compares generation dates. A missing or invalid cache leaves only the bundled data.
+
+Opening Models or the Usage home page sends one `POST /api/dsh-workbench.model-capabilities/open`. The host checks the active data date against `capabilitiesRefreshDays` and refreshes in the background when due. Startup and read-only routes read local data. Failed automatic refreshes silently keep the previous data. The last attempt is saved atomically in `model-capabilities-refresh.json` alongside the cache, preserving the 24-hour automatic retry interval across restarts. Concurrent page openings share one fetch. An HTTP 429 response ends the request.
+
+Automatic refresh and Update model capability data share the same implementation and use only `https://models.dev/api.json` and `https://openrouter.ai/api/v1/models`. Requests carry public-data headers, reject redirects and use the time and size limits above. A single-source request or stream/JSON read failure cancels the other in-flight request. The capability table is replaced atomically after both sources pass validation. The manual action calls `POST /api/dsh-workbench.model-capabilities/refresh`. Failures preserve the cache and return an error (504 for timeout, 502 for upstream errors, size limits, malformed JSON, redirects or failed validation, and 500 for internal storage errors). The UI then reads the current table to prepare the change list.
+
+Refreshing updates the capability table. Its date appears beside Update model capability data. If a whole source is retained, the date is accompanied by “The last refresh was incomplete and was not adopted”. The host checks both raw sources separately before merging. A source below 70% of its last adopted model count keeps its previous data. The first live refresh uses bundled data as its baseline. A price change of at least 10 times or a context-window change of at least 4 times keeps the previous value until the next successful refresh reports the same new value. The row settings above configure these thresholds. Models missing from upstream retain their last known data. Once real data replaces a provisional entry, the retained real data continues to apply. Entries checked against official documentation keep their priority.
+
+Suggested capability values and effective model settings are shown separately. Opening or refreshing a page leaves model rows intact. Confirming the ordinary change list updates model parameters. Maximum output tokens are entered manually and preserved through refresh, candidate prefill and capability updates. On a provider detail page, confirming updates the draft, and Save writes it.
+
+Usage pricing checks `prices` in `usage.json`, then default rules, then vendor prices in the merged capability table. After an upgrade, estimates can still use prices found only in an older cache. The separate `usage-prices.json` stores only the catalog lookup result (including currency and long-context tiers), or an “unpriced” marker, by UTC date and original model ID. User prices and default rules are applied from the current configuration whenever usage is displayed, so changing or removing a rule uses the new configuration. Existing usage with no recorded price is recorded from the active capability table and then stays fixed. Unpriced dates can be filled when a price becomes available, then stay fixed. If the price file is missing or damaged, readable records and the damaged file are preserved. The plugin estimates missing dates at current prices without listing each date on the Usage page. If a write fails, previously saved prices remain in effect and the plugin retries on the next read.
+
+Built-in models save only the IDs and fields the user edited in `modelOverrides`. Saving other settings leaves model overrides intact, including when a catalog cannot be loaded or an ID disappears. Nonempty fixed `models` and nonempty `modelOverrides` are mutually exclusive. Effective inherited settings are checked before writing. An empty `models: []` follows the catalog. Deleting, reordering or renaming models, or adding outside-catalog models, continues to use a fixed list. Conflicts with inherited overrides show a reason and block saving.
+
+For a fixed list, the provider’s details page counts models that appear in the current App catalog but are missing from your list. **Restore App catalog** previews the models it will add back (names collapsed by default), the edits it will keep and the order in the App catalog.
+
+The plugin tries to move models outside the App catalog to separate entries for their protocols. If it cannot move a model or the destination already has the same ID, the preview explains why and blocks confirmation. Reopen the preview if settings change. Confirming updates the model draft. Click **Save** at the bottom to apply it.
+
+DSH's own Models page cannot display the `modelOverrides` saved by Model settings. Before turning Model settings off and editing the same provider there, click Restore defaults above that provider's model list and save.
+
+Usage and the Today sidebar card automatically convert estimates to CNY. Overview requests carry `rmb=1`, and the host computes the RMB statistics (the monitor's estimated cost, per-turn cost, session concentration and the week comparison) with the USD/CNY mid-rate (China Foreign Exchange Trade System data relayed by Frankfurter, fixed endpoint `https://api.frankfurter.dev/v2/providers/cfets/rate/usd/cny`, no API key; redirects rejected, 4 second timeout, 4 KB response limit). A record from today is used as is; otherwise the host fetches once and stores it in `$DSH_HOME/dsh-workbench/usage-rate.json` (written atomically with mode 0600, no local information in it), and the same day does not go out again. When the fetch fails, the most recent stored rate is used, whatever day it is from, and no retry happens for 10 minutes after a failure; amounts fall back to per-currency when no valid record is available. `GET /api/dsh-workbench.usage.rate` can still be read on its own and answers 502 on failure with `error.reason` (`network`, `timeout`, `http`, `disallowed` or `invalid`) and the upstream status in `error.status`. A missing, corrupt or non-USD/CNY cache file counts as absent. Usage shows the rate and its publication date. The record lives in the page's localStorage (`dsh-workbench.usage.rmb`) and is shared by the sidebar card. The `usdCny` field in `usage.json` takes no part in the conversion.
+
+Provider names on the usage page come from the same source as the model settings page (`lib/provider-catalog.js` plus the display name in DSH's provider directory): catalog products show their product name, families split by site or billing plan carry the route label (MiniMax · 国内), custom providers show their own display name, and anything unknown shows the raw Provider ID. Reading the overview asks DSH's LLM service once for the registered and configurable providers (read-only, no network); without that service only names found in the table are shown.
 
 ## Model switch prompt
 
@@ -170,7 +225,3 @@ The amount to re-read comes from DSH's context pressure projection (`projectedTo
 Proportional scaling is attempted only when a compaction is recognized in the session event window with no subsequent request with usage (because the shadowed part subtracted inside `projectedTokens` is DSH's own estimate, `shadowedTokenCount` of `compaction/summary` and `compaction/prune`, which inflates the number when that estimate is lower than the real input): the drawer scales the shadowed part by the ratio of the real input of the last request (`pressureTokens`) to DSH's estimate at that same moment, where the estimate at that moment is the current estimate (the sum of `systemTokens`, `toolsTokens` and `messageTokens` of `contextBreakdown`) minus the change after the compaction (`projectedTokens − pressureTokens`). This comes from how DSH meters tokens; the plugin only works around it inside the drawer and does not change DSH itself. When no compaction is recognized (including when the session event window cannot be read), valid `projectedTokens` is used instead. Whenever either path fails to produce a reliable estimate (missing or invalid `projectedTokens`, or incomplete scaling inputs such as `shadowedTokenCount` or `contextBreakdown` when scaling is needed), the number counts as unavailable: the body uses the sentence without a number, the threshold is skipped, and the drawer is shown as before.
 
 When Compact ends with the error indicating the summary is not smaller than the shadowed content (or when session events cannot be read and the pre-compaction reload estimate is below 2000), the drawer switches to showing only the one-line notice ("The compactable part of the conversation is shorter than compaction needs, so there is no need to compact."), closes after about 4 seconds, and stops appearing for that model pair in the current window; switching to another pair clears any error or notice from the previous pair.
-
-## Older installations
-
-New installations need no generated preset package. If you previously installed a separate generated preset package, back up your profile, then disable or remove that package so its declarations no longer override the runtime presets. Keep your backup until Code mode and Full mode load successfully. Old package names and locations vary by distribution; ask the person who provided that installation if needed.

@@ -21,8 +21,10 @@
  * prompt 一被接受就返回 ok；模型那边出错不会让 prompt 返回不 ok，而是子会话里出现一
  * 个失败的轮次，那不算发送失败（调研 02 第 4 节）。
  */
+import { composerIsEmpty } from './next-step.js'
 import { mountModuleStyle } from './style.js'
 import { settingsFormLabels } from './copy.js'
+import { defaultRerunConfig } from '../../lib/rerun-defaults.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。 */
 const RERUN_INJECT = ['uiWorkspace']
@@ -40,8 +42,13 @@ const RERUN_ZH = {
   'rerun.reason.noFork': '当前会话不支持分叉，无法重发',
   'rerun.forkFailed': '分叉失败：{reason}',
   'rerun.retry': '重试',
+  'rerun.pendingReplay': '带附件的消息未发送。',
+  'rerun.notice.draftKept': '消息未发送，已保留当前草稿。',
+  'rerun.unsent': '未发送的原文',
+  'rerun.dismiss': '关闭',
   'rerun.notice.sendFailed': '消息未发送：{reason}。原文已恢复到输入框。',
   'rerun.notice.replayFailed': '重新生成失败：{reason}',
+  'rerun.queueTimeout': '排队消息加载超时，请核对新会话中的队列后重试。',
   'rerun.replay.notLoaded': '分叉出的会话没有载入',
   'rerun.replay.notIdle': '分叉出的会话正在运行',
   'rerun.replay.notQueued': '排队消息里没有原消息',
@@ -72,8 +79,13 @@ const RERUN_EN = {
   'rerun.reason.noFork': 'This session does not support forking, so it cannot be resent',
   'rerun.forkFailed': 'Fork failed: {reason}',
   'rerun.retry': 'Retry',
+  'rerun.pendingReplay': 'The message with attachments was not sent.',
+  'rerun.notice.draftKept': 'Message not sent. Your current draft is unchanged.',
+  'rerun.unsent': 'Unsent message',
+  'rerun.dismiss': 'Close',
   'rerun.notice.sendFailed': 'The message was not sent: {reason}. The original text was restored to the input box.',
   'rerun.notice.replayFailed': 'Regenerate failed: {reason}',
+  'rerun.queueTimeout': 'The queue timed out. Check the new session’s queue before retrying.',
   'rerun.replay.notLoaded': 'the forked session is not loaded',
   'rerun.replay.notIdle': 'the forked session is running',
   'rerun.replay.notQueued': 'the original message is not among the queued messages',
@@ -136,18 +148,29 @@ function rerunHumanInputsOf(snapshot, turnNumber) {
  * @returns {{ok: true, turn: object, forkAtSeq: number, text: string | undefined, replay: boolean} | {ok: false, reason: 'notFound' | 'steered'}} 结果；notFound 时不渲染按钮。
  *   提问带图片、文件、@ 引用或技能时 replay 为 true、text 为 undefined：只能原样重放，不能编辑。
  */
+const RERUN_TURN_INDEX = new WeakMap()
+
+/** 按 turns Map 懒建 messageId → turn 索引，流式每帧查找从 O(T²) 降为 O(T)。 */
+function rerunTurnByMessage(turns, messageId) {
+  let cached = RERUN_TURN_INDEX.get(turns)
+  if (cached === undefined || cached.size !== turns.size) {
+    const byMessage = new Map()
+    for (const candidate of turns.values()) {
+      const id = candidate?.data?.get?.('turn-tail')?.closing?.finalNode?.messageId
+      if (typeof id === 'string' && id !== '' && !byMessage.has(id)) byMessage.set(id, candidate)
+    }
+    cached = { size: turns.size, byMessage }
+    RERUN_TURN_INDEX.set(turns, cached)
+  }
+  return cached.byMessage.get(messageId)
+}
+
 export function rerunTarget(snapshot, messageId) {
   const miss = reason => ({ ok: false, reason })
   if (typeof messageId !== 'string' || messageId === '') return miss('notFound')
   const turns = snapshot?.timeline?.turns
   if (!(turns instanceof Map)) return miss('notFound')
-  let turn
-  for (const candidate of turns.values()) {
-    if (candidate?.data?.get?.('turn-tail')?.closing?.finalNode?.messageId === messageId) {
-      turn = candidate
-      break
-    }
-  }
+  const turn = rerunTurnByMessage(turns, messageId)
   if (turn === undefined) return miss('notFound')
   const startSeq = turn.start?.seq
   if (!Number.isSafeInteger(startSeq)) return miss('notFound')
@@ -203,29 +226,37 @@ export const INBOX_WAIT_MS = 3000
 
 /**
  * 读子会话「下一轮」队列里排着的消息。inbox 投影还没载入（读出 undefined）时等它第一次
- * 有值，超过 waitMs 还没有就当队列是空的。
+ * 有值，超过 waitMs 还没有就报错，保留子会话和原消息。
  * @param {object} session 子会话的 ISession。
  * @param {number} waitMs 最长等待毫秒数。
  * @returns {Promise<{id: string, source: {kind: string}}[]>} 排着的消息。
  */
-function readNextTurnQueue(session, waitMs) {
+function readNextTurnQueue(session, waitMs, t) {
   const face = session.projections.faceOf('inbox')
   const read = () => face.getSnapshot()?.['next-turn']
   const now = read()
   if (now !== undefined) return Promise.resolve(now)
-  return new Promise(resolve => {
-    let unsubscribe = () => {}
-    let timer
-    const finish = rows => {
+  return new Promise((resolve, reject) => {
+    let unsubscribe, settled = false
+    const finish = (done, value) => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
-      unsubscribe()
-      resolve(rows)
+      done(value)
+      unsubscribe?.()
     }
-    unsubscribe = face.subscribe(() => {
-      const rows = read()
-      if (rows !== undefined) finish(rows)
-    })
-    timer = setTimeout(() => { finish([]) }, waitMs)
+    const timer = setTimeout(() => {
+      finish(reject, Object.assign(new Error(t('rerun.queueTimeout')), { code: 'queue-timeout' }))
+    }, waitMs)
+    try {
+      unsubscribe = face.subscribe(() => {
+        try {
+          const rows = read()
+          if (rows !== undefined) finish(resolve, rows)
+        } catch (error) { finish(reject, error) }
+      })
+      if (settled) unsubscribe?.()
+    } catch (error) { finish(reject, error) }
   })
 }
 
@@ -239,11 +270,15 @@ function readNextTurnQueue(session, waitMs) {
  * @returns {Promise<void>} 删完时。
  * @throws {Error} 宿主不让删时（带宿主给的原因）；调用方当作提问没发出去。
  */
-export async function clearInheritedQueue(session, waitMs) {
-  for (const row of await readNextTurnQueue(session, waitMs)) {
+export async function clearInheritedQueue(session, waitMs, t) {
+  for (const row of await readNextTurnQueue(session, waitMs, t)) {
     if (row.source?.kind !== 'user') continue
     const result = await session.updateQueue(row.id, { kind: 'remove' })
-    if (result?.ok !== true) throw new Error(result?.error?.message ?? 'session/queue-remove-failed')
+    if (result?.ok !== true) {
+      const error = new Error(result?.error?.message ?? 'session/queue-remove-failed')
+      if (result?.ok === false) error.code = 'queue-remove-refused'
+      throw error
+    }
   }
 }
 
@@ -265,7 +300,7 @@ export async function forkAndResend(deps, request) {
     deps.openSession(childId)
     let result
     try {
-      await clearInheritedQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS)
+      await clearInheritedQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS, deps.t)
       result = await reference.binding.session.prompt([{ type: 'text', text }], 'queue')
     } catch (error) {
       result = { ok: false, error: { message: error instanceof Error ? error.message : String(error) } }
@@ -274,8 +309,13 @@ export async function forkAndResend(deps, request) {
     if (result.ok !== true) {
       const reason = result.error?.message ?? deps.t('rerun.disconnected')
       try {
-        input?.setDraft(text)
-        input?.notify('error', deps.t('rerun.notice.sendFailed', { reason }))
+        if (composerIsEmpty(input?.state?.getSnapshot?.())) {
+          input.setDraft(text)
+          input.notify('error', deps.t('rerun.notice.sendFailed', { reason }))
+        } else {
+          deps.keepUnsent?.(childId, text)
+          input?.notify('error', deps.t('rerun.notice.draftKept'))
+        }
       } catch (error) {
         // 输入框放不回去（conversation 服务没装上之类）：子会话已经打开，没有别的界面可用。
         deps.warn?.(`dsh-workbench/rerun: 把原文放回输入框失败：${error instanceof Error ? error.message : String(error)}`)
@@ -329,20 +369,28 @@ const REPLAY_REASONS = new Set(['notLoaded', 'notIdle', 'notQueued'])
  * @throws {Error} 分叉失败（fork 或持有子会话失败）时。
  */
 export async function forkAndReplay(deps, request) {
-  const childId = await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
+  const childId = request.retry?.sessionId ?? await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
   return deps.using(childId, { source: 'workbenchRerun' }, async reference => {
     await reference.ready
     deps.openSession(childId)
-    let result
+    let result, replay = request.retry
     try {
-      const rows = await readNextTurnQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS)
-      const original = rows.find(row => row.source?.kind === 'user')
-      result = original === undefined ? { ok: false, reason: 'notQueued' } : await deps.replay({ sessionId: childId, messageId: original.id })
+      if (!replay) {
+        const rows = await readNextTurnQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS, deps.t)
+        const original = rows.find(row => row.source?.kind === 'user')
+        if (original) replay = { sessionId: childId, messageId: original.id }
+      }
+      result = replay ? await deps.replay(replay) : { ok: false, reason: 'notQueued' }
     } catch (error) {
       result = { ok: false, message: error instanceof Error ? error.message : String(error) }
     }
     const input = deps.inputFor(reference.binding.ctx)
     if (result?.ok !== true) {
+      if (replay && typeof result?.retryId === 'string') {
+        deps.keepReplay?.(childId, { ...request, retry: { ...replay, retryId: result.retryId } })
+      } else if (request.retry && result?.reason !== 'notIdle' && result?.reason !== 'notLoaded') {
+        deps.keepReplay?.(childId, undefined)
+      }
       const reason = REPLAY_REASONS.has(result?.reason) ? deps.t(`rerun.replay.${result.reason}`) : (result?.message ?? deps.t('rerun.disconnected'))
       try {
         input?.notify('error', deps.t('rerun.notice.replayFailed', { reason }))
@@ -352,6 +400,7 @@ export async function forkAndReplay(deps, request) {
       }
       return { outcome: 'replay-failed', childId }
     }
+    if (request.retry) deps.keepReplay?.(childId, undefined)
     await announceFork(deps, request, input)
     return { outcome: 'sent', childId }
   })
@@ -365,6 +414,8 @@ export function rerunDepsOf(app) {
     using: (id, options, operation) => ctx.sessions.using(id, options, operation),
     openSession: childId => { ctx.uiWorkspace?.openSession(childId) },
     archiveSession: id => ctx.uiWorkspace?.archiveSession(id),
+    keepReplay: (id, request) => app.keepRerunReplay?.(id, request),
+    keepUnsent: (id, text) => app.keepRerunText?.(id, text),
     inputFor: actx => ctx.get('conversation')?.input?.for(actx),
     titleOf: id => ctx.sessions?.list?.getSnapshot?.().byId[id]?.displayTitle,
     t: app.t,
@@ -380,27 +431,31 @@ export function rerunDepsOf(app) {
 
 // ---------- 行配置（宿主是真身，这里缓存） ----------
 
-/** 客户端起手的默认配置（和宿主 lib/rerun-state.js 的 defaultRerunConfig 一致，改的时候一起改）。 */
-function defaultRerunClientConfig() {
-  return { archiveOriginal: false }
-}
-
 /** 行配置的读取器：宿主是真身，这里只是缓存；每次重发前 load 一次。 */
 function createRerunConfig() {
-  let config = defaultRerunClientConfig()
+  let config = defaultRerunConfig(), revision = 0, confirmed = 0
   const load = async () => {
+    const mine = ++revision
+    const off = { archiveOriginal: false }
     try {
       const response = await fetch('api/dsh-workbench.rerun.config', { credentials: 'same-origin' })
       if (response.ok) {
         const body = await response.json()
-        config = typeof body?.archiveOriginal === 'boolean' ? { archiveOriginal: body.archiveOriginal } : config
+        // 只有后来的保存或有效读取才确认了新值。后读仍在途或已失败时不能沿用旧的开启缓存。
+        if (mine !== revision) return confirmed === revision ? config : off
+        if (typeof body?.archiveOriginal === 'boolean') {
+          config = { archiveOriginal: body.archiveOriginal }
+          confirmed = mine
+          return config
+        }
       }
     } catch {
       // 读不到就按默认值重发（开关只管归档，不该拦着重发）。
     }
-    return config
+    if (mine === revision) config = off
+    return off
   }
-  return { load, get: () => config }
+  return { load, get: () => config, set: next => { confirmed = ++revision; config = next } }
 }
 
 // ---------- 界面 ----------
@@ -461,14 +516,8 @@ function RerunActions(props) {
   const [place, setPlace] = useState(undefined)
   const anchorRef = useRef(null)
   const popRef = useRef(null)
-  if (!view.ok && view.reason === 'notFound') return null
-  const blocked = !view.ok
-  const disabled = blocked || busy
-  const open = editing || failure !== undefined
-  const blockedText = blocked ? t(`rerun.reason.${view.reason}`) : undefined
-  // 带附件的轮次只能原样重新生成：编辑消息置灰，提示写原因。
-  const editBlocked = blocked || view.replay === true
-  const editBlockedText = blocked ? blockedText : t('rerun.reason.attachments')
+  const hidden = !view.ok && view.reason === 'notFound'
+  const open = !hidden && (editing || failure !== undefined)
   /** 按图标排和对话容器的当前矩形重算浮层位置；找不到容器就按视口当容器。 */
   const remeasure = useCallback(() => {
     const anchor = anchorRef.current
@@ -502,6 +551,13 @@ function RerunActions(props) {
   React.useLayoutEffect(() => {
     if (open) remeasure()
   })
+  if (hidden) return null
+  const blocked = !view.ok
+  const disabled = blocked || busy
+  const blockedText = blocked ? t(`rerun.reason.${view.reason}`) : undefined
+  // 带附件的轮次只能原样重新生成：编辑消息置灰，提示写原因。
+  const editBlocked = blocked || view.replay === true
+  const editBlockedText = blocked ? blockedText : t('rerun.reason.attachments')
   const run = async text => {
     if (disabled) return
     setBusy(true)
@@ -615,6 +671,7 @@ function RerunConfigPage(props) {
       const body = await response.json().catch(() => undefined)
       if (!response.ok || body?.ok !== true) throw new Error(body?.message ?? `HTTP ${response.status}`)
       const config = typeof body.config?.archiveOriginal === 'boolean' ? { archiveOriginal: body.config.archiveOriginal } : draft
+      app.rerunConfig.set(config)
       setLoaded(config)
       setDraft(config)
       setFailed(undefined)
@@ -660,15 +717,17 @@ const RERUN_CSS = `
 .dwb-rr-act[aria-disabled=true]{cursor:default;opacity:.4}
 .dwb-rr-act[aria-disabled=true]:hover{background:transparent;color:var(--dsw-alias-label-tertiary)}
 .dwb-rr-pop{position:fixed;z-index:40;display:flex;flex-direction:column;gap:8px;width:480px;box-sizing:border-box}
-.dwb-rr-editor{box-sizing:border-box;border:.5px solid var(--dsw-alias-border-l3);border-radius:14px;background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-elevation-panel);padding:12px;display:flex;flex-direction:column;gap:10px;min-height:0;max-height:100%;overflow:hidden}
+.dwb-rr-editor{box-sizing:border-box;border:0;border-radius:var(--dsw-radius-xl);background:var(--dsw-alias-bg-layer-2);--dsw-elevation-stroke-color:var(--dsw-alias-border-l4);box-shadow:var(--dsw-elevation-prominent);padding:12px;display:flex;flex-direction:column;gap:10px;min-height:0;max-height:100%;overflow:hidden}
 .dwb-rr-lab{flex:none;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-.dwb-rr-ta{box-sizing:border-box;width:100%;flex:1 1 auto;min-height:48px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;padding:8px 10px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px;resize:none;overflow-y:auto}
-.dwb-rr-ta:focus{outline:none;border-color:var(--dsw-alias-link);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-link) 16%,transparent)}
+.dwb-rr-ta{box-sizing:border-box;width:100%;flex:1 1 auto;min-height:48px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);padding:8px 10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px;resize:none;overflow-y:auto}
+.dwb-rr-ta:focus{outline:none;border-color:var(--dsw-alias-state-business-primary)}
 .dwb-rr-editor-row{flex:none;display:flex;gap:8px;align-items:center}
 .dwb-rr-editor-row>button{flex:none;white-space:nowrap}
 .dwb-rr-hint{flex:1 1 auto;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-.dwb-rr-error{display:flex;gap:8px;align-items:center;padding:8px 12px;border-radius:12px;background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;box-shadow:var(--dsw-elevation-panel)}
+.dwb-rr-error{display:flex;gap:8px;align-items:center;padding:8px 12px;border-radius:var(--dsw-radius-lg);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
 .dwb-rr-error>span{flex:1 1 auto}
+.dwb-rr-error>.dwb-rr-ta{flex:1 1 0;min-width:0}
+.dwb-rr-error>.dwb-rr-ta+button{flex:none;white-space:nowrap}
 `
 
 /**
@@ -679,17 +738,66 @@ const RERUN_CSS = `
 export function applyRerun(app) {
   const { ctx } = app
   app.rerunConfig = createRerunConfig()
+  const unsent = new Map(), replays = new Map(), retrying = new Set(), listeners = new Set()
+  app.keepRerunReplay = (id, request) => {
+    if (request) replays.set(id, request)
+    else replays.delete(id)
+    for (const fn of listeners) fn()
+  }
+  app.keepRerunText = (id, text) => {
+    if (text === undefined) unsent.delete(id)
+    else unsent.set(id, text)
+    for (const fn of listeners) fn()
+  }
+  const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn) }
+  function Recovery({ sessionId }) {
+    const text = React.useSyncExternalStore(subscribe, () => unsent.get(sessionId))
+    const replay = React.useSyncExternalStore(subscribe, () => replays.get(sessionId))
+    const [busy, setBusy] = useState(false)
+    const [failure, setFailure] = useState()
+    const retry = async () => {
+      if (!replay || replays.get(sessionId) !== replay || retrying.has(sessionId)) return
+      retrying.add(sessionId)
+      setBusy(true)
+      setFailure(undefined)
+      try {
+        const archiveOriginal = replay.archiveOriginal && (await app.rerunConfig.load()).archiveOriginal
+        if (replays.get(sessionId) === replay) await forkAndReplay(rerunDepsOf(app), { ...replay, archiveOriginal })
+      } catch (error) {
+        setFailure(app.t('rerun.notice.replayFailed', { reason: error instanceof Error ? error.message : String(error) }))
+      } finally {
+        retrying.delete(sessionId)
+        setBusy(false)
+      }
+    }
+    if (replay) return h('div', { className: 'dwb-rr-error', role: 'alert' },
+      h('span', null, failure ?? app.t('rerun.pendingReplay')),
+      h(ui.Button, { size: 'sm', disabled: busy, onClick: retry }, app.t('rerun.retry')),
+      h(ui.Button, { size: 'sm', disabled: busy, onClick: () => app.keepRerunReplay(sessionId, undefined) }, app.t('rerun.dismiss')))
+    if (!text) return null
+    return h('div', { className: 'dwb-rr-error' },
+      h('textarea', { className: 'dwb-rr-ta', readOnly: true, value: text, rows: 2,
+        'aria-label': app.t('rerun.unsent'), onFocus: event => event.target.select() }),
+      h(ui.Button, { size: 'sm', onClick: () => app.keepRerunText(sessionId, undefined) }, app.t('rerun.dismiss')))
+  }
   const disposeStyle = mountModuleStyle('dsh-workbench-rerun', RERUN_CSS)
   const disposers = [
+    ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
+      { name: 'conversation.input.dock', id: 'dsh-workbench-rerun-unsent', order: 102 }, Recovery)),
     ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register(
       { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-rerun', order: 20, locale: '@miint-sunny/dsh-workbench' },
       (props) => h(RerunActions, { app, ...props }))),
-    ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-      { name: 'plugins.row.config', key: '@miint-sunny/dsh-workbench#dsh-workbench-rerun', locale: '@miint-sunny/dsh-workbench' },
-      (props) => h(RerunConfigEntry, { app, ...props }))),
+    // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
+    ...['@miint-sunny/dsh-workbench#dsh-workbench-rerun', 'dsh-desks#dsh-workbench-rerun'].map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+      { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
+      (props) => h(RerunConfigEntry, { app, ...props })))),
   ]
   return () => {
     for (const dispose of disposers) dispose()
+    delete app.keepRerunReplay
+    replays.clear()
+    delete app.keepRerunText
+    unsent.clear()
     disposeStyle()
   }
 }

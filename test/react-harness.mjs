@@ -82,15 +82,21 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
   }
   const isElement = value => typeof value === 'object' && value !== null && value[ELEMENT] === true
 
-  function hookAt(init) {
+  function hookAt(kind, init) {
     if (current === null) throw new Error('钩子只能在组件里调用')
     const { inst } = current
     const index = current.index++
-    if (index >= inst.hooks.length) inst.hooks.push(init())
-    return inst.hooks[index]
+    if (inst.rendered) {
+      if (index >= inst.hooks.length) throw new Error(`React #310: ${inst.type.name || 'Component'} 本次渲染调用的钩子比上一次多（第 ${index + 1} 个是 ${kind}）`)
+      if (inst.hooks[index].kind !== kind) throw new Error(`React #310: ${inst.type.name || 'Component'} 第 ${index + 1} 个钩子顺序变化（上次 ${inst.hooks[index].kind}，本次 ${kind}）`)
+      return inst.hooks[index]
+    }
+    const entry = { kind, ...init() }
+    inst.hooks.push(entry)
+    return entry
   }
   function useState(initial) {
-    const hook = hookAt(() => ({ value: typeof initial === 'function' ? initial() : initial }))
+    const hook = hookAt('useState', () => ({ value: typeof initial === 'function' ? initial() : initial }))
     hook.set ??= (next) => {
       const value = typeof next === 'function' ? next(hook.value) : next
       if (Object.is(value, hook.value)) return
@@ -100,7 +106,7 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
     return [hook.value, hook.set]
   }
   function useReducer(reducer, initialArg, init) {
-    const hook = hookAt(() => ({ value: init === undefined ? initialArg : init(initialArg) }))
+    const hook = hookAt('useReducer', () => ({ value: init === undefined ? initialArg : init(initialArg) }))
     hook.reducer = reducer
     hook.dispatch ??= (action) => {
       const value = hook.reducer(hook.value, action)
@@ -110,9 +116,9 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
     }
     return [hook.value, hook.dispatch]
   }
-  const useRef = initial => hookAt(() => ({ current: initial }))
+  const useRef = initial => hookAt('useRef', () => ({ current: initial }))
   function useMemo(factory, deps) {
-    const hook = hookAt(() => ({ ready: false, deps: undefined, value: undefined }))
+    const hook = hookAt('useMemo', () => ({ ready: false, deps: undefined, value: undefined }))
     if (!hook.ready || !sameDeps(hook.deps, deps)) {
       hook.value = factory()
       hook.deps = deps
@@ -120,16 +126,26 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
     }
     return hook.value
   }
-  const useCallback = (fn, deps) => useMemo(() => fn, deps)
-  function useEffect(effect, deps) {
+  function useCallback(fn, deps) {
+    const hook = hookAt('useCallback', () => ({ ready: false, deps: undefined, value: undefined }))
+    if (!hook.ready || !sameDeps(hook.deps, deps)) {
+      hook.value = fn
+      hook.deps = deps
+      hook.ready = true
+    }
+    return hook.value
+  }
+  function useEffectWithKind(kind, effect, deps) {
     const { inst } = current ?? {}
-    const hook = hookAt(() => ({ effect: true, mounted: false, deps: undefined, cleanup: undefined }))
+    const hook = hookAt(kind, () => ({ effect: true, mounted: false, deps: undefined, cleanup: undefined }))
     if (!hook.mounted || !sameDeps(hook.deps, deps)) inst.queued.push({ hook, effect, deps })
   }
-  const useId = () => hookAt(() => ({ id: `:t${++ids}:` })).id
+  const useEffect = (effect, deps) => useEffectWithKind('useEffect', effect, deps)
+  const useLayoutEffect = (effect, deps) => useEffectWithKind('useLayoutEffect', effect, deps)
+  const useId = () => hookAt('useId', () => ({ id: `:t${++ids}:` })).id
   function useSyncExternalStore(subscribe, getSnapshot) {
     const value = getSnapshot()
-    useEffect(() => subscribe(() => schedule()), [subscribe])
+    useEffectWithKind('useSyncExternalStore', () => subscribe(() => schedule()), [subscribe])
     return value
   }
 
@@ -189,17 +205,22 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
       inst = undefined
     }
     if (inst === undefined) {
-      inst = { type, path, hooks: [], queued: [] }
+      inst = { type, path, hooks: [], queued: [], rendered: false }
       instances.set(path, inst)
     }
     inst.props = props
     inst.queued = []
     pass.instances.add(path)
     const outer = current
-    current = { inst, index: 0 }
+    const frame = { inst, index: 0 }
+    current = frame
     let output
     try {
       output = type(props)
+      if (inst.rendered && frame.index !== inst.hooks.length) {
+        throw new Error(`React #300: ${inst.type.name || 'Component'} 本次渲染调用的钩子比上一次少（上次 ${inst.hooks.length}，本次 ${frame.index}）`)
+      }
+      inst.rendered = true
     } finally {
       current = outer
     }
@@ -341,7 +362,7 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
   const api = {
     React: {
       createElement, Fragment: FRAGMENT, useState, useReducer, useRef, useMemo, useCallback, useEffect,
-      useLayoutEffect: useEffect, useId, useSyncExternalStore,
+      useLayoutEffect, useId, useSyncExternalStore,
     },
     ReactDOM: { createPortal: children => children },
     ui,

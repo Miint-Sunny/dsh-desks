@@ -2,7 +2,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { loadClient, textOf } from './react-harness.mjs'
-import { PRESETS } from '../src/client/model-settings/catalog.js'
+import { FAMILIES, PRESETS } from '../lib/provider-catalog.js'
+import { MODEL_SETTINGS_EN } from '../src/client/model-settings/copy.js'
 
 const CLIENT = new URL('../lib/client.js', import.meta.url)
 const t = (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`)
@@ -172,6 +173,33 @@ test('几条线路的提供商：已添加的线路有问题时，在按钮下�
   const state = react.one(node => node.props.className === 'dms-state' && rowOf(react, 'kimi').contains(node), 'Kimi 的状态')
   assert.equal(textOf(state), 'variantStatus {"label":"国内","status":"statusKeyMissing"}')
   assert.equal(react.all(node => node.props.className === 'dms-state' && rowOf(react, 'google').contains(node)).length, 0)
+})
+
+test('目录报错的线路：列表行只写一句短状态，不带原文；完整报错留给详情页', async (t0) => {
+  const RAW = `installed catalog cannot serve ${'model-'.repeat(40)}`
+  const withError = row => ({ ...row, entry: { ...row.entry, error: RAW } })
+  const rows = directory().map((row) => {
+    if (row.entry.provider === 'opencode-go') return withError(piRow('opencode-go', { configured: true, key: true }))
+    return ['anthropic', 'moonshotai-cn'].includes(row.entry.provider) ? withError(row) : row
+  })
+  const snapshot = snapshotOf(rows)
+  const { react, client, app } = openList(t0, snapshot)
+  await react.settle()
+  const states = id => react.all(node => node.props.className === 'dms-state' && rowOf(react, id).contains(node)).map(textOf)
+  const label = id => hit(react, id).props['aria-label']
+  // 分类里的单线路一行、多线路一行：看得见的状态和读屏标签都不带原文。
+  assert.deepEqual(states('anthropic'), ['statusCatalogErrorShort'])
+  assert.deepEqual(states('kimi'), ['variantStatus {"label":"国内","status":"statusCatalogErrorShort"}'])
+  assert.ok(!label('anthropic').includes(RAW) && !label('kimi').includes(RAW))
+  assert.ok(chips(react, 'kimi').every(chip => !(chip.props['aria-label'] ?? '').includes(RAW)))
+  // 「已添加」里的一行同样只写短状态。
+  react.fire(category(react, 'added'), 'onClick')
+  await react.settle()
+  assert.deepEqual(states('opencode-go'), ['statusCatalogErrorShort'])
+  assert.ok(!label('opencode-go').includes(RAW))
+  // 详情页用的状态照旧带完整报错。
+  const row = snapshot.rows.find(candidate => candidate.entry.provider === 'opencode-go')
+  assert.ok(client.get('statusOf')(app, snapshot, row).text.includes(RAW))
 })
 
 test('几条线路的提供商每条一个按钮：已添加的进那一条的详情，没添加的进填写页并选好那一条；点整行先进已添加的', async (t0) => {
@@ -356,6 +384,9 @@ function openStep(t0, component, props) {
   const app = {
     t, schema, memory: {}, ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } },
     ops: {
+      async describeCredentials(refs) {
+        return { ok: true, value: Object.fromEntries(refs.map(ref => [ref, { configured: false, writable: true }])) }
+      },
       async writeSettings(ns, ops) { calls.push(['write', ops[0].path.join('.'), ops[0].value]); return { kind: 'written', view: {} } },
       async storeCredential(ref, value) { calls.push(['store', ref, value]); return undefined },
       async discoverModels() { return { kind: 'refused', message: 'offline' } },
@@ -374,7 +405,7 @@ test('填写页：选好点开的那一条线路，返回写「模型」，回�
   const entry = client.get('pickerEntries')(client.get('catalogRows')(snapshot)).find(item => item.family.id === 'kimi')
   const { react, goes } = openStep(t0, 'FillStep', { snapshot, entry, route: 'kimi-coding' })
   await react.settle()
-  assert.equal(react.one(node => node.type === 'ui.SegmentedControl', '线路').props.value, 'kimi-coding')
+  assert.equal(react.one(node => node.type === 'select' && node.props.id === 'dms-variant', '线路').props.value, 'kimi-coding')
   const crumb = react.one(node => node.type === 'button' && node.props.className === 'dms-crumb', '返回')
   assert.equal(textOf(crumb), 'back')
   react.fire(crumb, 'onClick')
@@ -454,7 +485,7 @@ test('页面路由：点没添加的线路进填写页，返回时停在刚才�
   await react.settle()
   react.fire(chips(react, 'kimi')[2], 'onClick')
   await react.settle()
-  assert.equal(react.one(node => node.type === 'ui.SegmentedControl', '线路').props.value, 'kimi-coding')
+  assert.equal(react.one(node => node.type === 'select' && node.props.id === 'dms-variant', '线路').props.value, 'kimi-coding')
   react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-crumb', '返回'), 'onClick')
   await react.settle()
   assert.deepEqual(pressed(react), ['catdomestic'])
@@ -737,7 +768,7 @@ test('applyClient：账号服务按需注入，卸载时 unbind 并清理监听�
       $on: () => () => {},
       credentials: { getStates: async () => ({ ok: true, value: {} }) },
       llm: { listProviders: async () => { refreshCount++; return { ok: true, value: [] } }, listConfigurableProviders: async () => ({ ok: true, value: [] }) },
-      session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }) },
+      models: { catalog: async () => ({ ok: true, value: { groups: [] } }) },
     },
     on: () => () => {},
     inject(deps, cb) { injectDeps = deps; injectCb = cb },
@@ -780,4 +811,212 @@ test('applyClient：账号服务按需注入，卸载时 unbind 并清理监听�
   await react.settle()
   assert.equal(rows(react).some(node => node.props['data-entry'] === 'deepseek-account'), false)
   for (const dispose of effects) dispose()
+})
+
+test('添加时存密钥失败，重读出错仍留在原填写页，重试只补存一次', async t0 => {
+  const client = loadClient(CLIENT)
+  const { react } = client
+  let snapshot = snapshotOf(directory())
+  let writes = 0, saves = 0, fail = true
+  const listeners = new Set()
+  const publish = next => { snapshot = next; for (const fn of listeners) fn() }
+  const app = {
+    t, schema, memory: {}, ctx: { locale: { getSnapshot: () => ({ active: 'zh', revision: 1 }), subscribe: () => () => {} } },
+    ops: {
+      async discoverModels() { return { kind: 'refused', message: 'offline' } },
+      async writeSettings() { writes++; return { kind: 'written', view: { revision: 4 } } },
+      async storeCredential() { if (++saves === 1) return 'locked' },
+    },
+    store: {
+      getSnapshot: () => snapshot,
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+      async load() {
+        if (fail) { publish({ ...snapshot, status: 'error', error: 'offline' }); return }
+        publish({ ...snapshot, status: 'loading' })
+        await Promise.resolve()
+        publish({ ...snapshot, status: 'ready', error: null, rows: snapshot.rows.map(row => row.entry.provider === 'kimi-coding'
+          ? { ...row, configured: true, apiKeyEnv: 'KIMI_CODING_API_KEY' } : row) })
+      },
+    },
+  }
+  react.mount(react.React.createElement(client.get('ModelsPage'), { app }))
+  t0.after(() => react.unmount())
+  await react.settle()
+  react.fire(category(react, 'domestic'), 'onClick')
+  await react.settle()
+  react.fire(chips(react, 'kimi')[2], 'onClick')
+  await react.settle()
+  const key = () => react.one(n => n.type === 'input' && n.props.id === 'dms-new-key')
+  const add = async () => {
+    react.fire(react.one(n => n.type === 'ui.Button' && textOf(n) === 'addAction'), 'onClick')
+    await react.settle()
+  }
+  react.fire(key(), 'onChange', { target: { value: 'fixture' } })
+  await react.settle()
+  await add()
+  await add()
+  assert.deepEqual([writes, saves], [1, 1])
+  assert.equal(key().props.value, 'fixture')
+  assert.ok(react.all(n => n.props.role === 'alert').length)
+  fail = false
+  await add()
+  assert.deepEqual([writes, saves], [1, 2])
+})
+
+for (const custom of [false, true]) test('W263-30 再补 后台重读失败不允许首次写入 ' + (custom ? '自定义' : '目录'), async t0 => {
+  const client = loadClient(CLIENT), { react } = client
+  let snapshot = snapshotOf(directory())
+  const listeners = new Set(), calls = []
+  const publish = (status, error) => {
+    snapshot = { ...snapshot, status, error }
+    for (const fn of listeners) fn()
+  }
+  const app = {
+    t, schema, memory: {}, ctx: { locale: { getSnapshot: () => ({ active: 'zh', revision: 1 }), subscribe: () => () => {} } },
+    ops: {
+      async discoverModels() { return { kind: 'refused', message: 'offline' } },
+      async writeSettings() { calls.push('write'); return { kind: 'written', view: { revision: 4 } } },
+      async storeCredential() { calls.push('store'); return 'locked' },
+    },
+    store: {
+      getSnapshot: () => snapshot,
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+      async load() { publish('ready', null) },
+    },
+  }
+  react.mount(react.React.createElement(client.get('ModelsPage'), { app }))
+  t0.after(() => react.unmount())
+  await react.settle()
+  if (custom) {
+    react.instancesOf(client.get('ListPage'))[0].props.go({ page: 'custom', preset: 'ark-coding-plan' })
+  } else {
+    react.fire(category(react, 'domestic'), 'onClick')
+    await react.settle()
+    react.fire(chips(react, 'kimi')[2], 'onClick')
+  }
+  await react.settle()
+  const field = () => react.one(n => n.props.className === 'dms-keyinput')
+  const button = key => react.one(n => n.type === 'ui.Button' && textOf(n) === key)
+  const save = () => button(custom ? 'create' : 'addAction')
+  react.fire(field(), 'onChange', { target: { value: 'fixture' } })
+  await react.settle()
+  assert.equal(save().props.disabled, false)
+  const staleClick = save().props.onClick
+  publish('error', 'offline')
+  staleClick()
+  await react.settle()
+  assert.deepEqual(calls, [])
+  assert.equal(save().props.disabled, true)
+  assert.ok(react.all(n => n.props.role === 'alert').some(n => textOf(n).includes('offline')))
+  assert.equal(field().props.value, 'fixture')
+  react.fire(button('retry'), 'onClick')
+  await react.settle()
+  assert.equal(field().props.value, 'fixture')
+  assert.equal(save().props.disabled, false)
+  react.fire(save(), 'onClick')
+  await react.settle()
+  assert.deepEqual(calls, ['write', 'store'])
+})
+
+// ---- 英文界面 ----
+
+/** 汉字和全角标点。 */
+const CHINESE = /[\p{Script=Han}\u3000-\u303f\uff00-\uffef]/u
+/** 页面上写出来或读屏读出来的全部文字：节点里的字，加上这些属性。 */
+const shownTexts = react => react.all(() => true).flatMap(node => [
+  ...node.children.filter(child => typeof child === 'string'),
+  ...['aria-label', 'placeholder', 'title', 'label', 'value', 'description', 'closeLabel'].map(key => node.props[key]).filter(value => typeof value === 'string'),
+])
+const english = (key, params) => {
+  assert.ok(Object.hasOwn(MODEL_SETTINGS_EN, key), `英文词典里没有 ${key}`)
+  return MODEL_SETTINGS_EN[key].replace(/\{(\w+)\}/g, (_, name) => String(params?.[name]))
+}
+
+/** 按 active 当前的语言翻译的模型页对象。 */
+function localeApp(snapshot, active) {
+  const locale = { active }
+  const app = {
+    t: (key, params) => (locale.active === 'en' ? english(key, params) : t(key, params)),
+    schema, memory: {}, ctx: { locale: { getSnapshot: () => ({ active: locale.active, revision: 1 }), subscribe: () => () => {} } },
+    ops: {
+      async writeSettings() { return { kind: 'written', view: {} } },
+      async storeCredential() { return undefined },
+      async discoverModels() { return { kind: 'refused', message: 'offline' } },
+      async discoverLive() { return { ok: false, reason: 'noCatalog' } },
+      async check() { return { ok: true, model: 'relay-chat', ms: 1 } },
+      async setDefaultModel() { return { ok: true } },
+    },
+    store: { async load() {}, getSnapshot: () => snapshot, subscribe: () => () => {}, setCheck() {} },
+  }
+  return { app, locale }
+}
+
+/** 目录里的每一条线路，外加几条已添加的。 */
+function everyRoute() {
+  const configured = ['zai-coding-cn', 'xiaomi-token-plan-sgp', 'minimax-cn', 'qwen-token-plan-individual']
+  return [official(), accountRow,
+    ...FAMILIES.flatMap(family => family.variants).map(variant => piRow(variant.route, configured.includes(variant.route) ? { configured: true, key: true } : {}))]
+}
+
+test('英文界面：模型页的每个分类、填写页、预设的填写页和详情页里没有汉字', async (t0) => {
+  const snapshot = snapshotOf(everyRoute())
+  const { app } = localeApp(snapshot, 'en')
+  const sweep = async (name, props, act) => {
+    const client = loadClient(CLIENT)
+    const react = client.react
+    const component = typeof props === 'function' ? props(client) : props
+    react.mount(react.React.createElement(client.get(name), { app, snapshot, go() {}, ...component }))
+    t0.after(() => react.unmount())
+    await react.settle()
+    const texts = shownTexts(react)
+    await act?.(react, texts)
+    assert.ok(texts.length > 0, name)
+    assert.deepEqual(texts.filter(text => CHINESE.test(text)), [], `${name} ${JSON.stringify(Object.keys(component))}`)
+  }
+  app.account = fakeAccount({ status: 'signed-out', attempt: null })
+  await sweep('ListPage', {}, async (react, texts) => {
+    for (let index = 0; index < categories(react).length; index += 1) {
+      react.fire(categories(react)[index], 'onClick')
+      await react.settle()
+      texts.push(...shownTexts(react))
+    }
+  })
+  const entriesOf = client => client.get('pickerEntries')(client.get('catalogRows')(snapshot), { lang: 'en' })
+  for (const family of FAMILIES) {
+    for (const variant of family.variants) await sweep('FillStep', client => ({ entry: entriesOf(client).find(entry => entry.family.id === family.id), route: variant.route }))
+  }
+  for (const preset of [undefined, ...PRESETS]) await sweep('CustomStep', client => ({ preset: preset === undefined ? undefined : client.get('PRESETS').find(item => item.route === preset.route) }))
+  for (const provider of ['deepseek-official', 'zai-coding-cn', 'xiaomi-token-plan-sgp', 'minimax-cn', 'qwen-token-plan-individual']) await sweep('DetailPage', { provider })
+})
+
+test('提供商名跟着界面语言切换；预设只在英文界面预填英文名，自定义提供商的显示名称不变', async (t0) => {
+  const mine = piRow('my-ark', { configured: true, declared: true, displayName: '我的方舟', baseURL: 'https://ark.cn-beijing.volces.com/api/coding/v3', key: true })
+  const snapshot = snapshotOf(directory([mine, piRow('xiaomi')]))
+  const { app, locale } = localeApp(snapshot, 'zh')
+  const { react } = openList(t0, snapshot, { app })
+  await react.settle()
+  const nameOf = id => textOf(react.one(node => node.props.className === 'dms-name' && rowOf(react, id).contains(node), `${id} 的名字`))
+  const zhipu = () => nameOf('zhipu')
+  const before = zhipu()
+  assert.match(before, /\p{Script=Han}/u)
+  locale.active = 'en'
+  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-cat' && textOf(node) === 'catdomestic', '国内分类（还按切换前的语言画着）'), 'onClick')
+  await react.settle()
+  assert.doesNotMatch(zhipu(), CHINESE)
+  await search(react, '智谱')
+  assert.deepEqual(rows(react).map(node => node.props['data-entry']), ['zhipu'], '英文界面用中文名照样搜得到')
+  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-cat' && textOf(node).startsWith(english('catadded')), '已添加'), 'onClick')
+  await react.settle()
+  assert.ok(rows(react).some(node => textOf(node).includes('我的方舟')), '已经建好的自定义提供商名字不变')
+  const preset = PRESETS.find(item => item.route === 'ark-coding-plan')
+  for (const active of ['zh', 'en']) {
+    const client = loadClient(CLIENT)
+    client.react.mount(client.react.React.createElement(client.get('CustomStep'), { app: localeApp(snapshot, active).app, snapshot, go() {}, preset: client.get('PRESETS').find(item => item.route === preset.route) }))
+    t0.after(() => client.react.unmount())
+    await client.react.settle()
+    const value = client.react.one(node => node.type === 'input' && node.props.id === 'dms-custom-name', '显示名称').props.value
+    if (active === 'zh') assert.equal(value, preset.name)
+    else assert.doesNotMatch(value, CHINESE)
+    assert.equal(client.react.one(node => node.type === 'input' && node.props.id === 'dms-custom-route', 'Provider ID').props.value, preset.route)
+  }
 })

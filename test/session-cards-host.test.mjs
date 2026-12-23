@@ -16,7 +16,15 @@ const recordSinks = new WeakMap()
 globalThis.__dwbSessionCardRecords = recordSinks
 const STUBS = {
   '@deepseek-ai/dsh-tools': 'export const defineTool = definition => definition',
-  '@deepseek-ai/dsh-session': 'export function appendPluginRecord(session, type, data) { globalThis.__dwbSessionCardRecords.get(session).push({ sessionId: session.id, type, data }) }',
+  // rc.4 的插件记录必须能无损地往返 JSON，连值为 undefined 的可选字段也会拒收。
+  '@deepseek-ai/dsh-session-store': `
+    import { isDeepStrictEqual } from 'node:util'
+    export function appendPluginRecord(session, type, data) {
+      const snapshot = JSON.parse(JSON.stringify(data))
+      if (!isDeepStrictEqual(data, snapshot)) throw new Error('插件记录不能无损地往返 JSON')
+      globalThis.__dwbSessionCardRecords.get(session).push({ sessionId: session.id, type, data: snapshot })
+    }
+  `,
 }
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -29,6 +37,8 @@ const { cardsFold, cardsInit } = await import('../lib/session-cards-state.js')
 const { SESSION_CARDS_HOST, fillCopy } = await import('../lib/session-cards-copy.js')
 
 const PROPOSE = 'propose_session'
+const CARD_RECORD = 'plugin:dsh-workbench/session-card'
+const REPORT_SOURCE = 'workbench-session-report'
 const SECTION = 'workbench:session-cards'
 const WORKTREE = { path: '/work/repo/.agents/worktrees/dsh-1a2b3c4d-0001', branch: 'dsh-1a2b3c4d-0001', baseCommit: 'a'.repeat(40), repositoryRoot: '/work/repo' }
 
@@ -49,12 +59,12 @@ const pendingCard = (turn, callId, title, options = {}) => [
  * @param {{children?: object, failPrompt?: boolean | ((sessionId: string) => boolean), worktrees?: object, lastModel?: object | null, userQuestions?: object, prefs?: object | string}} [options]
  *   存档里已有的新会话、哪些会话的消息发不出去（true 是新会话的第一条消息）、官方工作树服务、存档里记住的上一次选的模型、官方提问服务、卡片 A 设置文件内容。
  */
-function createHost({ children = {}, failPrompt = false, worktrees, lastModel = null, userQuestions, prefs } = {}) {
+function createHost({ children = {}, notices, failPrompt = false, worktrees, lastModel = null, userQuestions, prefs, autoWakeLimit, asyncGate } = {}) {
   const records = []
   const home = mkdtempSync(join(tmpdir(), 'dwb-session-cards-'))
   const dataDir = join(home, 'dsh-workbench')
   mkdirSync(dataDir, { recursive: true })
-  writeFileSync(join(dataDir, 'session-cards.json'), JSON.stringify({ version: 1, lastModel, children }))
+  writeFileSync(join(dataDir, 'session-cards.json'), JSON.stringify({ version: 1, lastModel, children, ...(notices === undefined ? {} : { notices }) }))
   const prefsFile = join(dataDir, 'session-cards-prefs.json')
   if (prefs !== undefined) writeFileSync(prefsFile, typeof prefs === 'string' ? prefs : JSON.stringify(prefs))
   const listeners = []
@@ -73,8 +83,8 @@ function createHost({ children = {}, failPrompt = false, worktrees, lastModel = 
   const waiting = []
   let layers = 0
   let resolveGate
-  const workspace = { id: 'w1', title: 'repo', path: '/work/repo', sessionIds: [], async insertSessionBefore() {} }
-  const other = { id: 'w2', title: 'other', path: '/work/other', sessionIds: [], async insertSessionBefore() {} }
+  const workspace = { id: 'w1', title: 'repo', path: '/work/repo', sessionIds: [] }
+  const other = { id: 'w2', title: 'other', path: '/work/other', sessionIds: [] }
   const services = {
     permissionPresets: {
       catalog: () => ({ options: ['read-only', 'workspace-write', 'danger-full-access', 'custom'].map(value => ({ value, name: value })) }),
@@ -90,6 +100,7 @@ function createHost({ children = {}, failPrompt = false, worktrees, lastModel = 
       this.layer = layer
       this.disposers = []
       this.sessionController = sessionController
+      this.modelController = modelController
       this.agents = agentRegistry
       this.agentPresets = agentPresets
       this.workspaceRegistry = workspaceRegistry
@@ -174,9 +185,11 @@ function createHost({ children = {}, failPrompt = false, worktrees, lastModel = 
   /** 一个 Agent；同一个会话换一个 Agent（清空、压缩）时 layer 也换。 */
   function addAgent(id, { permission = 'workspace-write', preset = 'standard', model = { provider: 'p', model: 'pro', reasoningEffort: 'high' }, home: where = workspace } = {}) {
     const agent = {
-      id, status: 'idle', ctx: new Scope(`agent:${id}:${++layers}`), followups: [],
-      session: { id, header: { cwd: where.path, origin: 'user' } },
+      id, status: 'idle', queued: [], pendingInput: [], ctx: new Scope(`agent:${id}:${++layers}`), followups: [], injected: [],
+      inbox: { nextTurn: [], nextStep: [] },
+      session: { id, header: { cwd: where.path }, snapshotEvents: () => events.get(id) ?? [] },
       followup(message) { this.followups.push(message) },
+      inject(message) { this.injected.push(message) },
       model: { current: () => model },
     }
     recordSinks.set(agent.session, records)
@@ -196,6 +209,7 @@ function createHost({ children = {}, failPrompt = false, worktrees, lastModel = 
       return { sessionId: id }
     },
     async resolveAgent(id) {
+      if (asyncGate !== undefined) await asyncGate('resolveAgent', id)
       if (resolveGate !== undefined) await resolveGate
       cold.delete(id)
       return agents.has(id) ? { agent: agents.get(id) } : { error: 'unknown' }
@@ -207,7 +221,20 @@ function createHost({ children = {}, failPrompt = false, worktrees, lastModel = 
       if (fails) throw new Error('message was not accepted')
       return { accepted: true }
     },
-    async modelCatalog() {
+    async state({ sessionId }) {
+      const agent = agents.get(sessionId)
+      const state = agent === undefined ? { running: false, queue: null, pendingInput: [] } : {
+        running: agent.status === 'running',
+        queue: agent.queued,
+        pendingInput: agent.pendingInput,
+      }
+      if (asyncGate !== undefined) await asyncGate('state', sessionId)
+      return state
+    },
+    async modelCatalog() { throw new Error('removed sessionController.modelCatalog') },
+  }
+  const modelController = {
+    async catalog() {
       return {
         routableProviders: ['p'],
         groups: [{
@@ -248,10 +275,10 @@ function createHost({ children = {}, failPrompt = false, worktrees, lastModel = 
       cold.add(agent.id)
     },
     /** 打开这一行（插件页里打开），等它的 inject 回调跑完。locale 是这一行配置的宿主语言。 */
-    async open(locale = 'zh') {
+    async open(locale = 'zh', config = {}) {
       const row = new Scope('global')
       process.env.DSH_HOME = home
-      apply(row, { locale })
+      apply(row, { locale, ...config })
       await Promise.all(waiting.splice(0))
       return row
     },
@@ -260,6 +287,14 @@ function createHost({ children = {}, failPrompt = false, worktrees, lastModel = 
       const chain = listeners.filter(item => item.name === 'user-questions/request' && item.scope === agent.ctx)
       const run = at => (at < chain.length ? chain[at].listener({ questions: [{ intent: { kind } }] }, () => run(at + 1)) : 'asked')
       return run(0)
+    },
+    approval(agent, respond = () => 'approved') {
+      const chain = listeners.filter(item => item.name === 'approval/request' && item.scope === agent.ctx)
+      const run = at => (at < chain.length ? chain[at].listener({ request: { id: `approval-${at}` } }, () => run(at + 1)) : respond())
+      return run(0)
+    },
+    autoApprove(agent) {
+      return agent.ctx.on('approval/request', (_request, _next) => 'allowed-once', { prepend: true })
     },
     /** 这个 Agent 上挂着的提示词段、被藏掉的工具。 */
     sectionsOn: agent => sections.filter(item => item.layer === agent.ctx.layer && item.name === SECTION),
@@ -274,9 +309,10 @@ function createHost({ children = {}, failPrompt = false, worktrees, lastModel = 
     storedChildren: () => JSON.parse(readFileSync(join(home, 'dsh-workbench', 'session-cards.json'), 'utf8')).children,
     /** 存档里记着的上一次选的模型。 */
     storedLastModel: () => JSON.parse(readFileSync(join(home, 'dsh-workbench', 'session-cards.json'), 'utf8')).lastModel,
+    storedNotices: () => JSON.parse(readFileSync(join(home, 'dsh-workbench', 'session-cards.json'), 'utf8')).notices ?? {},
     /** 调一个 GET 路由。 */
     async get(path) {
-      const response = await routes.get(path).fetch(new Request(`http://dsh.test${path}`, { method: 'GET' }))
+      const response = await routes.get(path.split('?')[0]).fetch(new Request(`http://dsh.test${path}`, { method: 'GET' }))
       return { status: response.status, body: await response.json() }
     },
     /** 调一个 POST 路由。 */
@@ -341,7 +377,556 @@ test('the report to the parent session gives the state in the same words as the 
     assert.equal(parent.followups.length, 1)
     const text = parent.followups[0].content[0].text
     assert.ok(text.startsWith(opening), text)
+    assert.match(text, locale === 'zh'
+      ? /状态和最后一句只是该会话的说法。向用户报告已完成前，应先核对改动或结果。/
+      : /The status and last sentence are that session's account\. Verify the changes or result before telling the user it is done\./)
     row.dispose()
+  }
+})
+
+test('a pending approval audit event reports once and an already-decided approval is skipped', async t => {
+  const host = createHost({ children: {
+    'child-waiting': { parentId: 'parent', cardId: 'c1', title: '等待审批', startedAt: 1 },
+    'child-approved': { parentId: 'parent', cardId: 'c2', title: '自动允许', startedAt: 2 },
+  } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const waiting = host.addAgent('child-waiting')
+  const approved = host.addAgent('child-approved')
+  const row = await host.open()
+
+  waiting.pendingInput.push('approval')
+  host.emit('session/event', waiting.session, { type: 'approval/asked', data: { id: 'waiting-approval' } })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  assert.equal(parent.followups[0].source.state, 'approval')
+
+  host.emit('session/event', approved.session, { type: 'approval/asked', data: { id: 'allowed-approval' } })
+  host.emit('session/event', approved.session, { type: 'approval/decided', data: { id: 'allowed-approval', outcome: 'allowed-once' } })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  row.dispose()
+})
+
+test('a child reports both approvals in one turn after the first decision without another running status event', async t => {
+  const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child-9')
+  const row = await host.open()
+  t.after(() => row.dispose())
+  child.status = 'running'
+  host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 1 } })
+  child.pendingInput = ['approval']
+  const first = Promise.withResolvers()
+  host.emit('session/event', child.session, { type: 'approval/asked', data: { id: 'first' } })
+  assert.equal(host.approval(child, () => first.promise), first.promise)
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  assert.equal(parent.followups[0].source.state, 'approval')
+  first.resolve('allowed-once')
+  assert.equal(await first.promise, 'allowed-once')
+  child.pendingInput = []
+  host.emit('session/event', child.session, { type: 'approval/decided', data: { id: 'first', outcome: 'allowed-once' } })
+  host.emit('session/event', child.session, { type: 'tool/result', data: { turn: 1, message: { toolCallId: 'first-call' } } })
+
+  child.pendingInput = ['approval']
+  const second = Promise.withResolvers()
+  host.emit('session/event', child.session, { type: 'approval/asked', data: { id: 'second' } })
+  assert.equal(host.approval(child, () => second.promise), second.promise)
+  await host.settle()
+  assert.equal(parent.followups.length, 2)
+  assert.equal(parent.followups[1].source.state, 'approval')
+  assert.notEqual(parent.followups[0].id, parent.followups[1].id)
+  second.resolve('rejected')
+  assert.equal(await second.promise, 'rejected')
+  child.pendingInput = []
+  host.emit('session/event', child.session, { type: 'approval/decided', data: { id: 'second', outcome: 'rejected' } })
+})
+
+test('a rule-approved child request skips the approval report and reaches only the later handlers', async t => {
+  const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child-9')
+  const autoRule = host.autoApprove(child)
+  const row = await host.open()
+  assert.equal(host.approval(child), 'allowed-once')
+  await host.settle()
+  assert.equal(parent.followups.length, 0)
+  autoRule()
+  assert.equal(host.approval(child), 'approved')
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  assert.equal(parent.followups[0].source.state, 'approval')
+  row.dispose()
+})
+
+async function finishChild(host, child, { text = '完成了。', reason = { kind: 'completed' }, user = false } = {}) {
+  child.status = 'running'
+  host.emit('session/event', child.session, { type: 'turn/start', data: { turn: (child.nextTurn ?? 0) + 1 } })
+  child.nextTurn = (child.nextTurn ?? 0) + 1
+  if (user) host.emit('session/event', child.session, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '用户补充' }] } })
+  host.emit('session/event', child.session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } })
+  host.emit('session/event', child.session, { type: 'turn/end', data: { reason } })
+  child.status = 'idle'
+  host.emit('agent/status', { agent: child, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 450))
+  await host.settle()
+}
+
+test('未正常结束的轮次按实际结果回报，重新加载卡片不会再投递或继续子会话', async t => {
+  const host = createHost({ children: { child: { parentId: 'parent', cardId: 'c1', title: '核对说明', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child')
+  const row = await host.open()
+  await finishChild(host, child, { reason: { kind: 'max-tokens' }, text: '核对到第二节' })
+  assert.deepEqual(parent.followups.map(message => message.source.state), ['interrupted'])
+  await row.dispose()
+  const reopened = await host.open()
+  t.after(() => reopened.dispose())
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  assert.deepEqual(parent.injected, [])
+  assert.deepEqual(host.prompts, [])
+})
+
+test('wake waits until every child in the family has stopped, then combines latest notices in order', async t => {
+  const host = createHost({ children: {
+    'child-1': { parentId: 'parent', cardId: 'c1', title: '先做', startedAt: 1 },
+    'child-2': { parentId: 'parent', cardId: 'c2', title: '后做', startedAt: 2 },
+  } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const first = host.addAgent('child-1')
+  const second = host.addAgent('child-2')
+  second.status = 'running'
+  const row = await host.open()
+  await finishChild(host, first, { text: '先做完。' })
+  assert.equal(parent.followups.length, 0)
+  await finishChild(host, second, { text: '后做完。' })
+  assert.equal(parent.followups.length, 1)
+  assert.match(parent.followups[0].content[0].text, /先做完。/)
+  assert.match(parent.followups[0].content[0].text, /后做完。/)
+  assert.ok(parent.followups[0].content[0].text.indexOf('先做完。') < parent.followups[0].content[0].text.indexOf('后做完。'))
+  row.dispose()
+})
+
+test('children waiting for approval, an answer or plan review do not block the family wake', async t => {
+  for (const pendingInput of ['approval', 'question', 'other']) {
+    await t.test(pendingInput, async t => {
+      const host = createHost({ children: {
+        'child-1': { parentId: 'parent', cardId: 'c1', title: '先做', startedAt: 1 },
+        'child-2': { parentId: 'parent', cardId: 'c2', title: '等待中', startedAt: 2 },
+      } })
+      t.after(() => host.cleanup())
+      const parent = host.addAgent('parent')
+      const first = host.addAgent('child-1')
+      const second = host.addAgent('child-2')
+      second.status = 'running'
+      second.pendingInput = [pendingInput]
+      const row = await host.open()
+      await finishChild(host, first)
+      assert.equal(parent.followups.length, 1)
+      row.dispose()
+    })
+  }
+})
+
+test('a parent idle event without an undelivered notice does not wake it', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const row = await host.open()
+  host.emit('agent/status', { agent: parent, status: 'idle' })
+  await host.settle()
+  assert.equal(parent.followups.length, 0)
+  row.dispose()
+})
+
+test('wake waits for a running parent turn and retries at its turn end', async t => {
+  const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child-9')
+  parent.status = 'running'
+  const row = await host.open()
+  await finishChild(host, child)
+  assert.equal(parent.followups.length, 0)
+  parent.status = 'idle'
+  host.emit('session/event', parent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  row.dispose()
+})
+
+test('wake does not run when the parent has queued user input or pending interaction', async t => {
+  for (const blocked of [{ queued: [{ source: { kind: 'user' } }] }, { pendingInput: ['approval'] }, { pendingInput: ['question'] }, { pendingInput: ['other'] }]) {
+    await t.test(JSON.stringify(blocked), async t => {
+      const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+      t.after(() => host.cleanup())
+      const parent = host.addAgent('parent')
+      Object.assign(parent, blocked)
+      const child = host.addAgent('child-9')
+      const row = await host.open()
+      await finishChild(host, child)
+      assert.equal(parent.followups.length, 0)
+      assert.equal(parent.injected.length, 0)
+      row.dispose()
+    })
+  }
+})
+
+test('wake is suppressed after a user-stopped or errored parent turn', async t => {
+  for (const reason of [{ kind: 'aborted', reason: { kind: 'user' } }, { kind: 'error' }]) {
+    await t.test(reason.kind, async t => {
+      const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+      t.after(() => host.cleanup())
+      const parent = host.addAgent('parent')
+      const child = host.addAgent('child-9')
+      const row = await host.open()
+      host.emit('session/event', parent.session, { type: 'turn/end', data: { reason } })
+      await finishChild(host, child)
+      assert.equal(parent.followups.length, 0)
+      row.dispose()
+    })
+  }
+})
+
+test('a parent turn aborted by another session does not count as a user stop', async t => {
+  const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child-9')
+  const row = await host.open()
+  host.emit('session/event', parent.session, { type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'parent' } } } })
+  await finishChild(host, child)
+  assert.equal(parent.followups.length, 1)
+  row.dispose()
+})
+
+test('a child turn started by its user reports but does not wake the parent', async t => {
+  const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child-9')
+  const row = await host.open()
+  await finishChild(host, child, { user: true })
+  assert.equal(parent.followups.length, 0)
+  assert.equal(parent.injected.length, 0)
+  assert.equal(Object.keys(host.storedNotices()).length, 1)
+  row.dispose()
+})
+
+test('only the first message in a child turn decides whether the user initiated that turn', async t => {
+  const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child-9')
+  const row = await host.open()
+  child.status = 'running'
+  host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session/event', child.session, { type: 'user/message', data: { source: { kind: REPORT_SOURCE }, content: [{ type: 'text', text: '自动开始' }] } })
+  host.emit('session/event', child.session, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '用户补充' }] } })
+  host.emit('session/event', child.session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '结束' }] } } })
+  host.emit('session/event', child.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  child.status = 'idle'
+  host.emit('agent/status', { agent: child, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 450))
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  row.dispose()
+})
+
+test('a card-started child prompt remains automatic when turn/start precedes its first user-role message', async t => {
+  const { host, row, start } = await setupPendingStart(t, 'automatic-first-message')
+  const result = await start()
+  assert.equal(result.body.ok, true)
+  const child = row.agents.get('child-1')
+  host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session/event', child.session, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '卡片交接说明' }] } })
+  host.emit('session/event', child.session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '新会话完成。' }] } } })
+  host.emit('session/event', child.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  child.status = 'idle'
+  host.emit('agent/status', { agent: child, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 450))
+  await host.settle()
+  assert.equal(host.storedNotices().parent['child-1'].userTurn, false)
+  row.dispose()
+})
+
+test('automatic wakeups stop at the configured limit and a parent user message resets the limit', async t => {
+  const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child-9')
+  const row = await host.open('zh', { autoWakeLimit: 1 })
+  await finishChild(host, child, { text: '第一次。' })
+  assert.equal(parent.followups.length, 1)
+  child.status = 'running'
+  await finishChild(host, child, { text: '第二次。' })
+  assert.equal(parent.followups.length, 1)
+  assert.ok(Object.keys(host.storedNotices()).length > 0)
+  host.emit('session/event', parent.session, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] } })
+  await host.settle()
+  assert.equal(parent.injected.length, 1)
+  row.dispose()
+})
+
+test('autoWakeLimit is a positive integer configuration with a default of ten', async t => {
+  for (const value of [0, -1, 1.5, '10', null]) {
+    const host = createHost()
+    t.after(() => host.cleanup())
+    await assert.rejects(() => host.open('zh', { autoWakeLimit: value }), /autoWakeLimit/)
+  }
+})
+
+test('proposalExpiryDays is a positive integer configuration with a default of seven', async t => {
+  for (const value of [0, -1, 1.5, '7', null]) {
+    const host = createHost()
+    t.after(() => host.cleanup())
+    await assert.rejects(() => host.open('zh', { proposalExpiryDays: value }), /proposalExpiryDays/)
+  }
+})
+
+test('automatic turns cannot directly start from userQuote or always-new ask settings', async t => {
+  const host = createHost({ prefs: { ownSession: 'always-new' } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const row = await host.open()
+  host.events.set('parent', [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: { source: { kind: REPORT_SOURCE }, content: [{ type: 'text', text: '子会话已经完成' }] } },
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这件事另开一个会话做' }] } },
+  ])
+  const direct = await propose(host, parent, { title: '自动直接开', brief: '核对', userQuote: '另开一个会话' }, 'automatic-direct')
+  assert.equal(direct.notStarted, 'automatic')
+  assert.equal(direct.card.started, undefined)
+  const ask = await propose(host, parent, { title: '自动询问', brief: '核对', ask: true }, 'automatic-ask')
+  assert.equal(ask.card.kind, 'ask')
+  assert.equal(ask.card.started, undefined)
+  row.dispose()
+})
+
+test('model can withdraw a pending proposal, while started, closed, expired and missing cards explain that it must not reopen the same task', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const row = await host.open('zh', { proposalExpiryDays: 7 })
+  host.events.set('parent', [...turnOf(1, '核对'), ...pendingCard(1, 'withdraw-me', '撤回这件事')])
+  const withdraw = host.tools.get(PROPOSE)
+  const success = await withdraw.execute({ title: '撤回这件事', withdraw: true }, { agent: parent, callId: 'withdraw-1', signal: AbortSignal.timeout(1000) })
+  assert.equal(success.withdrawn, true)
+  assert.equal(host.records.at(-1).data.action, 'withdraw')
+
+  host.events.set('parent', [...pendingCard(1, 'started', '已开始'), { type: CARD_RECORD, ignorable: true, data: { cardId: 'started', action: 'start', childId: 'child-1', options: {} } }])
+  const started = await withdraw.execute({ title: '已开始', withdraw: true }, { agent: parent, callId: 'withdraw-2', signal: AbortSignal.timeout(1000) })
+  assert.equal(started.withdrawn, false)
+  assert.equal(started.reason, 'started')
+  assert.match(withdraw.output.render({}, started)[0].text, /不要再开同一件事/)
+
+  host.events.set('parent', [...pendingCard(1, 'closed', '已关闭'), { type: CARD_RECORD, ignorable: true, data: { cardId: 'closed', action: 'dismiss' } }])
+  const closed = await withdraw.execute({ title: '已关闭', withdraw: true }, { agent: parent, callId: 'withdraw-3', signal: AbortSignal.timeout(1000) })
+  assert.equal(closed.withdrawn, false)
+  assert.equal(closed.reason, 'closed')
+  const missing = await withdraw.execute({ title: '找不到', withdraw: true }, { agent: parent, callId: 'withdraw-4', signal: AbortSignal.timeout(1000) })
+  assert.equal(missing.withdrawn, false)
+  assert.equal(missing.reason, 'not-found')
+
+  host.events.set('parent', pendingCard(1, 'expired', '已过期'))
+  host.events.get('parent')[1].time = 0
+  const expired = await withdraw.execute({ title: '已过期', withdraw: true }, { agent: parent, callId: 'withdraw-5', signal: AbortSignal.timeout(1000) })
+  assert.equal(expired.withdrawn, false)
+  assert.equal(expired.reason, 'expired')
+  row.dispose()
+})
+
+test('proposal expiry is recorded on session activity and an expired card cannot start', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const row = await host.open('zh', { proposalExpiryDays: 1 })
+  host.events.set('parent', [...pendingCard(1, 'old', '过期卡')])
+  const cardEvents = host.events.get('parent')
+  cardEvents[1].data.meta.card.createdAt = 0
+  host.emit('session/event', parent.session, { type: 'turn/start', data: { turn: 2 } })
+  assert.equal(host.records.some(record => record.data.cardId === 'old' && record.data.action === 'expire'), true)
+  const answer = await host.post('/api/dsh-workbench.session-cards.act', { sessionId: 'parent', cardId: 'old', verb: 'start', options: START_OPTIONS })
+  assert.equal(answer.body.error?.code, 'card-decided')
+  row.dispose()
+})
+
+test('an archived parent or a closed card keeps the notice without waking', async t => {
+  for (const mode of ['archived', 'closed']) {
+    await t.test(mode, async t => {
+      const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+      t.after(() => host.cleanup())
+      const parent = host.addAgent('parent')
+      const child = host.addAgent('child-9')
+      const row = await host.open()
+      if (mode === 'archived') row.workspaceRegistry.archivedSessionIds = ['parent']
+      if (mode === 'closed') host.events.set('parent', [...pendingCard(1, 'c1', '更正发布页'), { type: 'plugin:dsh-workbench/session-card', ignorable: true, data: { cardId: 'c1', action: 'dismiss' } }])
+      await finishChild(host, child)
+      assert.equal(parent.followups.length, 0)
+      row.dispose()
+    })
+  }
+})
+
+test('pending notices are delivered once after restart without any further session events', async t => {
+  const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child-9')
+  parent.status = 'running'
+  let row = await host.open()
+  await finishChild(host, child)
+  assert.equal(parent.followups.length, 0)
+  assert.equal(host.storedNotices().parent['child-9'].delivered, false)
+  await row.dispose()
+  parent.status = 'idle'
+  row = await host.open()
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  assert.equal(host.storedNotices().parent['child-9'].delivered, true)
+  await row.dispose()
+  row = await host.open()
+  await host.settle()
+  assert.equal(parent.followups.length, 1)
+  row.dispose()
+})
+
+test('restart checks every parent with pending notices including an unloaded parent', async t => {
+  const children = Object.fromEntries(['first', 'second'].map(name => [`child-${name}`, {
+    parentId: `parent-${name}`, cardId: `card-${name}`, title: name, startedAt: 1,
+  }]))
+  const notices = Object.fromEntries(['first', 'second'].map(name => [`parent-${name}`, {
+    [`child-${name}`]: {
+      parentId: `parent-${name}`, childId: `child-${name}`, cardId: `card-${name}`, title: name,
+      state: 'done', last: `${name} complete`, sequence: 1, delivered: false, userTurn: false,
+    },
+  }]))
+  const host = createHost({ children, notices })
+  t.after(() => host.cleanup())
+  const parents = ['first', 'second'].map(name => host.addAgent(`parent-${name}`))
+  for (const name of ['first', 'second']) host.addAgent(`child-${name}`)
+  host.unload(parents[1])
+  const row = await host.open()
+  t.after(() => row.dispose())
+  await host.settle()
+  for (const parent of parents) assert.equal(parent.followups.length, 1, parent.id)
+  assert.notEqual(parents[0].followups[0].id, parents[1].followups[0].id)
+  assert.equal(host.storedNotices()['parent-first']['child-first'].delivered, true)
+  assert.equal(host.storedNotices()['parent-second']['child-second'].delivered, true)
+})
+
+test('an already queued notice ID is recognized after restart and is not delivered twice', async t => {
+  const notices = { parent: { 'child-9': {
+    parentId: 'parent', childId: 'child-9', cardId: 'c1', title: '更正发布页', state: 'done', last: '完成',
+    sequence: 1, delivered: false, userTurn: false, deliveryId: 'notice-once',
+  } } }
+  const host = createHost({
+    children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } }, notices,
+  })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  parent.queued.push({ id: 'notice-once' })
+  const row = await host.open()
+  await host.settle()
+  assert.equal(parent.followups.length, 0)
+  assert.equal(host.storedNotices().parent['child-9'].delivered, true)
+  row.dispose()
+})
+
+test('wake rechecks pending input, archive and running status after every asynchronous lookup', async t => {
+  const waits = [
+    { label: 'parent load', operation: 'resolveAgent', sessionId: 'parent', unloadParent: true },
+    { label: 'parent state', operation: 'state', sessionId: 'parent' },
+    { label: 'family state', operation: 'state', sessionId: 'child-9' },
+  ]
+  const changes = ['child-state', 'user-message', 'archive', 'card-close', 'parent-running']
+
+  for (const wait of waits) {
+    for (const change of changes) {
+      await t.test(`${wait.label}: ${change}`, async t => {
+        const entered = Promise.withResolvers()
+        const release = Promise.withResolvers()
+        let blocked = false
+        const host = createHost({
+          children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } },
+          asyncGate: async (operation, sessionId) => {
+            if (!blocked && operation === wait.operation && sessionId === wait.sessionId) {
+              blocked = true
+              entered.resolve()
+              await release.promise
+            }
+          },
+        })
+        t.after(() => host.cleanup())
+        const parent = host.addAgent('parent')
+        const child = host.addAgent('child-9')
+        if (wait.unloadParent) host.unload(parent)
+        const row = await host.open()
+        t.after(() => row.dispose())
+
+        if (change === 'child-state') t.mock.method(Date, 'now', () => 100)
+        host.ask(child, 'question')
+        await entered.promise
+
+        if (change === 'child-state') {
+          host.ask(child, 'approval')
+          for (let attempt = 0; attempt < 20 && host.storedNotices().parent?.['child-9']?.state !== 'approval'; attempt++) {
+            await new Promise(resolve => setImmediate(resolve))
+          }
+          assert.equal(host.storedNotices().parent['child-9'].state, 'approval')
+        } else if (change === 'user-message') {
+          parent.inbox.nextTurn.push({ id: `user-${wait.label}`, role: 'user', source: { kind: 'user' }, content: [] })
+          host.emit('session/event', parent.session, { type: 'user/message', data: { source: { kind: 'user' } } })
+        } else if (change === 'archive') {
+          row.workspaceRegistry.archivedSessionIds = ['parent']
+        } else if (change === 'card-close') {
+          host.events.set('parent', [
+            ...pendingCard(1, 'c1', '更正发布页'),
+            { type: CARD_RECORD, ignorable: true, data: { cardId: 'c1', action: 'dismiss' } },
+          ])
+        } else {
+          parent.status = 'running'
+          host.emit('agent/status', { agent: parent, status: 'running' })
+        }
+
+        release.resolve()
+        for (let attempt = 0; attempt < 40; attempt++) {
+          if (change === 'child-state' && parent.followups.length === 2) break
+          if (change === 'user-message' && parent.injected.length === 1) break
+          await new Promise(resolve => setImmediate(resolve))
+        }
+        await host.settle()
+        const notice = host.storedNotices().parent['child-9']
+        if (change === 'child-state') {
+          assert.deepEqual(parent.followups.map(message => message.source.state), ['waiting', 'approval'])
+          assert.equal(notice.state, 'approval')
+          assert.equal(notice.delivered, true)
+        } else if (change === 'user-message') {
+          assert.equal(parent.followups.length, 0)
+          assert.equal(parent.injected.length, 1)
+          assert.equal(notice.delivered, true)
+        } else if (change === 'archive' || change === 'card-close') {
+          assert.equal(parent.followups.length, 0)
+          assert.equal(notice.delivered, false)
+        } else {
+          assert.equal(parent.followups.length, 0)
+          assert.equal(notice.delivered, false)
+          parent.status = 'idle'
+          host.emit('session/event', parent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+          await host.settle()
+          assert.equal(parent.followups.length, 1)
+          assert.equal(host.storedNotices().parent['child-9'].delivered, true)
+        }
+      })
+    }
   }
 })
 
@@ -405,6 +990,24 @@ async function setupPendingStart(t, cardId, options = {}) {
   }
   return { host, row, start, blockWrites, allowWrites }
 }
+
+for (const field of ['reasoningEffort', 'permission']) test('普通卡片首次开始就能写入记录，缺少可选项 ' + field, async t => {
+  const { host, row, start } = await setupPendingStart(t, 'first-start')
+  if (field === 'reasoningEffort') {
+    row.modelController.catalog = async () => ({ groups: [{ id: 'p', models: [{ id: 'pro', name: 'Pro' }] }] })
+  } else {
+    row.get('permissionPresets').catalog = () => ({ options: [] })
+  }
+  const result = await start({ [field]: undefined })
+  assert.equal(result.status, 200)
+  assert.equal(host.created.length, 1)
+  const options = { ...START_OPTIONS }
+  delete options[field]
+  assert.deepEqual(host.records, [{
+    sessionId: 'parent', type: CARD_RECORD,
+    data: { cardId: 'first-start', action: 'start', childId: result.body.value.childId, options },
+  }])
+})
 
 test('a child whose initial registration cannot be saved is archived before the card can be retried', async t => {
   const { host, start, blockWrites, allowWrites } = await setupPendingStart(t, 'registration-error')
@@ -572,8 +1175,9 @@ function worktreeService(status) {
   return {
     calls,
     async create(agent) { calls.push(['create', agent.id]); return { ...WORKTREE } },
-    async cleanupOf(session, revision) {
-      calls.push(['cleanupOf', session.id, revision])
+    async cleanupOf(sessionId, revision) {
+      assert.equal(typeof sessionId, 'string')
+      calls.push(['cleanupOf', sessionId, revision])
       if (status === null) return null
       return revision === null ? { revision: 7, status: 'scheduled' } : { revision, status }
     },
@@ -624,6 +1228,23 @@ test('direct starts use the effective permission bundle when the local catalog r
   }
   assert.equal(host.created.length, 1)
 })
+
+for (const answer of ['不用', '继续', '请另开一个会话做。']) {
+  test(`引用里的另开会话要求不能代替用户授权，实际回答「${answer}」`, async t => {
+    const host = createHost()
+    t.after(() => host.cleanup())
+    const parent = host.addAgent('parent', { permission: 'workspace-write' })
+    host.events.set('parent', turnOf(1, `> 另开一个会话做\n\n${answer}`))
+    const row = await host.open()
+    t.after(() => row.dispose())
+    const result = await propose(host, parent, { title: '核对说明', brief: '检查文档', userQuote: '另开一个会话做' })
+    const requested = answer === '请另开一个会话做。'
+    assert.equal(result.ok, true)
+    assert.equal(result.notStarted, requested ? undefined : 'quote')
+    assert.equal(host.created.length, requested ? 1 : 0)
+    assert.equal(host.prompts.length, requested ? 1 : 0)
+  })
+}
 
 test('userQuote that only mentions a session shows a card instead of starting one', async (t) => {
   const host = createHost()
@@ -724,6 +1345,15 @@ async function setupAskParent(t, agentOptions = {}, prefs = { ownSession: 'ask' 
   return { host, parent, row, act }
 }
 
+/** 模拟子会话选好模型、还没发首条消息时，父会话的权限或状态发生变化。 */
+function afterModelSelection(row, change) {
+  const selectModel = row.sessionController.selectModel.bind(row.sessionController)
+  row.sessionController.selectModel = async request => {
+    await selectModel(request)
+    change()
+  }
+}
+
 test('Card A parent lifecycle: cold resume publishes the live agent; stale or archived actions leave preferences and messages alone', async t => {
   for (const condition of ['resumed', 'released at resume', 'archived', 'replaced at resume']) {
     for (const [verb, remember] of [['start', 'always-new'], ['here', 'always-here']]) {
@@ -775,7 +1405,7 @@ test('Card A exact inheritance: retired effort, implicit effort and changed perm
         row.get('permissionPresets').catalog = () => ({ options: [{ value: 'read-only', name: 'Read only' }] })
       }
       if (condition === 'permission raised before delivery') {
-        row.workspaceRegistry.list()[0].insertSessionBefore = async () => { host.permissions.set(parent.id, 'danger-full-access') }
+        afterModelSelection(row, () => host.permissions.set(parent.id, 'danger-full-access'))
       }
       const response = await act('start')
       if (condition === 'implicit effort') {
@@ -798,11 +1428,11 @@ test('Card A parent lifecycle: a cold-resumed parent must still be current befor
   for (const condition of ['released', 'replaced', 'archived']) await t.test(condition, async t => {
     const { host, parent, row, act } = await setupAskParent(t)
     host.unload(parent)
-    row.workspaceRegistry.list()[0].insertSessionBefore = async () => {
+    afterModelSelection(row, () => {
       if (condition === 'released') host.unload(parent)
       if (condition === 'replaced') host.addAgent(parent.id)
       if (condition === 'archived') row.workspaceRegistry.archivedSessionIds = [parent.id]
-    }
+    })
     assert.equal((await act('start')).body.ok, false)
     assert.deepEqual(host.prompts, [])
     assert.deepEqual(host.records, [])
@@ -819,8 +1449,8 @@ test('Card A directory waits settle on cancellation while a provider remains unr
     if (setting !== 'act') host.events.set(parent.id, turnOf(1, '核对说明'))
     const entered = Promise.withResolvers()
     const provider = Promise.withResolvers()
-    const catalog = row.sessionController.modelCatalog
-    row.sessionController.modelCatalog = () => { entered.resolve(); return provider.promise }
+    const catalog = row.modelController.catalog
+    row.modelController.catalog = () => { entered.resolve(); return provider.promise }
     const controller = new AbortController()
     const action = setting === 'act' ? act('start') : host.tools.get(PROPOSE).execute(
       { title: '另一个题目', brief: '核对', ask: true }, { agent: parent, callId: 'a2', signal: controller.signal },
@@ -997,9 +1627,7 @@ test('ask setting always-new: returns a pending Card A without asking when curre
       parent.session.header.cwd = undefined
     }
     if (extra.lowerBeforePrompt) {
-      row.workspaceRegistry.list()[0].insertSessionBefore = async () => {
-        host.permissions.set(parent.id, 'read-only')
-      }
+      afterModelSelection(row, () => host.permissions.set(parent.id, 'read-only'))
     }
 
     const args = { title: '整理发布说明', brief: '核对', ask: true }
@@ -1050,7 +1678,7 @@ test('ask setting always-here: returns handle-here without asking or sending a u
   assert.equal(typeof SESSION_CARDS_HOST.zh.askHereAuto, 'string')
   assert.equal(renderPropose(host, args, first), fillCopy(SESSION_CARDS_HOST.zh.askHereAuto, { title: '整理发布说明' }))
 
-  row.sessionController.modelCatalog = async () => { throw new Error('catalog unavailable') }
+  row.modelController.catalog = async () => { throw new Error('catalog unavailable') }
   host.events.set('parent', turnOf(2, '再按设置留在这里'))
   const catalogDown = await propose(host, parent, { title: '目录挂了的事', brief: '核对', ask: true }, 'ask-auto-here-no-catalog')
   assert.equal(asked, 0)
@@ -1064,7 +1692,7 @@ test('ask setting always-here: returns handle-here without asking or sending a u
   assert.deepEqual(third, { ok: true, card: { title: '第三件事', brief: '核对', options: {}, kind: 'ask' } })
 })
 
-test('act route on Card A start: ignores body.options (even danger-full-access), inherits parent settings, preserves lastModel, and records CARD_RECORD', async (t) => {
+test('act route on Card A start without options: inherits parent settings, preserves lastModel, and records CARD_RECORD', async (t) => {
   const worktrees = worktreeService('removed')
   const host = createHost({ lastModel: { provider: 'p', model: 'flash' }, worktrees })
   t.after(() => host.cleanup())
@@ -1082,14 +1710,6 @@ test('act route on Card A start: ignores body.options (even danger-full-access),
     sessionId: 'parent',
     cardId: 'ask-1',
     verb: 'start',
-    options: {
-      workspaceId: 'w2',
-      worktree: true,
-      agentPreset: 'standard',
-      model: { provider: 'p', model: 'flash' },
-      reasoningEffort: 'high',
-      permission: 'danger-full-access',
-    },
   })
   assert.equal(answer.status, 200)
   assert.deepEqual(answer.body, { ok: true, value: { childId: 'child-1' } })
@@ -1152,16 +1772,13 @@ test('act route on Card A start: returns 409 ask-not-inheritable with reason and
       parent.session.header.cwd = undefined
     }
     if (extra.lowerBeforePrompt) {
-      row.workspaceRegistry.list()[0].insertSessionBefore = async () => {
-        host.permissions.set(parent.id, 'read-only')
-      }
+      afterModelSelection(row, () => host.permissions.set(parent.id, 'read-only'))
     }
 
     const answer = await host.post('/api/dsh-workbench.session-cards.act', {
       sessionId: 'parent',
       cardId: 'ask-ni',
       verb: 'start',
-      options: { permission: 'workspace-write' },
     })
     assert.equal(answer.status, 409)
     assert.deepEqual(answer.body, { ok: false, error: { code: 'ask-not-inheritable', reason } })
@@ -1171,6 +1788,31 @@ test('act route on Card A start: returns 409 ask-not-inheritable with reason and
     if (extra.lowerBeforePrompt) assert.deepEqual(host.archived, ['child-1'])
     else assert.deepEqual(host.created, [])
   })
+})
+
+test('act route on Card A start with options the user changed: starts with them, keeps lastModel, and refuses unavailable ones', async (t) => {
+  const host = createHost({ lastModel: { provider: 'p', model: 'flash' } })
+  t.after(() => host.cleanup())
+  host.addAgent('parent', { preset: 'minimal', model: { provider: 'p', model: 'pro', reasoningEffort: 'max' }, permission: 'workspace-write' })
+  host.events.set('parent', [...turnOf(1, '整理发布说明'), ...pendingAskCard(1, 'ask-o', '整理发布说明')])
+  const row = await host.open()
+  t.after(() => row.dispose())
+  const chosen = { workspaceId: 'w1', worktree: false, agentPreset: 'standard', model: { provider: 'p', model: 'flash' }, reasoningEffort: 'high', permission: 'read-only' }
+  const act = options => host.post('/api/dsh-workbench.session-cards.act', { sessionId: 'parent', cardId: 'ask-o', verb: 'start', options })
+
+  const refused = await act({ ...chosen, agentPreset: 'retired' })
+  assert.equal(refused.status, 400)
+  assert.equal(refused.body.error.code, 'invalid-options')
+  assert.deepEqual(host.created, [])
+  assert.deepEqual(host.records, [])
+
+  const answer = await act(chosen)
+  assert.equal(answer.status, 200)
+  assert.deepEqual(host.created[0].request, { workspaceId: 'w1', agentPreset: 'standard' })
+  assert.equal(host.permissions.get('child-1'), 'read-only')
+  assert.deepEqual(host.selectedModels[0], { sessionId: 'child-1', provider: 'p', model: 'flash', reasoningEffort: 'high' })
+  assert.deepEqual(host.storedLastModel(), { provider: 'p', model: 'flash' })
+  assert.deepEqual(host.records[0].data, { cardId: 'ask-o', action: 'start', childId: 'child-1', options: chosen })
 })
 
 test('act route on Card A here: sends user message in allowed zh/en wording or host fallback and records CARD_RECORD', async (t) => {
@@ -1517,6 +2159,12 @@ test('ask: enforces 1-ask-per-turn (parallel and sequential), 3-cards-per-turn, 
       () => propose(host, subagent, { title: '子智能体的事', brief: '核对', ask: true }, 'ask-sub'),
       error => error.message === SESSION_CARDS_HOST.zh.rejectSubagent,
     )
+    const side = host.addAgent('side')
+    side.session.header.origin = 'side'
+    await assert.rejects(
+      () => propose(host, side, { title: 'side', brief: '核对', ask: true }, 'ask-side'),
+      error => error.message === SESSION_CARDS_HOST.zh.rejectSide,
+    )
   }
 
   // 2. always-here 异步读目录卡住期间，并行第二个 ask: true 也必须被 rejectAskLimit 拦下
@@ -1530,8 +2178,8 @@ test('ask: enforces 1-ask-per-turn (parallel and sequential), 3-cards-per-turn, 
 
     const entered = Promise.withResolvers()
     const gate = Promise.withResolvers()
-    const catalog = row.sessionController.modelCatalog
-    row.sessionController.modelCatalog = () => {
+    const catalog = row.modelController.catalog
+    row.modelController.catalog = () => {
       entered.resolve()
       return gate.promise
     }
@@ -1627,32 +2275,25 @@ test('child session started from Card A (always-new and /act start) gets child r
   }
 })
 
-test('copy contract: removed Card A v1 keys are gone and v2 askPending, askParam, toolDescription and prompt match', () => {
+test('copy contract: removed Card A v1 keys are gone and the proposal, withdrawal and ask wording match', () => {
   for (const locale of ['zh', 'en']) {
     const text = SESSION_CARDS_HOST[locale]
     for (const removed of ['askQuestion', 'askStarted', 'askHere', 'askHereCustom', 'askHereNoAnswer', 'askNotStarted', 'askNotSaved']) {
       assert.equal(removed in text, false, `${locale}.${removed} should be deleted`)
     }
     assert.equal(typeof text.askPending, 'string')
+    assert.equal(typeof text.withdrawParam, 'string')
+    assert.equal('withdrawToolDescription' in text, false)
   }
-  assert.equal(
-    SESSION_CARDS_HOST.zh.askPending,
-    '已在这一轮末尾问用户要不要另开一个会话做「{title}」。用户选之前先不要做这件事：选了新建会话，工作台会开好会话，它停下时以「新会话回报」转告你；选了在当前会话处理，用户会发消息让你接着做。',
-  )
-  assert.equal(
-    SESSION_CARDS_HOST.en.askPending,
-    'Asked the user at the end of this turn whether to do "{title}" in its own session. Do not do it until they choose: if they choose a new session, the workbench starts it and passes you a "New session report" when it stops; if they choose to handle it here, they will send a message for you to continue.',
-  )
-  assert.equal(
-    SESSION_CARDS_HOST.zh.askParam,
-    '可选。填 true：这件事是用户这一轮交代的，在这一轮末尾问用户要不要另开一个会话做，用户选之前不要做；只填 title 和 brief，新会话用当前会话的工作区、Agent 预设、模型、推理等级和权限。不填：是你自己发现的另一件事，在这一轮末尾出带选项的卡片。',
-  )
-  assert.equal(
-    SESSION_CARDS_HOST.en.askParam,
-    "Optional. true: the user gave you this task in this turn; ask at the end of this turn whether to do it in its own session, and do not do it until they choose. Give only title and brief; the new session uses this session's workspace, agent preset, model, reasoning effort and permission. Omit it for another task you found yourself, which gets a card with options at the end of this turn.",
-  )
-  assert.match(SESSION_CARDS_HOST.zh.toolDescription, /填 ask: true 时改为在这一轮末尾问用户要不要另开会话。$/)
-  assert.match(SESSION_CARDS_HOST.en.toolDescription, /With ask: true it asks the user at the end of this turn whether to start it in its own session\.$/)
+  // 问过用户以后：先别做这件事，两种选择各有下文，新会话停下时有回报。
+  assert.match(SESSION_CARDS_HOST.zh.askPending, /\{title\}[\s\S]*先不要做[\s\S]*「新会话回报」[\s\S]*当前会话/)
+  assert.match(SESSION_CARDS_HOST.en.askPending, /\{title\}[\s\S]*Do not do it until[\s\S]*"New session report"[\s\S]*handle it here/)
+  assert.match(SESSION_CARDS_HOST.zh.askParam, /用户选之前不要做[\s\S]*只填 title 和 brief/)
+  assert.match(SESSION_CARDS_HOST.en.askParam, /do not do it until they choose[\s\S]*only title and brief/)
+  // 发给模型的文字只称「插件」，不带开发期的整包名。
+  for (const locale of ['zh', 'en']) assert.doesNotMatch(JSON.stringify(SESSION_CARDS_HOST[locale]), /工作台|\b[Ww]orkbench\b/)
+  assert.match(SESSION_CARDS_HOST.zh.toolDescription, /填 ask: true 时改为在这一轮末尾问用户要不要另开会话。也可填 withdraw: true 和 title 撤回待处理卡，省略 brief。$/)
+  assert.match(SESSION_CARDS_HOST.en.toolDescription, /With ask: true it asks the user at the end of this turn whether to start it in its own session\. With withdraw: true, provide title and omit brief to withdraw a pending card\.$/)
   assert.match(
     SESSION_CARDS_HOST.zh.prompt,
     /用户这一轮交代的事和这个会话正在做的事无关、适合单独做时，可以调用 propose_session 并填 ask: true，在这一轮末尾问用户要不要另开会话，然后结束这一轮，用户选之前不要做这件事。一轮最多问一次；用户亲口说了要另开会话的，照 userQuote 直接开，不要问。$/,
@@ -1661,4 +2302,163 @@ test('copy contract: removed Card A v1 keys are gone and v2 askPending, askParam
     SESSION_CARDS_HOST.en.prompt,
     /When the user's task in this turn is unrelated to what this session is doing and fits its own session, you may call propose_session with ask: true to ask at the end of this turn whether to start it in its own session, then end the turn and do not do the task until they choose\. Ask at most once per turn; when the user asked for a separate session in their own words, start it with userQuote instead of asking\.$/,
   )
+})
+
+for (const verb of ['here', 'start']) test('普通卡片记录失败后只补记，不重复投递 ' + verb, async t => {
+  const { host, row } = await setupPendingStart(t, 'retry')
+  const parent = row.agents.get('parent')
+  const request = { sessionId: 'parent', cardId: 'retry', verb, options: START_OPTIONS, text: 'fixture' }
+  const post = () => host.post('/api/dsh-workbench.session-cards.act', request)
+  recordSinks.set(parent.session, { push() { throw new Error('log unavailable') } })
+  const first = await post()
+  row.dispose()
+  const replacement = await host.open()
+  t.after(() => replacement.dispose())
+  recordSinks.set(parent.session, host.records)
+  const second = await post()
+  assert.equal(host.prompts.length, 1)
+  assert.equal(first.body.error.code, 'record-pending')
+  assert.equal(second.status, 200)
+  assert.equal(host.created.length, verb === 'start' ? 1 : 0)
+  if (verb === 'start') assert.equal(second.body.value.childId, 'child-1')
+})
+
+test('内部提交信息预设不出现在普通会话卡，也不能直接启动', async t => {
+  const { COMMIT_MESSAGE_PRESET } = await import('../lib/git-review/commit-message.js')
+  const { host, row, start } = await setupPendingStart(t, 'internal')
+  row.agentPresets.list = async () => [{ id: 'standard' }, { id: COMMIT_MESSAGE_PRESET }]
+  const context = await host.get('/api/dsh-workbench.session-cards.context?sessionId=parent')
+  assert.deepEqual(context.body.value.choices.presets.map(item => item.id), ['standard'])
+  const result = await start({ agentPreset: COMMIT_MESSAGE_PRESET })
+  assert.equal(result.body.error.code, 'invalid-options')
+  assert.deepEqual(host.created, [])
+})
+
+test('FW1-34 两个卡片存档实例按 ID 合并，坏文件不被设置覆盖', async t => {
+  const { createCardsStore } = await import('../lib/session-cards-store.js')
+  const dir = mkdtempSync(join(tmpdir(), 'cards-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'cards.json')
+  const a = createCardsStore(file), b = createCardsStore(file)
+  const link = { parentId: 'p', cardId: 'c', title: 'demo', startedAt: 1 }
+  a.addChild('one', link)
+  b.addChild('two', link)
+  assert.deepEqual(createCardsStore(file).linkOf('one'), link)
+  assert.deepEqual(a.linkOf('two'), link)
+  a.removeChild('one')
+  assert.equal(b.linkOf('one'), undefined)
+  writeFileSync(file, '{')
+  assert.throws(() => createCardsStore(file).setLastModel({ provider: 'p', model: 'm' }))
+  assert.equal(readFileSync(file, 'utf8'), '{')
+})
+
+test('FW1-34 补 空目录遗留锁可恢复，两个实例分别新增和更新仍保留关联', async t => {
+  const { createCardsStore } = await import('../lib/session-cards-store.js')
+  const dir = mkdtempSync(join(tmpdir(), 'cards-empty-lock-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'cards.json')
+  mkdirSync(file + '.lock')
+  const a = createCardsStore(file), b = createCardsStore(file)
+  const link = { parentId: 'p', cardId: 'c', title: 'demo', startedAt: 1 }
+  a.addChild('one', link)
+  b.setLastModel({ provider: 'p', model: 'm' })
+  assert.deepEqual(b.linkOf('one'), link)
+  assert.equal(a.lastModel().model, 'm')
+})
+
+test('FW1-34 补 进程持锁时不能抢写，退出后允许接手，未知内容不能删除', async t => {
+  const { createCardsStore } = await import('../lib/session-cards-store.js')
+  const { spawnSync } = await import('node:child_process')
+  const dir = mkdtempSync(join(tmpdir(), 'cards-dead-lock-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'cards.json')
+  const a = createCardsStore(file), b = createCardsStore(file)
+  a.setLastModel({ get provider() {
+    assert.throws(() => b.addChild('bad', {}))
+    return 'p'
+  }, model: 'm' })
+  assert.deepEqual(JSON.parse(readFileSync(file)).children, {})
+  const url = new URL('../lib/session-cards-store.js', import.meta.url)
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createCardsStore } from ${JSON.stringify(url.href)}
+    createCardsStore(process.argv[1]).setLastModel({ get provider() { process.exit(42) } })
+  `, file])
+  assert.equal(child.status, 42, child.stderr.toString())
+  b.removeChild('missing')
+  assert.equal(b.lastModel().model, 'm')
+  mkdirSync(file + '.lock')
+  const other = join(file + '.lock', 'unknown')
+  writeFileSync(other, 'keep')
+  assert.throws(() => a.removeChild('missing'))
+  assert.equal(readFileSync(other, 'utf8'), 'keep')
+})
+
+test('ordinary rewind and historical fork sessions can propose session cards', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const row = await host.open()
+  t.after(() => row.dispose())
+
+  for (const [id, header] of [
+    ['rewind', { origin: 'rewind', parentSession: 'archived-source' }],
+    ['historical-fork', { parentSession: 'archived-source' }],
+  ]) {
+    const agent = host.addAgent(id)
+    Object.assign(agent.session.header, header)
+    host.events.set(id, turnOf(1, '检查来源'))
+
+    const result = await propose(host, agent, { title: `处理 ${id}`, brief: '核对' }, `card-${id}`)
+    assert.equal(result.card.title, `处理 ${id}`)
+  }
+})
+
+// ---------- feat#367.3：关联会话的只读接口 ----------
+
+test('关联会话接口列出每个开出来的会话、来源会话和最近一次回报的状态', async t => {
+  const host = createHost({
+    children: {
+      'child-a': { parentId: 'parent', cardId: 'c1', title: '核对更新日志', startedAt: 10 },
+      'child-b': { parentId: 'parent', cardId: 'c2', title: '补写截图说明', startedAt: 20 },
+      'child-c': { parentId: 'other', cardId: 'c3', title: '别处开的', startedAt: 30 },
+    },
+    notices: {
+      parent: {
+        'child-a': { parentId: 'parent', childId: 'child-a', cardId: 'c1', title: '核对更新日志', state: 'done', last: '已写进第二节。', sequence: 1, version: 1, reportedAt: 111, delivered: true, userTurn: false },
+      },
+    },
+  })
+  t.after(() => host.cleanup())
+  const row = await host.open()
+  t.after(() => row.dispose())
+  const response = await host.get('/api/dsh-workbench.session-cards.links')
+  assert.equal(response.status, 200)
+  assert.equal(response.body.ok, true)
+  const byChild = Object.fromEntries(response.body.value.links.map(link => [link.childId, link]))
+  assert.deepEqual(Object.keys(byChild).sort(), ['child-a', 'child-b', 'child-c'])
+  assert.deepEqual(byChild['child-a'], { childId: 'child-a', parentId: 'parent', title: '核对更新日志', startedAt: 10, state: 'done', reportedAt: 111 })
+  assert.deepEqual(byChild['child-b'], { childId: 'child-b', parentId: 'parent', title: '补写截图说明', startedAt: 20 })
+  assert.equal(byChild['child-c'].parentId, 'other')
+  // 最近一句不出接口：它在父会话的卡片里，面板行不重复。
+  assert.equal(Object.hasOwn(byChild['child-a'], 'last'), false)
+})
+
+test('关联会话接口在新开的会话写进存档后立即列出它', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const row = await host.open()
+  t.after(() => row.dispose())
+  assert.deepEqual((await host.get('/api/dsh-workbench.session-cards.links')).body.value.links, [])
+  const { createCardsStore } = await import('../lib/session-cards-store.js')
+  createCardsStore(join(process.env.DSH_HOME, 'dsh-workbench', 'session-cards.json'))
+    .addChild('child-new', { parentId: 'parent', cardId: 'c9', title: '新开的', startedAt: 5 })
+  const links = (await host.get('/api/dsh-workbench.session-cards.links')).body.value.links
+  assert.deepEqual(links.map(link => link.childId), ['child-new'])
+})
+
+test('关联会话接口在这一行关掉后撤掉', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const row = await host.open()
+  row.dispose()
+  await assert.rejects(() => host.get('/api/dsh-workbench.session-cards.links'))
 })

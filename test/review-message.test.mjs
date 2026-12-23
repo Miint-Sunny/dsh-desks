@@ -1,7 +1,15 @@
-/** 评论消息的测试：拼出来的用户消息和样稿 E 一字不差；回退的说法、不能回退的原因这些显示文字的格式。 */
+/** 评论消息的测试：中文的用户消息和样稿 E 一字不差，英文界面下不带汉字；回退记录里的说法的格式。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { composeReviewMessage, describeRevert, hunkRange, rangeText, revertConflictMessage, runningMessage } from '../lib/review/copy.js'
+import { composeReviewMessage, describeRevert, hunkRange, rangeText } from '../lib/review/copy.js'
+import { REVIEW_PANEL_EN, REVIEW_PANEL_ZH } from '../src/client/review-panel-copy.js'
+import { composeScopeMessage, revertWhat, scopeMessageText, turnFailureText } from '../src/client/review-panel-model.js'
+
+const HAN = /\p{Script=Han}/u
+const fill = (text, params = {}) => text.replace(/\{(\w+)\}/g, (whole, name) => (name in params ? String(params[name]) : whole))
+const placeholders = text => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort()
+const panelText = dict => (key, params) => fill(dict[key], params)
+const en = panelText(REVIEW_PANEL_EN)
 
 test('评论消息的格式：照样稿 E，评论按文件和行号排好，带上那几行原文，最后列回退过的地方', () => {
   const message = composeReviewMessage({
@@ -74,26 +82,6 @@ test('一处回退的说法：优先用这一轮结束时的行号；结束时�
   assert.equal(describeRevert(null), '整个文件')
 })
 
-test('不能回退的原因：具体到文件和行，或写明文件已经不在了（样稿 B/C 的说法）', () => {
-  assert.equal(
-    revertConflictMessage('src/pages/Login.tsx', false, { start: 12, end: 17 }, false),
-    '无法回退这一处：本轮之后 src/pages/Login.tsx 的第 12–17 行已被修改，与本轮结束时不一致。',
-  )
-  assert.equal(
-    revertConflictMessage('src/pages/Login.tsx', true, undefined, false),
-    '无法回退整个文件：本轮之后 src/pages/Login.tsx 已被修改，与本轮结束时不一致。',
-  )
-  assert.equal(
-    revertConflictMessage('src/pages/Login.tsx', false, undefined, true),
-    '无法回退这一处：src/pages/Login.tsx 已不存在，与本轮结束时不一致。',
-  )
-})
-
-test('会话运行中的原因（样稿 D 横幅的话）', () => {
-  assert.equal(runningMessage('revert'), '会话进行中，结束后才能回退。')
-  assert.equal(runningMessage('undo'), '会话进行中，结束后才能撤销。')
-})
-
 test('评论消息：报过又撤销的回退写在最后，一句一条；只有撤销时也能单独成一条', () => {
   assert.equal(
     composeReviewMessage({ turn: 2, comments: [], reverts: [], undoneReverts: [{ display: 'b.md', description: '整个文件' }] }),
@@ -116,4 +104,61 @@ test('评论消息：报过又撤销的回退写在最后，一句一条；只�
     }),
     ['请按下面的评论修改第 2 轮的改动：', '', '1. a.ts 第 1 行', '   > l1', '   改这里', '', '我已经回退了 b.md 整个文件。', '', '我撤销了对 c.ts 第 2 行这一处的回退。'].join('\n'),
   )
+})
+
+test('回退的词条：英文不带汉字，中英文插的值一样', () => {
+  const keys = Object.keys(REVIEW_PANEL_ZH).filter(key => /^rp\.(turn|what)\./.test(key))
+  assert.ok(keys.length > 0)
+  for (const key of keys) {
+    assert.doesNotMatch(REVIEW_PANEL_EN[key], HAN, key)
+    assert.deepEqual(placeholders(REVIEW_PANEL_EN[key]), placeholders(REVIEW_PANEL_ZH[key]), key)
+  }
+})
+
+test('回退失败和已回退的说法：英文不带汉字；没见过的码写出码；没记行区间的记录原样显示', () => {
+  const failures = [
+    { code: 'running' }, { code: 'conflict-lines', params: { file: 'a.ts', start: 3, end: 7 } },
+    { code: 'conflict-lines', params: { file: 'a.ts', start: 4, end: 4 } }, { code: 'network' }, { code: 'http-500' },
+  ]
+  const t = (key, params) => (key === 'review.disconnected' ? 'disconnected' : en(key, params))
+  for (const failure of failures) {
+    const text = turnFailureText(t, failure)
+    assert.doesNotMatch(text, HAN, failure.code)
+    assert.doesNotMatch(text, /[{}]/, failure.code)
+  }
+  assert.match(turnFailureText(t, failures[2]), /line 4 /)
+  assert.match(turnFailureText(t, failures[4]), /http-500/)
+  for (const range of [null, { start: 2, end: 2 }, { start: 2, end: 9 }]) {
+    assert.doesNotMatch(revertWhat(en, { range, description: '整个文件' }), HAN)
+  }
+  assert.equal(revertWhat(en, { description: '整个文件' }), '整个文件')
+})
+
+test('发进对话的消息跟着界面语言；评论认行用的范围标记不变', () => {
+  const comments = [{ display: 'a.ts', line: 3, side: 'old', detached: true, snippet: 'x', text: 'rename' }]
+  assert.match(composeReviewMessage({ locale: 'en', turn: 2, comments }), /\bcomment\b/)
+  const grouped = composeScopeMessage({ locale: 'en', scopeText: 'A', comments: [...comments, ...comments, { ...comments[0], scopeText: 'B' }] })
+  assert.match(grouped, /\bcomments\b[\s\S]*\bcomment\b/)
+  const scopes = [
+    { kind: 'unstaged' }, { kind: 'staged' }, { kind: 'uncommitted' }, { kind: 'branch', base: 'main' },
+    { kind: 'branch', base: 'main', includeUncommitted: true }, { kind: 'branch', base: 'main', from: 'a1b2c3d4', to: 'f9e8d7c6' },
+  ]
+  const staged = { scopeText: scopeMessageText({ kind: 'staged' }, 'feat/x'), scopeRef: { scope: { kind: 'staged' }, branch: 'feat/x' } }
+  for (const scope of scopes) {
+    const added = { scopeText: scopeMessageText(scope, 'feat/x'), scopeRef: { scope, branch: 'feat/x' } }
+    const stored = comments.map(comment => ({ ...comment, ...added }))
+    // 现在显示的范围和评论记下的不是同一个时，开头仍按评论自己的范围写。
+    for (const shown of [added, staged]) {
+      assert.doesNotMatch(composeScopeMessage({ locale: 'en', ...shown, comments: stored }), HAN)
+      assert.ok(composeScopeMessage({ locale: 'zh', ...shown, comments: stored }).includes(added.scopeText))
+    }
+  }
+  // 只记了范围标记的评论：还是现在这个范围就按现在的语言写开头。
+  const scopeText = scopeMessageText({ kind: 'unstaged' }, null)
+  const bare = comments.map(comment => ({ ...comment, scopeText }))
+  assert.doesNotMatch(composeScopeMessage({ locale: 'en', scopeText, scopeRef: { scope: { kind: 'unstaged' }, branch: null }, comments: bare }), HAN)
+  const reverts = [{ display: 'b.ts', description: revertWhat(en, { range: null }) }, { display: 'c.ts', description: revertWhat(en, { range: { start: 1, end: 2 } }) }]
+  for (const input of [{ comments, reverts, undoneReverts: reverts }, { comments: [], reverts: [reverts[0]], undoneReverts: [reverts[1]] }]) {
+    assert.doesNotMatch(composeReviewMessage({ locale: 'en', turn: 2, ...input }), HAN)
+  }
 })

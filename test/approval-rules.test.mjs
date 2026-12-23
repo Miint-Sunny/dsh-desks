@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import{mkdir,mkdtemp,rm,writeFile,copyFile,chmod}from'node:fs/promises'
+import{mkdir,mkdtemp,rm,writeFile,copyFile,chmod,symlink}from'node:fs/promises'
 import{join}from'node:path'
-import{fileURLToPath}from'node:url'
+import{tmpdir}from'node:os'
 import{simpleArgv,approvalPattern,patternMatches,parseApprovalRulesConfig,ruleMatches}from'../lib/approval-rules-state.js'
 import{createApprovalRuleStore}from'../lib/approval-rules-store.js'
 import{createExecutableInspector}from'../lib/approval-rules-executable.js'
 const config=parseApprovalRulesConfig()
-async function temp(t){const base=fileURLToPath(new URL('../.local/',import.meta.url));await mkdir(base,{recursive:true});const dir=await mkdtemp(join(base,'rules-test-'));t.after(()=>rm(dir,{recursive:true,force:true}));return dir}
+async function temp(t){const dir=await mkdtemp(join(tmpdir(),'rules-test-'));t.after(()=>rm(dir,{recursive:true,force:true}));return dir}
 test('简单 argv 保留参数边界；复合命令、展开、赋值、引号和转义一律拒绝',()=>{
  assert.deepEqual(simpleArgv('git status --short'),['git','status','--short'])
  for(const text of ['git status && echo x','git status; echo x','git status | cat','git status > out','echo $(id)','echo $HOME','echo ~','echo *','echo [a]','echo `id`','A=1 git status','git status\necho x','echo "two words"','echo a\\ b','(git status)','git status &'])assert.throws(()=>simpleArgv(text),{code:'not-simple'})
@@ -35,6 +35,26 @@ test('程序内容改变会改变身份，脚本包装与越界程序不会被�
  const dir=await temp(t),file=join(dir,'native');await copyFile('/bin/echo',file);await chmod(file,0o755)
  const inspect=createExecutableInspector({...config,executableRoots:[dir]});const before=await inspect.file(file);await writeFile(file,Buffer.concat([await(await import('node:fs/promises')).readFile(file),Buffer.from('changed')]));const after=await inspect.file(file);assert.notEqual(after.hash,before.hash)
  const script=join(dir,'wrapper');await writeFile(script,'#!/bin/sh\necho wrapper\n');await chmod(script,0o755);await assert.rejects(inspect.file(script),{code:'unverified-executable'});await assert.rejects(inspect.file('/bin/echo'),{code:'unverified-executable'})
+})
+
+test('审批规则锁：确认 owner 已退出后回收，仍存活时保持 busy',async t=>{
+ const dir=await temp(t),file=join(dir,'rules.json'),store=createApprovalRuleStore(file,config)
+ const candidate={project:{key:'p',path:'/p'},cwd:'/p',executable:'/bin/echo',identity:'id',sandboxMode:'read-only',argv:['echo','hello']}
+ const state=await store.create(0,candidate,[],()=>true),lock=`${file}.lock`
+ const staleOwner={version:1,pid:process.pid+1_000_000_000,startedAt:Date.now()-1000,token:'stale-owner'}
+ await writeFile(lock,JSON.stringify(staleOwner))
+ const recovered=await store.change(state.revision,state.rules[0].id,'disable')
+ assert.equal(recovered.rules[0].enabled,false)
+ await writeFile(lock,JSON.stringify({version:1,pid:process.pid,startedAt:Date.now(),token:'live-owner'}))
+ await assert.rejects(store.change(recovered.revision,recovered.rules[0].id,'enable'),{code:'busy'})
+})
+
+test('审批规则锁：没有可验证 owner 的旧式目录锁保持 busy',async t=>{
+ const dir=await temp(t),file=join(dir,'rules.json'),store=createApprovalRuleStore(file,config)
+ const candidate={project:{key:'p',path:'/p'},cwd:'/p',executable:'/bin/echo',identity:'id',sandboxMode:'read-only',argv:['echo','hello']}
+ const state=await store.create(0,candidate,[],()=>true),lock=`${file}.lock`
+ await mkdir(lock)
+ await assert.rejects(store.change(state.revision,state.rules[0].id,'disable'),{code:'busy'})
 })
 
 test('写入途中撤回请求，临时文件不成为有效规则',async t=>{
@@ -72,6 +92,23 @@ test('审计后规则文件损坏时，不得用缓存许可自动答复',async 
  let manual=0;const outcome=await listener({agent,toolName:'bash',callId:'one',signal:new AbortController().signal},async()=>{manual++;return'rejected'});assert.equal(outcome,'rejected');assert.equal(manual,1)
 })
 
+test('删除审批规则文件后，缓存的旧规则不能自动放行',async t=>{
+ const dir=await temp(t),file=join(dir,'rules.json'),store=createApprovalRuleStore(file,config)
+ class LocalBashExecutor {resolve(r){return{...r,stdoutMaxBytes:100}}spawnSpec(r,argv){return{argv,cwd:r.workdir,env:{GIT_PAGER:'cat'}}}}
+ let listener;const agent={id:'s',session:{id:'s',header:{cwd:dir}},ctx:{on:(_name,fn)=>{listener=fn;return()=>{}}}}
+ const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{effectivePolicy:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
+ const args={description:'QA',command:'/bin/echo hello'},candidate=await createExecutableInspector(config).inspect(ctx,{agent},args,new AbortController().signal)
+ await store.create(0,candidate,[],()=>true)
+ const{createApprovalRulesManager}=await import('../lib/approval-rules-manager.js'),manager=createApprovalRulesManager({ctx,config,store});t.after(()=>manager.dispose());await manager.start()
+ await rm(file)
+ manager.onEvent(agent.session,{type:'tool/call',data:{name:'bash',callId:'after-reset',arguments:JSON.stringify(args)}})
+ manager.onEvent(agent.session,{type:'approval/asked',data:{toolName:'bash',callId:'after-reset',id:'approval-after-reset'}})
+ let manual=0
+ const outcome=await listener({agent,toolName:'bash',callId:'after-reset',signal:new AbortController().signal},async()=>{manual++;return'rejected'})
+ const current=await manager.list()
+ assert.equal(outcome,'rejected');assert.equal(manual,1);assert.deepEqual(current.rules,[]);assert.equal(current.error,null)
+})
+
 test('保护路径引发的审批请求，即使规则匹配也不得自动代答，也不能保存新规则',async t=>{
  const dir=await temp(t),store=createApprovalRuleStore(join(dir,'rules.json'),config)
  class LocalBashExecutor {resolve(r){return{...r,stdoutMaxBytes:100}}spawnSpec(r,argv){return{argv,cwd:r.workdir,env:{GIT_PAGER:'cat'}}}}
@@ -83,7 +120,20 @@ test('保护路径引发的审批请求，即使规则匹配也不得自动代�
  const guardReason=`${WORKSPACE_GUARD_REASON_PREFIX}protected`
  manager.onEvent(agent.session,{type:'tool/call',data:{name:'bash',callId:'guard-1',arguments:JSON.stringify(args)}})
  manager.onEvent(agent.session,{type:'approval/asked',data:{toolName:'bash',callId:'guard-1',id:'approval-guard-1',reason:guardReason}})
- let manual=0,inspected;const outcome=await listener({agent,toolName:'bash',callId:'guard-1',reason:guardReason,signal:new AbortController().signal},async()=>{manual++;inspected=await manager.inspect('s','guard-1');return'rejected'})
+ let manual=0,inspected;const outcome=await listener({agent,toolName:'bash',callId:'guard-1',reason:guardReason,signal:new AbortController().signal},async()=>{manual++;inspected=manager.card({sessionId:'s',callId:'guard-1'}).sessionAllow;return'rejected'})
  assert.equal(outcome,'rejected');assert.equal(manual,1)
- assert.deepEqual(inspected,{eligible:false,reason:'protected-target'})
+ assert.deepEqual(inspected,{eligible:false,reason:'protected-target',scope:null})
+})
+
+test('审-7 定位程序期间允许的目录被撤掉：接受之前按现在的允许根再核一遍，答 unverified-executable',async t=>{
+ // 允许根用临时目录里的链接表示：指向 /bin。先确认链接在时检查照常通过，再在定位第二个程序的替身里撤掉链接。
+ class LocalBashExecutor {resolve(r){return{...r,stdoutMaxBytes:100}}spawnSpec(r,argv){return{argv,cwd:r.workdir,env:{}}}}
+ const make=async (revoke,otherRoot=false)=>{const dir=await temp(t),link=join(dir,'allowed');await symlink('/bin',link)
+  const agent={id:'s',session:{id:'s',header:{cwd:dir}},ctx:{on:()=>()=>{}}}
+  const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{effectivePolicy:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>{if(command==='bash')return'/bin/bash';if(revoke)await rm(link);return otherRoot?'/usr/bin/true':'/bin/echo'}}}
+  return{ctx,link,inspect:()=>createExecutableInspector({...config,executableRoots:otherRoot?[link,'/usr/bin']:[link]}).inspect(ctx,{agent},{description:'QA',command:otherRoot?'/usr/bin/true':'/bin/echo hello'},new AbortController().signal)}}
+ const kept=await make(false);assert.equal((await kept.inspect()).executable,'/bin/echo','链接还在时照常通过')
+ const shellRevoked=await make(true,true)
+ await assert.rejects(shellRevoked.inspect(),{code:'unverified-executable'})
+ const revoked=await make(true);await assert.rejects(revoked.inspect(),{code:'unverified-executable'})
 })

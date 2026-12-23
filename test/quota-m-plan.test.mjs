@@ -11,7 +11,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, createQuotaService } from '../lib/quota.js'
-import { QUOTA_ADAPTERS, adapterById, mPlanAdapters } from '../lib/quota-adapters.js'
+import { QUOTA_ADAPTERS, mPlanAdapters } from '../lib/quota-adapters.js'
+
+const adapterById = id => QUOTA_ADAPTERS.find(adapter => adapter.id === id)
 
 const CN_REMAINS = 'https://www.minimax.cn/v1/token_plan/remains'
 const INTL_REMAINS = 'https://www.minimax.io/v1/token_plan/remains'
@@ -146,7 +148,7 @@ test('feat#274 M Plan 的错误码：1004 按认证失败，别的非 0 码按�
   } finally { q.cleanup() }
 })
 
-test('feat#274 按配置认出的 M Plan 排在按路由 id 认的几家后面；feat#277 路由 id 和前面重复的不另查：配置里自带的 minimax 写了 M Plan 的地址，同一把密钥只查一次、只列一行', async () => {
+test('M Plan 与内置线路同名同站只查一次，同名不同站两边都不查', async () => {
   const configured = () => mPlanAdapters({
     'opencode-go': { baseURL: 'https://api.minimax.io/anthropic' },
     minimax: { displayName: '国际站', baseURL: 'https://api.minimax.io/anthropic' },
@@ -156,14 +158,14 @@ test('feat#274 按配置认出的 M Plan 排在按路由 id 认的几家后面�
   try {
     const response = await q.service.overview()
     assert.deepEqual(response.providers.map(provider => [provider.id, provider.name]), [
-      ['deepseek-official', 'DeepSeek'], ['opencode-go', 'OpenCode Go'], ['zai-coding-cn', 'GLM Coding Plan'],
+      ['deepseek-official', 'DeepSeek'], ['zai-coding-cn', 'GLM Coding Plan'],
       ['minimax-cn', 'MiniMax M Plan 国内'], ['minimax', 'MiniMax M Plan 国际'], ['mine', 'MiniMax M Plan'],
     ])
     const sentWith = id => q.calls.filter(call => call.init.headers.authorization === `Bearer sk-cp-secret-${id}`).map(call => call.url)
     assert.deepEqual(sentWith('minimax'), [INTL_REMAINS])
-    assert.deepEqual(sentWith('opencode-go'), ['https://opencode.ai/zen/go/v1/usage'])
+    assert.deepEqual(sentWith('opencode-go'), [])
     assert.deepEqual(sentWith('mine'), [INTL_REMAINS])
-    assert.equal(q.calls.length, 6)
+    assert.equal(q.calls.length, 5)
     assert.deepEqual(response.providers.filter(provider => provider.state === 'ok').map(provider => provider.id), ['minimax', 'mine'])
   } finally { q.cleanup() }
 })
@@ -220,7 +222,8 @@ test('feat#277 DSH 自带的 minimax-cn、minimax 按路由 id 查 M Plan，国�
 function hostWith({ config, records = {}, values = {} }) {
   const book = { effects: [], routes: [], records: [], refs: [] }
   const effect = fn => { const dispose = fn(); book.effects.push(dispose); return dispose }
-  const settings = { get: ns => (ns === 'llm-pi-ai' ? config.current : undefined) }
+  const settings = { get: ns => ns === 'llm-pi-ai' ? config.current : config.deepseek }
+  const launch = { get: name => name === 'DEEPSEEK_BASE_URL' ? config.environment : undefined }
   const scope = {
     credentials: {
       readRecord: async key => { book.records.push(key); return records[key] },
@@ -228,11 +231,135 @@ function hostWith({ config, records = {}, values = {} }) {
     },
     connection: { fetch: { register: route => { book.routes.push(route); return () => book.routes.splice(book.routes.indexOf(route), 1) } } },
     effect,
-    get: name => (name === 'settings' ? settings : undefined),
+    get: name => ({ settings, launchEnvironment: launch, configEditor: config.editor })[name],
     logger: { warn: () => {}, info: () => {} },
   }
   return { ctx: { effect, inject: (_deps, mount) => mount(scope) }, book, dispose: () => { for (const dispose of book.effects.splice(0)) dispose() } }
 }
+
+function addressHost(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dwb-quota-address-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url)
+    if (url === adapterById('deepseek-official').url) return jsonResponse(200, { balance_infos: [{ currency: 'CNY', total_balance: '20' }] })
+    if (url === adapterById('zai-coding-cn').url) return jsonResponse(200, { success: true, data: { limits: [{ type: 'TOKENS_LIMIT', unit: 3, percentage: 45 }] } })
+    return jsonResponse(200, remains(PERCENT_GENERAL))
+  })
+  const config = { current: { providers: {} }, deepseek: { apiKeyEnv: 'DS' } }
+  const records = { 'llm-pi-ai/opencode-go': { kind: 'api-key', key: 'fake' } }
+  const host = hostWith({
+    config, records,
+    values: { DS: 'fake', ZAI_CODING_CN_API_KEY: 'fake', MINIMAX_CN_API_KEY: 'sk-cp-cn', MINIMAX_API_KEY: 'sk-cp-intl' },
+  })
+  apply(host.ctx, { dir })
+  t.after(host.dispose)
+  const overview = async (query = '') => {
+    const response = await host.book.routes[0].fetch(new Request('https://dsh/api/dsh-workbench.quota.overview' + query))
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+  return { config, records, calls, host, overview }
+}
+
+test('DeepSeek 和 GLM 使用官方兼容路径时，仍向原来的余额和额度接口查询', async t => {
+  const { config, calls, overview } = addressHost(t)
+  config.current.providers['zai-coding-cn'] = { baseURL: 'https://open.bigmodel.cn/api/anthropic' }
+  for (const path of ['/anthropic', '/beta']) {
+    config.deepseek.baseURL = 'https://api.deepseek.com' + path
+    calls.length = 0
+    const { providers } = await overview('?refresh=1')
+    for (const id of ['deepseek-official', 'zai-coding-cn']) {
+      assert.equal(providers.find(p => p.id === id)?.state, 'ok', id + path)
+      assert.ok(calls.includes(adapterById(id).url))
+    }
+  }
+})
+
+test('同域非默认端口、HTTP 和路径中带官方域名的中转均不查余额', async t => {
+  const { config, calls, overview } = addressHost(t)
+  for (const url of ['https://api.deepseek.com:8443/beta', 'http://api.deepseek.com', 'https://relay.example/api.deepseek.com']) {
+    config.deepseek.baseURL = url
+    calls.length = 0
+    const { providers } = await overview('?refresh=1')
+    assert.equal(providers.some(p => p.id === 'deepseek-official'), false, url)
+    assert.deepEqual(calls, QUOTA_ADAPTERS.filter(a => a.id !== 'deepseek-official').map(a => a.url))
+  }
+})
+
+test('内置 MiniMax 线路可以换路径，不能互换国内站和国际站的域名', async t => {
+  const { config, calls, overview } = addressHost(t)
+  const cn = { baseURL: 'https://api.minimax.cn/v1' }
+  const intl = { baseURL: 'https://api.minimax.io/v1' }
+  config.current.providers = { 'minimax-cn': cn, minimax: intl }
+  await overview()
+  assert.deepEqual(calls.filter(url => [CN_REMAINS, INTL_REMAINS].includes(url)), [CN_REMAINS, INTL_REMAINS])
+  config.current.providers = { 'minimax-cn': intl, minimax: cn }
+  calls.length = 0
+  const { providers } = await overview('?refresh=1')
+  assert.equal(providers.some(p => p.id.startsWith('minimax')), false)
+  assert.ok(!calls.includes(CN_REMAINS) && !calls.includes(INTL_REMAINS))
+})
+
+test('内置线路只查官方地址，改址后不发请求、不返回旧余额或错误，恢复地址后可再查', async t => {
+  const { config, records, calls, host, overview } = addressHost(t)
+  const first = await overview()
+  assert.deepEqual(first.providers.map(p => p.id), QUOTA_ADAPTERS.map(a => a.id))
+  assert.ok(first.spend)
+
+  const relay = 'https://relay.example/v1'
+  config.deepseek.baseURL = relay
+  config.current.providers = {
+    'opencode-go': { baseURL: relay },
+    'zai-coding-cn': { baseURL: 'https://open.bigmodel.cn.relay.example/api/coding/paas/v4' },
+    'minimax-cn': { baseURL: 'https://api.minimax.io/anthropic' },
+    minimax: { baseURL: 'invalid' },
+  }
+  calls.length = 0
+  host.book.records.length = host.book.refs.length = 0
+  for (const query of ['', '?refresh=1']) {
+    const body = await overview(query)
+    assert.deepEqual(body.providers, [])
+    assert.equal(body.spend, null)
+    assert.deepEqual(calls, [])
+  }
+  assert.deepEqual(host.book.records, [])
+  assert.deepEqual(host.book.refs, [])
+
+  delete config.deepseek.baseURL
+  config.environment = { value: relay }
+  config.current.providers['opencode-go'].baseURL = 'https://OPENCODE.AI:443/zen/go/v1/'
+  assert.deepEqual((await overview('?refresh=1')).providers.map(p => p.id), ['opencode-go'])
+  assert.deepEqual(calls, [adapterById('opencode-go').url])
+
+  config.deepseek.baseURL = 'https://api.deepseek.com/'
+  config.current.providers = {
+    'opencode-go': { baseURL: 'https://opencode.ai/zen/go' },
+    'zai-coding-cn': { baseURL: 'https://open.bigmodel.cn/api/coding/paas/v4' },
+    'minimax-cn': { baseURL: 'https://api.minimaxi.com/anthropic' },
+    minimax: { baseURL: 'https://api.minimax.io/anthropic' },
+  }
+  calls.length = 0
+  await overview('?refresh=1')
+  assert.deepEqual(calls, QUOTA_ADAPTERS.map(a => a.url))
+
+  // 等凭据返回时改址，不能用刚读到的密钥查原厂。地址由上层提供，用户只改了凭据名。
+  config.deepseek = undefined
+  config.current.providers = { 'opencode-go': {}, minimax: { baseURL: relay }, 'minimax-cn': { baseURL: relay }, 'zai-coding-cn': { baseURL: relay } }
+  Object.defineProperty(records, 'llm-pi-ai/opencode-go', {
+    get() {
+      const inherited = { providers: { ...config.current.providers, 'opencode-go': { baseURL: relay } } }
+      const override = { providers: { 'opencode-go': { apiKeyEnv: 'RELAY_KEY' } } }
+      config.editor = { configuration: () => [{ entry: { options: { id: 'llm-pi-ai' } }, inherited, override }] }
+      config.current = undefined
+      return { kind: 'api-key', key: 'fake-relay' }
+    },
+  })
+  calls.length = 0
+  assert.deepEqual((await overview('?refresh=1')).providers, [])
+  assert.deepEqual(calls, [])
+})
 
 test('feat#274 quota 行：每次查询重读 llm-pi-ai 的 providers，认出 M Plan 的自定义提供商，凭据按它自己的路由 id 解析（记录优先，其次它配置的凭据名）', async (t0) => {
   const dir = mkdtempSync(join(tmpdir(), 'dwb-quota-mplan-wire-'))
@@ -298,4 +425,28 @@ test('fix#292 M Plan 用掉 0% 的窗口不给重置时间：接口给的是现�
     { key: '5h', percent: 0, resetsAt: undefined },
     { key: 'week', percent: 10, resetsAt: new Date(WEEK_END).toISOString() },
   ])
+})
+
+test('同一自定义线路换站时隔离缓存和在途查询', async t => {
+  let site = 'cn'
+  const configured = () => mPlanAdapters({ mine: { baseURL: 'https://api.minimax.' + site + '/anthropic' } })
+  const reply = url => jsonResponse(200, remains({ ...PERCENT_GENERAL, current_interval_remaining_percent: url === CN_REMAINS ? 90 : 30 }))
+  const gate = Promise.withResolvers()
+  let hold = false
+  const q = mPlanService(url => hold && url === CN_REMAINS ? gate.promise : reply(url), { configured })
+  t.after(q.cleanup)
+  const percent = async result => (await result).providers[0].windows[0].percent
+  assert.equal(await percent(q.service.overview()), 10)
+  site = 'io'
+  assert.equal(await percent(q.service.overview()), 70)
+  site = 'cn'
+  hold = true
+  const pending = q.service.overview({ refresh: true })
+  await new Promise(resolve => setImmediate(resolve))
+  site = 'io'
+  const current = q.service.overview({ refresh: true })
+  gate.resolve(reply(CN_REMAINS))
+  assert.equal(await percent(current), 70)
+  assert.equal(await percent(pending), 10)
+  assert.equal(await percent(q.service.overview()), 70)
 })

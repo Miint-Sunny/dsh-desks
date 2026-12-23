@@ -43,15 +43,28 @@ function open(t0, component, props, ops = {}) {
   const app = {
     t, schema, ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } },
     ops: {
-      async writeSettings(ns, written) { calls.push(['write', written.map(op => `${op.op} ${op.path.join('.')}`)]); return ops.write?.() ?? { kind: 'written', view: { revision: 4, user: props.snapshot.namespaces.get('llm-pi-ai').user } } },
+      async writeSettings(ns, written) {
+        calls.push(['write', written.map(op => `${op.op} ${op.path.join('.')}`)])
+        const answer = ops.write?.()
+        if (answer) return answer
+        const before = props.snapshot.namespaces.get(ns)
+        const view = { ...before, revision: before.revision + 1 }
+        if (written.some(op => op.op === 'unset' && op.path.join('.') === 'providers.google.apiKeyEnv')) {
+          view.user = { providers: { google: {} } }
+          view.value = view.user
+          props.snapshot.rows = props.snapshot.rows.map(r => ({ ...r, apiKeyEnv: undefined, derivedCredential: r.credential }))
+        }
+        props.snapshot.namespaces.set(ns, view)
+        return { kind: 'written', view }
+      },
       async storeCredential(ref) { calls.push(['store', ref]); return undefined },
       async removeCredential(ref) { calls.push(['remove', ref]); return undefined },
-      async discoverModels(ns, request) { calls.push(['discover', request]); return { kind: 'found', models: [{ id: 'gemini-a', name: 'Gemini A' }, { id: 'gemini-b', name: 'Gemini B' }] } },
+      async discoverModels(ns, request) { calls.push(['discover', request]); return ops.discover?.() ?? { kind: 'found', models: [{ id: 'gemini-a', name: 'Gemini A' }, { id: 'gemini-b', name: 'Gemini B' }] } },
       async discoverLive(provider) { calls.push(['live', provider]); return ops.live ?? { ok: true, models: [{ id: 'gemini-b' }, { id: 'gemini-new' }], url: 'https://generativelanguage.googleapis.com/v1beta/models', at: 0, acceptsUnlisted: true } },
       async setDefaultModel(provider, model) { calls.push(['default', provider, model]); return { ok: true } },
-      async check() { calls.push(['check']); return { ok: true, model: 'gemini-a', ms: 10 } },
+      async check() { calls.push(['check']); return ops.check?.() ?? { ok: true, model: 'gemini-a', ms: 10 } },
     },
-    store: { async load() { calls.push(['load']) }, setCheck() {}, getSnapshot: () => props.snapshot },
+    store: { async load() { calls.push(['load']) }, setCheck(provider, result) { ops.result?.(result) }, getSnapshot: () => props.snapshot },
   }
   const react = client.react
   react.mount(react.React.createElement(client.get(component), { app, go() {}, back() {}, ...props }))
@@ -65,7 +78,7 @@ const detail = (t0, row, ops) => {
   return open(t0, 'ProviderDetail', { snapshot, row, namespace: snapshot.namespaces.get('llm-pi-ai') }, ops)
 }
 
-test('已保存的密钥只显示打码预览；点「清除」后检查连接禁用，保存时先删凭据、再去掉派生的凭据名', async (t0) => {
+test('已保存的密钥只显示打码预览；点「清除」后检查连接禁用，保存时先去掉派生的凭据名再删凭据', async (t0) => {
   const { react, calls } = detail(t0, googleRow())
   await react.settle()
   assert.equal(keyInput(react).props.placeholder, 'AIzaS••••••••k9Qw')
@@ -73,16 +86,17 @@ test('已保存的密钥只显示打码预览；点「清除」后检查连接�
   assert.equal(button(react, 'check').props.disabled, false)
   react.fire(react.one(node => node.type === 'button' && textOf(node) === 'keyClear', '「清除」'), 'onClick')
   await react.settle()
-  assert.equal(keyInput(react).props.disabled, true)
+  // fix#392：清除后输入框照样能输入，只有清除已经执行过才禁用。
+  assert.equal(keyInput(react).props.disabled, false)
   assert.equal(button(react, 'check').props.disabled, true)
   assert.ok(react.all(node => textOf(node) === 'keyCheckPending').length > 0)
   calls.length = 0
   react.fire(button(react, 'save'), 'onClick')
   await react.settle()
-  assert.deepEqual(calls.filter(call => call[0] !== 'load'), [['remove', 'GOOGLE_API_KEY'], ['write', ['unset providers.google.apiKeyEnv']]])
+  assert.deepEqual(calls.filter(call => call[0] !== 'load'), [['write', ['unset providers.google.apiKeyEnv']], ['remove', 'GOOGLE_API_KEY']])
 })
 
-test('清除后写配置失败：说明凭据已清除，再点「保存」只补写配置', async (t0) => {
+test('清除时写配置失败保留凭据，重试成功才删除', async (t0) => {
   let fail = true
   const { react, calls } = detail(t0, googleRow(), { write: () => (fail ? { kind: 'refused', message: 'disk full' } : undefined) })
   await react.settle()
@@ -91,13 +105,12 @@ test('清除后写配置失败：说明凭据已清除，再点「保存」只�
   calls.length = 0
   react.fire(button(react, 'save'), 'onClick')
   await react.settle()
-  assert.ok(react.all(node => node.props?.role === 'alert' && textOf(node) === 'keyRemoveApplied').length > 0)
-  assert.equal(button(react, 'close').props.disabled, false)
+  assert.equal(calls.some(call => call[0] === 'remove'), false)
   fail = false
   calls.length = 0
   react.fire(button(react, 'save'), 'onClick')
   await react.settle()
-  assert.equal(calls.some(call => call[0] === 'remove'), false)
+  assert.equal(calls.some(call => call[0] === 'remove'), true)
   assert.deepEqual(calls.find(call => call[0] === 'write'), ['write', ['unset providers.google.apiKeyEnv']])
 })
 
@@ -254,4 +267,120 @@ test('目录协议不统一的提供商：只在提供商返回的行写明不�
   assert.equal(plus.length, 1)
   assert.equal(plus[0].props.disabled, true)
   assert.equal(react.all(node => node.type === 'ui.Button' && textOf(node) === 'pickAddAll').length, 0)
+})
+
+test('清除草稿在保存前重读凭据，引用改变或新增共用者时不写入', async t0 => {
+  for (const shared of [true, false]) {
+    const row = googleRow({ apiKeyEnv: 'OLD' })
+    const snapshot = snapshotOf([row], { google: { apiKeyEnv: 'OLD' } })
+    const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row, namespace: snapshot.namespaces.get('llm-pi-ai') })
+    await react.settle()
+    react.fire(react.one(node => node.type === 'button' && textOf(node) === 'keyClear'), 'onClick')
+    await react.settle()
+    snapshot.rows = shared ? [row, { ...row, entry: { provider: 'other' } }] : [googleRow({ apiKeyEnv: 'NEW' })]
+    react.fire(button(react, 'save'), 'onClick')
+    await react.settle()
+    assert.deepEqual(calls.filter(([op]) => ['write', 'remove'].includes(op)), [])
+  }
+})
+
+test('改地址后禁用检查，保存清空旧结果且忽略在途检查', async t0 => {
+  const pending = Promise.withResolvers()
+  const results = []
+  const { react } = detail(t0, googleRow(), { check: () => pending.promise, result: value => results.push(value) })
+  await react.settle()
+  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc'), 'onClick')
+  await react.settle()
+  const change = value => react.fire(react.one(node => node.type === 'input' && node.props.id === 'dms-url-google'), 'onChange', { target: { value } })
+  change('https://other.example/v1')
+  await react.settle()
+  assert.equal(button(react, 'check').props.disabled, true)
+  change('')
+  await react.settle()
+  react.fire(button(react, 'check'), 'onClick')
+  change('https://other.example/v1')
+  await react.settle()
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  pending.resolve({ ok: true })
+  await react.settle()
+  assert.deepEqual(results, [undefined])
+})
+
+test('修改地址后旧发现结果不能设置协议或打开候选列表', async t => {
+  const pending = Promise.withResolvers()
+  const { react, client } = open(t, 'CustomStep', { snapshot: snapshotOf([], {}), initialName: 'Moss' }, { discover: () => pending.promise })
+  const edit = async value => {
+    react.fire(react.one(node => node.type === 'input' && node.props.id === 'dms-custom-url'), 'onChange', { target: { value } })
+    await react.settle()
+  }
+  await edit('https://first.example/v1')
+  react.fire(button(react, 'fetchModels'), 'onClick')
+  await react.settle()
+  await edit('https://second.example/v1beta')
+  pending.resolve({ kind: 'found', models: [{ id: 'stale' }] })
+  await react.settle()
+  assert.equal(react.instancesOf(client.get('ModelPicker')).length, 0)
+  assert.ok(react.all(node => textOf(node) === 'protocolNeedsKey').length > 0)
+})
+
+for (const change of ['手选协议', '改密钥', '自动识别']) {
+  test('详情页发现模型时' + change + '，仅采纳当前请求结果', async t0 => {
+    const row = { ...googleRow(), entry: { ...googleRow().entry, declared: true } }
+    const snapshot = snapshotOf([row], { google: {
+      api: 'openai-completions', apiKeyEnv: row.apiKeyEnv, baseURL: 'https://relay.example/v1', models: [{ id: 'm1' }],
+    } })
+    const pending = Promise.withResolvers()
+    let attempts = 0
+    const { react, client } = open(t0, 'ProviderDetail', { snapshot, row, namespace: snapshot.namespaces.get('llm-pi-ai') }, {
+      discover: () => ++attempts === 1 ? { kind: 'refused', message: 'endpoint answered 404' } : pending.promise,
+    })
+    await react.settle()
+    react.fire(react.one(n => n.props.className === 'dms-disc'), 'onClick')
+    await react.settle()
+    react.fire(button(react, 'fetchModels'), 'onClick')
+    await react.settle()
+    assert.equal(attempts, 2)
+    const select = () => react.one(n => n.type === 'select' && n.props.id === 'dms-protocol-google')
+    if (change === '手选协议') {
+      react.fire(react.one(n => n.type === 'button' && textOf(n) === 'changeProtocol'), 'onClick')
+      await react.settle()
+      react.fire(select(), 'onChange', { target: { value: 'google-generative-ai' } })
+    } else if (change === '改密钥') react.fire(keyInput(react), 'onChange', { target: { value: 'fixture' } })
+    await react.settle()
+    pending.resolve({ kind: 'found', models: [{ id: 'm2' }] })
+    await react.settle()
+    if (change === '手选协议') assert.equal(select().props.value, 'google-generative-ai')
+    assert.equal(react.instancesOf(client.get('ModelPicker')).length, change === '自动识别' ? 1 : 0)
+  })
+}
+
+test('FW3-30 重试次数取消后恢复基线输入值', async t => {
+  const row = googleRow()
+  const snapshot = snapshotOf([row], { google: { apiKeyEnv: row.apiKeyEnv, retryPolicy: { mode: 'normal', maxRetries: 3 } } })
+  const { react } = open(t, 'ProviderDetail', { snapshot, row, namespace: snapshot.namespaces.get('llm-pi-ai') })
+  await react.settle()
+  react.fire(react.one(n => n.props.className === 'dms-disc'), 'onClick')
+  await react.settle()
+  const input = () => react.one(n => n.props.id === 'dms-retry-google-maxRetries')
+  react.fire(input(), 'onChange', { target: { value: '12' } })
+  await react.settle()
+  react.fire(button(react, 'cancel'), 'onClick')
+  await react.settle()
+  assert.equal(input().props.value, '3')
+})
+
+test('FW3-44 清空自定义地址后使用同一有效地址发现并显示来源', async t => {
+  const row = { ...googleRow(), entry: { ...googleRow().entry, declared: true } }
+  const baseURL = 'https://relay.example/v1'
+  const snapshot = snapshotOf([row], { google: { api: 'openai-completions', baseURL, models: [{ id: 'm' }] } })
+  const { client, react, calls } = open(t, 'ProviderDetail', { snapshot, row, namespace: snapshot.namespaces.get('llm-pi-ai') })
+  await react.settle()
+  react.fire(react.one(n => n.props.className === 'dms-disc'), 'onClick')
+  await react.settle()
+  react.fire(react.one(n => n.props.id === 'dms-url-google'), 'onChange', { target: { value: '' } })
+  await react.settle()
+  const result = await react.instancesOf(client.get('ModelsEditor'))[0].props.discover()
+  assert.equal(calls.find(([op]) => op === 'discover')[1].baseURL, baseURL)
+  assert.match(result.source, /relay\.example/)
 })

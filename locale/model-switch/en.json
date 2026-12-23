@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Model switch prompt",
-    "description": "When you switch models mid-session, a drawer slides out above the input box explaining that the next message reloads the whole conversation; compact first or switch back to the previous model. Changing only the reasoning effort shows nothing. After “Don’t show again”, turn it back on from the Workbench model page."
+    "description": "When you switch models mid-session and a lot has to be read again (at least about 20,000 tokens by default), a prompt above the input box says the next message re-reads the earlier conversation; compact first or switch back to the previous model. Changing only the reasoning effort shows nothing. After “Don’t show again”, turn it back on with “Prompt when switching models” next to the Settings → Models title (requires Model settings)."
   },
   "modelSwitch.body": "{model} has no cache for this conversation and must re-read the earlier ~{N} tokens, which raises the usage of the first message after switching. Compacting reduces that usage.",
   "modelSwitch.bodyBare": "{model} has no cache for this conversation and must re-read all earlier content, which raises the usage of the first message after switching. Compacting reduces that usage.",

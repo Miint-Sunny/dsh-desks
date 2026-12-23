@@ -1,16 +1,12 @@
-/**
- * 审阅面板（feat#189）的纯函数：标签地址和入口参数、范围菜单、各范围能做的操作（设计说明第 3 节的表）、
- * 全部回退的确认、错误码对文案、审查发现挂在哪个文件、评论消息、相对时间、选提交。不碰 DOM 和网络。
- */
-import { reviewCommentEntries } from '../../lib/review/copy.js'
+/** 审阅面板的 Git 范围、操作、评论消息、相对时间和选提交。不碰 DOM 和网络。 */
+import { reviewCommentEntries, reviewMessageCopy } from '../../lib/review/copy.js'
+import { REVIEW_PANEL_ZH } from './review-panel-copy.js'
 
 /** 审阅标签的 kind（右侧栏新标签页按它分组）和类型 id。 */
 export const REVIEW_PANEL_KIND = 'wbreview'
 export const REVIEW_PANEL_TAB_ID = 'dsh-workbench-review-panel'
 /** 一个会话一个审阅标签：地址里只有会话 id，入口要的范围走 navigation.params。 */
 const REVIEW_PANEL_PREFIX = 'dsh-resource://wbreview/session/'
-/** 本地审查报告的编号（lib/local-review-state.js 的 validReviewId）。 */
-const RP_REPORT_ID = /^wbr-[a-f0-9]{64}-[a-z0-9]{8,12}-[a-f0-9]{32}$/
 /** 四种 Git 范围，顺序就是范围菜单的顺序。 */
 export const GIT_SCOPES = ['unstaged', 'staged', 'uncommitted', 'branch']
 
@@ -45,8 +41,8 @@ const rpIsIndex = value => Number.isSafeInteger(value) && value >= 0
 /**
  * 入口带来的 navigation.params 整理成面板认得的样子；不合法的项丢掉。
  * @param {unknown} params 打开标签时给的 params：`scope`（unstaged、staged、uncommitted、branch、turn）、
- *   轮次的 `seq` 和 `turn`、分支的 `base` 和 `includeUncommitted`、官方卡片点的文件 `index`、本地审查报告 `reportId`。
- * @returns {{scope?: object, index?: number, reportId?: string}} 入口要的范围、文件下标和报告。
+ *   轮次的 `seq` 和 `turn`、分支的 `base` 和 `includeUncommitted`、官方卡片点的文件 `index`。
+ * @returns {{scope?: object, index?: number}} 入口要的范围和文件下标。
  */
 export function reviewEntryOf(params) {
   const entry = {}
@@ -59,7 +55,6 @@ export function reviewEntryOf(params) {
     entry.scope = { kind: 'turn', seq: params.seq, turn: params.turn }
   }
   if (entry.scope !== undefined && rpIsIndex(params.index)) entry.index = params.index
-  if (typeof params.reportId === 'string' && RP_REPORT_ID.test(params.reportId)) entry.reportId = params.reportId
   return entry
 }
 
@@ -123,19 +118,20 @@ const rpBlocked = reason => ({ disabled: true, reason })
 export function scopeActions({ scope, repo, diff, running }) {
   const empty = (diff?.files ?? []).every(file => file.status === 'conflict')
   const conflict = (repo?.conflicts ?? 0) > 0
+  const blockedPath = (diff?.files ?? []).some(file => file.readOnlyReason || file.unavailable)
   const gate = (...reasons) => {
     const reason = reasons.find(([when]) => when)?.[1]
     return reason === undefined ? RP_ENABLED : rpBlocked(reason)
   }
   if (scope.kind === 'unstaged') {
     return {
-      stageAll: gate([conflict, 'conflict'], [empty, 'empty']),
-      revertAll: gate([conflict, 'conflict'], [empty, 'empty'], [running, 'running']),
+      stageAll: gate([conflict, 'conflict'], [empty, 'empty'], [blockedPath, 'bad-path']),
+      revertAll: gate([conflict, 'conflict'], [empty, 'empty'], [blockedPath, 'bad-path'], [running, 'running']),
     }
   }
   if (scope.kind === 'staged') {
     return {
-      unstageAll: gate([conflict, 'conflict'], [empty, 'empty']),
+      unstageAll: gate([conflict, 'conflict'], [empty, 'empty'], [blockedPath, 'bad-path']),
       commit: gate([repo?.detached === true, 'detached'], [conflict, 'conflict'], [empty, 'empty']),
     }
   }
@@ -149,7 +145,7 @@ export function scopeActions({ scope, repo, diff, running }) {
  * @returns {{stage?: object, unstage?: object, revert?: object, reviewed?: boolean}} 操作和是否可用。
  */
 export function fileActions({ scope, file, running }) {
-  if (file.status === 'conflict') return {}
+  if (file.unavailable || file.readOnlyReason || file.status === 'conflict') return {}
   const revert = running ? rpBlocked('running') : RP_ENABLED
   if (scope.kind === 'unstaged' || scope.kind === 'uncommitted') return { stage: RP_ENABLED, revert }
   if (scope.kind === 'staged') return { unstage: RP_ENABLED }
@@ -164,7 +160,7 @@ export function fileActions({ scope, file, running }) {
  * @returns {{stage?: object, unstage?: object, revert?: object}} 操作和是否可用。
  */
 export function hunkActions({ scope, file, running }) {
-  if (file.status === 'conflict') return {}
+  if (file.typeChanged || file.unavailable || file.readOnlyReason || file.status === 'conflict') return {}
   const revert = running ? rpBlocked('running') : RP_ENABLED
   if (scope.kind === 'unstaged') return { stage: RP_ENABLED, revert }
   if (scope.kind === 'staged') return { unstage: RP_ENABLED }
@@ -222,90 +218,39 @@ export function reviewErrorKey(code, action, detail) {
   return Object.hasOwn(RP_ERROR_KEYS, code) ? RP_ERROR_KEYS[code] : 'rp.err.unknown'
 }
 
-function findingFiles(files) {
-  const byPath = new Map(files.map(file => [file.path, file]))
-  for (const file of files) if (file.oldPath !== undefined && !byPath.has(file.oldPath)) byPath.set(file.oldPath, file)
-  return byPath
-}
-
-/** @returns {'old' | 'new'} 发现引用的是原文件还是修改后的文件。 */
-export function findingSide(file, finding) {
-  return file.status === 'deleted' || file.oldPath === finding.path ? 'old' : 'new'
-}
-
-function findingLine(file, finding) {
-  if (file === undefined || file.binary || file.tooLarge) return undefined
-  const side = findingSide(file, finding)
-  for (const hunk of file.hunks ?? []) {
-    const line = hunk.lines.find(item => item[side] === finding.line)
-    if (line !== undefined) return { side, text: line.text }
-  }
-  return undefined
-}
-
-/** 报告范围的差异里能看到的发现行，用来核对其他范围是否显示同一行。 */
-export function reportFindingLines(report, files) {
-  const byPath = findingFiles(files)
-  return new Map(report.findings.map(finding => [finding.id, findingLine(byPath.get(finding.path), finding)]))
-}
-
 /**
- * @param {{findings: object[]} | undefined} report 本地审查报告。
- * @param {{path: string}[]} files 当前仓库和范围的文件。
- * @param {Map<string, {side: string, text: string} | undefined>} [sourceLines] 其他范围须核对的报告原文。
- * @returns {{byFile: Map<string, object[]>, outside: object[]}} 文件里的发现，以及在当前范围外、未忽略的发现。
+ * 改动审阅回退、撤销失败时的一句话。宿主回的是错误码和参数（lib/review/service.js），这里按界面语言取字。
+ * @param {Function} t 界面词典。
+ * @param {{code: string, params?: object}} failure 错误码和参数。
+ * @returns {string} 显示的文字；连不上时说连接断了，没见过的码把码写进去。
  */
-export function placeFindings(report, files, sourceLines) {
-  const byFile = new Map()
-  const outside = []
-  if (report === undefined || report === null) return { byFile, outside }
-  const paths = findingFiles(files)
-  for (const finding of report.findings ?? []) {
-    const file = paths.get(finding.path)
-    const source = sourceLines?.get(finding.id)
-    const displayed = source === undefined ? undefined : findingLine(file, finding)
-    if (file === undefined || (sourceLines !== undefined && (displayed === undefined || displayed.side !== source.side || displayed.text !== source.text))) {
-      if (finding.status !== 'ignored') outside.push(finding)
-      continue
-    }
-    if (!byFile.has(file.path)) byFile.set(file.path, [])
-    byFile.get(file.path).push(finding)
-  }
-  return { byFile, outside }
+export function turnFailureText(t, { code, params = {} }) {
+  if (code === 'network') return t('review.disconnected')
+  const one = code === 'conflict-lines' && params.start === params.end
+  const key = `rp.turn.${one ? 'conflict-line' : code}`
+  if (!Object.hasOwn(REVIEW_PANEL_ZH, key)) return t('rp.err.unknown', { code })
+  return t(key, one ? { ...params, line: params.start } : params)
 }
 
 /**
- * 报告审的是哪个范围：未提交的审查对「未提交」；和分支比的审查比的是合并基准到工作区，对「分支」并含未提交的修改。
- * @param {{selection: {mode: string, base: string | null}}} report 本地审查报告。
- * @returns {object} 面板的范围。
+ * 一条回退指代的是什么。没记行区间的记录显示存下的说法。
+ * @param {Function} t 界面词典。
+ * @param {{description: string, range?: {start: number, end: number} | null}} revert state 路由回答的一条回退。
+ * @returns {string} 「整个文件」「第 3–7 行这一处」这样的说法。
  */
-export function reportScope(report) {
-  const selection = report?.selection
-  if (selection?.mode === 'branch') return { kind: 'branch', base: selection.base.replace(/^refs\/heads\//, ''), includeUncommitted: true }
-  return { kind: 'uncommitted' }
+export function revertWhat(t, { description, range }) {
+  if (range === undefined) return description
+  if (range === null) return t('rp.what.file')
+  return range.start === range.end ? t('rp.what.line', { line: range.start }) : t('rp.what.lines', range)
 }
 
 /**
- * 顶上一栏的各等级条数：忽略的不算。
- * @param {{severity: string, status: string}[]} findings 发现。
- * @returns {{high: number, medium: number, low: number}} 各等级条数。
- */
-export function severityCounts(findings) {
-  const counts = { high: 0, medium: 0, low: 0 }
-  for (const finding of findings) {
-    if (finding.status !== 'ignored' && Object.hasOwn(counts, finding.severity)) counts[finding.severity] += 1
-  }
-  return counts
-}
-
-/**
- * Git 范围的评论拼成一条消息（给模型看，中文，句式照 lib/review/copy.js 的 composeReviewMessage）：
- * 开头说是哪个范围的改动，评论按文件和行号排好，每条带那一行的原文。
- * @param {{scopeText: string, comments: {scopeText?: string, display: string, line: number, side?: string, detached?: boolean, snippet: string, text: string}[]}} input
- *   评论保留添加时的比较范围，例如「分支 feat/x 上提交 a1b2c3d 的改动」。
+ * Git 范围的评论拼成一条消息，跟着界面语言：开头说是哪个范围的改动，评论按文件和行号排好，每条带那一行的原文。
+ * @param {{locale?: 'zh' | 'en', scopeText: string, scopeRef?: {scope: object, branch: string | null}, comments: {scopeText?: string, scopeRef?: {scope: object, branch: string | null}, display: string, line: number, side?: string, detached?: boolean, snippet: string, text: string}[]}} input
+ *   评论保留添加时的比较范围；scopeText 和 scopeRef 是现在显示的范围。没带 scopeRef、范围又不是现在这个的评论，开头用它记下的说法。
  * @returns {string | undefined} 消息全文；没有评论时 undefined，调用方不该发。
  */
-export function composeScopeMessage({ scopeText, comments }) {
+export function composeScopeMessage({ locale, scopeText, scopeRef, comments }) {
   if (comments.length === 0) return undefined
   const byScope = new Map()
   for (const comment of comments) {
@@ -313,26 +258,29 @@ export function composeScopeMessage({ scopeText, comments }) {
     if (!byScope.has(scope)) byScope.set(scope, [])
     byScope.get(scope).push(comment)
   }
-  return [...byScope].map(([scope, items]) => `请按下面的评论修改${scope}：\n\n${reviewCommentEntries(items)}`).join('\n\n')
+  return [...byScope].map(([scope, items]) => {
+    const ref = items.find(item => item.scopeRef !== undefined)?.scopeRef ?? (scope === scopeText ? scopeRef : undefined)
+    const name = ref === undefined ? scope : scopeMessageText(ref.scope, ref.branch, locale)
+    return `${reviewMessageCopy(locale).scopeHeader(name, items.length)}\n\n${reviewCommentEntries(items, locale)}`
+  }).join('\n\n')
 }
 
 /**
- * 消息开头说的是哪个范围的改动（给模型看，中文，和 composeReviewMessage 一样不随界面语言变）。
+ * 消息开头说的是哪个范围的改动。评论也记下中文的这个说法，换了范围靠它认；那一份不随界面语言变，否则切换语言后评论会从原来的行上脱开。
  * @param {object} scope Git 范围。
  * @param {string | null} branch 当前分支名；游离的 HEAD 时 null。
+ * @param {'zh' | 'en'} [locale] 界面语言。
  * @returns {string} 「未暂存的改动」「分支 feat/x 相对 main 的改动」「分支 feat/x 上提交 a1b2c3d 的改动」这样的说法。
  */
-export function scopeMessageText(scope, branch) {
-  if (scope.kind === 'unstaged') return '未暂存的改动'
-  if (scope.kind === 'staged') return '已暂存的改动'
-  if (scope.kind === 'uncommitted') return '未提交的改动'
-  const where = branch === null ? 'HEAD' : `分支 ${branch}`
+export function scopeMessageText(scope, branch, locale) {
+  const copy = reviewMessageCopy(locale)
+  if (Object.hasOwn(copy.scopes, scope.kind)) return copy.scopes[scope.kind]
+  const where = branch === null ? 'HEAD' : copy.branch(branch)
   if (scope.from !== undefined && scope.to !== undefined) {
     const short = sha => sha.slice(0, 7)
-    const commits = scope.from === scope.to ? short(scope.from) : `${short(scope.from)}…${short(scope.to)}`
-    return `${where} 上提交 ${commits} 的改动`
+    return scope.from === scope.to ? copy.commit(where, short(scope.from)) : copy.commits(where, `${short(scope.from)}…${short(scope.to)}`)
   }
-  return `${where} 相对 ${scope.base} 的改动${scope.includeUncommitted === true ? '（含未提交的修改）' : ''}`
+  return (scope.includeUncommitted === true ? copy.baseWorktree : copy.base)(where, scope.base)
 }
 
 const RP_MINUTE = 60_000

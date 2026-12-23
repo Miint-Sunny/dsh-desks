@@ -1,0 +1,50 @@
+- insert:
+    - id: dsh-session-desk-bundle-guard
+      name: 'dsh-session-desk/bundle-guard'
+      group: true
+      config: []
+    - id: dsh-session-desk-bundle-status
+      name: 'dsh-session-desk/bundle-guard'
+      inject: [dsh-session-desk.bundle-state]
+      config: { bundle: dsh-session-desk, report: true }
+    - id: dsh-session-desk-bundle
+      name: cordis:group
+      group: true
+      inject: [dsh-session-desk.bundle-allowed]
+      config: []
+- id: dsh-session-desk-bundle
+  insert:
+    - id: dsh-session-desk-single-root
+      name: 'dsh-session-desk'
+    - id: dsh-workbench-tasks
+      name: 'dsh-session-desk/tasks'
+    - id: dsh-workbench-notify
+      name: 'dsh-session-desk/notify'
+    - id: dsh-workbench-rerun
+      name: 'dsh-session-desk/rerun'
+    - id: dsh-workbench-reply
+      name: 'dsh-session-desk/reply'
+    - id: dsh-workbench-find
+      name: 'dsh-session-desk/find'
+    - id: dsh-workbench-organize
+      name: 'dsh-session-desk/organize'
+    - id: dsh-workbench-checkpoints
+      name: 'dsh-session-desk/checkpoints'
+    - id: dsh-workbench-keep-awake
+      name: 'dsh-session-desk/keep-awake'
+    - id: dsh-workbench-command-palette
+      name: 'dsh-session-desk/command-palette'
+    - id: dsh-workbench-attention
+      name: 'dsh-session-desk/attention'
+    - id: dsh-workbench-turn-nav
+      name: 'dsh-session-desk/turn-nav'
+    - id: dsh-workbench-session-cards
+      name: 'dsh-session-desk/session-cards'
+    - id: dsh-workbench-session-title
+      name: 'dsh-session-desk/session-title'
+    - id: dsh-workbench-busy
+      name: 'dsh-session-desk/busy'
+    - id: dsh-workbench-session-keys
+      name: 'dsh-session-desk/session-keys'
+    - id: dsh-workbench-ask
+      name: 'dsh-session-desk/ask'

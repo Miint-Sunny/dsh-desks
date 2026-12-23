@@ -31,18 +31,6 @@ export function modelDataIncomplete(model, catalogIds) {
 }
 
 /**
- * 列表接口的地址，只用来告诉用户「列表从哪来」。算法照 DSH discovery.ts 的 listingUrl（去掉分页参数），和宿主端 lib/discover.js 的同名函数一致。
- * @param {string} baseURL API 地址。
- * @param {string} api 协议。
- * @returns {string} 地址。
- */
-export function listingUrl(baseURL, api) {
-  const base = baseURL.trim().replace(/\/+$/, '')
-  if (api !== 'anthropic-messages') return `${base}/models`
-  return `${base.endsWith('/v1') ? base.slice(0, -3) : base}/v1/models`
-}
-
-/**
  * 这次失败要不要换一种协议再问：被拒、找不到接口、回答不是列表时换；连不上、超时就不换（换了也连不上，只会多等）。
  * @param {string} message DSH 的报错原文。
  * @returns {boolean} 换的时候为 true。

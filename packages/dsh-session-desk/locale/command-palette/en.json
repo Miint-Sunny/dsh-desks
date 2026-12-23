@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Command palette",
+    "description": "Search sessions, actions, both sidebars, and commands; commands are added to the composer and not sent."
+  }
+}

@@ -4,9 +4,8 @@
  * `ctx.uiConversation.events.register` 加一个事件定义（认官方 submittedPlan 的三种事件，只带
  * callId，不自己解析计划正文），`conversation.chat.node` 插槽按节点的 kind 渲染；正文从官方
  * `turnDataSource(轮次, 'submitted-plan')` 按 callId 取，和官方「打开计划」卡片同一个数据源。
- * 节点站在轮这一级（groupTree 'turn'），这一轮结束后不会被折叠进「已完成」。官方的紧凑卡片、
- * 待审面板、右侧栏 PlanPreview、「查看全文」一律不动；这一行是追加，插件页关掉即撤挂载，
- * 官方样子完整恢复。
+ * 节点站在轮这一级（groupTree 'turn'），这一轮结束后不会被折叠进「已完成」。待审时按调用号
+ * 让出官方轮尾卡和自动侧栏 opener，仍保留官方的手动打开入口；数据缺失时官方展示照常回退。
  */
 import { mountModuleStyle } from './style.js'
 
@@ -15,9 +14,7 @@ const PLAN_INJECT = ['sessions', 'uiConversation']
 
 /** 本功能的中文界面文字（都是 DSH 词典里已有的叫法）。 */
 export const PLAN_ZH = {
-  'plan.row': '计划',
   'plan.state.pending': '计划待审',
-  'plan.state.approved': '已批准',
   'plan.expand': '展开',
   'plan.collapse': '收起',
   'plan.copy': '复制',
@@ -30,9 +27,7 @@ export const PLAN_ZH = {
 
 /** 本功能的英文界面文字，键和 PLAN_ZH 一一对应。 */
 export const PLAN_EN = {
-  'plan.row': 'Plan',
   'plan.state.pending': 'Plan review',
-  'plan.state.approved': 'Approved',
   'plan.expand': 'Expand',
   'plan.collapse': 'Collapse',
   'plan.copy': 'Copy',
@@ -44,16 +39,10 @@ export const PLAN_EN = {
 }
 
 const PLAN_CSS = `
-.dwb-plan{--dwb-plan-fill:var(--dsw-static-neutral-50);box-sizing:border-box;width:100%;min-width:0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dwb-plan-fill);overflow:hidden}
-body[data-ds-dark-theme] .dwb-plan{--dwb-plan-fill:var(--dsw-static-neutral-850)}
+.dwb-plan{box-sizing:border-box;width:100%;min-width:0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);overflow:hidden}
 .dwb-plan+.dwb-plan{margin-top:10px}
 .dwb-plan-head{display:flex;align-items:center;gap:8px;padding:10px 14px;color:var(--dsw-alias-label-secondary)}
-.dwb-plan-head>svg{flex:none}
-.dwb-plan-eyebrow{flex:none;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-.dwb-plan-title{flex:1 1 auto;min-width:0;font-size:14px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dwb-plan-state{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);white-space:nowrap}
-.dwb-plan-state[data-tone=approved]{color:var(--dsw-alias-state-success-primary)}
-.dwb-plan-state>svg{flex:none}
 .dwb-plan-body{padding:2px 16px 14px;color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.75;overflow-wrap:anywhere}
 .dwb-plan-body[data-collapsed]{box-sizing:content-box;max-height:176px;overflow-y:auto;overscroll-behavior:contain}
 .dwb-plan-foot{display:flex;justify-content:center;padding:0 14px 10px}
@@ -62,8 +51,17 @@ body[data-ds-dark-theme] .dwb-plan{--dwb-plan-fill:var(--dsw-static-neutral-850)
 /** 正文高过这个值才收起（CSS 像素）：样稿第一节的短计划实测 404，不收；第四节的长计划要收。收起后限高 176。 */
 const PLAN_ROLLUP_HEIGHT = 480
 
-/** exit_plan_mode 同意时工具结果的开头。结果只有这段文字没有结构化字段；文案变了只是不显示「已批准」，不会说错。 */
-const PLAN_APPROVED_RESULT = 'Plan approved'
+const PLAN_NODE_KIND = 'dsh-workbench-plan'
+const OFFICIAL_PLAN_MODULE = '@deepseek-ai/dsh-client-ui-plan'
+const OFFICIAL_PLAN_TAIL = 'conversation.chat.turnTail'
+const OFFICIAL_PLAN_REVIEW_ACTIONS = 'conversation.plan-review.actions'
+const OFFICIAL_PLAN_SLOT_ID = OFFICIAL_PLAN_MODULE
+
+const NO_CHAT_SUBSCRIBE = () => () => {}
+const NO_CHAT_SNAPSHOT = () => undefined
+const NO_STATUS_SUBSCRIBE = () => () => {}
+const EMPTY_STATUS = new Map()
+const NO_STATUS_SNAPSHOT = () => EMPTY_STATUS
 
 /**
  * 一个事件是不是提交计划。照官方 dsh-client-ui-plan 的 submittedPlan 认的三种事件
@@ -109,7 +107,7 @@ export function planRollupState(height, expanded) {
  * @param {{locations: {getTurn: Function}, nodes: {get: Function}}} snapshot useChat 的 ChatSnapshot。
  * @param {number} turn 计划所在的轮次号。
  * @param {string} callId 工具调用 id。
- * @returns {'open' | 'approved' | 'closed'} 还没有结果、同意了、结束了但没同意（包括这一轮找不到这次调用）。
+ * @returns {'open' | 'closed'} 还没有结果或已经结束（包括这一轮找不到这次调用）。
  */
 export function planOutcomeOf(snapshot, turn, callId) {
   for (const key of snapshot.locations.getTurn(turn)) {
@@ -117,26 +115,153 @@ export function planOutcomeOf(snapshot, turn, callId) {
     const root = node?.kind === 'tool-call' ? node.data.root : undefined
     if (root === undefined || root.callId !== callId) continue
     if (root.kind !== 'tool-result') return 'open'
-    const text = root.content[0]?.text
-    return root.isError !== true && typeof text === 'string' && text.startsWith(PLAN_APPROVED_RESULT) ? 'approved' : 'closed'
+    return 'closed'
   }
   return 'closed'
 }
 
 /**
- * 头部的状态词。只说确定的事：结束了但没同意的计划不写状态。
- * @param {'open' | 'approved' | 'closed'} outcome planOutcomeOf 的结果。
- * @param {boolean} reviewing 这个会话正在等计划审阅。
- * @returns {{key: string, tone: 'pending' | 'approved'} | undefined} 词典键和样子；没有状态时 undefined。
+ * 头部只显示对应调用仍待审的状态。
+ * @param {'open' | 'closed'} outcome planOutcomeOf 的结果。
+ * @param {string | undefined} pendingCallId 当前等待审阅的工具调用号。
+ * @param {string} callId 这份计划的工具调用号。
+ * @returns {{key: string, tone: 'pending'} | undefined} 词典键和样子；没有状态时 undefined。
  */
-export function planViewState(outcome, reviewing) {
-  if (outcome === 'approved') return { key: 'plan.state.approved', tone: 'approved' }
-  return outcome === 'open' && reviewing ? { key: 'plan.state.pending', tone: 'pending' } : undefined
+export function planViewState(outcome, pendingCallId, callId) {
+  return outcome === 'open' && pendingCallId === callId
+    ? { key: 'plan.state.pending', tone: 'pending' }
+    : undefined
+}
+
+/**
+ * Whether the exact submitted plan already renders as a full-text workbench node.
+ * Unknown snapshots, missing Nodes, unsupported locations, and unavailable plan
+ * projections all preserve the official plan UI.
+ * @param {object | undefined} snapshot Chat snapshot.
+ * @param {string | undefined} callId Submitted-plan invocation identity.
+ * @returns {boolean} Whether the corresponding full-text card can render.
+ */
+export function hasInlinePlan(snapshot, callId) {
+  if (typeof callId !== 'string' || callId === '' || snapshot?.nodes === undefined) return false
+  try {
+    const node = snapshot.nodes.values().find(value => value.kind === PLAN_NODE_KIND && value.id === callId)
+    if (node === undefined || (node.location?.kind !== 'turn' && node.location?.kind !== 'step')) return false
+    const turn = node.location.turn?.turn
+    if (!Number.isInteger(turn)) return false
+    const plans = snapshot.nodes.turnDataSource(turn, 'submitted-plan')?.getSnapshot()
+    return Array.isArray(plans) && plans.some(plan => plan.callId === callId)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Remove only the pending invocation whose full-text card is available.
+ * @param {readonly object[] | undefined} plans Official submitted plans for one turn.
+ * @param {string | undefined} pendingCallId Currently reviewed invocation.
+ * @param {boolean} inlineAvailable Whether its workbench full-text node can render.
+ * @returns {readonly object[] | undefined} Original plans with only the duplicate removed.
+ */
+export function plansAfterReviewDeduplication(plans, pendingCallId, inlineAvailable) {
+  if (!Array.isArray(plans) || !inlineAvailable || typeof pendingCallId !== 'string' || pendingCallId === '') return plans
+  if (!plans.some(plan => plan.callId === pendingCallId)) return plans
+  return plans.filter(plan => plan.callId !== pendingCallId)
+}
+
+/** Read the official Chat observable for one Session without touching transcript internals. */
+function planChat(ctx, sessionId) {
+  try {
+    const binding = ctx.sessions.binding(sessionId)
+    return binding === undefined ? undefined : ctx.uiConversation.binding(binding).target('chat')
+  } catch {
+    return undefined
+  }
+}
+
+/** Read a Session-bound official slot registration and its injected capability as a shadow. */
+function shadowOfficialPlanSlot(ctx, name, componentFactory) {
+  let official
+  let disposeShadow
+  const reconcile = () => {
+    const next = ctx.slots.entries(name).find(entry =>
+      entry.module === OFFICIAL_PLAN_MODULE && entry.options.id === OFFICIAL_PLAN_SLOT_ID)
+    if (next === official) return
+    disposeShadow?.()
+    disposeShadow = undefined
+    official = next
+    // A child declaration belongs to its original entry and cannot be declared twice.
+    if (official === undefined || official.children !== undefined) return
+    const { id, order, label, priority } = official.options
+    disposeShadow = ctx.slots.register({
+      name,
+      id,
+      order,
+      label,
+      priority: (priority ?? 0) - 1,
+      ...(official.locale === undefined ? {} : { locale: official.locale }),
+      ...(official.inject === undefined ? {} : { inject: official.inject }),
+      ...(official.store === undefined ? {} : { store: official.store }),
+    }, componentFactory(ctx, official))
+  }
+  return ctx.slots.inject(name, () => {
+    const unsubscribe = ctx.slots.subscribe(name, reconcile)
+    reconcile()
+    return () => {
+      unsubscribe()
+      disposeShadow?.()
+      disposeShadow = undefined
+      official = undefined
+    }
+  })
+}
+
+/** React hook over the Session's plan projection snapshot, used by slot shadows. */
+function usePlanSnapshot(ctx, sessionId) {
+  const chat = planChat(ctx, sessionId)
+  return React.useSyncExternalStore(
+    chat?.subscribe ?? NO_CHAT_SUBSCRIBE,
+    chat?.getSnapshot ?? NO_CHAT_SNAPSHOT,
+    chat?.getSnapshot ?? NO_CHAT_SNAPSHOT,
+  )
+}
+
+/** Wrap the official turn-tail list, omitting just the pending plan already visible inline. */
+function PlanCardsWithoutInlineDuplicate({ ctx, Original, ...props }) {
+  const snapshot = usePlanSnapshot(ctx, props.sessionId)
+  const statusSource = ctx.uiSession?.sessionStatus
+  const status = React.useSyncExternalStore(
+    statusSource?.subscribe ?? NO_STATUS_SUBSCRIBE,
+    statusSource?.getSnapshot ?? NO_STATUS_SNAPSHOT,
+    statusSource?.getSnapshot ?? NO_STATUS_SNAPSHOT,
+  )
+  const pending = status.get(props.sessionId)?.pendingInteraction
+  const pendingCallId = pending?.kind === 'plan-review' ? pending.callId : undefined
+  const turnKey = String(props.turn.turn)
+  const usePlans = key => {
+    const plans = props.usePlans(key)
+    if (key !== turnKey) return plans
+    return plansAfterReviewDeduplication(plans, pendingCallId, hasInlinePlan(snapshot, pendingCallId))
+  }
+  return h(Original, { ...props, usePlans })
+}
+
+/** Keep the official manual plan link while stopping its automatic duplicate sidebar open. */
+function PlanReviewActionWithoutAutoOpen({ ctx, Original, ...props }) {
+  const snapshot = usePlanSnapshot(ctx, props.sessionId)
+  if (!hasInlinePlan(snapshot, props.review?.callId)) return h(Original, props)
+  const t = props.t
+  return h(ui.Button, {
+    variant: 'ghost',
+    size: 'sm',
+    title: t('preview.open'),
+    'aria-label': t('preview.open'),
+    onClick: () => props.openReview(props.review, props.requestKey),
+  }, t('preview.full'))
 }
 
 /** 计划全文的事件定义：提交计划一落盘就在对话流里占一个位置，正文按 callId 现取。 */
 export const planDefinition = {
-  kind: 'dsh-workbench-plan',
+  kind: PLAN_NODE_KIND,
   target: 'chat',
   match: (event) => {
     const plan = submittedPlanOf(event)
@@ -169,7 +294,10 @@ export const planDefinition = {
 function PlanCard({ app, plan, turn, useChat, useSessionStatus, sessionId }) {
   const { t } = app
   const outcome = useChat(snapshot => planOutcomeOf(snapshot, turn, plan.callId))
-  const reviewing = useSessionStatus(map => map.get(sessionId)?.pendingInteraction?.kind === 'plan-review')
+  const pendingCallId = useSessionStatus(map => {
+    const pending = map.get(sessionId)?.pendingInteraction
+    return pending?.kind === 'plan-review' ? pending.callId : undefined
+  })
   const [height, setHeight] = useState(0)
   const [expanded, setExpanded] = useState(false)
   const content = useRef(null)
@@ -191,16 +319,12 @@ function PlanCard({ app, plan, turn, useChat, useSessionStatus, sessionId }) {
     },
     footnotes: t('plan.footnotes'),
   }), [t])
-  const state = planViewState(outcome, reviewing)
+  const state = planViewState(outcome, pendingCallId, plan.callId)
   const rollup = planRollupState(height, expanded)
-  return h('article', { className: 'dwb-plan', 'data-plan-full-text': plan.callId, 'aria-label': plan.title },
-    h('div', { className: 'dwb-plan-head' },
-      h(ui.IconPlanOutlineRegular, { size: 16 }),
-      h('span', { className: 'dwb-plan-eyebrow' }, t('plan.row')),
-      h('span', { className: 'dwb-plan-title', title: plan.title }, plan.title),
-      state === undefined ? null : h('span', { className: 'dwb-plan-state', 'data-tone': state.tone },
-        state.tone === 'approved' ? h(ui.IconCheckCircleOutlineRegular, { size: 14 }) : h(ui.StateDot, { state: 'warning' }),
-        t(state.key))),
+  return h('article', { className: 'dwb-plan', 'data-plan-full-text': plan.callId },
+    state === undefined ? null : h('div', { className: 'dwb-plan-head' },
+      h('span', { className: 'dwb-plan-state', 'data-tone': state.tone },
+        h(ui.StateDot, { state: 'warning' }), t(state.key))),
     h('div', { className: 'dwb-plan-body', 'data-collapsed': rollup.collapsed ? '' : undefined },
       h('div', { ref: content },
         h(ui.MarkdownText, { text: plan.markdown, labels, textInteractionSource: true }))),
@@ -260,6 +384,14 @@ export function applyPlan(app) {
   const { ctx } = app
   const disposers = [mountModuleStyle('dsh-workbench-plan', PLAN_CSS)]
   disposers.push(ctx.uiConversation.events.register(planDefinition))
+  disposers.push(shadowOfficialPlanSlot(ctx, OFFICIAL_PLAN_TAIL, (context, entry) => {
+    const Original = entry.component
+    return props => h(PlanCardsWithoutInlineDuplicate, { ctx: context, Original, ...props })
+  }))
+  disposers.push(shadowOfficialPlanSlot(ctx, OFFICIAL_PLAN_REVIEW_ACTIONS, (context, entry) => {
+    const Original = entry.component
+    return props => h(PlanReviewActionWithoutAutoOpen, { ctx: context, Original, ...props })
+  }))
   disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
     {
       name: 'conversation.chat.node', key: 'dsh-workbench-plan', locale: '@miint-sunny/dsh-workbench',

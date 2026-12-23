@@ -26,18 +26,6 @@ export function parseReviewAddress(address) {
   }
 }
 
-/**
- * 点行号后的选中状态：再点同一行取消选中，点别的行换成那一行。
- * @param {{fileIndex: number, line: number} | undefined} current 当前选中的行。
- * @param {number} fileIndex 点的行所在的文件下标。
- * @param {number} line 点的行的新行号。
- * @returns {{fileIndex: number, line: number} | undefined} 新的选中状态。
- */
-export function toggleLineSelection(current, fileIndex, line) {
-  if (current !== undefined && current.fileIndex === fileIndex && current.line === line) return undefined
-  return { fileIndex, line }
-}
-
 /** 统一差异格式的行首：加号是加的行，减号是删的行，其余（空格）是上下文。 */
 const REVIEW_ADDED_LINE = /^\+/
 const REVIEW_REMOVED_LINE = /^-/
@@ -109,6 +97,15 @@ const roundCommentListeners = new Map()
 const roundCommentDrafts = new Map()
 let commentSeq = 0
 
+function commentDraftId(target) {
+  return JSON.stringify([target.id, target.fileIndex, target.line, target.side, target.anchor, target.scopeText])
+}
+
+function draftsOf(key) {
+  if (!roundCommentDrafts.has(key)) roundCommentDrafts.set(key, new Map())
+  return roundCommentDrafts.get(key)
+}
+
 function validRoundCommentTarget(target) {
   return target !== null && typeof target === 'object'
     && (Number.isSafeInteger(target.fileIndex) || typeof target.fileIndex === 'string')
@@ -125,7 +122,11 @@ export function roundCommentState(key) {
       const comments = saved.comments.filter(item => validRoundCommentTarget(item) && Number.isSafeInteger(item.id) && typeof item.text === 'string')
       const composer = validRoundCommentTarget(saved.composer?.target) && typeof saved.composer.draft === 'string' ? saved.composer : undefined
       state = { ...emptyRoundComments, comments, composer: composer?.target }
-      if (composer !== undefined) roundCommentDrafts.set(key, composer.draft)
+      const drafts = draftsOf(key)
+      for (const pair of Array.isArray(saved.drafts) ? saved.drafts : []) {
+        if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string') drafts.set(pair[0], pair[1])
+      }
+      if (composer !== undefined) drafts.set(commentDraftId(composer.target), composer.draft)
       for (const comment of comments) commentSeq = Math.max(commentSeq, comment.id)
     }
   } catch {
@@ -151,33 +152,37 @@ function persistRoundCommentState(key, state) {
     const storage = window.sessionStorage
     const slot = `${roundCommentStore}:${key}`
     const { comments, composer } = state
-    if (comments.length === 0 && composer === undefined) storage.removeItem(slot)
-    else storage.setItem(slot, JSON.stringify({ comments, composer: composer === undefined ? undefined : { target: composer, draft: roundCommentDraft(key) } }))
+    const drafts = [...draftsOf(key)]
+    if (comments.length === 0 && composer === undefined && drafts.length === 0) storage.removeItem(slot)
+    else storage.setItem(slot, JSON.stringify({ comments, drafts, composer: composer === undefined ? undefined : { target: composer, draft: roundCommentDraft(key) } }))
   } catch {
     // 存储被禁用或空间已满时，保留内存里的评论。
   }
 }
 
 export function updateRoundCommentState(key, patch, draft = '') {
-  const state = { ...roundCommentState(key), ...patch }
+  const previous = roundCommentState(key)
+  const state = { ...previous, ...patch }
   commentsByRound.set(key, state)
   if (Object.hasOwn(patch, 'composer')) {
-    if (state.composer === undefined) roundCommentDrafts.delete(key)
-    else roundCommentDrafts.set(key, draft)
+    const drafts = draftsOf(key)
+    if (previous.composer && (!state.composer || !drafts.get(commentDraftId(previous.composer)))) drafts.delete(commentDraftId(previous.composer))
+    if (state.composer && !drafts.has(commentDraftId(state.composer))) drafts.set(commentDraftId(state.composer), draft)
   }
   if (Object.hasOwn(patch, 'comments') || Object.hasOwn(patch, 'composer')) persistRoundCommentState(key, state)
   for (const listener of roundCommentListeners.get(key) ?? []) listener()
 }
 
 export function roundCommentDraft(key) {
-  return roundCommentDrafts.get(key) ?? ''
+  const { composer } = roundCommentState(key)
+  return composer ? draftsOf(key).get(commentDraftId(composer)) ?? '' : ''
 }
 
 /** 输入时只更新编辑框，避免重新绘制差异里的所有行。 */
 export function updateRoundCommentDraft(key, target, draft) {
   const state = roundCommentState(key)
   if (state.composer !== target) return
-  roundCommentDrafts.set(key, draft)
+  draftsOf(key).set(commentDraftId(target), draft)
   persistRoundCommentState(key, state)
 }
 
@@ -218,6 +223,9 @@ export function addRoundComment(key, comment) {
 export function removeRoundComment(key, fileIndex, line, id) {
   const state = roundCommentState(key)
   const comments = state.comments.filter(item => (id === undefined ? item.fileIndex !== fileIndex || item.line !== line : item.id !== id))
+  for (const item of state.comments) {
+    if (!comments.includes(item)) draftsOf(key).delete(commentDraftId(item))
+  }
   updateRoundCommentState(key, state.composer?.id === id && id !== undefined ? { comments, composer: undefined } : { comments })
 }
 
@@ -228,8 +236,22 @@ export function removeRoundComment(key, fileIndex, line, id) {
  * @returns {void}
  */
 export function clearSentRoundComments(key, sent) {
-  const left = roundComments(key).filter(item => !sent.some(done => done.id === item.id && done.text === item.text))
-  updateRoundCommentState(key, { comments: left })
+  const state = roundCommentState(key)
+  const drafts = draftsOf(key)
+  let composer = state.composer
+  const left = state.comments.filter(item => {
+    if (!sent.some(done => done.id === item.id && done.text === item.text)) return true
+    const previous = commentDraftId(item), draft = drafts.get(previous)
+    drafts.delete(previous)
+    const { id, text, ...target } = item
+    if (draft && draft !== text) {
+      const line = commentDraftId(target), existing = drafts.get(line)
+      drafts.set(line, existing && existing !== draft ? existing + '\n' + draft : draft)
+    }
+    if (composer?.id === id) composer = draft && draft !== text ? target : undefined
+    return false
+  })
+  updateRoundCommentState(key, { comments: left, composer })
 }
 
 /** 这一轮已经发给模型的回退：坐标键 → 那条回退（要带显示名和指代说法）。窗口里攒着，消息只带还没报过的。 */
@@ -282,32 +304,6 @@ export async function fetchJson(path) {
     body = undefined
   }
   return { status: response.status, ok: response.ok, body }
-}
-
-/**
- * 调改动审阅的回退或撤销路由（照 lib/review/routes.js 的坐标）。
- * @param {string} path 路由（api/dsh-workbench.review.revert 或 .undo）。
- * @param {{sessionId: string, seq: number, fileIndex: number, hunkIndex: number | null}} coordinate 回退的坐标。
- * @returns {Promise<{ok: true} | {ok: false, message: string | undefined}>} 结果；失败时带宿主给的原因，连不上时 message 是 undefined。
- */
-export async function postReviewAction(path, coordinate) {
-  try {
-    const response = await fetch(path, {
-      method: 'POST', credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(coordinate),
-    })
-    let body
-    try {
-      body = await response.json()
-    } catch {
-      body = undefined
-    }
-    if (response.ok && body?.ok === true) return { ok: true }
-    return { ok: false, message: body?.message ?? `HTTP ${response.status}` }
-  } catch {
-    return { ok: false, message: undefined }
-  }
 }
 
 /**

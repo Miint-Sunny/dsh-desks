@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "OpenCode session header",
+    "description": "Adds the session ID header that OpenCode requires to requests for OpenCode and OpenCode Go models that Model settings added outside DSH’s catalog; without it, OpenCode rejects those requests. It can stay on when Model settings is turned off."
+  }
+}

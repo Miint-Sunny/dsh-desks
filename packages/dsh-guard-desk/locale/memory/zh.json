@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "项目记忆",
+    "description": "模型读取和整理当前项目中已验证的事实，同一仓库的 Git 工作树共享。为模型添加 memory_view、memory_write 工具。"
+  }
+}

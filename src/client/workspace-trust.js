@@ -25,21 +25,35 @@ const WORKSPACE_TRUST_API = 'api/dsh-workbench.workspace-trust'
  */
 function createTrustClient(request = (url, init) => fetch(url, init)) {
   const documents = new Map()
+  const previews = new Map()
+  const retain = ref => {
+    const key = keyOf(ref)
+    const slot = previews.get(key) ?? { count: 0, controller: new AbortController() }
+    previews.set(key, slot)
+    slot.count++
+    return () => {
+      if (--slot.count || previews.get(key) !== slot) return
+      previews.delete(key)
+      documents.delete(key)
+      pending.delete(key)
+      slot.controller.abort()
+    }
+  }
   const keyOf = ref => JSON.stringify([ref.sessionId, ref.path])
   const pending = new Map()
   const listeners = new Set()
   const emit = () => { for (const listener of [...listeners]) listener() }
   // POST 要带的令牌只由 GET 列表回答（见 lib/workspace-trust.js）；宿主端重启后换了，就重新取一次再发。
   let token
-  const readList = async () => {
-    const response = await request(WORKSPACE_TRUST_API, { credentials: 'same-origin' })
+  const readList = async signal => {
+    const response = await request(WORKSPACE_TRUST_API, { credentials: 'same-origin', signal })
     const value = await response.json()
     if (!response.ok || value?.ok !== true || !Array.isArray(value.workspaces)) throw new Error('list')
     if (typeof value.token === 'string') token = value.token
     return value.workspaces
   }
   const post = async (path, body, signal) => {
-    if (token === undefined) await readList()
+    if (token === undefined) await readList(signal)
     const attempt = () => request(path, {
       method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-dsh-workbench-trust': token ?? '' }, body: JSON.stringify(body), signal,
     })
@@ -47,7 +61,7 @@ function createTrustClient(request = (url, init) => fetch(url, init)) {
     if (response.status === 403) {
       const reason = await response.clone().json().then(value => value?.reason, () => undefined)
       if (reason === 'forbidden') {
-        await readList()
+        await readList(signal)
         response = await attempt()
       }
     }
@@ -63,20 +77,29 @@ function createTrustClient(request = (url, init) => fetch(url, init)) {
     }
     return { ok: response.ok, value }
   }
-  const load = (documentRef, { bump = false } = {}) => {
+  const load = (documentRef, { bump = false, reconfirm = false, confirmed } = {}) => {
     const key = keyOf(documentRef)
+    const slot = previews.get(key)
+    if (!slot) return Promise.resolve(undefined)
     const before = documents.get(key)
     // 首次预检还在途的文档也参与信任变更后的刷新。
     if (before === undefined) documents.set(key, { state: 'loading', documentRef, revision: 0 })
     const job = (async () => {
       let next
       try {
-        const { ok, value } = await send(WORKSPACE_TRUST_API, { action: 'status', sessionId: documentRef.sessionId, documentPath: documentRef.path })
+        const { ok, value } = await send(WORKSPACE_TRUST_API, { action: 'status', sessionId: documentRef.sessionId, documentPath: documentRef.path }, slot.controller.signal)
         if (!ok || value?.ok !== true) throw new Error('status')
-        const trusted = value.trusted === true
         const documentInside = value.documentInside === true
+        const confirmation = value.confirmation
+        if (documentInside && (typeof confirmation !== 'string' || !confirmation)) throw new Error('confirmation')
+        // 提交后再取状态时目标也可能刚好换了。即使新目录在名单里，旧点击也不能启用它的脚本。
+        const targetChanged = before?.confirmation !== undefined && before.confirmation !== confirmation
+        const needsConfirmation = reconfirm || (before?.reconfirm === true && confirmed !== confirmation)
+          || (before?.trusted === false && targetChanged)
+        const trusted = value.trusted === true && !needsConfirmation
         const changed = before?.state === 'ready' && (before.trusted !== trusted || before.documentInside !== documentInside || before.realRoot !== value.realRoot)
-        next = { state: 'ready', documentRef, trusted, documentInside, root: value.root, realRoot: value.realRoot, display: value.display, revision: (before?.revision ?? 0) + (changed || bump ? 1 : 0) }
+        next = { state: 'ready', documentRef, trusted, documentInside, confirmation, reconfirm: needsConfirmation,
+          root: value.root, realRoot: value.realRoot, display: value.display, revision: (before?.revision ?? 0) + (changed || bump ? 1 : 0) }
       } catch {
         next = { ...before, documentRef, state: 'error', revision: (before?.revision ?? 0) + (bump ? 1 : 0) }
       }
@@ -90,8 +113,15 @@ function createTrustClient(request = (url, init) => fetch(url, init)) {
     pending.set(key, job)
     return job
   }
-  const reloadAll = () => Promise.all([...documents.values()].map(status => load(status.documentRef)))
+  const reloadAll = confirmed => Promise.all([...documents.values()].map(status => load(status.documentRef, { confirmed })))
   return {
+    retain,
+    dispose() {
+      for (const slot of previews.values()) slot.controller.abort()
+      previews.clear()
+      pending.clear()
+      documents.clear()
+    },
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
@@ -105,15 +135,23 @@ function createTrustClient(request = (url, init) => fetch(url, init)) {
       return known !== undefined ? Promise.resolve(known) : load(documentRef)
     },
     load,
-    async trust(sessionId) {
+    async trust(status) {
+      // 必须使用本次渲染显示的目录及其确认值，不能从后来刷新的缓存里替换目标。
+      const { documentRef, confirmation } = status
+      const current = documents.get(keyOf(documentRef))
+      if (current?.state !== 'ready' || !confirmation || current.confirmation !== confirmation) return { ok: false, reason: 'changed' }
       let result
       try {
-        result = await send(WORKSPACE_TRUST_API, { action: 'trust', sessionId })
+        result = await send(WORKSPACE_TRUST_API, { action: 'trust', sessionId: documentRef.sessionId, documentPath: documentRef.path, confirmation })
       } catch {
         return { ok: false, reason: 'failed' }
       }
+      if (result.value?.reason === 'changed' || result.value?.reason === 'no-workspace') {
+        await load(documentRef, { bump: true, reconfirm: true })
+        return { ok: false, reason: 'changed' }
+      }
       if (!result.ok || result.value?.ok !== true) return { ok: false, reason: typeof result.value?.reason === 'string' ? result.value.reason : 'failed' }
-      await reloadAll()
+      await reloadAll(confirmation)
       return { ok: true }
     },
     list: readList,
@@ -226,14 +264,14 @@ function TrustNotice({ notice, status, documentRef, client }) {
   const trust = async () => {
     setBusy(true)
     setError('')
-    const result = await client.trust(documentRef.sessionId)
+    const result = await client.trust(status)
     setBusy(false)
-    if (!result.ok) setError(t(result.reason === 'too-broad' ? 'trust.error.tooBroad' : 'trust.error.failed'))
+    if (!result.ok && result.reason !== 'changed') setError(t(result.reason === 'too-broad' ? 'trust.error.tooBroad' : 'trust.error.failed'))
   }
   let title, body, action = null, list = null
   if (notice.kind === 'untrusted') {
     title = t('trust.notice.static')
-    body = [...trustSentence('trust.notice.untrusted', path), error ? h('span', { key: 'error', className: 'dwb-wt-error', role: 'alert' }, ` ${error}`) : null]
+    body = [...trustSentence(status.reconfirm ? 'trust.notice.changed' : 'trust.notice.untrusted', path), error ? h('span', { key: 'error', className: 'dwb-wt-error', role: 'alert' }, ` ${error}`) : null]
     action = h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: () => { void trust() } }, t('trust.action.trust'))
   } else if (notice.kind === 'document-outside') {
     title = t('trust.notice.static')
@@ -281,10 +319,11 @@ function TrustedPreview({ Frame, frameProps, baseUrl, client }) {
   useEffect(() => {
     if (documentRef === null) return
     let live = true
+    const release = client.retain(documentRef)
     void client.load(documentRef).then(() => {
       if (live) setChecked({ client, documentRef })
     })
-    return () => { live = false }
+    return () => { live = false; release() }
   }, [client, documentRef])
   const revision = status?.revision ?? 0
   const record = useMemo(() => createTrustRecord(), [documentUrl, revision])
@@ -358,9 +397,8 @@ const WORKSPACE_TRUST_STYLE = `
 .dwb-wt-frame { flex: 1; min-height: 0; width: 100%; border: none; background: var(--dsw-alias-bg-base); }
 .dwb-wt-notice { flex: none; display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; column-gap: 8px; row-gap: 2px; align-items: start;
   padding: 8px 10px; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-layer-1); border-bottom: 1px solid var(--dsw-alias-border-l1); }
-.dwb-wt-warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent);
-  border-bottom-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent); }
+  background: var(--dsw-alias-interactive-bg-hover); }
+.dwb-wt-warn { background: var(--dsw-alias-state-warn-tertiary); }
 .dwb-wt-icon { display: inline-flex; align-items: center; height: 18px; line-height: 0; color: var(--dsw-alias-label-tertiary); }
 .dwb-wt-warn .dwb-wt-icon { color: var(--dsw-alias-state-warn-primary); }
 .dwb-wt-icon svg { display: block; }
@@ -377,9 +415,9 @@ const WORKSPACE_TRUST_STYLE = `
 .dwb-wt-list li { display: flex; gap: 8px; min-width: 0; }
 .dwb-wt-item { flex: 1; min-width: 0; font-family: var(--dsw-alias-font-mono, ui-monospace, monospace); color: var(--dsw-alias-label-primary); }
 .dwb-wt-reason { flex: none; color: var(--dsw-alias-label-tertiary); }
-.dwb-wt-trusted { list-style: none; margin: 0; padding: 0; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; }
+.dwb-wt-trusted { list-style: none; margin: 0; padding: 0; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); }
 .dwb-wt-trusted li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 10px 12px; }
-.dwb-wt-trusted li + li { border-top: 1px solid var(--dsw-alias-border-l2); }
+.dwb-wt-trusted li + li { border-top: 0.5px solid var(--dsw-alias-border-l2); }
 .dwb-wt-trusted-text { display: grid; gap: 2px; min-width: 0; }
 .dwb-wt-empty { margin: 0; color: var(--dsw-alias-label-secondary); }
 .dwb-wt-page { padding: 16px; height: 100%; overflow: auto; box-sizing: border-box; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.5; }
@@ -401,6 +439,7 @@ function applyWorkspaceTrust(app, options = {}) {
   const disposers = []
   const keep = dispose => disposers.push(dispose)
   const client = createTrustClient(options.request)
+  keep(() => client.dispose())
   workspaceTrustClient = client
   workspaceTrustT = t
   keep(mountModuleStyle(WORKSPACE_TRUST_PAGE, WORKSPACE_TRUST_STYLE))

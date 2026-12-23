@@ -1,0 +1,28 @@
+- insert:
+    - id: dsh-review-desk-bundle-guard
+      name: 'dsh-review-desk/bundle-guard'
+      group: true
+      config: []
+    - id: dsh-review-desk-bundle-status
+      name: 'dsh-review-desk/bundle-guard'
+      inject: [dsh-review-desk.bundle-state]
+      config: { bundle: dsh-review-desk, report: true }
+    - id: dsh-review-desk-bundle
+      name: cordis:group
+      group: true
+      inject: [dsh-review-desk.bundle-allowed]
+      config: []
+- id: dsh-review-desk-bundle
+  insert:
+    - id: dsh-review-desk-single-root
+      name: 'dsh-review-desk'
+    - id: dsh-workbench-review
+      name: 'dsh-review-desk/review'
+    - id: dsh-workbench-plan
+      name: 'dsh-review-desk/plan'
+    - id: dsh-workbench-pages
+      name: 'dsh-review-desk/pages'
+    - id: dsh-workbench-browser-viewport
+      name: 'dsh-review-desk/browser-viewport'
+    - id: dsh-workbench-git-commands
+      name: 'dsh-review-desk/git-commands'

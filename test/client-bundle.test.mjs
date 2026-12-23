@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { buildPacks } from '../scripts/build-packs.mjs'
 
 test('lib/client.js 装载：factory 执行到底，inject 里有各功能要的服务，交回 apply', () => {
@@ -27,7 +27,8 @@ test('lib/client.js 装载：factory 执行到底，inject 里有各功能要的
     const exports = entry.factory((name) => (name === 'react' ? react : ui))
     assert.equal(typeof exports.apply, 'function')
     // 共用的服务一个不少，没有重复；各功能自己要的服务由各功能的测试查（见 *_INJECT）。
-    for (const service of ['slots', 'locale', 'remote', 'sessions', 'uiSession', 'remote.agentPresets', 'sidebarRightTabs']) {
+    for (const service of ['slots', 'locale', 'remote', 'sessions', 'uiSession', 'remote.agentPresets', 'remote.models',
+      'remote.desktopFiles', 'uiSession.sessionStatus', 'sidebarRightTabs']) {
       assert.ok(exports.inject.includes(service), service)
     }
     assert.equal(new Set(exports.inject).size, exports.inject.length)
@@ -36,15 +37,25 @@ test('lib/client.js 装载：factory 执行到底，inject 里有各功能要的
   }
 })
 
-test('整包和七个小包的网页头部解构同一组 React 钩子，都有 useSyncExternalStore：模型设置在用，漏了它装载照样通过，一渲染才报 ReferenceError', t => {
+test('整包和四个台的网页头部解构同一组 React 钩子，都有 useSyncExternalStore：模型设置在用，漏了它装载照样通过，一渲染才报 ReferenceError', t => {
   const hooksOf = source => source.match(/^ {2}const \{ createElement: h, ([^}]+) \} = React$/m)?.[1].split(',').map(name => name.trim()).sort()
   const full = hooksOf(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'))
   assert.ok(full?.includes('useSyncExternalStore'), `整包头部的钩子：${full}`)
   const scratch = mkdtempSync(join(tmpdir(), 'dwb-hooks-'))
   t.after(() => rmSync(scratch, { recursive: true, force: true }))
-  const packs = buildPacks({ output: join(scratch, 'packs') })
-  assert.equal(packs.length, 7)
-  for (const { name, dir } of packs) assert.deepEqual(hooksOf(readFileSync(join(dir, 'lib/client.js'), 'utf8')), full, name)
+  // 合集不带网页。
+  const packs = buildPacks({ output: join(scratch, 'packs') }).filter(pack => pack.name !== 'dsh-desks')
+  assert.equal(packs.length, 4)
+  const clientPackages = [
+    '@deepseek-ai/dsh-api-settings-controller',
+    '@deepseek-ai/dsh-api-workspace-files',
+    '@deepseek-ai/dsh-client-ui-session-status',
+  ]
+  for (const { name, dir } of packs) {
+    assert.deepEqual(hooksOf(readFileSync(join(dir, 'lib/client.js'), 'utf8')), full, name)
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+    for (const dependency of clientPackages) assert.ok(manifest.dsh.client.inject.includes(dependency), `${name}: ${dependency}`)
+  }
 })
 
 test('拼进 lib/client.js 的各模块顶层名字互不重名：同一个作用域里后一个会悄悄盖住前一个', () => {
@@ -63,6 +74,29 @@ test('拼进 lib/client.js 的各模块顶层名字互不重名：同一个作�
     }
   }
   assert.deepEqual(clashes, [])
+})
+
+test('四个台的网页包不漏跨模块引用：包里任一文件 import 的相对路径文件也在这个包里（抽成共用片段的名字除外）', () => {
+  // 清单只核对每个网页文件都登记在某个包里；一个包里的文件 import 了没进这个包的模块时，import 行在打包时被去掉，
+  // 装载照样通过，一渲染才报 ReferenceError（feat#335 的选择卡片模块第一次加进 ORDER 时就漏了）。
+  const build = readFileSync(new URL('../scripts/build-client.mjs', import.meta.url), 'utf8')
+  const manifest = JSON.parse(readFileSync(new URL('../scripts/packs.json', import.meta.url), 'utf8'))
+  const helpers = new Set(Object.values(manifest.shared.helpers).flat())
+  const missing = []
+  for (const [slug, pack] of Object.entries(manifest.packs)) {
+    const files = new Set([...manifest.shared.client, ...pack.client])
+    for (const file of files) {
+      for (const line of readFileSync(new URL(`../${file}`, import.meta.url), 'utf8').split('\n')) {
+        const imported = line.match(/^import\s+(.+?)\s+from\s+'([^']+)'$/)
+        if (imported === null || !imported[2].startsWith('.')) continue
+        const target = posix.normalize(posix.join(posix.dirname(file), imported[2]))
+        const names = imported[1].replace(/[{}]/g, '').split(',').map(name => name.trim().split(/\s+as\s+/)[0]).filter(Boolean)
+        if (files.has(target) || names.every(name => helpers.has(name))) continue
+        missing.push(`${slug}：${file} import ${target}`)
+      }
+    }
+  }
+  assert.deepEqual(missing, [])
 })
 
 test('sendUserMessage：按队列发一条用户消息；没有会话、被拒绝、抛错都返回原因，用各功能自己的断线文字', async () => {

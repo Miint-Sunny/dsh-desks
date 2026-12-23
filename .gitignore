@@ -3,3 +3,6 @@ node_modules
 .DS_Store
 *.log
 lib/client.js
+# 发版流程在仓库根目录生成的附件和发布说明
+/out/
+/notes/

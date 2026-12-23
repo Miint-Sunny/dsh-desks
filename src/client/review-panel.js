@@ -1,12 +1,11 @@
 /**
  * 审阅面板（feat#189，dsh-workbench/review 这一行的网页部分）：右侧栏一个标签「审阅」，一个会话一个，地址
- * `dsh-resource://wbreview/session/<会话>`，入口要的范围走 navigation.params。它合并了原来的改动审阅（接管官方
- * 「第 N 轮改动」页）和本地审查两页：
+ * `dsh-resource://wbreview/session/<会话>`，入口要的范围走 navigation.params。它合并了改动审阅（接管官方
+ * 「第 N 轮改动」页）：
  * - 范围：未暂存、已暂存、未提交、分支走宿主 /api/dsh-workbench.git-review（设计说明第 8 节）；第 N 轮改动走 DSH 的
  *   api/changes.summary、api/changes.diff 和改动审阅的 /api/dsh-workbench.review.*。轮次从对话快照里官方 deliverables
  *   记下的 workspace/changes 序号列出。
  * - 写操作带上读到的 version，POST 带宿主进程的令牌头；宿主回 403 时重新取令牌再试一次，回 stale 时说明并重读。
- * - 审查发现（本地审查的 /api/dsh-workbench.local-review.*）叠在差异行下面；本地审查这一行关掉时不出审查按钮。
  * - 入口：官方每轮卡片打开的 changes-review 地址和右侧栏新标签页打开的页标签，正文把自己换成本会话的审阅标签
  *   （openResource 同一个地址只会聚焦已开的标签），再关掉自己；会话「更多操作」和 /review 跑完直接开审阅标签。
  * - 刷新时机：打开、换范围、每次操作以后、会话一轮结束、点「刷新变更」；不轮询（生成提交信息的作业状态除外）。
@@ -14,10 +13,9 @@
  */
 import { mountModuleStyle } from './style.js'
 import { sendUserMessage } from './features.js'
-import { addRoundComment, clearSentRoundComments, fetchJson, hunkRows, insertIntoDraft, loadSeen, navigatedFileIndex, parseReviewAddress, postReviewAction, removeRoundComment, revertNews, roundCommentDraft, roundCommentState, saveSeen, sentRevertsByRound, sentRevertsOf, subscribeRoundComments, updateRoundCommentDraft, updateRoundCommentState } from './review.js'
+import { addRoundComment, clearSentRoundComments, fetchJson, hunkRows, insertIntoDraft, loadSeen, navigatedFileIndex, parseReviewAddress, removeRoundComment, revertNews, roundCommentDraft, roundCommentState, saveSeen, sentRevertsByRound, sentRevertsOf, subscribeRoundComments, updateRoundCommentDraft, updateRoundCommentState } from './review.js'
 import { composeReviewMessage } from '../../lib/review/copy.js'
-import { LREV_LEGACY_KIND, LREV_LEGACY_PREFIX, LREV_LEGACY_TAB_ID, lrevError, lrevRequest, parseLocalReviewReportAddress } from './local-review.js'
-import { REVIEW_PANEL_KIND, REVIEW_PANEL_TAB_ID, commitSelection, composeScopeMessage, fileActions, findingSide, hunkActions, parseReviewPanelAddress, placeFindings, reportFindingLines, reportScope, reviewAgo, reviewEntryOf, reviewErrorKey, reviewPanelAddress, revertAllSummary, scopeActions, scopeKey, scopeMenuEntries, scopeMessageText, severityCounts, splitPath, turnEntriesOf } from './review-panel-model.js'
+import { REVIEW_PANEL_KIND, REVIEW_PANEL_TAB_ID, commitSelection, composeScopeMessage, fileActions, hunkActions, parseReviewPanelAddress, reviewAgo, reviewEntryOf, reviewErrorKey, reviewPanelAddress, revertAllSummary, revertWhat, scopeActions, scopeKey, scopeMenuEntries, scopeMessageText, splitPath, turnEntriesOf, turnFailureText } from './review-panel-model.js'
 
 export const REVIEW_PANEL_INJECT = ['sidebarRight', 'sidebarRightTabs', 'resources', 'contextMenus', 'uiConversation', 'uiWorkspace', 'sessions']
 
@@ -77,6 +75,37 @@ async function rpPost(token, body) {
     return { ok: false, code: 'network' }
   }
 }
+
+/**
+ * 调改动审阅的回退或撤销路由（照 lib/review/routes.js 的坐标）。
+ * @param {string} path 路由（api/dsh-workbench.review.revert 或 .undo）。
+ * @param {{sessionId: string, seq: number, fileIndex: number, hunkIndex: number | null}} coordinate 回退的坐标。
+ * @returns {Promise<object>} 成功时 `{ ok: true, cleanupFailed?, recoveryPath? }`；失败时 `{ ok: false, code, params? }`，连不上是 network。
+ */
+async function rpTurnPost(path, coordinate) {
+  try {
+    const response = await fetch(path, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(coordinate),
+    })
+    let body
+    try {
+      body = await response.json()
+    } catch {
+      // 回答不是 JSON（被别的中间层拦了）：按状态码报。
+      body = undefined
+    }
+    if (response.ok && body?.ok === true) return body
+    return { ok: false, code: typeof body?.code === 'string' ? body.code : `http-${response.status}`, params: body?.params }
+  } catch {
+    // fetch 本身被拒：和 DSH 的连接断了。
+    return { ok: false, code: 'network' }
+  }
+}
+
+/** DSH 的界面语言，发进对话的消息按它写；和宿主端（lib/preset-locale.js）一样，中文以外用英文。 */
+const rpLocale = app => ((app.ctx.locale?.getSnapshot().active ?? 'zh').startsWith('zh') ? 'zh' : 'en')
 
 /** 浏览器的 localStorage（测试环境和隐私模式里可能拿不到）。 */
 function rpStorage() {
@@ -156,7 +185,7 @@ function openReviewPanel(ctx, sessionId, params) {
   ctx.sidebarRight.openResource(reviewPanelAddress(sessionId), { params })
 }
 
-/** 官方轮次、旧报告和新标签页入口都换成当前会话的审阅标签。 */
+/** 官方轮次和新标签页入口都换成当前会话的审阅标签。 */
 function ReviewPanelTab(props) {
   const { app, sessionId, useTabInfo } = props
   const { tab } = useTabInfo()
@@ -170,14 +199,11 @@ function ReviewPanelTab(props) {
       tab.actions.close()
       return
     }
-    const reportId = parseLocalReviewReportAddress(tab.contentId)
     const params = tab.navigation?.params
     const index = navigatedFileIndex(params)
     let next = { scope: 'unstaged', ...(params !== null && typeof params === 'object' ? params : {}) }
     if (turn !== undefined) {
       next = { scope: 'turn', seq: turn.seq, turn: turn.turn, ...(index === undefined ? {} : { index }) }
-    } else if (reportId !== undefined && app.store.has('local-review')) {
-      next = { reportId }
     }
     tab.actions.openResource(reviewPanelAddress(sessionId), { replaceTab: true, params: next })
     // rc.5 聚焦已有标签时会保留原标签，由原标签自己关闭。
@@ -186,16 +212,27 @@ function ReviewPanelTab(props) {
   return own ? h(ReviewPanel, props) : null
 }
 
-/** 对话快照里有改动的轮次（官方 deliverables 记的 workspace/changes 序号）。拿不到对话快照时是空的。 */
+/** 对话快照里有改动的轮次（官方 deliverables 记的 workspace/changes 序号）。只比较轮次/序号列表，避免流式每帧触发整个审阅面板重渲染。 */
 function useRpTurns(app, sessionId) {
   const store = useMemo(() => {
     const binding = app.ctx.sessions?.binding?.(sessionId)
     return binding === undefined ? undefined : app.ctx.uiConversation?.binding?.(binding)?.target?.('chat')
   }, [sessionId])
+  const cache = useRef({ turns: undefined, key: '', entries: [] })
   const subscribe = useCallback(listener => (store === undefined ? () => {} : store.subscribe(listener)), [store])
-  const snapshot = React.useSyncExternalStore(subscribe, () => store?.getSnapshot())
-  const turns = snapshot?.timeline?.turns
-  return useMemo(() => turnEntriesOf(turns), [turns])
+  const getSnapshot = useCallback(() => {
+    const turns = store?.getSnapshot()?.timeline?.turns
+    if (turns === cache.current.turns) return cache.current.entries
+    const next = turnEntriesOf(turns)
+    const key = next.map(item => `${item.turn}:${item.seq}`).join(',')
+    cache.current.turns = turns
+    if (key !== cache.current.key) {
+      cache.current.key = key
+      cache.current.entries = next
+    }
+    return cache.current.entries
+  }, [store])
+  return React.useSyncExternalStore(subscribe, getSnapshot)
 }
 
 function rpSelectedRepo(repos, choice) {
@@ -210,7 +247,6 @@ function ReviewPanel(props) {
   const { tab } = useTabInfo()
   const sessionRunning = useSessionStatus(map => map.get(sessionId))?.running === true
   const panelId = useMemo(() => `rp${++rpPanelSeq}`, [])
-  const reviewOn = app.store?.has?.('local-review') === true
   const turns = useRpTurns(app, sessionId)
   const tokenRef = useRef(undefined)
   const loadSeq = useRef(0)
@@ -230,13 +266,6 @@ function ReviewPanel(props) {
   const [wrap, setWrap] = useState(false)
   const [busy, setBusy] = useState(false)
   const [undos, setUndos] = useState(() => rpUndos.get(sessionId) ?? [])
-  const [report, setReport] = useState(undefined)
-  const [reports, setReports] = useState([])
-  const [reviewedLines, setReviewedLines] = useState(undefined)
-  const [findingJump, setFindingJump] = useState(undefined)
-  const reportRequest = useRef(0)
-  const reportListRequest = useRef(0)
-  const jumpedReport = useRef(undefined)
   const [reveal, setReveal] = useState(undefined)
   const [openMenu, setOpenMenu] = useState(undefined)
   const menuTrigger = useRef(null)
@@ -343,7 +372,7 @@ function ReviewPanel(props) {
     setTurnFiles(current => new Map(current).set(nextScope.seq, summary === 'missing' ? null : summary.files.length))
     setTurnData(current => ({
       seq: nextScope.seq, summary,
-      diffs: current?.seq === nextScope.seq ? current.diffs : new Map(),
+      diffs: current?.seq === nextScope.seq ? new Map([...current.diffs].filter(([, value]) => value !== 'missing')) : new Map(),
       reverts: reverts ?? [], revertsLoaded: reverts !== undefined,
       errors: current?.seq === nextScope.seq ? current.errors : new Map(),
     }))
@@ -403,78 +432,29 @@ function ReviewPanel(props) {
   useEffect(() => {
     if (navigationRevision === undefined) return
     const entry = reviewEntryOf(tab.navigation?.params)
-    if (entry.reportId !== undefined) void showReport(entry.reportId)
-    else changeScope(entry.scope ?? scope)
+    changeScope(entry.scope ?? scope)
     if (entry.index !== undefined) setReveal({ index: entry.index, nonce: navigationRevision })
   }, [navigationRevision])
 
-  // 会话一轮结束时刷新（进行中 → 停下）。
+  // 会话一轮结束时刷新（进行中 → 停下）；标签隐藏时延后到切回可见再补刷，避免后台空跑 Git。
+  const visible = tab.visible !== false
+  const visibleRef = useRef(visible)
+  visibleRef.current = visible
+  const dirtyRefresh = useRef(false)
   const wasRunning = useRef(sessionRunning)
   useEffect(() => {
-    if (wasRunning.current && !sessionRunning) void refresh()
+    if (wasRunning.current && !sessionRunning) {
+      if (visibleRef.current) void refresh()
+      else dirtyRefresh.current = true
+    }
     wasRunning.current = sessionRunning
   }, [sessionRunning])
-
-  const reportId = report?.id
-  const reportParent = report?.parentId
-  const reportStatus = report?.status
-  const sameReviewRepo = git && (report?.projectRoot === undefined || report.projectRoot === repo.root)
-  const inReportScope = sameReviewRepo && diffKey === scopeKey(reportScope(report))
-  const readyReviewDiff = scope.kind !== 'turn' && diff.phase === 'ready' ? diff : undefined
-
-  // 审查会话的报告也归在发起审查的会话下面。
-  const loadReports = useCallback(async () => {
-    if (!reviewOn) return
-    const request = ++reportListRequest.current
-    try {
-      const value = await lrevRequest('list', { sessionId: reportParent ?? sessionId })
-      if (request === reportListRequest.current) setReports(Array.isArray(value?.reports) ? value.reports : [])
-    } catch {
-      // 报告清单读不到：菜单里不写份数，「打开报告」打开时再读。
-      if (request === reportListRequest.current) setReports([])
-    }
-  }, [sessionId, reportParent, reviewOn])
-  useEffect(() => { void loadReports() }, [loadReports])
-
-  // 事件流同步进度和处置状态。报告是否过时由显式读取核对。
   useEffect(() => {
-    if (reportId === undefined || typeof EventSource !== 'function') return undefined
-    const stream = new EventSource(`/api/dsh-workbench.local-review.events?sessionId=${encodeURIComponent(reportParent)}`)
-    stream.onmessage = (event) => {
-      let data
-      try {
-        data = JSON.parse(event.data)
-      } catch {
-        // 一条事件读不懂：等下一条。
-        return
-      }
-      const incoming = data.report !== undefined ? [data.report] : Array.isArray(data.reports) ? data.reports : []
-      const next = incoming.find(item => item?.id === reportId)
-      if (next !== undefined) mergeReport(next)
+    if (visible && dirtyRefresh.current) {
+      dirtyRefresh.current = false
+      void refresh()
     }
-    return () => { stream.close() }
-  }, [reportId, reportParent])
-
-  useEffect(() => {
-    if (reportStatus !== 'completed' || readyReviewDiff === undefined) return undefined
-    const abort = new AbortController()
-    void lrevRequest('get', { id: reportId }, abort.signal).then((value) => {
-      if (abort.signal.aborted) return
-      mergeReport(value, true)
-      if (inReportScope && value.stale !== true) setReviewedLines({ reportId, lines: reportFindingLines(value, readyReviewDiff.files) })
-    }, () => {
-      // 核对失败时保留最后收到的报告。
-    })
-    return () => abort.abort()
-  }, [reportId, reportStatus, readyReviewDiff, inReportScope])
-
-  function mergeReport(next, inspected = false) {
-    setReport((current) => {
-      if (current === undefined || current.id !== next.id) return current
-      if ((next.revision ?? 0) < (current.revision ?? 0)) return current
-      return { ...current, ...next, stale: next.stale === true || (!inspected && current.stale === true) }
-    })
-  }
+  }, [visible])
 
   function changeScope(next, nextRepo = activeView.current.repoChoice) {
     const previous = activeView.current
@@ -495,48 +475,6 @@ function ReviewPanel(props) {
     changeScope(scope.kind === 'branch'
       ? { kind: 'branch', base: null, includeUncommitted: scope.includeUncommitted === true }
       : scope, id)
-  }
-
-  function goToReportScope(value) {
-    jumpedReport.current = undefined
-    setFindingJump(undefined)
-    changeScope(reportScope(value), value.projectRoot === undefined ? repos[0]?.id : { root: value.projectRoot })
-  }
-
-  function selectReport(value) {
-    setReviewedLines(undefined)
-    setReport(value)
-    goToReportScope(value)
-  }
-
-  async function showReport(id) {
-    const request = ++reportRequest.current
-    try {
-      const value = await lrevRequest('get', { id })
-      if (request !== reportRequest.current) return
-      if (value.parentId !== (reportParent ?? sessionId) && value.id !== sessionId) throw new Error('report-not-found')
-      selectReport(value)
-    } catch (error) {
-      if (request !== reportRequest.current) return
-      setNotice({ tone: 'error', text: lrevError(t, error) })
-      void refresh()
-    }
-  }
-
-  async function startReview(input) {
-    const request = ++reportRequest.current
-    setNotice(undefined)
-    try {
-      const parentId = reportParent ?? sessionId
-      const start = () => lrevRequest('start', { sessionId: parentId, input })
-      const value = parentId === sessionId ? await start() : await app.ctx.sessions.using(parentId, { source: 'local-review-start' }, start)
-      if (request !== reportRequest.current) return
-      selectReport(value)
-      void loadReports()
-    } catch (error) {
-      if (request !== reportRequest.current) return
-      setNotice({ tone: 'error', text: lrevError(t, error) })
-    }
   }
 
   /** 写操作的公共部分：清掉旧通知，发请求，失败时写原因（钩子失败带输出），成功或失败之后都重读。 */
@@ -568,38 +506,10 @@ function ReviewPanel(props) {
     setUndos(next)
   }
 
-  const currentFindingFiles = sameReviewRepo && report?.stale !== true ? readyReviewDiff?.files ?? [] : []
-  const sourceLines = reviewedLines?.reportId === reportId && report?.stale !== true ? reviewedLines?.lines : undefined
-  const placed = useMemo(() => placeFindings(reviewOn ? report : undefined, currentFindingFiles, inReportScope ? undefined : sourceLines ?? new Map()),
-    [reviewOn, report, currentFindingFiles, inReportScope, sourceLines])
-  const assignedFindings = useMemo(() => new Set([...placed.byFile.values()].flat()), [placed])
-  const hiddenFindings = inReportScope && readyReviewDiff !== undefined
-    ? (report?.findings ?? []).filter(item => !assignedFindings.has(item)) : []
-  const findingOrder = [
-    ...currentFindingFiles.flatMap(file => (placed.byFile.get(file.path) ?? []).map(item => ({ id: item.id, path: file.path, status: item.status }))),
-    ...hiddenFindings,
-  ].filter(item => item.status !== 'ignored')
-  const findingView = JSON.stringify([reportId, repo?.id, diffKey])
-  const activeFinding = findingJump?.view === findingView && findingOrder.some(item => item.id === findingJump.id) ? findingJump : undefined
-
-  function jumpFinding(step, focus = true) {
-    if (findingOrder.length === 0) return
-    const current = findingOrder.findIndex(item => item.id === activeFinding?.id)
-    const next = findingOrder[current < 0 ? (step > 0 ? 0 : findingOrder.length - 1) : (current + step + findingOrder.length) % findingOrder.length]
-    setFindingJump({ id: next.id, path: next.path, view: findingView, focus })
-  }
-
-  useEffect(() => {
-    if (reportStatus !== 'completed' || (sourceLines === undefined && report.stale !== true) || tab.visible === false
-      || findingOrder.length === 0 || jumpedReport.current === reportId) return
-    jumpedReport.current = reportId
-    jumpFinding(1, false)
-  }, [reportId, reportStatus, sourceLines, report?.stale, tab.visible, findingOrder.length])
-
   const versioned = (action, path, hunk) => ({ action, scope: scope.kind, version: diff.version, ...(path === undefined ? {} : { path }), ...(hunk === undefined ? {} : { hunk }) })
   const controller = {
-    t, app, sessionId, panelId, scope, repo, running, busy, split, wrap, reveal, report, reports, openMenu,
-    activeFinding, jumpFinding, goToReportScope, sourceLines, canStartReview: repo?.kind === 'git' && repo.id === repos[0]?.id,
+    reviewedScope: scope.kind === 'branch' ? { ...scope, base: diff.base ?? branchBase } : scope,
+    t, app, sessionId, panelId, scope, repo, running, busy, split, wrap, reveal, openMenu,
     commentRepoRoot: repo?.id !== repos[0]?.id ? repo?.root : undefined,
     setMenuFrom, openContextMenu,
     stage: (path, hunk) => act(versioned('stage', path, hunk)),
@@ -617,13 +527,13 @@ function ReviewPanel(props) {
       const result = await act({ action: 'undo', undoId: record.undoId }, { onOk: () => dropUndo(record.undoId) })
       if (result !== undefined && !result.ok && (result.code === 'stale' || result.code === 'not-found')) dropUndo(record.undoId)
     },
-    push: () => act({ action: 'push' }, { onOk: result => setNotice({ tone: 'ok', text: t('rp.pushed', { remote: result.remote }) }) }),
+    push: () => act({ action: 'push', expected: { branch: repo.branch, sha: repo.headOid, pushTarget: repo.pushTarget } }, { onOk: result => setNotice({ tone: 'ok', text: t('rp.pushed', { remote: result.remote }) }) }),
     refresh: () => {
       setNotice(undefined)
       void refresh()
     },
     afterWrite: () => refresh(),
-    changeScope, changeRepo, setSplit, setWrap, setDialog, setNotice, setOpenMenu, post, startReview, showReport, mergeReport, loadReports,
+    changeScope, changeRepo, setSplit, setWrap, setDialog, setNotice, setOpenMenu, post,
     touchReviewed: () => setReviewedTick(value => value + 1),
     /** 打开范围菜单时读一次分支清单，「分支」后面写对比的基准。 */
     loadBranches: async () => {
@@ -631,11 +541,6 @@ function ReviewPanel(props) {
       const seq = loadSeq.current
       const body = await rpGet({ sessionId, repo: repo.id, branches: '1' })
       if (body.ok && seq === loadSeq.current) setBranches({ repo: repo.id, defaultBase: body.defaultBase, local: body.local, remote: body.remote })
-    },
-    closeReport: () => {
-      reportRequest.current += 1
-      setReport(undefined)
-      setReviewedLines(undefined)
     },
     loadTurnDiff: async (index) => {
       const seqAt = turnData?.seq
@@ -652,16 +557,20 @@ function ReviewPanel(props) {
       setTurnData(current => (current?.seq === seqAt ? { ...current, diffs: new Map(current.diffs).set(index, value) } : current))
     },
     turnAction: async (path, fileIndex, hunkIndex) => {
-      const result = await postReviewAction(path, { sessionId, seq: scope.seq, fileIndex, hunkIndex })
+      const result = await rpTurnPost(path, { sessionId, seq: scope.seq, fileIndex, hunkIndex })
       const key = `${fileIndex}:${hunkIndex ?? 'w'}`
       setTurnData((current) => {
         if (current?.seq !== scope.seq) return current
         const errors = new Map(current.errors)
         if (result.ok) errors.delete(key)
-        else errors.set(key, result.message ?? t('review.disconnected'))
+        else errors.set(key, turnFailureText(t, result))
         return { ...current, errors }
       })
-      if (result.ok) await refresh()
+      if (result.ok) {
+        await refresh()
+        if (result.recoveryPath) setNotice({ tone: 'warning', text: t('rp.retainedOriginal', { path: result.recoveryPath }) })
+        else if (result.cleanupFailed) setNotice({ tone: 'warning', text: t(path.endsWith('.undo') ? 'rp.undoCleanupFailed' : 'rp.revertCleanupFailed') })
+      }
     },
   }
 
@@ -669,27 +578,27 @@ function ReviewPanel(props) {
     ? (turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? { files: turnData.summary.files.length, added: turnData.summary.added ?? 0, deleted: turnData.summary.deleted ?? 0 } : undefined)
     : diff.phase === 'ready' && git ? diff.totals : undefined
   return h('div', { className: 'dwb-rp', 'data-testid': 'dwb-review-panel', onKeyDown: leaveMenu },
-    h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, reviewOn, turns, turnFiles, setTurnFiles, diff, turnData }),
+    h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, turns, turnFiles, setTurnFiles, diff, turnData }),
     host.phase === 'error' ? h(RpHostError, { t, code: host.code, retry: () => controller.refresh() }) : null,
     running ? h('div', { className: 'dwb-rp-banner', role: 'status' }, h(ui.IconWarningOutlineRegular, { size: 16 }), h('span', null, t('review.running'))) : null,
     git && (repo.conflicts ?? 0) > 0 && scope.kind !== 'turn' && scope.kind !== 'branch'
       ? h('div', { className: 'dwb-rp-banner', role: 'status' }, h(ui.IconWarningOutlineRegular, { size: 16 }), h('span', null, t('rp.conflicts', { n: repo.conflicts }))) : null,
-    report !== undefined && reviewOn ? h(RpReviewStrip, {
-      controller, report, canJump: findingOrder.length > 0,
-      outside: inReportScope || (scope.kind !== 'turn' && git && readyReviewDiff === undefined) ? [] : placed.outside,
-    }) : null,
     notice !== undefined ? h(RpNotice, { notice }) : null,
-    scope.kind === 'turn'
-      ? h(RpTurnView, { key: `turn:${scope.seq}`, controller, turnData, inputActions })
-      : repo !== undefined && !git
-        ? h('div', { className: 'dwb-rp-info' }, t('rp.notGit'))
-        : host.phase === 'ready' && repo !== undefined
-          ? h(RpGitView, {
-            key: `git:${repo.id}`, controller, diff, branches, commits, branchBase, placed, hiddenFindings, inputActions,
-            undos: undos.filter(item => item.repoId === repo.id && item.scopeKind === scope.kind),
-          })
-          : host.phase === 'loading' ? h('p', { className: 'dwb-rp-note' }, t('rp.loading')) : null,
+    h(RpPanelBody, { t, scope, repo, git, host, controller, turnData, diff, branches, commits, branchBase, inputActions, undos }),
     dialog !== undefined && repo !== undefined ? h(RpDialog, { controller, dialog, diff }) : null)
+}
+
+/** 审阅面板主体区域：根据范围渲染轮次视图、非 Git 提示或 Git 差异视图。 */
+function RpPanelBody({ t, scope, repo, git, host, controller, turnData, diff, branches, commits, branchBase, inputActions, undos }) {
+  if (scope.kind === 'turn') return h(RpTurnView, { key: `turn:${scope.seq}`, controller, turnData, inputActions })
+  if (repo !== undefined && !git) return h('div', { className: 'dwb-rp-info' }, t('rp.notGit'))
+  if (host.phase === 'ready' && repo !== undefined) {
+    return h(RpGitView, {
+      key: `git:${repo.id}`, controller, diff, branches, commits, branchBase, inputActions,
+      undos: undos.filter(item => item.repoId === repo.id && item.scopeKind === scope.kind),
+    })
+  }
+  return host.phase === 'loading' ? h('p', { className: 'dwb-rp-note' }, t('rp.loading')) : null
 }
 
 /** 宿主不可用：找不到 Git（503）或连不上。轮次照样能看。 */
@@ -708,16 +617,20 @@ function RpNotice({ notice }) {
     notice.detail ? h('div', { className: 'dwb-rp-notice-body' }, h('span', null, notice.text), h('pre', { className: 'dwb-rp-pre' }, notice.detail)) : notice.text)
 }
 
-/** 工具栏：范围、仓库、文件数和行数、审查、左右对比、自动换行、刷新（窄时后三个收进「更多视图选项」）。 */
-function RpToolbar({ controller, entries, repos, files, reviewOn, turns, turnFiles, setTurnFiles, diff, turnData }) {
+/** 工具栏：范围、仓库、文件数和行数、左右对比、自动换行、刷新（窄时后三个收进「更多视图选项」）。 */
+function RpToolbar({ controller, entries, repos, files, turns, turnFiles, setTurnFiles, diff, turnData }) {
   const { t, scope, repo, split, wrap, openMenu, setOpenMenu } = controller
   const scopeId = scope.kind === 'turn' ? `turn:${scope.seq}` : scope.kind
+  const pendingCounts = useRef(new Set())
   const loadTurnCounts = () => {
+    if (openMenu === 'scope') return
     for (const { seq } of turns) {
-      if (turnFiles.has(seq)) continue
+      if (turnFiles.get(seq) != null || pendingCounts.current.has(seq)) continue
+      pendingCounts.current.add(seq)
       void fetchJson(`api/changes.summary?${new URLSearchParams({ sessionId: controller.sessionId, seq: String(seq) })}`)
         .then(({ ok, body }) => { setTurnFiles(current => new Map(current).set(seq, ok && Array.isArray(body?.files) ? body.files.length : null)) })
         .catch(() => { setTurnFiles(current => new Map(current).set(seq, null)) })
+        .finally(() => pendingCounts.current.delete(seq))
     }
   }
   const sub = entry => (entry.reason === 'not-git' ? t('rp.menu.notGit')
@@ -777,7 +690,6 @@ function RpToolbar({ controller, entries, repos, files, reviewOn, turns, turnFil
     files === undefined ? null : h('span', { className: 'dwb-rp-sum' }, t('rp.files', { n: files.files }), h(RpCounts, { added: files.added, deleted: files.deleted })),
     h(RpReviewedProgress, { controller, diff, turnData }),
     h('span', { className: 'dwb-rp-grow' }),
-    reviewOn && repo?.kind === 'git' && scope.kind !== 'turn' ? h(RpReviewMenu, { controller }) : null,
     h('button', {
       type: 'button', className: 'dwb-rp-ib dwb-rp-wide', 'aria-pressed': split, 'aria-label': t('rp.toggleSplit'),
       onClick: () => controller.setSplit(value => !value),
@@ -825,7 +737,7 @@ function rpSetTurnSeen(roundKey, seen) {
 /** 分支范围已审阅的文件：浏览器存储里按会话、仓库、范围存路径，窗口里另缓存一份。 */
 const RP_REVIEWED_STORE = 'dsh-workbench-review-viewed'
 const rpReviewedCache = new Map()
-const rpReviewedKey = controller => `${RP_REVIEWED_STORE}:${controller.sessionId}:${controller.repo?.id}:${scopeKey(controller.scope)}`
+const rpReviewedKey = controller => `${RP_REVIEWED_STORE}:${controller.sessionId}:${controller.repo?.id}:${scopeKey(controller.reviewedScope)}`
 function rpReviewedOf(controller) {
   const key = rpReviewedKey(controller)
   if (!rpReviewedCache.has(key)) {
@@ -852,100 +764,6 @@ function rpSetReviewed(controller, path, on) {
   } catch {
     // 存不进去：已审阅只是显示状态，这一次打开里照样记着。
   }
-}
-
-/** 工具栏的审查菜单和报告栏的报告列表各自锚定到触发按钮。 */
-function RpReviewMenu({ controller, reportsOnly = false }) {
-  const { t, openMenu, setOpenMenu, reports, report } = controller
-  const now = Date.now()
-  const close = () => setOpenMenu(undefined)
-  const reportsMenu = reportsOnly ? 'strip-reports' : 'reports'
-  const showingReports = openMenu === reportsMenu
-  const open = showingReports || (!reportsOnly && openMenu === 'review')
-  const canStart = controller.canStartReview
-  const reportItems = reports.length === 0 ? [{ type: 'label', id: 'none', text: t('lr.noReports') }] : reports.map((item) => {
-    const ago = reviewAgo(new Date(item.created).toISOString(), now)
-    const what = item.selection?.mode === 'branch' ? t('rp.review.titleBranch', { base: item.selection.base }) : t('rp.review.titleUncommitted')
-    return {
-      id: item.id,
-      label: h('span', { className: 'dwb-rp-mi' },
-        h('span', { className: 'dwb-rp-mi-name' }, t('rp.review.reportItem', { time: ago === undefined ? '' : t(`rp.time.${ago.unit}`, { n: ago.n }), scope: what })),
-        h('span', { className: 'dwb-rp-mi-sub' }, item.status === 'completed' ? t('rp.review.reportFindings', { n: item.findings?.length ?? 0 }) : t(`lr.${item.status}`))),
-    }
-  })
-  const anchor = reportsOnly ? h(ui.Button, {
-    variant: 'ghost', size: 'sm', 'aria-haspopup': 'menu', 'aria-expanded': open,
-    onClick: event => {
-      if (!open) void controller.loadReports()
-      controller.setMenuFrom(event, open ? undefined : reportsMenu)
-    },
-  }, t('rp.review.reports')) : h('button', {
-    type: 'button', className: 'dwb-rp-ib', 'aria-haspopup': 'menu', 'aria-expanded': open,
-    'aria-pressed': report !== undefined, 'aria-label': t('rp.review'),
-    onClick: event => controller.setMenuFrom(event, open ? undefined : 'review'),
-  }, h(ui.IconInspectOutlineRegular, { size: 16 }))
-  return h(ui.Menu, {
-    className: reportsOnly ? 'dwb-rp-report-strip-menu' : showingReports ? 'dwb-rp-reports-menu' : 'dwb-rp-review-menu',
-    open, onClose: close, portal: true, autoFocus: true, align: 'end',
-    items: reportsOnly || showingReports ? reportItems : [
-      { id: 'uncommitted', label: t('rp.review.uncommitted'), disabled: !canStart },
-      { id: 'branch', label: t('rp.review.branchMenu'), disabled: !canStart },
-      ...(canStart ? [] : [{ type: 'label', id: 'primary-only', text: t('rp.review.primaryOnly') }]),
-      { type: 'separator', id: 'sep' },
-      { id: 'reports', label: h('span', { className: 'dwb-rp-mi' }, h('span', { className: 'dwb-rp-mi-name' }, t('rp.review.reports')), reports.length > 0 ? h('span', { className: 'dwb-rp-mi-sub' }, t('rp.review.reportsCount', { n: reports.length })) : null) },
-      ...(report?.childCreated === true ? [{ id: 'session', label: t('lr.openSession') }] : []),
-    ],
-    selectedId: reportsOnly || showingReports ? report?.id : undefined,
-    onSelect: (id) => {
-      if (reportsOnly || showingReports) {
-        close()
-        void controller.showReport(id)
-      } else if (id === 'uncommitted' && canStart) {
-        close()
-        void controller.startReview('uncommitted')
-      } else if (id === 'branch' && canStart) {
-        close()
-        controller.setDialog({ kind: 'review-branch' })
-      } else if (id === 'reports') {
-        void controller.loadReports()
-        setOpenMenu('reports')
-      } else if (id === 'session' && report !== undefined) {
-        close()
-        // 独立的审查会话（完整分析在那里）：先刷新会话列表，它才在侧边栏里。
-        void Promise.resolve(controller.app.ctx.sessions?.refresh?.()).then(() => controller.app.ctx.uiWorkspace?.openSession(report.id))
-      }
-    },
-    anchor,
-  })
-}
-
-/** 审查结果一栏：范围、条数、各等级条数、上一条、下一条、打开报告；不在当前范围的发现写在第二行，「查看」换过去。 */
-function RpReviewStrip({ controller, report, canJump, outside }) {
-  const { t } = controller
-  const title = report.selection?.mode === 'branch' ? t('rp.review.titleBranch', { base: report.selection.base }) : t('rp.review.titleUncommitted')
-  const findings = report.findings ?? []
-  const shown = findings.filter(finding => finding.status !== 'ignored')
-  const target = reportScope(report)
-  const working = report.status === 'capturing' || report.status === 'running'
-  return h('div', { className: 'dwb-rp-rstrip', role: 'region', 'aria-label': title },
-    h('div', { className: 'dwb-rp-r1' },
-      h('span', { className: 'dwb-rp-rtext' },
-        h(ui.IconInspectOutlineRegular, { size: 14 }),
-        h('b', { role: 'status' }, report.status === 'completed' ? `${title} · ${t('rp.review.count', { n: shown.length })}` : `${title} · ${t(`lr.${report.status}`)}`),
-        report.status === 'completed' && shown.length > 0 ? h('span', { className: 'dwb-rp-meta' }, t('rp.review.levels', severityCounts(findings))) : null),
-      h('span', { className: 'dwb-rp-ract' },
-        working ? h(ui.Button, { variant: 'ghost', size: 'sm', onClick: () => { void lrevRequest('stop', { id: report.id }).catch(() => {}) } }, t('lr.stop')) : null,
-        report.status === 'completed' && shown.length > 0 ? h(Fragment, null,
-          h('button', { type: 'button', className: 'dwb-rp-ib', 'aria-label': t('rp.review.prev'), disabled: !canJump, onClick: () => controller.jumpFinding(-1) }, h(ui.IconChevronUpOutlineRegular, { size: 16 })),
-          h('button', { type: 'button', className: 'dwb-rp-ib', 'aria-label': t('rp.review.next'), disabled: !canJump, onClick: () => controller.jumpFinding(1) }, h(ui.IconChevronDownOutlineRegular, { size: 16 }))) : null,
-        h(RpReviewMenu, { controller, reportsOnly: true }),
-        h('button', { type: 'button', className: 'dwb-rp-ib', 'aria-label': t('rp.review.closeStrip'), onClick: controller.closeReport }, h(ui.IconCloseOutlineRegular, { size: 14 })))),
-    report.status === 'completed' && shown.length === 0 ? h('div', { className: 'dwb-rp-r2' }, `${t((report.files?.length ?? 0) > 0 ? 'lr.noFindings' : 'lr.noChanges')} ${t('lr.noGuarantee')}`) : null,
-    report.status === 'error' && report.error ? h('div', { className: 'dwb-rp-r2' }, lrevError(t, new Error(report.error))) : null,
-    (report.skipped?.length ?? 0) > 0 ? h('div', { className: 'dwb-rp-r2' }, `${t('lr.skipped')}：${report.skipped.map(file => `${file.path}（${t(Object.hasOwn(LOCAL_REVIEW_ZH, `lr.skip.${file.reason}`) ? `lr.skip.${file.reason}` : 'lr.skip.unreadable')}）`).join('、')}`) : null,
-    outside.length > 0 ? h('div', { className: 'dwb-rp-r2' },
-      h('span', null, t('rp.review.outside', { n: outside.length, scope: rpScopeName(t, target) })),
-      h(ui.Button, { variant: 'ghost', size: 'sm', onClick: () => controller.goToReportScope(report) }, t('rp.review.show'))) : null)
 }
 
 /**
@@ -1018,7 +836,7 @@ function rpFindCommentRow(hunk, target, scopeText) {
 }
 
 /** 当前范围的已保存评论和草稿。切换范围后，异步发送的结果仍更新原范围。 */
-function useRpComments(key, scopeText, repoRoot) {
+function useRpComments(key, scopeText, repoRoot, scopeRef) {
   const subscribe = useCallback(listener => subscribeRoundComments(key, listener), [key])
   const { comments, composer, sending } = React.useSyncExternalStore(subscribe, () => roundCommentState(key))
   const [selected, setSelected] = useState(undefined)
@@ -1042,7 +860,7 @@ function useRpComments(key, scopeText, repoRoot) {
       const target = {
         fileIndex: file.index ?? file.path, display,
         messagePath: repoRoot === undefined ? undefined : `${repoRoot}/${display}`,
-        line: rpCommentLine(row), side, snippet: row.text, scopeText,
+        line: rpCommentLine(row), side, snippet: row.text, scopeText, scopeRef,
         anchor: scopeText === undefined ? undefined : rpCommentAnchor(hunk, row),
       }
       openComposer(target)
@@ -1062,29 +880,18 @@ function useRpComments(key, scopeText, repoRoot) {
 }
 
 /** Git 范围：分支那一栏、说明、撤销条、文件和底栏。 */
-function RpGitView({ controller, diff, branches, commits, branchBase, undos, placed, hiddenFindings, inputActions }) {
-  const { t, scope, repo, sessionId } = controller
-  const commentScope = scope.kind === 'branch' ? { ...scope, base: diff.base ?? branchBase } : scope
-  const scopeText = scopeMessageText(commentScope, repo.branch ?? null)
-  const comment = useRpComments(`git:${sessionId}:${repo.id}:${scopeKey(commentScope)}`, scopeText, controller.commentRepoRoot)
+function RpGitView({ controller, diff, branches, commits, branchBase, undos, inputActions }) {
+  const { t, app, scope, repo, sessionId } = controller
+  const commentScope = controller.reviewedScope
+  const branch = repo.branch ?? null
+  const scopeText = scopeMessageText(commentScope, branch)
+  const scopeRef = { scope: commentScope, branch }
+  const comment = useRpComments(`git:${sessionId}:${repo.id}:${scopeKey(commentScope)}`, scopeText, controller.commentRepoRoot, scopeRef)
   const [collapsed, setCollapsed] = useState(() => new Set())
-  const [, bump] = useState(0)
   const files = useMemo(() => (diff.phase === 'ready' ? diff.files : []).map(file => ({
     ...file, display: file.path, hunks: file.hunks.map(hunk => ({ ...hunk, rows: rpGitRows(hunk) })),
   })), [diff])
   const seen = scope.kind === 'branch' ? rpReviewedOf(controller) : undefined
-  const activeFinding = controller.activeFinding
-  useEffect(() => {
-    if (activeFinding === undefined) return
-    const path = activeFinding.path
-    setCollapsed((current) => {
-      if (seen?.has(path)) return current.has(`open:${path}`) ? current : new Set(current).add(`open:${path}`)
-      if (!current.has(path)) return current
-      const next = new Set(current)
-      next.delete(path)
-      return next
-    })
-  }, [activeFinding])
   const panelRef = useRef(undefined)
   panelRef.current = {
     id: controller.panelId, t, scope, running: controller.running,
@@ -1099,7 +906,7 @@ function RpGitView({ controller, diff, branches, commits, branchBase, undos, pla
   const unplaced = comment.comments.filter(item => !canPlace(item))
   const detachedComposer = comment.composer !== undefined && !canPlace(comment.composer) ? comment.composer : undefined
   const message = composeScopeMessage({
-    scopeText,
+    locale: rpLocale(app), scopeText, scopeRef,
     comments: comment.comments.map(item => unplaced.includes(item) ? { ...item, detached: true } : item),
   })
   const toggle = key => setCollapsed((current) => {
@@ -1127,14 +934,10 @@ function RpGitView({ controller, diff, branches, commits, branchBase, undos, pla
                 key: file.path, controller, comment, file, reviewed,
                 collapsed: reviewed ? !collapsed.has(`open:${file.path}`) : collapsed.has(file.path),
                 toggle: () => toggle(reviewed ? `open:${file.path}` : file.path),
-                setReviewed: (on) => { rpSetReviewed(controller, file.path, on); bump(value => value + 1) },
-                findings: placed.byFile.get(file.path) ?? [],
+                setReviewed: (on) => { rpSetReviewed(controller, file.path, on); controller.touchReviewed() },
                 absolute: repo.root === undefined ? undefined : `${repo.root}/${file.path}`,
               })
             })) : null,
-    hiddenFindings.length > 0 ? h('section', { className: 'dwb-rp-unplaced', 'aria-label': t('rp.review.findingsWithoutDiff') },
-      h('p', { className: 'dwb-rp-note' }, t('rp.review.findingsWithoutDiff')),
-      hiddenFindings.map(finding => h(RpFinding, { key: finding.id, controller, finding, showPath: true }))) : null,
     unplaced.length > 0 || detachedComposer !== undefined ? h('section', { className: 'dwb-rp-unplaced', 'aria-label': t('rp.comment.unplaced') },
       h('p', { className: 'dwb-rp-note' }, t('rp.comment.unplaced')),
       unplaced.map(item => h(RpCommentNote, { key: item.id, t, comment: item, controller: comment, detached: true })),
@@ -1293,25 +1096,13 @@ function RpCommitsMenu({ controller, commits }) {
  * file 是统一后的样子：path、display、status、binary、tooLarge、added、deleted、oldPath，hunks 里每一处带 rows；
  * 轮次的文件还带 index，hunks 没读到时是 'loading'，读不到是 'missing'。turn 是轮次给的回退、撤销和状态条。
  */
-function RpFile({ controller, comment, file, collapsed, toggle, reviewed, setReviewed, findings, absolute, turn }) {
+function RpFile({ controller, comment, file, collapsed, toggle, reviewed, setReviewed, absolute, turn }) {
   const { t, scope, running, busy, sessionId, panelId } = controller
   const actions = fileActions({ scope, file, running })
   const { dir, name } = splitPath(file.display)
   const ref = useRef(null)
   const menuButton = useRef(null)
   const hunks = Array.isArray(file.hunks) ? file.hunks : []
-  const byHunk = new Map()
-  const withoutLine = []
-  for (const finding of findings) {
-    const source = controller.sourceLines?.get(finding.id)
-    const hunk = source === undefined || findingSide(file, finding) !== source.side ? undefined
-      : hunks.find(item => rpFindingRow(file, item, finding)?.text === source.text)
-    if (hunk === undefined) withoutLine.push(finding)
-    else {
-      if (!byHunk.has(hunk.id)) byHunk.set(hunk.id, [])
-      byHunk.get(hunk.id).push(finding)
-    }
-  }
   useEffect(() => {
     if (controller.reveal !== undefined && file.index === controller.reveal.index) ref.current?.scrollIntoView?.({ block: 'start' })
   }, [controller.reveal?.nonce])
@@ -1356,25 +1147,22 @@ function RpFile({ controller, comment, file, collapsed, toggle, reviewed, setRev
         ref: menuButton, type: 'button', className: 'dwb-rp-ib', 'aria-label': t('rp.moreActions', { name: file.display }), 'aria-haspopup': 'menu',
         onClick: event => openMenu(event),
       }, h(ui.IconEllipsisOutlineRegular, { size: 16 }))),
+    file.readOnlyReason === 'path-conflict' ? h('p', { className: 'dwb-rp-note' }, t('rp.pathConflict')) : null,
+    file.readOnlyReason === 'parent-file' ? h('p', { className: 'dwb-rp-note' }, t('rp.parentFile')) : null,
     file.oldPath !== undefined ? h('div', { className: 'dwb-rp-info' }, t('rp.renamed', { from: file.oldPath })) : null,
     turn?.header ?? null,
     collapsed ? null : h(Fragment, null,
-      withoutLine.map(finding => h(RpFinding, { key: finding.id, controller, finding })),
-      file.binary || file.tooLarge ? h('div', { className: 'dwb-rp-body1' }, wholeHint === undefined ? t(file.binary ? 'rp.binaryBody' : 'rp.tooLargeBody') : `${t(file.binary ? 'rp.binaryBody' : 'rp.tooLargeBody')}${t(wholeHint)}`)
+      file.unavailable ? h('p', { className: 'dwb-rp-note' }, t('rp.err.badPath'))
+        : file.binary || file.tooLarge ? h('div', { className: 'dwb-rp-body1' }, wholeHint === undefined ? t(file.binary ? 'rp.binaryBody' : 'rp.tooLargeBody') : `${t(file.binary ? 'rp.binaryBody' : 'rp.tooLargeBody')}${t(wholeHint)}`)
         : file.hunks === 'loading' ? h('p', { className: 'dwb-rp-note' }, t('rp.loading'))
           : file.hunks === 'missing' ? h('p', { className: 'dwb-rp-note' }, t('review.missingTitle'))
             : hunks.map((hunk, at) => h(RpHunk, {
-              key: hunk.id, controller, comment, file, hunk, hunkIndex: at, absolute, turn, findings: byHunk.get(hunk.id) ?? [],
+              key: hunk.id, controller, comment, file, hunk, hunkIndex: at, absolute, turn,
             }))))
 }
 
-function rpFindingRow(file, hunk, finding) {
-  const number = findingSide(file, finding) === 'old' ? 'old' : 'cur'
-  return hunk.rows.find(row => row[number] === finding.line)
-}
-
-/** 一处改动：行区间和这一处的操作，再是代码；评论、写评论的框和审查发现插在对应的行下面（代码在那里断开）。 */
-function RpHunk({ controller, comment, file, hunk, hunkIndex, findings, absolute, turn }) {
+/** 一处改动：行区间和这一处的操作，再是代码；评论和写评论的框插在对应的行下面。 */
+function RpHunk({ controller, comment, file, hunk, hunkIndex, absolute, turn }) {
   const { t, scope, running, busy, sessionId, panelId, split, wrap } = controller
   const actions = hunkActions({ scope, file, running })
   const fileKey = turn !== undefined ? file.index : file.path
@@ -1394,7 +1182,6 @@ function RpHunk({ controller, comment, file, hunk, hunkIndex, findings, absolute
     const row = rpFindCommentRow(hunk, comment.composer, comment.scopeText)
     if (row !== undefined) attach(row, h(RpComposer, { key: 'composer', t, target: comment.composer, controller: comment }))
   }
-  for (const finding of findings) attach(rpFindingRow(file, hunk, finding), h(RpFinding, { key: finding.id, controller, finding }))
   const code = (key, rows) => h('div', { key, className: 'dwb-rp-code', 'data-split': split ? 'split' : 'unified', 'data-wrap': wrap ? 'wrap' : undefined }, rows)
   const segments = []
   let rows = []
@@ -1446,7 +1233,7 @@ function RpHunk({ controller, comment, file, hunk, hunkIndex, findings, absolute
   }
   return h('div', { className: 'dwb-rp-hunkwrap', 'data-hunk': hunk.id, onContextMenu: event => open(event), onKeyDown },
     reverted !== undefined
-      ? h('div', { className: 'dwb-rp-strip' }, h(ui.IconCheckOutlineRegular, { size: 14 }), h('span', null, t('review.revertedStrip', { what: reverted.description })),
+      ? h('div', { className: 'dwb-rp-strip' }, h(ui.IconCheckOutlineRegular, { size: 14 }), h('span', null, t('review.revertedStrip', { what: revertWhat(t, reverted) })),
         h('span', { className: 'dwb-rp-grow' }), h(ui.Button, { variant: 'ghost', size: 'sm', disabled: running, onClick: () => { void turn.undo(hunkIndex) } }, t('rp.undo')))
       : h('div', { className: 'dwb-rp-hunk' },
         h('span', { className: 'dwb-rp-range' }, rpHunkRange(t, hunk)),
@@ -1525,54 +1312,6 @@ function RpComposer({ t, target, controller, detached = false }) {
       h(ui.Button, { variant: 'primary', size: 'sm', disabled: draft.trim() === '', onClick: () => controller.save(target, draft.trim()) }, t(target.id === undefined ? 'review.commentAdd' : 'review.commentSave'))))
 }
 
-/** 一条审查发现：等级、行号、标题和说明，「忽略」「修这一条」；忽略后收成一行能恢复；发过以后标待验证；报告过时换成「重新审查」。 */
-function RpFinding({ controller, finding, showPath = false }) {
-  const { t, report } = controller
-  const [working, setWorking] = useState(false)
-  const ref = useRef(null)
-  const active = controller.activeFinding?.id === finding.id ? controller.activeFinding : undefined
-  const severity = t(`lr.${finding.severity}`)
-  const level = h('span', { className: 'dwb-rp-lv', 'data-level': finding.severity }, severity)
-  useEffect(() => {
-    if (active === undefined) return
-    ref.current?.scrollIntoView({ block: 'center' })
-    if (active.focus) ref.current?.focus({ preventScroll: true })
-  }, [active])
-  const change = async (status) => {
-    setWorking(true)
-    try {
-      controller.mergeReport(await lrevRequest('state', { id: report.id, findingId: finding.id, status, revision: report.revision }))
-    } catch (error) {
-      controller.setNotice({ tone: 'error', text: lrevError(t, error) })
-    } finally {
-      setWorking(false)
-    }
-  }
-  if (finding.status === 'ignored') {
-    return h('div', { className: 'dwb-rp-fnd', 'data-ignored': true, 'data-finding': finding.id },
-      h('div', { className: 'dwb-rp-fnd-lab' }, level, h('span', { className: 'dwb-rp-fnd-ign' }, t('rp.review.ignored', { title: finding.title })),
-        h('span', { className: 'dwb-rp-grow' }), h(ui.Button, { variant: 'ghost', size: 'sm', disabled: working, onClick: () => { void change('open') } }, t('lr.restore'))))
-  }
-  const stale = report.stale === true
-  const again = () => {
-    const selection = report.selection ?? { mode: 'uncommitted', untracked: false }
-    void controller.startReview((selection.mode === 'branch' ? `--base ${selection.base}` : 'uncommitted') + (selection.untracked ? ' --untracked' : ''))
-  }
-  const line = finding.endLine !== undefined && finding.endLine !== finding.line ? t('rp.review.lines', { start: finding.line, end: finding.endLine }) : t('rp.review.line', { line: finding.line })
-  return h('div', {
-    ref, className: 'dwb-rp-fnd', 'data-finding': finding.id, role: 'group', tabIndex: -1,
-    'aria-current': active === undefined ? undefined : 'true',
-    'aria-label': `${severity} · ${finding.path} · ${line} · ${finding.title}`,
-  },
-    h('div', { className: 'dwb-rp-fnd-lab' }, level, h('span', null, showPath ? `${finding.path} · ${line}` : line), finding.status === 'pending' ? h('span', { className: 'dwb-rp-tag' }, t('lr.pending')) : null),
-    h('h4', null, finding.title),
-    h('p', null, stale ? t('lr.stale') : finding.description),
-    finding.status === 'pending' ? null : h('div', { className: 'dwb-rp-row-end' },
-      h(ui.Button, { variant: 'ghost', size: 'sm', disabled: working, onClick: () => { void change('ignored') } }, t('lr.ignore')),
-      stale ? h(ui.Button, { variant: 'outline', size: 'sm', disabled: !controller.canStartReview, onClick: again }, t('rp.review.again'))
-        : h(ui.Button, { variant: 'outline', size: 'sm', disabled: working || report.status !== 'completed', onClick: () => controller.setDialog({ kind: 'fix', finding }) }, t('lr.fix'))))
-}
-
 /** 底栏：攒着的评论，「添加到输入框」「发送消息」（进行中写「排队发送」）。发出后只清掉发出去时一模一样的那些。 */
 function RpFooter({ controller, comment, message, inputActions, onSent }) {
   const { t, running, app, sessionId } = controller
@@ -1606,7 +1345,7 @@ function RpFooter({ controller, comment, message, inputActions, onSent }) {
 
 /** 第 N 轮改动：DSH 的改动摘要和差异，回退、撤销走改动审阅的路由；评论和回退的变化一起发（照改动审阅原来的做法）。 */
 function RpTurnView({ controller, turnData, inputActions }) {
-  const { t, scope, sessionId, running } = controller
+  const { t, app, scope, sessionId, running } = controller
   const roundKey = `${sessionId}/${scope.seq}`
   const summary = turnData?.seq === scope.seq ? turnData.summary : 'loading'
   const files = typeof summary === 'object' ? summary.files : []
@@ -1648,11 +1387,13 @@ function RpTurnView({ controller, turnData, inputActions }) {
   }
   useRpFileMenu(controller, panelRef)
   const news = revertNews(reverts, sentReverts, turnData?.revertsLoaded === true)
+  const said = item => ({ display: item.display, description: revertWhat(t, item) })
   const message = composeReviewMessage({
+    locale: rpLocale(app),
     turn: scope.turn,
     comments: comment.comments,
-    reverts: news.pending.map(item => ({ display: item.display, description: item.description })),
-    undoneReverts: news.undone.map(item => ({ display: item.display, description: item.description })),
+    reverts: news.pending.map(said),
+    undoneReverts: news.undone.map(said),
   })
   const toggleSeen = (index, on) => setSeen((current) => {
     const next = new Set(current)
@@ -1675,7 +1416,7 @@ function RpTurnView({ controller, turnData, inputActions }) {
           turn: {
             ...turnOf(index),
             header: whole === undefined && wholeError === undefined ? null : h(Fragment, null,
-              whole !== undefined ? h('div', { className: 'dwb-rp-strip' }, h(ui.IconCheckOutlineRegular, { size: 14 }), h('span', null, t('review.revertedStrip', { what: whole.description })),
+              whole !== undefined ? h('div', { className: 'dwb-rp-strip' }, h(ui.IconCheckOutlineRegular, { size: 14 }), h('span', null, t('review.revertedStrip', { what: revertWhat(t, whole) })),
                 h('span', { className: 'dwb-rp-grow' }), h(ui.Button, { variant: 'ghost', size: 'sm', disabled: running, onClick: () => { void turnOf(index).undo(null) } }, t('rp.undo'))) : null,
               wholeError !== undefined ? h('div', { className: 'dwb-rp-notice', 'data-tone': 'error', role: 'alert' }, h(ui.IconWarningOutlineRegular, { size: 14 }), h('span', null, wholeError)) : null),
           },
@@ -1687,7 +1428,7 @@ function RpTurnView({ controller, turnData, inputActions }) {
             else next.add(key)
             return next
           }),
-          reviewed: seen.has(index), setReviewed: on => toggleSeen(index, on), findings: [],
+          reviewed: seen.has(index), setReviewed: on => toggleSeen(index, on),
         })
       })),
     h(RpFooter, {
@@ -1702,13 +1443,11 @@ function RpTurnView({ controller, turnData, inputActions }) {
     }))
 }
 
-/** 对话框：全部回退的确认、提交、在此建分支、修这一条、审查与分支的差异。 */
+/** 对话框：全部回退的确认、提交和在此建分支。 */
 function RpDialog({ controller, dialog, diff }) {
   if (dialog.kind === 'revert-all') return h(RpRevertAllDialog, { controller, diff })
   if (dialog.kind === 'commit') return h(RpCommitDialog, { controller, diff })
   if (dialog.kind === 'branch') return h(RpBranchDialog, { controller })
-  if (dialog.kind === 'fix') return h(RpFixDialog, { controller, finding: dialog.finding })
-  if (dialog.kind === 'review-branch') return h(RpReviewBranchDialog, { controller })
   return null
 }
 
@@ -1735,7 +1474,11 @@ function RpRevertAllDialog({ controller, diff }) {
 
 /** 提交框显示实际推送目标。钩子失败时保留提交信息并显示输出。 */
 function RpCommitDialog({ controller, diff }) {
-  const { t, repo, sessionId } = controller
+  const { t } = controller
+  const [{ repo, sessionId, version, files, totals }] = useState(() => ({
+    repo: controller.repo, sessionId: controller.sessionId, version: diff.version, files: diff.files.length,
+    totals: { added: diff.totals.added, deleted: diff.totals.deleted },
+  }))
   const [message, setMessage] = useState('')
   const [pushSelected, setPush] = useState(false)
   const pushTarget = repo.pushTarget
@@ -1755,10 +1498,15 @@ function RpCommitDialog({ controller, diff }) {
     if (job.requestId === undefined || job.cancelSent) return
     job.cancelSent = true
     const result = await controller.post({ action: 'cancel-generate', requestId: job.requestId, sessionId, repo: repo.id })
-    if (!finish(job)) return
-    setGeneration(result.ok || result.code === 'not-found'
-      ? { tone: 'note', text: t('rp.commit.generateCancelled') }
-      : { tone: 'error', text: t('rp.commit.stopFailed', { reason: rpErrorText(t, result, 'cancel-generate') }) })
+    if (!result.ok && result.code !== 'not-found') {
+      job.cancelSent = false
+      if (jobRef.current === job) {
+        setPhase('generating')
+        setGeneration({ tone: 'error', text: t('rp.commit.stopFailed', { reason: rpErrorText(t, result, 'cancel-generate') }) })
+      }
+      return
+    }
+    if (finish(job)) setGeneration({ tone: 'note', text: t('rp.commit.generateCancelled') })
   }
   useEffect(() => () => {
     const job = jobRef.current
@@ -1766,8 +1514,6 @@ function RpCommitDialog({ controller, diff }) {
     if (job !== undefined) void cancel(job)
   }, [])
   const close = () => { if (phase !== 'committing') controller.setDialog(undefined) }
-  const files = diff.phase === 'ready' ? diff.files.length : 0
-  const totals = diff.phase === 'ready' ? diff.totals : { added: 0, deleted: 0 }
   const generate = async () => {
     if (jobRef.current !== undefined || phase !== 'idle') return
     const job = { requestId: undefined, stopped: false, cancelSent: false }
@@ -1789,6 +1535,11 @@ function RpCommitDialog({ controller, diff }) {
     while (!job.stopped) {
       const state = await rpGet({ requestId: job.requestId })
       if (job.stopped) return
+      if (!state.ok && state.code !== 'not-found') {
+        // 查询失败不代表作业已经退出，保留停止按钮和卸载时的取消路径。
+        setGeneration({ tone: 'error', text: t('rp.commit.pollFailed') })
+        return
+      }
       if (!state.ok || state.status !== 'running') {
         if (!finish(job)) return
         if (state.ok && state.status === 'done' && typeof state.message === 'string') setMessage(state.message)
@@ -1808,10 +1559,14 @@ function RpCommitDialog({ controller, diff }) {
   const submit = async () => {
     setPhase('committing')
     setFailure(undefined)
-    const result = await controller.post({ action: 'commit', sessionId, repo: repo.id, message, push })
+    const expected = { version, branch: repo.branch, head: repo.head, pushTarget }
+    const result = await controller.post({ action: 'commit', sessionId, repo: repo.id, message, push, expected })
     setPhase('idle')
     if (!result.ok) {
-      setFailure(result)
+      if (result.code === 'stale') {
+        controller.setDialog(undefined)
+        controller.setNotice({ tone: 'error', text: rpErrorText(t, result, 'commit') })
+      } else setFailure(result)
       await controller.afterWrite()
       return
     }
@@ -1852,14 +1607,20 @@ function RpCommitDialog({ controller, diff }) {
 
 /** 在此建分支：名字由宿主用 git check-ref-format --branch 校验，不合法时写在框里。 */
 function RpBranchDialog({ controller }) {
-  const { t, repo, sessionId } = controller
+  const { t, sessionId } = controller
+  const [repo, setRepo] = useState(controller.repo)
   const [name, setName] = useState('')
   const [failure, setFailure] = useState(undefined)
   const [working, setWorking] = useState(false)
+  useEffect(() => {
+    if (failure?.code === 'stale' && controller.repo?.id === repo.id) setRepo(controller.repo)
+  }, [failure, controller.repo])
   const close = () => controller.setDialog(undefined)
   const create = async () => {
     setWorking(true)
-    const result = await controller.post({ action: 'create-branch', sessionId, repo: repo.id, name: name.trim() })
+    const expected = { headOid: repo.headOid, branch: repo.branch, detached: repo.detached }
+    const result = await controller.post({ action: 'create-branch', sessionId, repo: repo.id, name: name.trim(), expected })
+    if (result.code === 'stale') await controller.afterWrite()
     setWorking(false)
     if (!result.ok) {
       setFailure(result)
@@ -1887,104 +1648,6 @@ function RpBranchDialog({ controller }) {
   failure !== undefined ? h('p', { className: 'dwb-rp-dlg-small', 'data-tone': 'error', role: 'alert' }, rpErrorText(t, failure, 'create-branch')) : null)
 }
 
-/** 修这一条：先取宿主准备好的定位（报告修订号加一），显示可编辑的消息，确认后排队发到主会话（照本地审查原来的流程）。 */
-function RpFixDialog({ controller, finding }) {
-  const { t, app, report } = controller
-  const [draft, setDraft] = useState(undefined)
-  const [text, setText] = useState('')
-  const [error, setError] = useState(undefined)
-  const [sending, setSending] = useState(false)
-  const [attempted, setAttempted] = useState(false)
-  const lock = useRef(false)
-  const close = () => { if (!sending) controller.setDialog(undefined) }
-  useEffect(() => {
-    let live = true
-    void (async () => {
-      try {
-        const ready = await app.ctx.sessions.using(report.parentId, { source: 'local-review-preview' },
-          () => lrevRequest('prepare', { id: report.id, findingId: finding.id, revision: report.revision }))
-        if (!live) return
-        controller.mergeReport({ ...report, revision: ready.revision, findings: report.findings.map(item => (item.id === ready.finding.id ? { ...item, ...ready.finding } : item)) })
-        setDraft({ ...ready, id: report.id, findingId: finding.id })
-        setText(t('lr.draft', {
-          data: JSON.stringify({
-            workspace: ready.root, snapshot: ready.fingerprint, path: ready.finding.path, line: ready.finding.line, endLine: ready.finding.endLine,
-            title: ready.finding.title, description: ready.finding.description, evidence: ready.finding.evidence, validation: ready.finding.validation,
-          }, null, 2),
-        }))
-      } catch (failure) {
-        if (live) setError(lrevError(t, failure))
-      }
-    })()
-    return () => { live = false }
-  }, [])
-  const send = async () => {
-    if (lock.current || draft === undefined || text.trim() === '') return
-    lock.current = true
-    setSending(true)
-    setError(undefined)
-    try {
-      await app.ctx.sessions.using(draft.parentId, { source: 'local-review-fix' }, async (reference) => {
-        const next = await lrevRequest('prepare', { id: draft.id, findingId: draft.findingId, revision: draft.revision })
-        controller.mergeReport({ ...report, revision: next.revision })
-        setDraft(old => ({ ...old, revision: next.revision }))
-        setAttempted(true)
-        const result = await reference.binding.session.prompt([{ type: 'text', text }], 'queue', undefined, draft.requestId)
-        if (!result.ok) throw new Error('send-failed')
-      })
-      controller.setDialog(undefined)
-      controller.setNotice({ tone: 'ok', text: t('lr.sent') })
-    } catch (failure) {
-      setError(failure?.message === 'send-failed' ? t('lr.sendFailed') : lrevError(t, failure))
-    } finally {
-      lock.current = false
-      setSending(false)
-    }
-  }
-  return h(ui.Modal, {
-    open: true, onClose: close, title: t('lr.preview'), closeLabel: t('rp.close'), className: 'dwb-rp-dialog',
-    footer: h(Fragment, null,
-      h(ui.Button, { variant: 'outline', disabled: sending, onClick: close }, t('lr.cancel')),
-      h(ui.Button, { variant: 'primary', disabled: sending || draft === undefined || text.trim() === '', onClick: () => { void send() } }, t('lr.send'))),
-  },
-  h('label', { className: 'dwb-rp-dlg-field' }, h('span', null, t('lr.message')),
-    h('textarea', { className: 'dwb-rp-input dwb-rp-fix-input', value: text, rows: 10, readOnly: attempted, onChange: event => setText(event.target.value) })),
-  error !== undefined ? h('p', { className: 'dwb-rp-dlg-small', 'data-tone': 'error', role: 'alert' }, error) : null)
-}
-
-/** 审查与分支的差异：选本地分支（本地审查只认本地分支），可选包含未跟踪的文件。 */
-function RpReviewBranchDialog({ controller }) {
-  const { t, repo, sessionId } = controller
-  const [branches, setBranches] = useState(undefined)
-  const [base, setBase] = useState(undefined)
-  const [untracked, setUntracked] = useState(false)
-  useEffect(() => {
-    void rpGet({ sessionId, repo: repo.id, branches: '1' }).then((body) => {
-      const local = body.ok ? body.local.filter(name => name !== repo.branch) : []
-      setBranches(local)
-      setBase(local.includes(body.defaultBase) ? body.defaultBase : local[0])
-    })
-  }, [])
-  const close = () => controller.setDialog(undefined)
-  return h(ui.Modal, {
-    open: true, onClose: close, title: t('rp.review.dialogTitle'), closeLabel: t('rp.close'), className: 'dwb-rp-dialog',
-    footer: h(Fragment, null,
-      h(ui.Button, { variant: 'outline', onClick: close }, t('rp.cancel')),
-      h(ui.Button, {
-        variant: 'primary', disabled: base === undefined,
-        onClick: () => {
-          close()
-          void controller.startReview(`--base ${base}${untracked ? ' --untracked' : ''}`)
-        },
-      }, t('lr.run'))),
-  },
-  branches === undefined ? h('p', { className: 'dwb-rp-dlg-small' }, t('rp.base.loading'))
-    : branches.length === 0 ? h('p', { className: 'dwb-rp-dlg-small' }, t('rp.base.empty'))
-      : h(WorkbenchSelect, { label: t('lr.base'), value: base, onChange: setBase, options: branches.map(name => ({ id: name, label: name })) }),
-  h(ui.Checkbox, { className: 'dwb-rp-check', checked: untracked, label: t('lr.untracked'), onChange: checked => setUntracked(checked === true) }),
-  h('p', { className: 'dwb-rp-dlg-small' }, t('lr.separate')))
-}
-
 /** 本面板自己的样式（style.js 是共用文件，面板的样式从模块里挂）。颜色只用 DSH 的 --dsw-alias-* 变量，跟随深浅色。 */
 const REVIEW_PANEL_CSS = `
 .dwb-rp{box-sizing:border-box;height:100%;min-height:0;display:flex;flex-direction:column;container:dwb-rp/inline-size;color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px}
@@ -1994,7 +1657,7 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-tool>.dwb-rp-grow{flex:1 1 auto}
 .dwb-rp-tool>.dwb-rp-sum{flex:0 1 auto}
 .dwb-rp-tool>.dwb-rp-scope-menu,.dwb-rp-tool>.dwb-rp-repo-menu{flex:0 1 auto;min-width:32px;max-width:180px}
-.dwb-rp-scope{display:inline-flex;align-items:center;gap:4px;height:28px;max-width:180px;min-width:0;padding:0 6px 0 10px;border-radius:8px;border:.5px solid var(--dsw-alias-border-l3);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;font-weight:500;white-space:nowrap;cursor:pointer}
+.dwb-rp-scope{display:inline-flex;align-items:center;gap:4px;height:28px;max-width:180px;min-width:0;padding:0 6px 0 10px;border-radius:var(--dsw-radius-sm);border:0;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;font-weight:500;white-space:nowrap;cursor:pointer}
 .dwb-rp-scope-menu>.dwb-rp-scope,.dwb-rp-repo-menu>.dwb-rp-scope{max-width:min(180px,100%)}
 .dwb-rp-scope>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .dwb-rp-scope>svg{flex:none;color:var(--dsw-alias-label-tertiary)}
@@ -2006,7 +1669,7 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-del{color:var(--dsw-alias-state-error-primary)}
 .dwb-rp-meta{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
 .dwb-rp-grow{flex:1 1 auto}
-.dwb-rp-ib{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:none;border-radius:8px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;flex:none}
+.dwb-rp-ib{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;flex:none}
 .dwb-rp-ib:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-rp-ib[aria-pressed=true],.dwb-rp-ib[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .dwb-rp :focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}
@@ -2033,9 +1696,9 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-branch>svg{flex:none;color:var(--dsw-alias-label-tertiary)}
 .dwb-rp-branch>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dwb-rp-ahead{font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:12px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
-.dwb-rp-tag{flex:none;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary);border:.5px solid var(--dsw-alias-border-l3);border-radius:4px;padding:0 6px;white-space:nowrap}
-.dwb-rp-tag[data-tone=warn]{color:var(--dsw-alias-state-warn-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 45%,transparent)}
-.dwb-rp-picker{display:inline-flex;align-items:center;gap:4px;height:26px;max-width:min(160px,100%);min-width:0;padding:0 6px 0 9px;border-radius:8px;border:.5px solid var(--dsw-alias-border-l3);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer}
+.dwb-rp-tag{flex:none;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary);border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-xs);padding:0 6px;white-space:nowrap}
+.dwb-rp-tag[data-tone=warn]{color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent);border:none}
+.dwb-rp-picker{display:inline-flex;align-items:center;gap:4px;height:26px;max-width:min(160px,100%);min-width:0;padding:0 6px 0 9px;border-radius:var(--dsw-radius-sm);border:0;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer}
 .dwb-rp-picker>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .dwb-rp-picker>svg{flex:none;color:var(--dsw-alias-label-tertiary)}
 .dwb-rp-picker[aria-expanded=true],.dwb-rp-picker:hover{background:var(--dsw-alias-interactive-bg-hover)}
@@ -2043,27 +1706,20 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-check{font-size:12px;white-space:nowrap}
 .dwb-rp-info{flex:none;padding:6px 14px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);border-bottom:.5px solid var(--dsw-alias-border-l1)}
 .dwb-rp-file>.dwb-rp-info{padding-left:38px}
-.dwb-rp-banner{flex:none;display:flex;gap:8px;align-items:flex-start;padding:9px 14px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 8%,transparent);border-bottom:.5px solid var(--dsw-alias-border-l1)}
+.dwb-rp-banner{flex:none;display:flex;gap:8px;align-items:flex-start;padding:9px 14px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-state-warn-tertiary);border-bottom:.5px solid var(--dsw-alias-border-l1)}
 .dwb-rp-banner>svg{flex:none;margin-top:2px;color:var(--dsw-alias-state-warn-primary)}
-.dwb-rp-strip{flex:none;display:flex;align-items:center;gap:8px;min-width:0;min-height:36px;padding:2px 10px 2px 14px;font-size:13px;color:var(--dsw-alias-label-secondary);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 6%,transparent);border-bottom:.5px solid var(--dsw-alias-border-l1)}
+.dwb-rp-strip{flex:none;display:flex;align-items:center;gap:8px;min-width:0;min-height:36px;padding:2px 10px 2px 14px;font-size:13px;color:var(--dsw-alias-label-secondary);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent);border-bottom:.5px solid var(--dsw-alias-border-l1)}
 .dwb-rp-strip>svg{flex:none;color:var(--dsw-alias-state-success-primary)}
 .dwb-rp-strip>span:not(.dwb-rp-grow){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dwb-rp-notice{flex:none;display:flex;gap:8px;align-items:flex-start;padding:8px 10px 8px 14px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);border-bottom:.5px solid var(--dsw-alias-border-l1)}
 .dwb-rp-notice>svg{flex:none;margin-top:3px}
-.dwb-rp-notice[data-tone=ok]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 6%,transparent)}
+.dwb-rp-notice[data-tone=ok]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent)}
 .dwb-rp-notice[data-tone=ok]>svg{color:var(--dsw-alias-state-success-primary)}
 .dwb-rp-notice[data-tone=error]{color:var(--dsw-alias-label-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent)}
 .dwb-rp-notice[data-tone=error]>svg{color:var(--dsw-alias-state-error-primary)}
 .dwb-rp-notice-body{display:grid;gap:4px;min-width:0}
-.dwb-rp-pre{margin:0;padding:6px 8px;border-radius:6px;background:var(--dsw-alias-bg-layer-1);font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);max-height:180px;overflow:auto}
-.dwb-rp-rstrip{flex:none;display:grid;gap:4px;padding:8px 10px 8px 14px;border-bottom:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);font-size:12px;color:var(--dsw-alias-label-secondary)}
-.dwb-rp-r1{display:flex;align-items:center;gap:8px;min-width:0}
+.dwb-rp-pre{margin:0;padding:6px 8px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-markdown-code-block);font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);max-height:180px;overflow:auto}
 /* 按钮一组不换行；窄了标题和等级在左边换行。图标挂在左内边距里，换下去的等级和下面几行一样从标题的位置开始。 */
-.dwb-rp-rtext{flex:1 1 auto;min-width:0;display:flex;flex-wrap:wrap;align-items:center;column-gap:8px;row-gap:2px;padding-left:22px}
-.dwb-rp-rtext>svg{flex:none;margin-left:-22px;color:var(--dsw-alias-label-tertiary)}
-.dwb-rp-rtext>b{font-weight:500;color:var(--dsw-alias-label-primary);font-size:13px;min-width:0}
-.dwb-rp-ract{flex:none;display:flex;align-items:center;gap:8px}
-.dwb-rp-r2{display:flex;align-items:center;gap:8px;padding-left:22px;color:var(--dsw-alias-label-tertiary);flex-wrap:wrap}
 .dwb-rp-note{margin:0;padding:10px 14px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .dwb-rp-empty{flex:1 1 auto;display:grid;gap:6px;justify-items:center;align-content:start;text-align:center;padding:40px 24px;color:var(--dsw-alias-label-tertiary);font-size:13px}
 .dwb-rp>.dwb-rp-note{flex:1 1 auto}
@@ -2071,7 +1727,7 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-empty>button{margin-top:6px}
 .dwb-rp-files{flex:1 1 auto;min-height:0;overflow-y:auto;scroll-padding-top:36px;display:flex;flex-direction:column}
 .dwb-rp-file{display:flex;flex-direction:column;min-width:0}
-.dwb-rp-fhead{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;min-height:36px;min-width:0;padding:5px 10px 5px 8px;background:var(--dsw-alias-bg-layer-2);border-top:.5px solid var(--dsw-alias-border-l2);border-bottom:.5px solid var(--dsw-alias-border-l1);font-size:12px}
+.dwb-rp-fhead{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;min-height:36px;min-width:0;padding:5px 10px 5px 8px;background:var(--dsw-alias-bg-layer-1);border-top:.5px solid var(--dsw-alias-border-l2);border-bottom:.5px solid var(--dsw-alias-border-l2);font-size:12px}
 .dwb-rp-file:first-child>.dwb-rp-fhead{border-top:none}
 .dwb-rp-fhead>*{flex:none}
 .dwb-rp-fhead>.dwb-rp-path{flex:0 1 auto;min-width:0}
@@ -2080,10 +1736,10 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-path{display:flex;min-width:0;white-space:nowrap;font-size:13px;color:var(--dsw-alias-label-primary)}
 .dwb-rp-dir{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--dsw-alias-label-caption)}
 .dwb-rp-fname{flex:none;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-.dwb-rp-chev{display:inline-grid;place-items:center;width:22px;height:22px;padding:0;border:none;border-radius:6px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
+.dwb-rp-chev{display:inline-grid;place-items:center;width:22px;height:22px;padding:0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
 .dwb-rp-chev:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-rp-body1{padding:8px 14px 8px 38px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);border-bottom:.5px solid var(--dsw-alias-border-l1)}
-.dwb-rp-hunk{display:flex;align-items:center;gap:6px;min-height:30px;padding:2px 10px 2px 14px;font-size:12px;color:var(--dsw-alias-label-caption);background:color-mix(in srgb,var(--dsw-alias-label-primary) 2.5%,transparent);border-bottom:.5px solid var(--dsw-alias-border-l1)}
+.dwb-rp-hunk{display:flex;align-items:center;gap:6px;min-height:30px;padding:2px 10px 2px 14px;font-size:12px;color:var(--dsw-alias-label-caption);border-bottom:.5px solid var(--dsw-alias-border-l1)}
 .dwb-rp-hunk>*{flex:none}
 .dwb-rp-hunk>.dwb-rp-grow{flex:1 1 auto}
 .dwb-rp-range{font-family:var(--ds-font-family-code,ui-monospace,monospace);white-space:nowrap}
@@ -2096,10 +1752,10 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-mk{text-align:center;color:var(--dsw-alias-label-dimmed);user-select:none}
 .dwb-rp-text{white-space:pre;padding-right:10px}
 .dwb-rp-code[data-wrap=wrap] .dwb-rp-text,.dwb-rp-code[data-split=split] .dwb-rp-text{white-space:pre-wrap;overflow-wrap:anywhere}
-.dwb-rp-ln[data-tone=add],.dwb-rp-cell[data-tone=add]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent)}
+.dwb-rp-ln[data-tone=add],.dwb-rp-cell[data-tone=add]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 8%,transparent)}
 .dwb-rp-ln[data-tone=add] .dwb-rp-no,.dwb-rp-cell[data-tone=add] .dwb-rp-no{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 8%,transparent)}
 .dwb-rp-ln[data-tone=add] .dwb-rp-mk,.dwb-rp-cell[data-tone=add] .dwb-rp-mk{color:var(--dsw-alias-state-success-primary)}
-.dwb-rp-ln[data-tone=del],.dwb-rp-cell[data-tone=del]{background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 12%,transparent)}
+.dwb-rp-ln[data-tone=del],.dwb-rp-cell[data-tone=del]{background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent)}
 .dwb-rp-ln[data-tone=del] .dwb-rp-no,.dwb-rp-cell[data-tone=del] .dwb-rp-no{background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent)}
 .dwb-rp-ln[data-tone=del] .dwb-rp-mk,.dwb-rp-cell[data-tone=del] .dwb-rp-mk{color:var(--dsw-alias-state-error-primary)}
 .dwb-rp-code[data-split=split] .dwb-rp-ln[data-tone]{background:transparent}
@@ -2109,32 +1765,22 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-pick{display:block;width:100%;padding:0 6px 0 0;border:none;background:transparent;color:inherit;font:inherit;text-align:right;cursor:pointer}
 .dwb-rp-pick:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-rp-pick[aria-pressed=true]{color:var(--dsw-alias-link);font-weight:600}
-.dwb-rp-plus{position:absolute;left:-17px;top:2px;display:inline-grid;place-items:center;width:16px;height:16px;padding:0;border:none;border-radius:4px;background:var(--dsw-alias-link);color:var(--dsw-alias-bg-base,#000);cursor:pointer}
+.dwb-rp-plus{position:absolute;left:-17px;top:2px;display:inline-grid;place-items:center;width:16px;height:16px;padding:0;border:none;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-button-info-fill);color:var(--dsw-alias-label-on-color);cursor:pointer}
 .dwb-rp-code[data-split=unified] .dwb-rp-ln[data-tone=del] .dwb-rp-plus{left:35px}
 .dwb-rp-cell .dwb-rp-pick{padding-left:18px}
 .dwb-rp-cell .dwb-rp-plus{left:1px}
-.dwb-rp-cnote{margin:6px 12px 8px 50px;border-left:2px solid var(--dsw-alias-link);padding:2px 0 2px 10px;display:grid;gap:2px}
+.dwb-rp-cnote{margin:6px 12px 8px 50px;border-left:2px solid var(--dsw-alias-label-caption);padding:2px 0 2px 10px;display:grid;gap:2px}
 .dwb-rp-cnote-head{display:flex;gap:10px;align-items:center;font-size:12px;color:var(--dsw-alias-label-tertiary)}
 .dwb-rp-cnote-text{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere}
-.dwb-rp-cbox{margin:6px 12px 8px 50px;border:.5px solid var(--dsw-alias-border-l3);border-radius:12px;background:var(--dsw-alias-bg-layer-1);padding:10px 12px;display:grid;gap:8px;font-size:13px}
-.dwb-rp-input{width:100%;min-height:52px;border:.5px solid var(--dsw-alias-border-l3);border-radius:10px;padding:8px 10px;background:var(--dsw-alias-bg-base,transparent);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;resize:vertical}
-.dwb-rp-input:focus{outline:none;border-color:var(--dsw-alias-link);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-link) 16%,transparent)}
+.dwb-rp-cbox{margin:6px 12px 8px 50px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);padding:10px 12px;display:grid;gap:8px;font-size:13px}
+.dwb-rp-input{width:100%;min-height:52px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);padding:8px 10px;background:var(--dsw-alias-bg-base,transparent);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;resize:vertical}
+.dwb-rp-input:focus{outline:none;border-color:var(--dsw-alias-state-business-primary)}
 /* 写评论的框只有一层：里面的输入框不另画边框和圆角，聚焦时整个框描边。 */
-.dwb-rp-cbox:focus-within{border-color:var(--dsw-alias-link);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-link) 16%,transparent)}
+.dwb-rp-cbox:focus-within{border-color:var(--dsw-alias-state-business-primary)}
 .dwb-rp-cbox>.dwb-rp-input,.dwb-rp-cbox>.dwb-rp-input:focus{min-height:40px;border:none;border-radius:0;padding:0;background:transparent;box-shadow:none}
 .dwb-rp-row-end{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
-.dwb-rp-fnd{margin:6px 12px 8px 50px;border:.5px solid var(--dsw-alias-border-l3);border-radius:12px;background:var(--dsw-alias-bg-layer-1);padding:8px 12px 10px;display:grid;gap:4px;scroll-margin:48px}
-.dwb-rp-fnd[aria-current=true]{border-color:var(--dsw-alias-link)}
 .dwb-rp-unplaced{flex:none;max-height:min(35vh,240px);overflow:auto;border-top:.5px solid var(--dsw-alias-border-l1)}
 .dwb-rp-unplaced .dwb-rp-cnote-head>span:first-child{overflow-wrap:anywhere}
-.dwb-rp-unplaced .dwb-rp-fnd-lab>span:nth-child(2){overflow-wrap:anywhere}
-.dwb-rp-fnd h4{margin:0;font-size:13px;font-weight:500;line-height:20px}
-.dwb-rp-fnd p{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;overflow-wrap:anywhere}
-.dwb-rp-fnd[data-ignored]{padding:4px 12px;background:transparent;border-style:dashed}
-.dwb-rp-fnd-lab{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;color:var(--dsw-alias-label-tertiary)}
-.dwb-rp-fnd-ign{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dwb-rp-lv{flex:none;font-size:12px;line-height:16px;padding:0 6px;border-radius:4px;border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary);white-space:nowrap}
-.dwb-rp-lv[data-level=high]{color:var(--dsw-alias-state-warn-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 45%,transparent)}
 .dwb-rp-foot{flex:none;display:flex;align-items:center;gap:8px;min-width:0;padding:10px 14px;border-top:.5px solid var(--dsw-alias-border-l2);font-size:13px}
 .dwb-rp-foot>*{flex:none}
 .dwb-rp-foot>.dwb-rp-grow{flex:1 1 auto}
@@ -2142,7 +1788,6 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
 .dwb-rp-dialog{width:min(460px,calc(100vw - 24px))}
 .dwb-rp-dialog .dwb-rp-input{min-height:96px}
-.dwb-rp-dialog .dwb-rp-fix-input{min-height:200px;font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:12px}
 .dwb-rp-dlg-p{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .dwb-rp-dlg-meta{margin:0 0 4px;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-tertiary)}
 .dwb-rp-dlg-lab{display:flex;align-items:center;gap:8px;margin:8px 0 6px;font-size:12px;color:var(--dsw-alias-label-tertiary)}
@@ -2151,8 +1796,8 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-dlg-error{margin-top:8px;display:grid;gap:4px;font-size:13px;color:var(--dsw-alias-label-primary)}
 .dwb-rp-dlg-error>p{margin:0}
 .dwb-rp-dlg-field{display:grid;gap:6px;margin-top:10px;font-size:12px;color:var(--dsw-alias-label-tertiary)}
-.dwb-rp-dlg-field>input{width:100%;height:32px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l3);border-radius:8px;background:var(--dsw-alias-bg-base,transparent);color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:13px}
-.dwb-rp-dlg-field>input:focus{outline:none;border-color:var(--dsw-alias-link);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-link) 16%,transparent)}
+.dwb-rp-dlg-field>input{width:100%;height:32px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:13px}
+.dwb-rp-dlg-field>input:focus{outline:none;border-color:var(--dsw-alias-state-business-primary)}
 .dwb-rp-dialog .dwb-rp-check{margin-top:10px}
 .dwb-rp-danger{background:var(--dsw-alias-state-error-primary) !important;border-color:var(--dsw-alias-state-error-primary) !important}
 `
@@ -2168,19 +1813,14 @@ function applyReview(app) {
   const { ctx, t } = app
   const disposers = [mountModuleStyle('dsh-workbench-review-panel', REVIEW_PANEL_CSS)]
   const keep = (dispose) => { disposers.push(dispose) }
-  for (const [protocol, parseAddress] of [
-    [REVIEW_PANEL_KIND, parseReviewPanelAddress],
-    [LREV_LEGACY_KIND, parseLocalReviewReportAddress],
-  ]) {
-    keep(ctx.effect(() => ctx.resources.register({
-      protocol,
-      async *open(address, { signal }) {
-        if (parseAddress(address) === undefined) throw new Error(`dsh-workbench/review: 地址不对 ${address}`)
-        yield { ok: true, value: { address } }
-        if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
-      },
-    }), `dsh-workbench: ${protocol} resource`))
-  }
+  keep(ctx.effect(() => ctx.resources.register({
+    protocol: REVIEW_PANEL_KIND,
+    async *open(address, { signal }) {
+      if (parseReviewPanelAddress(address) === undefined) throw new Error(`dsh-workbench/review: 地址不对 ${address}`)
+      yield { ok: true, value: { address } }
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    },
+  }), 'dsh-workbench: review panel resource'))
   keep(ctx.effect(() => ctx.sidebarRightTabs.register({
     id: REVIEW_PANEL_TAB_ID, kind: REVIEW_PANEL_KIND, patterns: ['dsh-resource://wbreview/**'], priority: 'extension',
     canOpen: address => parseReviewPanelAddress(address) !== undefined,
@@ -2195,12 +1835,7 @@ function applyReview(app) {
       return coords === undefined ? address : t('rp.scope.turn', { turn: coords.turn })
     },
   }), 'dsh-workbench: changes-review takeover'))
-  keep(ctx.effect(() => ctx.sidebarRightTabs.register({
-    id: LREV_LEGACY_TAB_ID, kind: LREV_LEGACY_KIND, patterns: [LREV_LEGACY_PREFIX + '**'], priority: 'extension',
-    canOpen: address => parseLocalReviewReportAddress(address) !== undefined,
-    title: () => t('rp.title'),
-  }), 'dsh-workbench: saved local-review tabs'))
-  for (const key of [REVIEW_PANEL_TAB_ID, RP_TURN_TAB_ID, LREV_LEGACY_TAB_ID]) {
+  for (const key of [REVIEW_PANEL_TAB_ID, RP_TURN_TAB_ID]) {
     keep(ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register(
       { name: 'sidebar.right.pane.tab', key, locale: '@miint-sunny/dsh-workbench' },
       props => h(ReviewPanelTab, { app, ...props }))))

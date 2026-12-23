@@ -1,10 +1,17 @@
 /**
- * 卡片 A 的网页部分（feat#160 改版）：在构建好的 lib/client.js 里挂这一轮末尾的卡片区，宿主的动作路由
- * 用替身。卡片 A 和卡片 B 一样挂在这一轮末尾，按钮和菜单走 /act，⌘↵ 是下一步框的推荐动作，Esc 只在焦点
- * 在页面上时回答「在当前会话处理」；工具行按结果写，插件页那一行的设置选了就存。
+ * 卡片 A 的网页部分（feat#160 改版；feat#335 改成选择卡片的行和状态）：在构建好的 lib/client.js 里挂这一轮
+ * 末尾的卡片区，宿主的动作路由用替身。卡片 A 和卡片 B 一样挂在这一轮末尾，待回答时整张卡片是重点，「新建会话」
+ * 是推荐项（标 ⌘↵），「在当前会话处理」是另一行（焦点在页面上时标 Esc），选项行和菜单走 /act，失败时多一行
+ * 原因和「重试」；⌘↵ 是下一步框的推荐动作，Esc 只在焦点在页面上时回答「在当前会话处理」；工具行按结果写，
+ * 插件页那一行的设置选了就存。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { buildPacks } from '../scripts/build-packs.mjs'
 import { loadClient, textOf } from './react-harness.mjs'
 
 const CLIENT = new URL('../lib/client.js', import.meta.url)
@@ -12,6 +19,17 @@ const ACT = 'api/dsh-workbench.session-cards.act'
 
 /** 词典替身：带参数时把参数接在键后面，好断言参数也对。 */
 const t = (key, params) => (params === undefined ? key : `${key}:${Object.values(params).join(',')}`)
+
+/** 在一棵子树里找第一个带某个类名的节点。 */
+function findIn(root, className) {
+  if (root === null || root === undefined || typeof root === 'string') return undefined
+  if (typeof root.props?.className === 'string' && root.props.className.split(' ').includes(className)) return root
+  for (const child of root.children ?? []) {
+    const hit = findIn(child, className)
+    if (hit !== undefined) return hit
+  }
+  return undefined
+}
 
 /** 替身元素（照 next-step-keys.test.mjs）：selectors 是它符合的选择器，parent 是上一层。 */
 class FakeElement {
@@ -66,20 +84,25 @@ const base = { turn: 2, order: 0, brief: 'b', options: {} }
 const pendingA = { ...base, id: 'a1', title: '整理发布说明', state: 'pending', kind: 'ask' }
 
 /** 挂这一轮末尾的卡片区；view(cards) 给出换一组卡时的新根元素。 */
-async function mountTurn(t0, { cards = [pendingA], latestTurn = 2, host = fakeHost(), navigation, document, window } = {}) {
+async function mountTurn(t0, { cards = [pendingA], latestTurn = 2, host = fakeHost(), navigation, pluginManager, clientFile = CLIENT, document, window } = {}) {
   const globals = { fetch: host.fetch, ...(document === undefined ? {} : { document, Element: FakeElement }), ...(window === undefined ? {} : { window }) }
-  const client = loadClient(CLIENT, globals)
+  const client = loadClient(clientFile, globals)
   const { react } = client
-  const app = { t, ctx: { get: name => (name === 'pluginNavigation' ? navigation : undefined), remote: {}, uiWorkspace: { openSession() {} } } }
+  const services = { pluginNavigation: navigation, 'remote.pluginManager': pluginManager }
+  const app = { t, ctx: { get: name => services[name], remote: {}, uiWorkspace: { openSession() {} } } }
   const view = list => react.React.createElement(client.get('SessionCards'), {
     app, turn: { turn: 2 }, sessionId: 's1', useProjection: () => ({ lastTurn: latestTurn, cards: list }), useSessionStatus: () => undefined,
   })
   react.mount(view(cards))
   t0.after(() => react.unmount())
   await react.settle()
-  const button = label => react.one(node => node.type === 'ui.Button' && textOf(node).startsWith(label), `「${label}」按钮`)
+  const rows = () => react.all(node => node.props?.className === 'dwb-ch-opt')
+  const row = at => rows()[at]
+  /** [文字, 状态, 强调, 停用, 行尾] */
+  const shape = node => [textOf(findIn(node, 'dwb-ch-opt-label')), node.props['data-state'] ?? 'idle', node.props['data-emph'] !== undefined, node.props.disabled === true, findIn(node, 'dwb-ch-spin') === undefined ? (findIn(node, 'dwb-ch-opt-end')?.children.find(child => typeof child !== 'string')?.type ?? '') : 'spin']
   const alerts = () => react.all(node => node.props?.role === 'alert').map(textOf)
-  return { client, react, app, button, alerts, view, menu: () => react.one(node => node.type === 'ui.Menu', '「不再询问」菜单') }
+  const retry = () => react.one(node => node.props?.className === 'dwb-ch-link', '「重试」')
+  return { client, react, app, rows, row, shape, alerts, retry, view, menu: () => react.one(node => node.type === 'ui.Menu', '「不再询问」菜单') }
 }
 
 test('卡片 A 和卡片 B 一样挂在这一轮末尾；按设置处理的、上一版没有人选的不挂', async (t0) => {
@@ -92,19 +115,24 @@ test('卡片 A 和卡片 B 一样挂在这一轮末尾；按设置处理的、�
     { ...base, id: 'a5', order: 5, title: 'A 开了会话', state: 'started', kind: 'ask', ask: { choice: 'new' }, childId: 'c1', started: {} },
   ]
   const { react } = await mountTurn(t0, { cards })
+  react.fire(react.one(node => node.props?.className === 'dwb-scards-rest', '「另有 N 项」'), 'onClick')
+  await react.settle()
   const shown = react.all(node => node.props?.['data-testid'] === 'dwb-session-card' || node.props?.['data-testid'] === 'dwb-ask-card')
     .map(node => [node.props['data-testid'], node.props['data-state']])
   assert.deepEqual(shown, [['dwb-session-card', 'pending'], ['dwb-ask-card', 'pending'], ['dwb-session-card', 'here'], ['dwb-session-card', 'started']])
-  assert.equal(textOf(react.one(node => node.props?.className === 'dwb-ask-q', '问句')), 'ask.question')
-  assert.equal(textOf(react.one(node => node.props?.className === 'dwb-ask-title', '题目')), '整理发布说明')
+  // 卡片 A 的读屏名字是问句；题目是卡片的标题，说明在它下面。
+  const ask = react.one(node => node.props?.['data-testid'] === 'dwb-ask-card', '卡片 A')
+  assert.equal(ask.props['aria-label'], 'ask.question')
+  assert.equal(textOf(findIn(ask, 'dwb-ch-desc')), 'b')
+  assert.equal(textOf(findIn(ask, 'dwb-ch-title')), '整理发布说明')
 })
 
 test('点「新建会话」发 start，不带选项；点「在当前会话处理」发 here 和那一句', async (t0) => {
   const host = fakeHost()
-  const { react, button } = await mountTurn(t0, { host })
-  react.fire(button('ask.new'), 'onClick')
+  const { react, row } = await mountTurn(t0, { host })
+  react.fire(row(0), 'onClick')
   await react.settle()
-  react.fire(button('scard.here'), 'onClick')
+  react.fire(row(1), 'onClick')
   await react.settle()
   assert.deepEqual(host.requests, [
     { sessionId: 's1', cardId: 'a1', verb: 'start' },
@@ -134,28 +162,60 @@ test('菜单里选「总是……」带上 remember 做对应的动作；「设�
   const second = await mountTurn(t0, { host: fakeHost() })
   second.menu().props.onSelect('settings')
   await second.react.settle()
-  assert.deepEqual(second.alerts(), ['ask.settingsUnavailable'])
+  assert.deepEqual(second.alerts(), ['ask.settingsUnavailablechoice.retry'])
 })
 
-test('没开成时写明原因、按钮恢复可点；「总是……」的设置没存上时，处理以后在卡下面写一句', async (t0) => {
+test('「设置」打开插件页里装着本功能的那个包：单装开本台，装合集开合集', async (t0) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'dwb-ask-desk-'))
+  t0.after(() => rmSync(scratch, { recursive: true, force: true }))
+  const desk = buildPacks({ output: join(scratch, 'packs') }).find(pack => pack.name === 'dsh-session-desk')
+  const clientFile = pathToFileURL(join(desk.dir, 'lib/client.js'))
+  const bundle = (name, enabled = true, installed = true) => ({ name, enabled, installed })
+  const openedWith = async listBundles => {
+    const opened = []
+    const asked = []
+    const { react, menu, alerts } = await mountTurn(t0, {
+      clientFile, navigation: { openBundle: name => opened.push(name) },
+      pluginManager: { listBundles: async options => { asked.push(options); return listBundles(options) } },
+    })
+    menu().props.onSelect('settings')
+    await react.settle()
+    assert.deepEqual(asked, [{ names: ['dsh-session-desk', 'dsh-desks'] }])
+    assert.deepEqual(alerts(), [])
+    react.unmount()
+    return opened
+  }
+  const listed = (...value) => () => ({ ok: true, value })
+  assert.deepEqual(await openedWith(listed(bundle('dsh-session-desk'))), ['dsh-session-desk'])
+  assert.deepEqual(await openedWith(listed(bundle('dsh-desks'))), ['dsh-desks'])
+  // 两样都装着时开本台；本台停用、合集开着时开合集。只是清单里列着、profile 没直接装的不算。
+  assert.deepEqual(await openedWith(listed(bundle('dsh-desks'), bundle('dsh-session-desk'))), ['dsh-session-desk'])
+  assert.deepEqual(await openedWith(listed(bundle('dsh-session-desk', false), bundle('dsh-desks'))), ['dsh-desks'])
+  assert.deepEqual(await openedWith(listed(bundle('dsh-session-desk', true, false), bundle('dsh-desks'))), ['dsh-desks'])
+  // 读不到列表时按单装处理。
+  assert.deepEqual(await openedWith(() => ({ ok: false, error: { message: 'denied' } })), ['dsh-session-desk'])
+  assert.deepEqual(await openedWith(() => { throw new Error('offline') }), ['dsh-session-desk'])
+})
+
+test('没开成时写明原因、两行恢复可点；「总是……」的设置没存上时，处理以后在卡下面写一句', async (t0) => {
   const host = fakeHost([
     { status: 409, body: { ok: false, error: { code: 'ask-not-inheritable', reason: 'permission' } } },
     { status: 500, body: { ok: false, error: { code: 'send-failed' } } },
     { status: 503, body: { ok: false, error: { code: 'record-pending' } } },
     { body: { ok: true, notSaved: true } },
   ])
-  const { react, button, alerts, menu, view } = await mountTurn(t0, { host })
-  react.fire(button('ask.new'), 'onClick')
+  const { react, row, rows, alerts, menu, view } = await mountTurn(t0, { host })
+  react.fire(row(0), 'onClick')
   await react.settle()
-  assert.deepEqual(alerts(), ['ask.error.notInheritable:ask.reason.permission'])
-  assert.equal(button('ask.new').props.disabled, false)
-  react.fire(button('scard.here'), 'onClick')
+  assert.deepEqual(alerts(), ['ask.error.notInheritable:ask.reason.permissionchoice.retry'])
+  assert.deepEqual(rows().map(node => node.props.disabled), [false, false])
+  react.fire(row(1), 'onClick')
   await react.settle()
-  assert.deepEqual(alerts(), ['scard.error.send-failed'])
+  assert.deepEqual(alerts(), ['scard.error.send-failedchoice.retry'])
   // 宿主已经处理、只是没记进会话：写明再选一次只补记。
-  react.fire(button('scard.here'), 'onClick')
+  react.fire(row(1), 'onClick')
   await react.settle()
-  assert.deepEqual(alerts(), ['scard.error.record-pending'])
+  assert.deepEqual(alerts(), ['scard.error.record-pendingchoice.retry'])
   menu().props.onSelect('always-here')
   await react.settle()
   // 宿主处理完，投影里这张卡变成已处理：同一张卡片 A 换成已处理的样子，那一句留着。
@@ -163,6 +223,19 @@ test('没开成时写明原因、按钮恢复可点；「总是……」的设�
   await react.settle()
   assert.equal(react.one(node => node.props?.['data-testid'] === 'dwb-session-card', '已处理的卡').props['data-state'], 'here')
   assert.deepEqual(react.all(node => node.props?.role === 'status').map(textOf), ['ask.notSaved'])
+})
+
+test('失败后的「重试」重做上一次点的：菜单里的「总是……」也原样重做', async (t0) => {
+  const host = fakeHost([{ status: 500, body: { ok: false, error: { code: 'send-failed' } } }])
+  const { react, menu, alerts, retry } = await mountTurn(t0, { host })
+  menu().props.onSelect('always-here')
+  await react.settle()
+  assert.deepEqual(alerts(), ['scard.error.send-failedchoice.retry'])
+  react.fire(retry(), 'onClick')
+  await react.settle()
+  const request = { sessionId: 's1', cardId: 'a1', verb: 'here', text: 'scard.hereMessage:整理发布说明', remember: 'always-here' }
+  assert.deepEqual(host.requests, [request, request])
+  assert.deepEqual(alerts(), [])
 })
 
 test('「总是……」没保存时那一句不说下次还会询问：原来的设置可能就是总是新建会话', () => {
@@ -175,7 +248,7 @@ test('「总是……」没保存时那一句不说下次还会询问：原来�
   assert.match(en, /previous setting/)
 })
 
-test('「在当前会话处理」等宿主回答时，「新建会话」不写「开始创建…」；点「新建会话」才写', async (t0) => {
+test('点了哪一行哪一行转圈、另一行变灰；宿主答完恢复', async (t0) => {
   const gates = []
   const requests = []
   const fetch = async (url, init) => {
@@ -185,17 +258,18 @@ test('「在当前会话处理」等宿主回答时，「新建会话」不写�
     await gate.promise
     return Response.json({ ok: true })
   }
-  const { react, button } = await mountTurn(t0, { host: { fetch, requests } })
-  const labels = () => react.all(node => node.type === 'ui.Button').map(textOf)
-  react.fire(button('scard.here'), 'onClick')
+  const { react, row, rows, shape } = await mountTurn(t0, { host: { fetch, requests } })
+  const idle = [['ask.new', 'idle', true, false, 'ui.ShortcutKeys'], ['scard.here', 'idle', false, false, 'ui.ShortcutKeys']]
+  assert.deepEqual(rows().map(shape), idle)
+  react.fire(row(1), 'onClick')
   await react.settle()
-  assert.deepEqual(labels(), ['scard.here', 'ask.new'])
-  assert.equal(button('ask.new').props.disabled, true)
+  assert.deepEqual(rows().map(shape), [['ask.new', 'muted', false, true, ''], ['scard.here', 'idle', true, true, 'spin']])
   gates.shift().resolve()
   await react.settle()
-  react.fire(button('ask.new'), 'onClick')
+  assert.deepEqual(rows().map(shape), idle)
+  react.fire(row(0), 'onClick')
   await react.settle()
-  assert.deepEqual(labels(), ['scard.here', 'scard.starting'])
+  assert.deepEqual(rows().map(shape), [['ask.new', 'idle', true, true, 'spin'], ['scard.here', 'muted', false, true, '']])
   gates.shift().resolve()
   await react.settle()
   assert.deepEqual(requests.map(body => body.verb), ['here', 'start'])
@@ -211,9 +285,14 @@ test('⌘↵：最新一轮的待处理卡片 A 是下一步框的推荐动作�
   assert.deepEqual(host.requests, [{ sessionId: 's1', cardId: 'a1', verb: 'start' }])
   react.unmount()
 
-  const older = await mountTurn(t0, { latestTurn: 3 })
+  const later = fakeHost()
+  const older = await mountTurn(t0, { latestTurn: 3, host: later })
   assert.equal(older.client.get('nextStepOf')('s1'), undefined)
   assert.equal(older.react.all(node => node.type === 'ui.ShortcutKeys').length, 0)
+  assert.deepEqual(older.rows().map(node => node.props.disabled), [false, false], '旧一轮的卡片照样能点')
+  older.react.fire(older.row(0), 'onClick')
+  await older.react.settle()
+  assert.deepEqual(later.requests.map(body => body.verb), ['start'])
 })
 
 test('Esc 的规矩：不带修饰键；焦点在页面上（空的输入框也不算），没有弹窗菜单、会话没在运行、没有待处理的交互才算', () => {
@@ -342,7 +421,7 @@ test('同一会话开着两张卡片 A（复制出来的侧栏标签），关掉
   const { react } = client
   const app = { t, ctx: { get: () => undefined } }
   const { createElement, Fragment } = react.React
-  const card = () => createElement(client.get('AskTurnCard'), { app, card: pendingA, sessionId: 's1', latestTurn: 2, useSessionStatus: () => undefined })
+  const card = () => createElement(client.get('SessionCard'), { app, card: pendingA, sessionId: 's1', latestTurn: 2, useSessionStatus: () => undefined })
   // 第二张换成 null 占位：第一张留在原位，不重挂（替身库按位置对应子节点）。
   const cards = second => createElement(Fragment, null, card(), second ? card() : null)
   react.mount(cards(true))
@@ -351,7 +430,7 @@ test('同一会话开着两张卡片 A（复制出来的侧栏标签），关掉
   t0.after(client.get('installAskKeys')(keysContext(app, { running: false, draft: '' })))
   react.update(cards(false))
   await react.settle()
-  assert.equal(react.instancesOf(client.get('AskTurnCard')).length, 1)
+  assert.equal(react.instancesOf(client.get('SessionCard')).length, 1)
   const conversation = new FakeElement({ selectors: ['[data-conversation-session]'], attributes: { 'data-conversation-session': 's1' } })
   client.window.dispatchEvent(keyEvent(new FakeElement({ selectors: ['button'], parent: conversation }), { key: 'Escape', code: 'Escape' }))
   await react.settle()
@@ -364,7 +443,7 @@ test('同一会话开着两份卡片 A，关掉后挂上的那份，⌘↵ 仍�
   const { react } = client
   const app = { t, ctx: { get: () => undefined } }
   const { createElement, Fragment } = react.React
-  const card = () => createElement(client.get('AskTurnCard'), { app, card: pendingA, sessionId: 's1', latestTurn: 2, useSessionStatus: () => undefined })
+  const card = () => createElement(client.get('SessionCard'), { app, card: pendingA, sessionId: 's1', latestTurn: 2, useSessionStatus: () => undefined })
   // 第二份换成 null 占位：第一份留在原位，不重挂（替身库按位置对应子节点）。
   const cards = second => createElement(Fragment, null, card(), second ? card() : null)
   react.mount(cards(true))
@@ -372,12 +451,12 @@ test('同一会话开着两份卡片 A，关掉后挂上的那份，⌘↵ 仍�
   await react.settle()
   react.update(cards(false))
   await react.settle()
-  assert.equal(react.instancesOf(client.get('AskTurnCard')).length, 1)
+  assert.equal(react.instancesOf(client.get('SessionCard')).length, 1)
   assert.equal(client.get('nextStepOf')('s1'), 'card:a1')
   assert.equal(client.get('runNextStep')('s1'), true)
   await react.settle()
   assert.deepEqual(host.requests.map(body => body.verb), ['start'])
-  assert.deepEqual(react.all(node => node.props?.role === 'alert').map(textOf), ['scard.error.start-failed'])
+  assert.deepEqual(react.all(node => node.props?.role === 'alert').map(textOf), ['scard.error.start-failedchoice.retry'])
 })
 
 test('工具行按 DSH 的三个阶段写：运行中、卡片待处理时还在问；开了会话、按设置处理的照结果写；卡片 B 照旧', async (t0) => {
@@ -459,4 +538,35 @@ test('插件页那一行：读出当前设置，选了就存；读不到、存�
   await broken.react.settle()
   assert.deepEqual(broken.react.all(node => node.props?.role === 'alert').map(textOf), ['ask.setting.loadFailed'])
   broken.react.unmount()
+})
+
+test('卡片 A 也有「选项」：没改就不带选项，改过就按选的开；读不出选项时照样能新建', async (t0) => {
+  const choices = {
+    workspaces: [{ id: 'w1', title: 'repo', path: '/work/repo' }], presets: [{ id: 'standard', name: '标准模式' }],
+    models: [{ provider: 'p', model: 'pro', name: 'Pro' }], permissions: ['read-only', 'workspace-write'].map(value => ({ value, name: value })), worktree: false,
+  }
+  const current = { workspaceId: 'w1', agentPreset: 'standard', model: { provider: 'p', model: 'pro' }, permission: 'workspace-write' }
+  const requests = []
+  const host = { requests, fetch: async (url, init) => {
+    if (String(url) !== ACT) return Response.json({ ok: true, value: { current, lastModel: { provider: 'p', model: 'flash' }, choices } })
+    requests.push(JSON.parse(init.body))
+    return Response.json({ ok: false, error: { code: 'start-failed' } }, { status: 500 })
+  } }
+  const { react, row } = await mountTurn(t0, { host })
+  const toggle = () => react.one(node => node.props?.className === 'dwb-ch-btn dwb-scard-toggle', '「选项」')
+  assert.equal(toggle().props.disabled, false)
+  react.fire(row(0), 'onClick')
+  await react.settle()
+  assert.deepEqual(requests.at(-1), { sessionId: 's1', cardId: 'a1', verb: 'start' })
+  react.fire(toggle(), 'onClick')
+  await react.settle()
+  react.one(node => node.type === 'ui.Menu' && node.props.items.some(item => item.id === 'read-only'), '权限下拉').props.onSelect('read-only')
+  await react.settle()
+  react.fire(row(0), 'onClick')
+  await react.settle()
+  assert.deepEqual(requests.at(-1).options, { ...current, permission: 'read-only', worktree: false }, '模型仍是当前会话的，不是上一次选的')
+
+  const offline = await mountTurn(t0)
+  assert.equal(offline.react.one(node => node.props?.className === 'dwb-ch-btn dwb-scard-toggle', '「选项」').props.disabled, true)
+  assert.deepEqual(offline.rows().map(node => node.props.disabled), [false, false])
 })

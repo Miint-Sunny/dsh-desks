@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session titles",
+    "description": "Keeps DSH’s built-in first-message titles. /retitle or Regenerate title in the sidebar session menu uses the opening and recent conversation. An optional interval also refreshes the title at the end of a turn."
+  }
+}

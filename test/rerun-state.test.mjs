@@ -4,7 +4,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultRerunConfig, parseRerunConfig, readRerunConfig, writeRerunConfig } from '../lib/rerun-state.js'
+import { defaultRerunConfig, parseRerunConfig } from '../lib/rerun-state.js'
+import { readJsonConfig, writeJsonConfig } from '../lib/data-dir.js'
+
+const readRerun = dir => readJsonConfig(dir, 'rerun.json', parseRerunConfig, defaultRerunConfig)
+const writeRerun = (dir, config) => writeJsonConfig(dir, 'rerun.json', config)
 
 test('rerun config defaults: archiveOriginal off', () => {
   assert.deepEqual(defaultRerunConfig(), { archiveOriginal: false })
@@ -23,13 +27,13 @@ test('rerun config parse: canonical values in, malformed ones out', () => {
 test('rerun config storage: missing or corrupt file falls back to defaults, save round-trips', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dwb-rerun-'))
   try {
-    assert.deepEqual(readRerunConfig(dir), defaultRerunConfig())
+    assert.deepEqual(readRerun(dir), defaultRerunConfig())
     writeFileSync(join(dir, 'rerun.json'), '{broken')
-    assert.deepEqual(readRerunConfig(dir), defaultRerunConfig())
+    assert.deepEqual(readRerun(dir), defaultRerunConfig())
     writeFileSync(join(dir, 'rerun.json'), JSON.stringify({ archiveOriginal: 7 }))
-    assert.deepEqual(readRerunConfig(dir), defaultRerunConfig())
-    writeRerunConfig(dir, { archiveOriginal: true })
-    assert.deepEqual(readRerunConfig(dir), { archiveOriginal: true })
+    assert.deepEqual(readRerun(dir), defaultRerunConfig())
+    writeRerun(dir, { archiveOriginal: true })
+    assert.deepEqual(readRerun(dir), { archiveOriginal: true })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

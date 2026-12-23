@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "OpenCode 会话 ID",
-    "description": "为「模型设置」添加的 OpenCode、OpenCode Go 目录外模型补上 OpenCode 要求的会话 ID 请求头；关闭后这些模型的请求会被拒绝。只关闭「模型设置」时，这一行可以保持开启。"
+    "title": "OpenCode 会话请求头",
+    "description": "向 OpenCode、OpenCode Go 中由「模型设置」添加、DSH 模型目录未收录的模型发送请求时，附带 OpenCode 要求的会话 ID 请求头；缺少该请求头时，OpenCode 会拒绝请求。关闭「模型设置」后，此项仍可保持启用。"
   }
 }

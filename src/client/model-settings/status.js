@@ -1,4 +1,4 @@
-/** 把 DSH 的提供商目录、设置和凭据拼成卡片上的状态；拼接规则照 DSH 0.2.1-rc.5 内置模型页（MIT，见 NOTICE 和 README「第三方来源」）。 */
+/** 把 DSH 的提供商目录、设置和凭据拼成卡片上的状态；拼接规则照 DSH 0.2.1-rc.5 内置模型页（MIT，见 NOTICE）。 */
 
 import { deriveKeyRef } from '../../../lib/model-settings/key-ref.js'
 import { companionKeyRef, ownCompanion } from '../../../lib/model-settings/companion.js'
@@ -203,7 +203,7 @@ export function rowStatus(row, extra = {}) {
 }
 
 /**
- * 卡片第二行用的模型数和默认模型，来自 `session.modelCatalog`。
+ * 卡片第二行用的模型数和默认模型，来自 `models.catalog`。
  * 协议混合的提供商的伴随条目在列表上不单列：它们的模型算进原提供商，默认模型在伴随条目里时也写在原提供商的卡片上。
  * @param {string} provider 路由标识符。
  * @param {{ default?: { provider: string, model: string }, groups?: { id: string, models: { id: string }[] }[], failures?: { id: string, message: string }[] } | undefined} catalog 模型目录。

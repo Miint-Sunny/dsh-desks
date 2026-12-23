@@ -4,7 +4,10 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applyRerunReplayRoute, applyRerunRoutes, defaultRerunConfig, readRerunConfig, replayQueuedMessage } from '../lib/rerun-state.js'
+import { applyRerunReplayRoute, applyRerunRoutes, defaultRerunConfig, parseRerunConfig, replayQueuedMessage } from '../lib/rerun-state.js'
+import { readJsonConfig } from '../lib/data-dir.js'
+
+const readRerun = dir => readJsonConfig(dir, 'rerun.json', parseRerunConfig, defaultRerunConfig)
 
 test('rerun routes: GET serves defaults, POST validates and saves, bad bodies answer 400', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dwb-rerun-routes-'))
@@ -24,7 +27,7 @@ test('rerun routes: GET serves defaults, POST validates and saves, bad bodies an
     const post = await route.fetch(new Request('http://dsh/api', { method: 'POST', body: JSON.stringify(saved) }))
     assert.equal(post.status, 200)
     assert.deepEqual((await post.json()), { ok: true, config: saved })
-    assert.deepEqual(readRerunConfig(dir), saved)
+    assert.deepEqual(readRerun(dir), saved)
 
     const bad = await route.fetch(new Request('http://dsh/api', { method: 'POST', body: '{nope' }))
     assert.equal(bad.status, 400)
@@ -32,7 +35,7 @@ test('rerun routes: GET serves defaults, POST validates and saves, bad bodies an
     assert.equal(invalid.status, 400)
     assert.match((await invalid.json()).message, /archiveOriginal/)
     // 保存失败以后文件里还是上一次存的
-    assert.deepEqual(readRerunConfig(dir), saved)
+    assert.deepEqual(readRerun(dir), saved)
 
     dispose()
     assert.equal(routes.length, 0)
@@ -83,4 +86,21 @@ test('feat#299 the replay route checks its body and answers the replay result', 
   }
   dispose()
   assert.equal(routes.length, 0)
+})
+
+test('FW1-33 附件投递前抛错可原位重试，已收后抛错不重复补入', () => {
+  const message = { id: 'm', source: { kind: 'user' }, content: [{ type: 'image', data: 'abcd' }] }
+  const items = [{ id: 'a' }, message, { id: 'b' }]
+  const agent = { status: 'idle', inbox: { nextTurn: items, remove(id) {
+    items.splice(items.findIndex(item => item.id === id), 1)
+    return true
+  } }, followup() { throw new Error('offline') } }
+  const replay = () => replayQueuedMessage({ get: () => agent }, { sessionId: 's', messageId: 'm' })
+  assert.throws(replay, /offline/)
+  assert.deepEqual(items.map(item => item.id), ['a','m','b'])
+  agent.followup = item => { items.push(item); throw new Error('late') }
+  assert.throws(replay, /late/)
+  assert.equal(items.filter(item => item.id === 'm').length, 1)
+  agent.followup = item => assert.deepEqual(item, message)
+  assert.equal(replay().ok, true)
 })

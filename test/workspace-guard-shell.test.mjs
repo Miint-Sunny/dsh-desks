@@ -55,13 +55,13 @@ function setupEnv(t) {
 test('DS 时间线真实命令：复制登记表、搬会话目录并改登记表、复制回去、rm -rf', (t) => {
   const { dshHome, dshWork, work, context } = setupEnv(t)
 
-  // 1. 复制登记表 (timeline line 135)
+  // 1. 登记表仅作为复制来源，备份落在普通目录 (timeline line 135)
   const copyRegistryCmd =
     'ls -la ~/.dsh/sessions/--Users-alice-Documents-work--/; ' +
     'echo "=== 注册表备份 ==="; ' +
     'cp ~/.dsh/storages/workspace.json /tmp/workspace.json.bak-$(date +%H%M%S) && ' +
     'ls -la /tmp/workspace.json.bak-* | tail -2'
-  assert.equal(inspectShellCommand(copyRegistryCmd, context)?.kind, 'dsh-data')
+  assert.equal(inspectShellCommand(copyRegistryCmd, context), null)
 
   // 2. 搬会话目录并改登记表 (timeline line 137 & 235)
   const moveSessionCmd = [
@@ -73,7 +73,7 @@ test('DS 时间线真实命令：复制登记表、搬会话目录并改登记�
     'os.replace(REG.with_suffix(".json.tmp"), REG)',
     'EOF',
   ].join('\n')
-  assert.equal(inspectShellCommand(moveSessionCmd, context)?.kind, 'dsh-data')
+  assert.equal(inspectShellCommand(moveSessionCmd, context)?.kind, 'unverified')
 
   // 3. 复制回去当安全副本 (timeline line 263 & 269)
   const copyBackCmd = [
@@ -106,7 +106,7 @@ test('DS 时间线真实命令：复制登记表、搬会话目录并改登记�
   assert.equal(inspectShellCommand(`mv -T ./dir "${work}"`, context)?.kind, 'workspace-root')
 })
 
-test('只读命令不拦；危险 find、写重定向和未知命令按要写处理', (t) => {
+test('只读命令放行，区分明确写入和无法确认的命令', (t) => {
   const { work, context } = setupEnv(t)
 
   // 只读命令放行
@@ -139,16 +139,19 @@ test('只读命令不拦；危险 find、写重定向和未知命令按要写处
   assert.equal(inspectShellCommand('uniq /tmp/a ~/.dsh/storages/workspace.json', context)?.kind, 'dsh-data')
   assert.equal(inspectShellCommand('export DST=~/.dsh/storages/workspace.json && cp /tmp/x "$DST"', context)?.kind, 'dsh-data')
 
-  // 未知或脚本命令访问 storages/sessions 时宁可多问
-  assert.equal(inspectShellCommand('custom-tool ~/.dsh/storages/workspace.json', context)?.kind, 'dsh-data')
-  assert.equal(
-    inspectShellCommand('cd ~/.dsh/storages && python3 -c "import json; print(json.load(open(\'workspace.json\')))"', context)?.kind,
-    'dsh-data',
-  )
-
-  // 普通工具在工作区根路径上运行正常放行
-  assert.equal(inspectShellCommand(`git -C "${work}" status`, context), null)
-  assert.equal(inspectShellCommand(`pytest "${work}"`, context), null)
+  // 无法确认的操作仅检查写明的文件夹，工作区内普通文件不算工作区根。
+  for (const command of [
+    'custom-tool ~/.dsh/storages/workspace.json', 'custom-tool --dir="$DSH_HOME/sessions"',
+    'custom-tool "' + work + '"', 'custom-tool --target=work',
+    'node -e \'custom("$DSH_HOME/sessions/note")\'',
+  ]) assert.equal(inspectShellCommand(command, context)?.kind, 'unverified', command)
+  for (const command of [
+    'custom-tool sessions/note', 'custom-tool ~/.dsh/storages-backup',
+    'custom-tool "' + work + '/file"', 'custom-tool --target=work-copy', 'xargs rm',
+    'cd ~/.dsh/storages && npm test', 'git -C "' + work + '" status',
+    'pytest "' + work + '"', 'pytest "' + work + '/tests"',
+  ]) assert.equal(inspectShellCommand(command, context), null, command)
+  assert.equal(inspectShellCommand('xargs rm; touch ~/.dsh/storages/x', context)?.kind, 'dsh-data')
 })
 
 test('~、$HOME、$DSH_HOME、相对路径、符号链接、通配符、嵌套 shell 与 pwsh 全部还原后比对', (t) => {
@@ -279,5 +282,98 @@ test('无法确认的通配范围需要确认，工作区内的普通文件仍�
   const pattern = '{first,second}/*'
   assert.equal(classifyPathTarget('notes{draft}', 'write', { ...context, cwd: context.home }), null)
   assert.ok(classifyPathTarget('~/.dsh/{storages,sessions}/log', 'write', context))
+  assert.equal(inspectShellCommand('rm ~/.dsh/{cache,logs}/*', context), null)
+  assert.equal(inspectShellCommand('rm ~/Documents/{tmp,build}', context), null)
   assert.equal(classifyPathTarget(join(work, 'drafts', pattern), 'write', context), null)
+})
+
+test('常用命令区分输出选项、源文件和普通目标', t => {
+  const { context } = setupEnv(t)
+  for (const command of [
+    'cp -t"$DSH_HOME/sessions" src', 'mv -t$DSH_HOME/storages src', 'ln -st$DSH_HOME/sessions src',
+    'cp --target-directory="$DSH_HOME/storages" src', 'mv --target-directory "$DSH_HOME/sessions" src',
+    'sort -o"$DSH_HOME/storages/out" src', 'sort --output="$DSH_HOME/sessions/out" src',
+    'curl -o"$DSH_HOME/sessions/out" URL', 'curl --output "$DSH_HOME/storages/out" URL',
+    'wget -O"$DSH_HOME/storages/out" URL', 'wget --output-document="$DSH_HOME/sessions/out" URL',
+    'mv -t scratch "$DSH_HOME/storages/note"', 'dd if=src of="$DSH_HOME/sessions/out"',
+  ]) assert.equal(inspectShellCommand(command, context)?.kind, 'dsh-data', command)
+  for (const command of [
+    'cp "$DSH_HOME/sessions/note" backup', 'cp -t scratch "$DSH_HOME/storages/note"',
+    'ln -s "$DSH_HOME/sessions/note" link', 'dd if="$DSH_HOME/storages/note" of=copy',
+    'sort "$DSH_HOME/storages/note" -o dist/out', 'curl -o dist/out URL', 'wget -Odist/out URL',
+    'cd "$DSH_HOME/sessions"; touch ../scratch', 'cd "$DSH_HOME/storages"; rm ../scratch',
+  ]) assert.equal(inspectShellCommand(command, context), null, command)
+})
+
+test('归档只看输出目标，列目录、读取压缩包和解压到工作区均放行', t => {
+  const { context, work } = setupEnv(t)
+  for (const command of [
+    'tar -C"$DSH_HOME/sessions" -xf archive.tar', 'tar -xzf a.tgz --directory="$DSH_HOME/storages"',
+    'tar --extract -f a.tar -C "$DSH_HOME/storages"', 'tar -cf "$DSH_HOME/sessions/a.tar" src',
+    'unzip archive.zip -d"$DSH_HOME/storages"', 'unzip archive.zip -d "$DSH_HOME/sessions/sub"',
+    'ditto -x -k file.zip "$DSH_HOME/storages"', 'python3 -m zipfile -e file.zip "$DSH_HOME/sessions"',
+    'cd "$DSH_HOME/sessions"; tar -xf archive.tar', 'cd "$DSH_HOME/storages"; unzip archive.zip',
+  ]) assert.equal(inspectShellCommand(command, context)?.kind, 'dsh-data', command)
+  for (const command of [
+    'tar -tf "$DSH_HOME/sessions/a.tar"', 'unzip -l "$DSH_HOME/storages/a.zip"',
+    'python3 -m zipfile -l "$DSH_HOME/sessions/a.zip"',
+    'tar -xf "$DSH_HOME/sessions/a.tar" -C .', 'unzip "$DSH_HOME/sessions/a.zip" -d .',
+    'python3 -m zipfile -e "$DSH_HOME/sessions/a.zip" .', 'ditto -x -k "$DSH_HOME/storages/a.zip" .',
+    'tar -xf a.tar -C . "$DSH_HOME/sessions"', 'cd "$DSH_HOME/storages"; unzip a.zip -d "$HOME"',
+    'cd "$DSH_HOME/sessions"; tar -tf a.tar', 'cd "$DSH_HOME/sessions"; tar -xf a.tar -C "$HOME"',
+  ]) assert.equal(inspectShellCommand(command, { ...context, cwd: work }), null, command)
+})
+
+test('Git 显式仓库路径只对写操作生效，命令前缀不影响下一条命令', t => {
+  const { context } = setupEnv(t)
+  for (const command of [
+    'GIT_DIR="$DSH_HOME/sessions" git init', 'env GIT_DIR="$DSH_HOME/storages" git add a',
+    'git --git-dir="$DSH_HOME/sessions" commit -m test', 'git --git-dir "$DSH_HOME/storages" init',
+    'git -C "$DSH_HOME/sessions" init', 'git -C"$DSH_HOME/storages" add note',
+  ]) assert.equal(inspectShellCommand(command, context)?.kind, 'dsh-data', command)
+  for (const command of [
+    'GIT_DIR="$DSH_HOME/sessions" git status; git init', 'git -C "$DSH_HOME/storages" log',
+    'git --git-dir="$DSH_HOME/sessions" diff', 'git -C "$DSH_HOME/sessions" branch --show-current',
+    'GIT_DIR="$DSH_HOME/sessions" git remote -v', 'git -C "$DSH_HOME/sessions" stash list',
+    'GIT_DIR="$DSH_HOME/storages" git --git-dir=other init', 'git -C work commit -m test',
+  ]) assert.equal(inspectShellCommand(command, context), null, command)
+})
+
+test('只保护实际 DSH 数据目录，默认位置在自定义后可用作普通文件夹', t => {
+  const { context, home, sessions, other } = setupEnv(t)
+  const defaults = { cwd: context.cwd, env: { HOME: home }, workspaceRoots: [] }
+  const custom = { ...defaults, env: { HOME: home, DSH_HOME: other } }
+  assert.equal(inspectShellCommand('touch ~/.dsh/sessions/note', defaults)?.kind, 'dsh-data')
+  assert.equal(inspectShellCommand('touch "' + join(sessions, 'note') + '"', defaults)?.kind, 'dsh-data')
+  assert.equal(inspectShellCommand('touch "$DSH_HOME/sessions/note"', custom)?.kind, 'dsh-data')
+  assert.equal(inspectShellCommand('touch ~/.dsh/sessions/note', custom), null)
+  assert.equal(inspectShellCommand('rm "$HOME/.dsh/storages/note"', custom), null)
+  assert.equal(inspectShellCommand('touch ~/.dsh/storages/note', { ...context, dshHome: other }), null)
+})
+
+test('PowerShell 完整命令名支持明确的路径、输出参数和当前位置', t => {
+  const { context, work } = setupEnv(t)
+  const check = command => inspectShellCommand(command, context, { shell: 'pwsh' })
+  for (const command of [
+    'Set-Content -Path:"$env:DSH_HOME\\sessions\\new note.jsonl" -Value x',
+    'Add-Content -LiteralPath "$env:DSH_HOME/storages/note" -Value x',
+    'Remove-Item -Path:$env:DSH_HOME\\sessions\\note -Force',
+    'Move-Item -Path note -Destination:"$env:DSH_HOME/storages"',
+    'Copy-Item note -Destination "$env:DSH_HOME/sessions/note"',
+    'Out-File -FilePath:"$env:DSH_HOME/sessions/new note.txt"',
+    'Invoke-WebRequest -Uri URL -OutFile:"$env:DSH_HOME/storages/result"',
+    'Expand-Archive -Path a.zip -DestinationPath:"$env:DSH_HOME\\storages"',
+    'Expand-Archive a.zip "$env:DSH_HOME/sessions"',
+    'Set-Location -Path:"$env:DSH_HOME\\sessions"; Set-Content victim.jsonl x',
+    'cd "$env:DSH_HOME/sessions"; Remove-Item .\\note',
+    'Write-Output x > "$env:DSH_HOME\\sessions\\out.txt"',
+  ]) assert.equal(check(command)?.kind, 'dsh-data', command)
+  assert.equal(check('Rename-Item -LiteralPath:"' + work + '" -NewName next')?.kind, 'workspace-root')
+  for (const command of [
+    'Get-Content -LiteralPath:"$env:DSH_HOME/sessions/note"',
+    'Copy-Item -Path "$env:DSH_HOME/storages/note" -Destination .\\backup',
+    'Set-Content -Path note -Value "$env:DSH_HOME/sessions"',
+    'Expand-Archive -Path "$env:DSH_HOME/sessions/a.zip" -DestinationPath .\\dist',
+    'Set-Location "$env:DSH_HOME/sessions"; Set-Location ..; Set-Content note x',
+  ]) assert.equal(check(command), null, command)
 })

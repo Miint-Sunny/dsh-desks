@@ -1,11 +1,46 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { closedWrapUpTurn, rememberClosedWrapUp, wrapUpViewOf } from '../src/client/wrapup.js'
-import { progressText } from '../src/client/dock.js'
+import { closedWrapUpTurns, rememberClosedWrapUp, wrapUpViewOf } from '../src/client/wrapup.js'
 import { reconcileFeatures } from '../src/client/features.js'
 import { admitUnknownPresets, defaultConfig, notificationsBetween } from '../src/client/notify.js'
+import { loadClient } from './react-harness.mjs'
 
-// ---------- 收尾框：按轮次找条目、决定按钮显不显示 ----------
+test('英文计数按每个数值分别选单复数，切回中文时仍用原句', () => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const dictionaries = new Map()
+  let language = 'en', t
+  const ctx = {
+    effect: run => run(), on() {}, remote: { $on() {} },
+    locale: {
+      register: (name, messages) => dictionaries.set(name, messages),
+      bind: name => (key, params) => dictionaries.get(name)[language][key].replace(/\{(\w+)\}/g, (_, field) => params[field]),
+    },
+  }
+  client.set('mountStyle', () => {})
+  client.set('createFeatureStore', () => ({ has: id => id === 'review', subscribe: fn => fn(), load() {} }))
+  client.get('FEATURE_UI').review = app => { t = app.t }
+  client.get('applyClient')(ctx)
+  const models = client.get('registerClientCopy')(ctx, 'models', {
+    zh: { ...client.get('MODEL_SETTINGS_ZH') }, en: { ...client.get('MODEL_SETTINGS_EN') },
+  })
+  for (const n of [0, 1, 2, '1']) {
+    const one = Number(n) === 1
+    assert.match(t('review.footerComments', { n }), one ? /\bcomment\b/ : /\bcomments\b/)
+    assert.match(t('rp.commits.count', { count: n }), one ? /\bcommit\b/ : /\bcommits\b/)
+    assert.match(t('rp.conflicts', { n }), one ? /\bfile has\b/ : /\bfiles have\b/)
+    assert.match(t('organize.page.manageCount', { n }), one ? /\bsession\b/ : /\bsessions\b/)
+    assert.match(models('metaModels', { count: n }), one ? /\bmodel\b/ : /\bmodels\b/)
+  }
+  assert.match(models('capGroupMeta', { models: 1, changes: 2 }), /1 model\b.*2 differences\b/)
+  assert.match(models('fixedModelsCount', { count: 1 }), /1 model\b.*\bis missing\b/)
+  assert.match(t('checkpoints.result.partial', { n: 2, skipped: 1 }), /2 files\b.*1 item was\b/)
+  assert.match(t('pages.inline', { scripts: 1, styles: 0, images: 1 }), /1 script\b.*0 stylesheets\b.*1 image\b/)
+  assert.match(t('pages.tab.undoBar', { title: '1 versions', n: 1 }), /1 versions\b.*1 version\b/)
+  language = 'zh'
+  assert.equal(t('review.footerComments', { n: 1 }), client.get('zh')['review.footerComments'].replace('{n}', '1'))
+})
+
+// ---------- 收尾框：按轮次找条目、决定这张卡片还能不能回答 ----------
 
 /** turnTail 传进来的 TurnLocation 形状（轮次号在 .turn）。 */
 const location = (turn) => ({ turn, start: undefined, end: undefined, status: 'closed', steps: [], data: {} })
@@ -15,44 +50,60 @@ const stateOf = (entries, buttonsLive) => ({ entries, buttonsLive })
 
 test('wrapUpViewOf: finds the entry by the turn number inside the TurnLocation object', () => {
   const state = stateOf([{ turn: 3, recap: '总结三' }, { turn: 5, recap: '总结五' }], true)
-  assert.deepEqual(wrapUpViewOf(state, location(3)), { entry: state.entries[0], showButtons: false })
-  assert.deepEqual(wrapUpViewOf(state, location(5)), { entry: state.entries[1], showButtons: true })
+  assert.deepEqual(wrapUpViewOf(state, location(3)), { entry: state.entries[0], live: false })
+  assert.deepEqual(wrapUpViewOf(state, location(5)), { entry: state.entries[1], live: true })
   assert.equal(wrapUpViewOf(state, location(4)), undefined)
 })
 
-test('wrapUpViewOf: buttons only on the latest turn while still unanswered', () => {
+test('wrapUpViewOf: only the latest turn can still be answered, and only while the buttons are live', () => {
   const latest = { turn: 5, recap: '总结五', ask: '继续吗？', actions: ['继续'] }
   const state = stateOf([{ turn: 3, recap: '总结三' }, latest], true)
-  assert.equal(wrapUpViewOf(state, location(5)).showButtons, true)
-  // 下一轮开始后（buttonsLive 收起）：旧轮次的总结还在，按钮没了
-  assert.equal(wrapUpViewOf(stateOf(state.entries, false), location(5)).showButtons, false)
+  assert.equal(wrapUpViewOf(state, location(5)).live, true)
+  // 下一轮开始后（buttonsLive 收起）：旧轮次的总结还在，卡片不再等回答
+  assert.equal(wrapUpViewOf(stateOf(state.entries, false), location(5)).live, false)
   // 再来一轮新的收尾：旧的也不是最新了
   const later = stateOf([...state.entries, { turn: 6, recap: '总结六' }], true)
-  assert.equal(wrapUpViewOf(later, location(5)).showButtons, false)
-  assert.equal(wrapUpViewOf(later, location(6)).showButtons, true)
+  assert.equal(wrapUpViewOf(later, location(5)).live, false)
+  assert.equal(wrapUpViewOf(later, location(6)).live, true)
 })
 
-test('wrapUpViewOf: closing the latest box (feat#166) leaves only its recap, like an older turn', () => {
+test('wrapUpViewOf: a closed turn is no longer live; closing other turns leaves this one alone', () => {
   const latest = { turn: 5, recap: '总结五', ask: '继续吗？', actions: ['继续', '先不'] }
   const state = stateOf([{ turn: 3, recap: '总结三' }, latest], true)
-  assert.equal(wrapUpViewOf(state, location(5), 5).showButtons, false)
+  assert.equal(wrapUpViewOf(state, location(5), [5]).live, false)
   // 关的是别的轮次：这一轮照旧
-  assert.equal(wrapUpViewOf(state, location(5), 3).showButtons, true)
-  assert.equal(wrapUpViewOf(state, location(5), undefined).showButtons, true)
+  assert.equal(wrapUpViewOf(state, location(5), [3]).live, true)
+  assert.equal(wrapUpViewOf(state, location(5), []).live, true)
+  assert.equal(wrapUpViewOf(state, location(5), undefined).live, true)
 })
 
-test('closed wrap-up turn: remembered per session; blocked or broken storage only loses the memory', () => {
+test('closed wrap-up turns: remembered per session, several turns each; old single-number entries and broken storage still read', () => {
+  const KEY = 'dsh-workbench.wrapup.closed'
   const store = new Map()
   const storage = () => ({ getItem: k => store.get(k) ?? null, setItem: (k, v) => { store.set(k, v) } })
-  assert.equal(closedWrapUpTurn('s1', storage), undefined)
+  assert.deepEqual(closedWrapUpTurns('s1', storage), [])
   rememberClosedWrapUp('s1', 7, storage)
-  assert.equal(closedWrapUpTurn('s1', storage), 7)
-  assert.equal(closedWrapUpTurn('s2', storage), undefined)
-  store.set([...store.keys()][0], 'not-json{')
-  assert.equal(closedWrapUpTurn('s1', storage), undefined)
+  assert.deepEqual(closedWrapUpTurns('s1', storage), [7])
+  rememberClosedWrapUp('s1', 7, storage)
+  rememberClosedWrapUp('s1', 9, storage)
+  assert.deepEqual(closedWrapUpTurns('s1', storage), [7, 9])
+  assert.deepEqual(closedWrapUpTurns('s2', storage), [])
+  // 每个会话只留最近 50 轮。
+  for (let turn = 1; turn <= 60; turn++) rememberClosedWrapUp('s1', turn, storage)
+  const kept = closedWrapUpTurns('s1', storage)
+  assert.equal(kept.length, 50)
+  assert.deepEqual([kept[0], kept[49]], [11, 60])
+  // 旧版每个会话只记一个数字；坏的条目丢掉。
+  store.set(KEY, JSON.stringify({ s1: 4, s2: 'x', s3: [1, 'a', 2.5, 3], s4: null }))
+  assert.deepEqual(closedWrapUpTurns('s1', storage), [4])
+  assert.deepEqual(closedWrapUpTurns('s2', storage), [])
+  assert.deepEqual(closedWrapUpTurns('s3', storage), [1, 3])
+  assert.deepEqual(closedWrapUpTurns('s4', storage), [])
+  store.set(KEY, 'not-json{')
+  assert.deepEqual(closedWrapUpTurns('s1', storage), [])
   const blocked = () => { throw new Error('SecurityError') }
   assert.doesNotThrow(() => rememberClosedWrapUp('s1', 8, blocked))
-  assert.equal(closedWrapUpTurn('s1', blocked), undefined)
+  assert.deepEqual(closedWrapUpTurns('s1', blocked), [])
 })
 
 test('wrapUpViewOf: absent state or malformed location yields undefined', () => {
@@ -62,20 +113,6 @@ test('wrapUpViewOf: absent state or malformed location yields undefined', () => 
   assert.equal(wrapUpViewOf(state, undefined), undefined)
   assert.equal(wrapUpViewOf(state, {}), undefined)
   assert.equal(wrapUpViewOf(state, { turn: '3' }), undefined)
-})
-
-// ---------- 任务条：进度文字 ----------
-
-const T = key => ({ 'todo.progressDone': `全完成 ${JSON.stringify(key)}`, 'todo.doneUnit': '已完成', 'todo.activeUnit': '进行中', 'todo.pendingUnit': '待处理' }[key])
-const progressT = (key, params) => (key === 'todo.progressDone' ? `${params.n} 已完成` : T(key))
-const todos = statuses => statuses.map(status => ({ status }))
-
-test('progressText: follows DSH wording, omits zero segments, all-done collapses to one', () => {
-  assert.equal(progressText([], progressT), '')
-  assert.equal(progressText(todos(['completed', 'completed']), progressT), '2 已完成')
-  assert.equal(progressText(todos(['completed', 'in_progress', 'pending', 'pending']), progressT), '1 已完成 · 1 进行中 · 2 待处理')
-  assert.equal(progressText(todos(['in_progress']), progressT), '1 进行中')
-  assert.equal(progressText(todos(['pending']), progressT), '1 待处理')
 })
 
 // ---------- 挂载对齐：清单少了就撤、又出现就重挂 ----------
@@ -216,7 +253,7 @@ function stubFetch(handler) {
 test('feature store: 200 更新清单并通知订阅者；内容没变不重复通知', async () => {
   const restore = stubFetch(async () => new Response(JSON.stringify({ features: [{ id: 'tasks' }, { id: 'review' }] }), { status: 200 }))
   try {
-    const store = createFeatureStore({})
+    const store = createFeatureStore()
     let notified = 0
     store.subscribe(() => { notified += 1 })
     await store.load()
@@ -234,7 +271,7 @@ test('feature store: 200 更新清单并通知订阅者；内容没变不重复�
 test('feature store: 404（根行关了）按全关处理', async () => {
   const restore = stubFetch(async () => new Response('not found', { status: 404 }))
   try {
-    const store = createFeatureStore({})
+    const store = createFeatureStore()
     await store.load()
     assert.equal(store.has('tasks'), false)
   } finally {
@@ -246,7 +283,7 @@ test('feature store: 网络错误、5xx、格式不对的 200 都保留上一次
   let answer = () => new Response(JSON.stringify({ features: [{ id: 'tasks' }] }), { status: 200 })
   const restore = stubFetch(async () => answer())
   try {
-    const store = createFeatureStore({})
+    const store = createFeatureStore()
     await store.load()
     assert.equal(store.has('tasks'), true)
     // 网络错误：保留。
@@ -269,4 +306,87 @@ test('feature store: 网络错误、5xx、格式不对的 200 都保留上一次
   } finally {
     restore()
   }
+})
+
+test('审-11 feature store: 在途的读取还没返回时，要求新版本的读取再发一次；先发的旧回答不盖掉新的', async () => {
+  const pending = []
+  const calls = []
+  const restore = stubFetch(() => { calls.push(1); return new Promise((resolve, reject) => pending.push({ resolve, reject })) })
+  try {
+    const list = id => new Response(JSON.stringify({ features: [{ id }] }), { status: 200 })
+    for (const stale of ['旧请求失败', '旧请求成功但拿到的是变化前的清单']) {
+      pending.length = 0; calls.length = 0
+      const store = createFeatureStore()
+      const first = store.load(), second = store.load({ fresh: true })
+      assert.equal(calls.length, 2, '要求新版本的读取不并入在途的那一次')
+      pending[1].resolve(list('notify'))
+      await second
+      assert.equal(store.has('notify'), true)
+      if (stale === '旧请求失败') pending[0].reject(new TypeError('fetch failed'))
+      else pending[0].resolve(list('tasks'))
+      await first
+      assert.equal(store.has('notify'), true, `${stale}：不盖掉新的清单`)
+      assert.equal(store.has('tasks'), false, stale)
+    }
+    // 普通读取照旧并入在途的那一次；两次重叠时先结束的那一次不清掉后一次的在途标记。
+    pending.length = 0; calls.length = 0
+    const store = createFeatureStore()
+    const first = store.load(), second = store.load({ fresh: true })
+    pending[0].resolve(list('tasks'))
+    await first
+    const joined = store.load()
+    assert.equal(calls.length, 2, '第三次读取并入还没回来的那一次')
+    pending[1].resolve(list('notify'))
+    await Promise.all([second, joined])
+    assert.equal(store.has('notify'), true)
+    const after = store.load()
+    assert.equal(calls.length, 3, '都结束后下一次读取照常再发')
+    pending[2].resolve(list('notify'))
+    await after
+  } finally {
+    restore()
+  }
+})
+
+test('审-11 重连后的请求失败仍保留现有清单，不再接收断线前的迟到清单', async () => {
+  const pending = []
+  const restore = stubFetch(() => new Promise(resolve => pending.push(resolve)))
+  try {
+    const store = createFeatureStore()
+    const initial = store.load()
+    pending[0](Response.json({ features: [{ id: 'notify' }] }))
+    await initial
+    const old = store.load()
+    const fresh = store.load({ fresh: true })
+    pending[2](new Response(null, { status: 503 }))
+    await fresh
+    pending[1](new Response(null, { status: 404 }))
+    await old
+    assert.equal(store.has('notify'), true)
+  } finally { restore() }
+})
+
+test('FW3-37 清单条目损坏保留前一版，真正空表照常清空', async () => {
+  const lists = [[{ id: 'tasks' }], [null, { id: 0 }], [{ id: 'new' }, {}], []]
+  const restore = stubFetch(async () => Response.json({ features: lists.shift() }))
+  try {
+    const store = createFeatureStore()
+    for (const expected of [true, true, true, false]) {
+      await store.load()
+      assert.equal(store.has('tasks'), expected)
+    }
+  } finally { restore() }
+})
+
+test('FW3-38 卸载抛错也按逆序清完其余项且不重复清理', async () => {
+  const { mountSequence } = await import('../src/client/features.js')
+  const calls = []
+  const close = mountSequence({}, ...[1, 2, 3].map(i => () => () => {
+    calls.push(i)
+    if (i === 2) throw new Error('cleanup')
+  }))
+  assert.throws(close, /cleanup/)
+  assert.deepEqual(calls, [3, 2, 1])
+  close()
+  assert.equal(calls.length, 3)
 })

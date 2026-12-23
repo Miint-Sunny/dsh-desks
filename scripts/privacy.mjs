@@ -52,10 +52,17 @@ export function privacyFindings(bytes, file = 'archive', { strictHomePaths = fal
   const localNames = localSystemNames()
   const privateDirectory = /(?:\.dsh\u002dlauncher\b|(?:^|[~\/\\])Whale(?:[\/\\]|$))/i
   const ownerWord = /\u4e3b\u4eba(?!公)/u
+  // 内部称呼和本机工程目录只查公开的源码和 npm 包；测试用示例路径，文档另有写法。
+  const shipped = strictHomePaths || /^(?:lib|src|scripts)\//.test(file)
+  const internalWord = /\u9700\u6c42\u65b9/u
+  const localProject = /(?<!\w)~[\/\\]code(?![\w-])/i
   const email = /(?<![A-Z0-9.!#$%&'*+=?^_`{|}~-])[A-Z0-9][A-Z0-9._%+-]{0,63}@[A-Z0-9](?:[A-Z0-9.-]*[A-Z0-9])?\.[A-Z]{2,24}(?![A-Z])/i
   const knownToken = /\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})\b/
   const secretAssignment = /(?:api[_-]?key|access[_-]?token|secret|authorization|password)["']?\s*[:=]\s*["']?(?:Bearer\s+)?[A-Za-z0-9_+\/=-]{24,}/i
   const longToken = /(?:["'`]|^\s*)([A-Za-z0-9_-]{40,})(?:["'`]|\s*$)/g
+  // Compressed pixel data happens to spell short addresses. In an image the address rule reads only long printable
+  // runs, which is where metadata such as EXIF or XMP text sits.
+  const image = /\.(?:webp|gif|png|jpe?g)$/i.test(file)
   const findings = []
   text.split('\n').forEach((line, index) => {
     const lower = line.toLowerCase()
@@ -63,9 +70,10 @@ export function privacyFindings(bytes, file = 'archive', { strictHomePaths = fal
     const containsName = value => value.length >= 5 ? lower.includes(value) : new RegExp(`(^|[^a-z0-9_])${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9_]|$)`, 'i').test(line)
     if (literals.some(containsName)) rules.push('local-account')
     if (localNames.some(containsName)) rules.push('local-system-name')
-    if (privateDirectory.test(line)) rules.push('private-directory')
-    if (ownerWord.test(line)) rules.push('private-quotation')
-    if (email.test(line.replace(/\bgit@[a-z0-9.-]+(?=[:/])/gi, ''))) rules.push('email')
+    if (privateDirectory.test(line) || (shipped && localProject.test(line))) rules.push('private-directory')
+    if (ownerWord.test(line) || (shipped && internalWord.test(line))) rules.push('private-quotation')
+    const addressText = image ? (line.match(/[\x20-\x7e]{16,}/g) ?? []).join(' ') : line
+    if (email.test(addressText.replace(/\bgit@[a-z0-9.-]+(?=[:/])/gi, ''))) rules.push('email')
     // Registry integrity values and plain hexadecimal digests are provenance, not credentials.
     const unknownToken = [...line.matchAll(longToken)].some(([, value]) => !/^(?:sha(?:1|256|384|512)-|[a-f0-9]{40,128}$)/i.test(value) && /[a-z]/.test(value) && /[A-Z]/.test(value) && /\d/.test(value) && entropy(value) > 4.3 && value !== 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' + 'abcdefghijklmnopqrstuvwxyz' + '0123456789')
     if (knownToken.test(line) || secretAssignment.test(line) || unknownToken) rules.push('token-like')

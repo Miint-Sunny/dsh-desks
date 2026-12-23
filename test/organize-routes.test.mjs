@@ -71,3 +71,45 @@ test('organize routes: GET serves state, POST applies ops, bad bodies answer 400
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('organize routes: 旧状态文件照常读，默认中文名原样保存在文件里', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dwb-organize-old-'))
+  const routes = []
+  const scope = { connection: { fetch: { register: route => { routes.push(route); return () => routes.pop() } } } }
+  const stored = JSON.stringify({
+    version: 1,
+    labels: [['red', '红色'], ['orange', '待回复'], ['yellow', '黄色'], ['green', '绿色'], ['blue', '蓝色'], ['purple', '紫色']].map(([id, name]) => ({ id, name })),
+    assignments: { s1: 'red' },
+    unread: ['s2'],
+  })
+  try {
+    writeFileSync(join(dir, 'organize.json'), stored)
+    applyOrganizeRoutes(scope, { dir })
+    const answered = await (await routes[0].fetch(new Request('http://dsh/api'))).json()
+    assert.deepEqual(answered, { ok: true, state: JSON.parse(stored) })
+    assert.equal(readFileSync(join(dir, 'organize.json'), 'utf8'), stored)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('organize routes: 读写失败只回答失败码，异常原文记进日志', async () => {
+  const routes = [], warned = []
+  const scope = {
+    logger: { warn: message => warned.push(message) },
+    connection: { fetch: { register: route => { routes.push(route); return () => routes.pop() } } },
+  }
+  const boom = () => { throw new Error('EACCES: permission denied, open organize.json') }
+  applyOrganizeRoutes(scope, { dir: tmpdir(), file: { read: boom, apply: async () => boom() } })
+  for (const [request, code] of [
+    [new Request('http://dsh/api'), 'read-failed'],
+    [new Request('http://dsh/api', { method: 'POST', body: JSON.stringify({ op: 'setUnread', sessionIds: ['s1'], unread: true }) }), 'storage-failed'],
+  ]) {
+    const response = await routes[0].fetch(request)
+    assert.equal(response.status, 500)
+    const body = await response.json()
+    assert.equal(body.code, code)
+    assert.doesNotMatch(JSON.stringify(body), /EACCES|[\u3400-\u9fff]/u)
+    assert.match(warned.at(-1), /EACCES/u)
+  }
+})

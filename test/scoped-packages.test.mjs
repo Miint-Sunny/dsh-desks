@@ -44,24 +44,26 @@ test('chore143 archive privacy rejects the runtime username without case sensiti
   assert.equal(privateArchiveBytes(Buffer.alloc(512), [username]), false)
 })
 
-test('chore140 eight standalone archives expose scoped public runtime packages', () => {
+test('chore140 the full, desk and collection archives expose public runtime packages', () => {
   assert.deepEqual(packages.map(item => item.name).sort(), Object.keys(baseline).sort())
   for (const item of packages) {
     const pkg = JSON.parse(content(item, 'package.json'))
     assert.equal(pkg.name, item.name)
-    assert.notEqual(pkg.private, true)
+    // 整包只在开发和测试里用，标成 private 防止误发。
+    assert.equal(pkg.private === true, item.name === '@miint-sunny/dsh-workbench', item.name)
     assert.equal(pkg.license, 'MIT')
     assert.equal(pkg.exports['./cordis.patch.yml'], './cordis.patch.yml')
-    assert(content(item, 'lib/client.js').includes(`id: '${item.name}'`))
+    // 合集不带代码。
+    if (item.name !== 'dsh-desks') assert(content(item, 'lib/client.js').includes(`id: '${item.name}'`), item.name)
     assert(item.entries.every(entry => !/^package\/(?:test|src|scripts)\//.test(entry.path)))
     assert.deepEqual(item.entries.filter(entry => entry.path.startsWith('package/docs/')).map(entry => entry.path).sort(),
       item.name === '@miint-sunny/dsh-workbench' ? ['package/docs/configuration.en.md', 'package/docs/configuration.md'] : [])
   }
 })
 
-test('chore140 renamed archives preserve every pre-scope row id', () => {
+test('chore140 archives preserve every recorded row id', () => {
   for (const item of packages) {
-    const expected = baseline['@miint-sunny/' + item.name.replace(/^@miint-sunny\//, '')]
+    const expected = baseline[item.name]
     const actual = [...content(item, 'cordis.patch.yml').matchAll(/^\s*- id: ([\w-]+)$/gm)].map(match => match[1]).sort()
     assert.deepEqual(actual, expected, item.name)
   }
@@ -69,12 +71,16 @@ test('chore140 renamed archives preserve every pre-scope row id', () => {
 
 test('chore140 actual archive entries contain no personal home path or local username', () => {
   // Extra CI deny names supplement the runtime account; never put personal literals here.
+  const hosted = process.env.RUNNER_ENVIRONMENT === 'github-hosted'
   const names = [userInfo().username, ...(process.env.DSH_PACKAGE_PRIVATE_NAMES ?? '').split(',')].map(name => name.trim()).filter(Boolean)
   const failures = []
   for (const item of packages) {
     // Check the entire original tar, including filenames, header fields and PAX records.
     const tar = gunzipSync(readFileSync(item.file))
-    if (privateArchiveBytes(tar, names)) failures.push(item.name)
+    // GitHub 托管机器的账号名是 runner，正常代码里就有这个词；那里没有要防的本机账号，只查家目录路径、邮箱和密钥。
+    const findings = privacyFindings(tar, 'npm archive', { strictHomePaths: true, privateNames: hosted ? [] : names })
+      .filter(finding => !(hosted && ['local-account', 'local-system-name'].includes(finding.rule)))
+    failures.push(...findings.map(finding => `${item.name}:${finding.line}: ${finding.rule}`))
   }
   assert.deepEqual(failures, [])
 })

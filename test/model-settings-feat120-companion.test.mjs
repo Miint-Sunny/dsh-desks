@@ -305,7 +305,15 @@ function open(t0, snapshot, { ops = {}, row = snapshot.rows[0], fresh, go = () =
   const app = {
     t, schema: schemaOps, ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } },
     ops: {
-      async writeSettings(ns, writeOps, revision) { calls.push(['write', writeOps, revision]); return { kind: 'written', view: { revision: 4, user: { providers: {} } } } },
+      async writeSettings(ns, writeOps, revision) {
+        calls.push(['write', writeOps, revision])
+        if (writeOps[0].op === 'unset' && writeOps[0].path.length === 2) {
+          const removed = new Set(writeOps.map(op => op.path[1]))
+          fresh = { ...snapshot, rows: snapshot.rows.filter(r => !removed.has(r.entry.provider)),
+            namespaces: new Map([[ns, { ...snapshot.namespaces.get(ns), revision: revision + 1 }]]) }
+        }
+        return { kind: 'written', view: { revision: revision + 1, user: { providers: {} } } }
+      },
       async storeCredential(ref) { calls.push(['store', ref]) },
       async removeCredential(ref) { calls.push(['remove', ref]) },
       async discoverModels() { return { kind: 'found', models: GO.map(m => ({ id: m.id, name: m.id })) } },
@@ -516,7 +524,7 @@ test('页面：自定义的提供商 foo 的详情页不把 foo--openai 当成�
   assert.deepEqual(calls.find(call => call[0] === 'write')[1].map(op => `${op.op} ${op.path.join('.')}`), ['unset providers.foo'])
 })
 
-test('页面：删除原提供商时按最新的配置找伴随条目，带上 revision', async (t0) => {
+test('页面：确认时新增伴随条目不能扩大删除范围', async (t0) => {
   const providers = { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' } }
   const snapshot = snapshotOf(providers)
   // 打开页面之后，别处又建了一个伴随条目。
@@ -525,9 +533,7 @@ test('页面：删除原提供商时按最新的配置找伴随条目，带上 r
   await react.settle()
   react.one(node => node.type === 'ui.Modal' && /^deleteTitle/.test(node.props.title), '删除确认框').props.footer.props.children[1].props.onClick()
   await react.settle()
-  const write = calls.find(call => call[0] === 'write')
-  assert.deepEqual(write[1].map(op => `${op.op} ${op.path.join('.')}`), ['unset providers.opencode-go', 'unset providers.opencode-go--anthropic'])
-  assert.equal(write[2], 9)
+  assert.equal(calls.some(([action]) => action === 'write' || action === 'remove'), false)
 })
 
 test('页面：伴随条目的地址看得见；存的不是可选地址（原提供商删了自定义地址）时算待保存，保存时改成目录地址', async (t0) => {
@@ -913,4 +919,54 @@ test('chore#295 页面：读不到目录的协议时，目录外的模型不给�
   await react.settle()
   await openRow(react, 'minimax-m4')
   assert.equal(reasoningSwitch(react).length, 0)
+})
+
+test('FW2-15 伴随配置优先使用已配置的派生名，保留显式引用', async () => {
+  const profile = {}
+  const deps = {
+    describeSettings: () => [{ ns: 'llm-pi-ai', value: { providers: { 'opencode-go': profile } } }],
+    listDirectory: () => [{ provider: 'opencode-go', settingsNs: 'llm-pi-ai', nativeAuth: { env: ['OPENCODE_API_KEY'] } }],
+    catalogModels: async () => GO,
+    describeCredentials: async () => ({ OPENCODE_GO_API_KEY: { configured: true } }),
+  }
+  const get = async () => (await runCatalogProtocols(deps, { provider: 'opencode-go' })).keyRef
+  assert.equal(await get(), 'OPENCODE_GO_API_KEY')
+  profile.apiKeyEnv = 'CUSTOM'
+  assert.equal(await get(), 'CUSTOM')
+})
+
+for (const add of [true, false]) test('W263-2 再补 删除弹框打开后伴随条目' + (add ? '新增' : '消失') + '必须重新确认', async t0 => {
+  const make = (present, revision) => snapshotOf({
+    'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+    ...(present ? { 'opencode-go--anthropic': companionProfile('anthropic-messages', [{ id: 'minimax-m3.1-flash' }]) } : {}),
+  }, [], revision)
+  const fresh = make(add, 9)
+  const { react, client, calls } = open(t0, make(!add, 8), { fresh })
+  const modal = () => react.one(node => node.type === 'ui.Modal' && /^deleteTitle/.test(node.props.title))
+  const show = async () => {
+    react.fire(react.one(node => node.props.className === 'dms-danger'), 'onClick')
+    await react.settle()
+    assert.equal(modal().props.open, true)
+  }
+  await react.settle()
+  await show()
+  const first = modal().props.description
+  assert.equal(first.includes('deleteDescriptionWithCompanions'), !add)
+  const Detail = client.get('ProviderDetail')
+  const props = react.instancesOf(Detail)[0].props
+  react.update(react.React.createElement(Detail, { ...props, snapshot: fresh, row: fresh.rows[0], namespace: fresh.namespaces.get('llm-pi-ai') }))
+  await react.settle()
+  assert.equal(modal().props.description, first)
+  modal().props.footer.props.children[1].props.onClick()
+  await react.settle()
+  assert.deepEqual(calls.filter(([op]) => op === 'write' || op === 'remove'), [])
+  assert.ok(react.all(n => n.props.role === 'alert').some(n => textOf(n).includes('conflict')))
+  modal().props.onClose()
+  await react.settle()
+  await show()
+  assert.equal(modal().props.description.includes('deleteDescriptionWithCompanions'), add)
+  modal().props.footer.props.children[1].props.onClick()
+  await react.settle()
+  assert.deepEqual(calls.find(([op]) => op === 'write')[1].map(op => op.path[1]),
+    add ? ['opencode-go', 'opencode-go--anthropic'] : ['opencode-go'])
 })

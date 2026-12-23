@@ -1,7 +1,7 @@
 /** 模型设置（从 dsh-model-settings 的 test/feat190-logic.test.mjs 搬来，feat#217）。 feat#190：列表页和添加页合成一页两栏。这里测分类、常用的顺序、火山方舟的预设和搜索，页面本身在 feat190-client.test.mjs。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { PRESETS, categoriesOf, entriesIn, pickerEntries, presetFamilyOf, presetMatching, routeMeta, searchEntries } from '../src/client/model-settings/catalog.js'
+import { PRESETS, categoriesOf, entriesIn, pickerEntries, presetFamilyOf, presetMatching, routeMeta, searchEntries } from '../lib/provider-catalog.js'
 
 /** 火山方舟的三种预设（PRESETS 是各家预设的合集，按 presetFamilyOf 筛出方舟的）。 */
 const ARK = PRESETS.filter(preset => presetFamilyOf(preset).id === 'ark')
@@ -142,4 +142,12 @@ test('火山方舟地址匹配拒绝带查询参数、片段、用户信息、�
   const all = entriesIn(pickerEntries([...DIRECTORY, coding]), 'all')
   assert.deepEqual(ids(searchEntries(all, 'my-ark')), ['ark'])
   assert.deepEqual(ids(searchEntries(all, '公司豆包')), ['ark'])
+})
+
+test('FW1-30 原型同名的自定义提供商可以按显示名搜索', () => {
+  for (const provider of ['constructor', 'toString']) {
+    const entries = pickerEntries([row(provider, { configured: true, declared: true, displayName: 'Sample' })])
+    assert.deepEqual(ids(searchEntries(entries, 'Sample')), [provider])
+    assert.equal(routeMeta(provider, 'Sample').known, false)
+  }
 })

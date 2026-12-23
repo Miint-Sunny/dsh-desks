@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session shortcuts",
+    "description": "Open a session in the right sidebar from its session menu. Adds shortcuts for the previous and next session, the first nine sessions in the sidebar and focusing the input. With the official side chat plugin installed, also adds /btw to open a side chat."
+  }
+}

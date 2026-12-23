@@ -5,7 +5,7 @@ import { fixture } from './fixtures/usage/events.mjs'
 import { digestSession } from '../lib/usage-digest.js'
 import { parseUsageConfig } from '../lib/usage-config.js'
 import { buildOverview } from '../lib/usage-overview.js'
-import { usageBarView, usageRangeTotals, usageShiftDay } from '../src/client/usage-charts.js'
+import { usageBarView, usageRangeTotals, usageShiftDay, usageHourStats, usagePickStats, usageHeatDayGrid, usageViewStats, usageBarGeometry } from '../src/client/usage-charts.js'
 
 const TODAY = '2026-11-10'
 const NOW = Date.parse(`${TODAY}T14:30:00+08:00`)
@@ -53,13 +53,13 @@ test('ranges：和图求和的窗口逐项相等（token、费用、模型请求
   for (const range of ['today', '24h', '7d']) {
     const total = usageBarView(data, range, data.today, 'tokens').total
     assert.equal(data.ranges[range].tokens, total.tokens, `${range} tokens`)
-    assert.ok(Math.abs(data.ranges[range].c - total.c) < 1e-4, `${range} c（图里每小时先取整到 6 位）`)
+    assert.deepEqual(data.ranges[range].money, total.money, `${range} money（按未舍入的小时分项合计）`)
     assert.equal(data.ranges[range].req, total.n, `${range} req`)
   }
   for (const range of ['30', '365']) {
     const total = usageRangeTotals(data, range)
     assert.equal(data.ranges[range].tokens, total.tokens, `${range} tokens`)
-    assert.ok(Math.abs(data.ranges[range].c - total.c) < 1e-4, `${range} c`)
+    assert.deepEqual(data.ranges[range].money, total.money, `${range} money`)
     assert.equal(data.ranges[range].req, total.n, `${range} req`)
   }
 })
@@ -85,7 +85,7 @@ test('ranges：工具调用和重试按各自发生的小时落进窗口', () =>
 test('ranges：只有「全部」用 life，其余字段名和 life 里的汇总字段一致', () => {
   assert.equal('all' in data.ranges, false)
   for (const value of Object.values(data.ranges)) {
-    for (const key of ['tokens', 'c', 'input', 'rd', 'out', 'req', 'turns', 'sessions', 'tools', 'comp', 'retries']) assert.ok(key in value && key in data.life, key)
+    for (const key of ['tokens', 'money', 'input', 'rd', 'out', 'req', 'turns', 'sessions', 'tools', 'comp', 'retries']) assert.ok(key in value && key in data.life, key)
   }
 })
 
@@ -93,7 +93,8 @@ test('ranges：没有记录时各范围都是 0，模型和工作区是空数组
   const empty = buildOverview([], config, { now: NOW })
   for (const value of Object.values(empty.ranges)) {
     assert.deepEqual([value.models, value.workspaces], [[], []])
-    assert.deepEqual(Object.values({ ...value, models: 0, workspaces: 0 }).filter(x => x !== 0), [])
+    assert.deepEqual(Object.values({ ...value, models: 0, workspaces: 0, money: 0, priceMissing: 0 }).filter(x => x !== 0), [])
+    assert.deepEqual(value.money, {})
   }
 })
 
@@ -115,4 +116,41 @@ test('ranges：模型和工作区按这个范围的记录算，占比相对这�
   assert.equal(overview.ranges['30'].workspaces.find(ws => ws.n === 'ws-D').v, bits['six-days'] + bits['seven-days'])
   assert.equal(overview.modelN, overview.models.length)
   assert.equal(overview.models.reduce((total, model) => total + model.v, 0), overview.life.tokens, '累计的数组不变')
+})
+
+function microOverview(hours, price = .7) {
+  const unit = parseUsageConfig({ timeZone: 'UTC', baselineDays: 1, prices: [{ pattern: '^micro$', cur: 'CNY', off: [price, 0, 0] }] })
+  const now = Date.parse('2026-12-20T10:10Z')
+  const sample = hours.map(([day, hour, input = 1], i) => ({
+    ...base, m: 'micro', s: 'A', t: now - (day * 24 + 10 - hour) * 36e5, turn: i, input, rd: 0, wr: 0, out: 0, prompt: input,
+  }))
+  return buildOverview([{ ...digest, rows: sample, tools: [], retryLog: [] }], unit, { now })
+}
+
+test('F07 两笔 0.0000007 的小时费用各占一半，范围分母和累计一致', () => {
+  const data = microOverview([[0, 8], [0, 9]])
+  for (const [metric, rate] of [['c:CNY', null], ['c', 7]]) {
+    const view = usageBarView(data, 'today', data.today, metric, rate)
+    assert.deepEqual([8, 9].map(i => usageHourStats(view, i).share), [.5, .5])
+    assert.equal(view.total.money.CNY, view.cum[view.last])
+    assert.equal(data.ranges.today.money.CNY, 1.4e-6)
+  }
+})
+
+test('F07 热力图合并三个小时后按未舍入日合计求比例，跨日比较不随分桶改变', () => {
+  const data = microOverview([[0, 7], [0, 8], [0, 9, 2], [1, 7, 4]])
+  const cells = usageHeatDayGrid(data).cells.filter(cell => cell.day === data.today && cell.use.n)
+  assert.deepEqual(cells.map(cell => usagePickStats(data, cell, '30', 'c:CNY').shareOfDay), [.5, .5])
+  const view = usageBarView(data, 'today', data.today, 'c:CNY')
+  assert.equal(usageViewStats(view).vsMedian, 0)
+  assert.equal(usagePickStats(data, cells[0], '30', 'c:CNY').dayVsMedian, 0)
+})
+
+test('F08 最小正费用仍有非零轴高，不生成 NaN 或无限坐标', () => {
+  const data = microOverview([[0, 8]], Number.MIN_VALUE * 1e6)
+  const view = usageBarView(data, 'today', data.today, 'c:CNY')
+  assert.ok(view.top > Number.MIN_VALUE && view.top / 2 > 0)
+  const geometry = usageBarGeometry(view)
+  assert.ok(geometry.heights.every(Number.isFinite))
+  assert.doesNotMatch(geometry.cum, /NaN|Infinity/)
 })

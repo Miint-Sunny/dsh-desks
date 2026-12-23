@@ -9,7 +9,8 @@ const RETRY_LABELS = {
 /** 内置错误码到文案键；不认识的错误码照原样显示。 */
 const RETRY_CODE_LABELS = {
   EMPTY_RESPONSE: 'retryCodeEmptyResponse', RATE_LIMIT: 'retryCodeRateLimit', SERVER: 'retryCodeServer', TIMEOUT: 'retryCodeTimeout',
-  TRANSPORT: 'retryCodeTransport', STREAM_CLOSED: 'retryCodeStreamClosed', MALFORMED_RESPONSE: 'retryCodeMalformedResponse', QUOTA: 'retryCodeQuota',
+  TRANSPORT: 'retryCodeTransport', STREAM_CLOSED: 'retryCodeStreamClosed', MALFORMED_RESPONSE: 'retryCodeMalformedResponse',
+  INVALID_TOOL_ARGUMENTS: 'retryCodeInvalidToolArguments', QUOTA: 'retryCodeQuota',
 }
 
 const textOfValue = value => (typeof value === 'number' || typeof value === 'string' ? String(value) : '')
@@ -43,13 +44,13 @@ function RetryPolicyEditor({ app, idBase, policy, defaults, failure, disabled, o
       h('label', { className: 'dms-label', htmlFor: id }, label(path.at(-1))),
       h('input', {
         id, className: 'dms-input', type: 'text', inputMode: node.meta?.step === 1 ? 'numeric' : 'decimal', disabled,
-        value: texts[key] ?? textOfValue(read(path)), placeholder: textOfValue(defaults.value(root, path)), 'aria-invalid': invalidAt(path) ? 'true' : undefined,
+        value: texts[key]?.value === read(path) ? texts[key]?.raw ?? '' : textOfValue(read(path)), placeholder: textOfValue(defaults.value(root, path)), 'aria-invalid': invalidAt(path) ? 'true' : undefined,
         onChange: (event) => {
           const raw = event.target.value
           const trimmed = raw.trim()
-          setTexts(previous => ({ ...previous, [key]: trimmed.length === 0 ? '' : raw }))
-          const value = DECIMAL.test(trimmed) ? Number(trimmed) : trimmed
-          onChange(withRetryField(current, path, value === '' ? undefined : value))
+          const value = trimmed === '' ? undefined : DECIMAL.test(trimmed) ? Number(trimmed) : trimmed
+          setTexts(previous => ({ ...previous, [key]: { raw: trimmed === '' ? '' : raw, value } }))
+          onChange(withRetryField(current, path, value))
         },
       }))
   }

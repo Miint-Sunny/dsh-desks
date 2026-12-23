@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Keep awake while working",
-    "description": "Keep macOS awake while agents or background jobs are active. Uses AC power by default; releases after one idle minute. macOS only."
+    "title": "Prevent sleep while running",
+    "description": "Keeps macOS from sleeping while agents or background jobs are running. Applies on AC power by default and is released after one idle minute. macOS only."
   }
 }

@@ -105,3 +105,13 @@ test('frameSample and systemPrompt without context mention only the opening mess
   assert.doesNotMatch(systemPrompt(targets, false), /what the conversation is about now/)
   assert.match(systemPrompt(targets, true), /what the conversation is about now/)
 })
+
+test('总字符数同时限制首条、尾部和省略号', () => {
+  const small = { ...limits, maxInputChars: 1000 }
+  const first = { seq: 1, text: '甲'.repeat(1500) }
+  assert.equal(selectSample([], first, small, false).head.text.length, 1000)
+  const sample = selectSample([{ role: 'assistant', seq: 2, text: '乙'.repeat(350) }], { ...first, text: '甲'.repeat(950) }, small)
+  assert.equal(sample.head.text.length + sample.tail[0].text.length, 1000)
+  assert.equal(clip('ab', 1), '…')
+  assert.equal(clip('ab', 0), '')
+})

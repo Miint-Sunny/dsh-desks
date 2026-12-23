@@ -1,3 +1,4 @@
+import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 /**
  * 第 42 件的回归测试：撤销入口的「过期」在 App 重启后也成立。list 的 undo 不能只靠内存
  * 标记（重启就丢）：restore.json 的 time 之后有任何一条检查点（轮次开始的时间）就当过期，
@@ -9,9 +10,8 @@ import { mkdtempSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCheckpointsService } from '../lib/checkpoints.js'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
 
 const write = (path, text) => writeFile(path, text, 'utf8')
 
@@ -33,7 +33,7 @@ async function restartScenario(options = {}) {
   const configDir = join(home, 'dsh-workbench')
   const dataRoot = join(configDir, 'checkpoints')
   writeCheckpointsConfig(configDir, { keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 5, maxFileMB: 2 })
-  const makeService = () => createCheckpointsService({
+  const makeService = () => createLocalCheckpointsService({
     subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
     fs: { processPath: target => target.path },
     agents: { get: () => undefined },
@@ -165,5 +165,56 @@ for (const kind of ['files', 'git']) {
     } finally {
       await rm(scene.work, { recursive: true, force: true })
     }
+  })
+}
+
+test('恢复后新增未写文件的检查点，迟到的撤销请求也应过期', async t => {
+  const scene = await restartScenario({ initGit: false })
+  const service = scene.makeService()
+  t.after(async () => { await service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const file = join(scene.cwd, 'a.txt')
+  await write(file, 'old')
+  const exec = await startTurn(service, 's1', 1, scene.cwd)
+  await service.onFsIntent({ path: file }, exec, async () => 1)
+  await write(file, 'new')
+  const restored = await (await service.restore('s1', 1)).json()
+  await startTurn(service, 's1', 2, scene.cwd)
+  assert.equal((await (await service.list('s1')).json()).undo, null)
+  const result = await service.undo('s1', restored.undoId)
+  assert.equal(result.status, 409)
+  assert.equal((await result.json()).reason, 'undo-stale')
+  await rm(join(scene.dataRoot, 's1', 'checkpoints-v2.jsonl'))
+  assert.equal((await service.undo('s1', restored.undoId)).status, 409)
+  assert.equal((await (await service.list('s1')).json()).undo, null)
+  assert.equal(await readFile(file, 'utf8'), 'old')
+})
+
+for (const fault of ['missing', 'unreadable', 'empty', 'corrupt']) {
+  test('FW1-4 补 老撤销点日志不可核实时保持过期 ' + fault, { skip: fault === 'unreadable' && process.getuid?.() === 0 }, async t => {
+    const { chmod } = await import('node:fs/promises')
+    const s = await restartScenario({ initGit: false }), service = s.makeService()
+    const dir = join(s.dataRoot, 's1'), log = join(dir, 'checkpoints-v2.jsonl'), point = join(dir, 'restore-v2.jsonl')
+    t.after(async () => { await chmod(log, 0o600).catch(() => {}); await service.dispose(); await rm(s.work, { recursive: true, force: true }) })
+    const file = join(s.cwd, 'a')
+    await write(file, 'before')
+    const exec = await startTurn(service, 's1', 1, s.cwd)
+    await service.onFsIntent({ path: file }, exec, async () => 1)
+    await write(file, 'after')
+    assert.equal((await service.restore('s1', 1)).status, 200)
+    const legacy = await createCheckpointsStore(s.dataRoot).readRestore('s1')
+    delete legacy.latestSeq
+    delete legacy.undoId
+    await write(point, JSON.stringify(legacy))
+    const listUndo = async () => (await (await service.list('s1')).json()).undo
+    assert.ok(await listUndo())
+    const original = await readFile(log, 'utf8')
+    await startTurn(service, 's1', 2, s.cwd)
+    assert.equal((await service.undo('s1', null)).status, 409)
+    if (fault === 'unreadable') await chmod(log, 0)
+    else if (fault === 'missing') await rm(log)
+    else await write(log, fault === 'empty' ? '' : original + '{broken')
+    assert.equal(await listUndo(), null)
+    assert.equal((await service.undo('s1', null)).status, 409)
+    assert.equal(await readFile(file, 'utf8'), 'before')
   })
 }

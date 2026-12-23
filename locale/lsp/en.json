@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Coding LSP",
-    "description": "TypeScript and JavaScript navigation inside the isolated coding preset; inherited by child agents."
+    "title": "Code navigation (LSP)",
+    "description": "TypeScript and JavaScript code navigation in Code mode and Full mode, inherited by subagents. Requires DSH’s LSP packages and a configured language server."
   }
 }

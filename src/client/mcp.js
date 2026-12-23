@@ -1,4 +1,5 @@
 /** 设置分类与右侧栏入口共用按需 MCP 页面。 */
+import { mainViewSessionId } from './features.js'
 import { mountModuleStyle } from './style.js'
 const MCP_INJECT = ['contextMenus', 'sidebarRight', 'uiWorkspace']
 const MCP_PAGE = 'dsh-workbench-mcp',
@@ -34,7 +35,7 @@ const MCP_STYLE = `
   font: inherit;
   color: inherit;
   background: var(--dsw-alias-bg-layer-1);
-  border: 1px solid var(--dsw-alias-border-l2);
+  border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-sm);
   padding: 4px 8px;
   min-height: 28px;
@@ -79,7 +80,7 @@ const MCP_STYLE = `
 .dwb-mcp-notice {
   margin-block: 10px !important;
   padding-block: 8px;
-  border-block: 1px solid var(--dsw-alias-border-l2);
+  border-block: 0.5px solid var(--dsw-alias-border-l2);
   font-size: 12px;
   overflow-wrap: anywhere;
 }
@@ -87,7 +88,7 @@ const MCP_STYLE = `
   margin: 14px 0 20px;
 }
 .dwb-mcp-server {
-  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
 }
 .dwb-mcp-summary {
   list-style: none;
@@ -141,7 +142,7 @@ const MCP_STYLE = `
 .dwb-mcp-table td {
   text-align: start;
   padding: 7px 6px;
-  border-top: 1px solid var(--dsw-alias-border-l2);
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
@@ -163,7 +164,7 @@ const MCP_STYLE = `
 }
 .dwb-mcp-rule {
   padding: 10px 0;
-  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
   overflow-wrap: anywhere;
   cursor: context-menu;
 }
@@ -224,7 +225,7 @@ const MCP_STYLE = `
   }
 }
 `
-async function mcpRequest(action, body, signal) {
+async function mcpRequest(action, body, { signal, token } = {}) {
   const read = action === 'state',
     response = await fetch(
       '/api/dsh-workbench.mcp.' + action + (read ? '?' + new URLSearchParams(body) : ''),
@@ -232,13 +233,13 @@ async function mcpRequest(action, body, signal) {
         method: read ? 'GET' : 'POST',
         ...(read
           ? {}
-          : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+          : { headers: { 'content-type': 'application/json', 'x-dsh-workbench-mcp': token ?? '' }, body: JSON.stringify(body) }),
         signal,
       },
     )
   const value = await response.json()
   if (!response.ok) throw new Error(value.error?.code ?? 'read-failed')
-  return value
+  return read ? value : { ...value, token }
 }
 function mcpError(t, code) {
   return t(
@@ -251,11 +252,10 @@ function mcpError(t, code) {
 }
 function McpPanel({ app, close }) {
   const { ctx, t } = app
+  // 同一个窗口可同时有多个停靠、分栏或浮动的 MCP 页。
+  const owner = MCP_PAGE + '-' + React.useId()
   const [sessionId, setSession] = useState(
-      () =>
-        Object.entries(ctx.sessions.list.getSnapshot().byId ?? {}).find(
-          ([, r]) => r.retainedBy?.mainView > 0,
-        )?.[0] ?? '',
+      () => mainViewSessionId(ctx.sessions.list.getSnapshot().byId) ?? '',
     ),
     [scope, setScope] = useState('session'),
     [data, setData] = useState(null),
@@ -267,10 +267,12 @@ function McpPanel({ app, close }) {
   useEffect(() => {
     const abort = new AbortController()
     setLoading(true)
-    setError('')
-    void mcpRequest('state', sessionId ? { sessionId } : {}, abort.signal)
+    void mcpRequest('state', sessionId ? { sessionId } : {}, { signal: abort.signal })
       .then((value) => {
-        if (!abort.signal.aborted) setData(value)
+        if (abort.signal.aborted) return
+        // 未能核实目录时只显示本次读取的提示，不叠加上一次保存的目录提示。
+        if (value.scopeError === 'scope-unavailable') setError('')
+        setData(value)
       })
       .catch((e) => {
         if (!abort.signal.aborted) setError(mcpError(t, e.message))
@@ -280,12 +282,17 @@ function McpPanel({ app, close }) {
       })
     return () => abort.abort()
   }, [sessionId, revision])
-  // 菜单项可能是切换会话之前打开的那份：执行时按现在选的会话和加载状态再核一次，不改别的会话。
+  const currentRules = data?.rules.filter((r) => r.scope === scope) ?? []
+  const disabled = busy || loading || !data?.sessionId ||
+    (sessionId !== '' && sessionId !== data.sessionId) ||
+    (scope === 'project' && (!data.project?.key || !data.project.path)) ||
+    data.excluded || !!data.error || !!data.scopeError
+  // 刷新、切换会话或切换范围后，旧菜单不再代表当前显示的目标。
   const latest = useRef(null)
-  latest.current = { sessionId, loading }
+  latest.current = { data, scope, disabled }
   const change = async (target, hidden) => {
     const now = latest.current
-    if (busy || !data?.sessionId || now.loading || (now.sessionId !== '' && now.sessionId !== data.sessionId)) return
+    if (disabled || now.disabled || now.data !== data || now.scope !== scope) return
     setBusy(true)
     setError('')
     try {
@@ -293,30 +300,28 @@ function McpPanel({ app, close }) {
         await mcpRequest('change', {
           sessionId: data.sessionId,
           scope,
+          ...(scope === 'project' ? { projectKey: data.project.key } : {}),
           revision: data.revision,
           target,
           hidden,
-        }),
+        }, { token: data.token }),
       )
     } catch (e) {
-      setError(mcpError(t, e.message))
+      // 目标待重新核对或宿主已重启时只刷新页面，不自动重放写入。
+      if (e.message === 'scope-changed' || e.message === 'scope-unavailable' || e.message === 'forbidden') {
+        setData(null)
+        setLoading(true)
+        reload(n => n + 1)
+      }
+      setError(mcpError(t, e.message === 'forbidden' ? 'save-failed' : e.message))
     } finally {
       setBusy(false)
     }
   }
-  const currentRules = data?.rules.filter((r) => r.scope === scope) ?? [],
-    disabled =
-      busy ||
-      loading ||
-      !data?.sessionId ||
-      (sessionId !== '' && sessionId !== data.sessionId) ||
-      data.excluded ||
-      !!data.error ||
-      !!data.scopeError
-  const toolRule = (name) =>
+  const toolRule = (name, serverKey) =>
     currentRules.find(
       (r) =>
-        !r.stale && !r.retired && (r.hidden.includes(name) || (r.all && !r.shown.includes(name))),
+        r.serverKey === serverKey && !r.stale && !r.retired && (r.hidden.includes(name) || (r.all && !r.shown.includes(name))),
     )
   const openSession = async (id) => {
     try {
@@ -330,11 +335,11 @@ function McpPanel({ app, close }) {
   useEffect(
     () =>
       ctx.contextMenus.register({
-        id: MCP_PAGE + '-' + (close ? 'settings' : 'sidebar'),
+        id: owner,
         target: 'workbench-mcp',
         order: 100,
         resolve: (target) => {
-          if (target.owner !== (close ? 'settings' : 'sidebar')) return []
+          if (target.owner !== owner) return []
           if (target.kind === 'rule')
             return [
               {
@@ -365,18 +370,18 @@ function McpPanel({ app, close }) {
               },
             ]
           }
-          const tool = data?.tools.find((s) => s.name === target.name),
+          const tool = data?.tools.find((s) => s.serverKey === target.serverKey && s.name === target.name),
             stat = data?.statistics.rows.find(
               (s) => s.serverKey === target.serverKey && s.name === target.name,
             ),
-            hidden = !!toolRule(target.name)
+            hidden = !tool?.visible && !!toolRule(target.name, target.serverKey)
           const rows = [
             {
               id: 'visibility',
               label: t(hidden ? 'mcp.show' : 'mcp.hide'),
               icon: { key: hidden ? 'dwb-mcp-show' : 'dwb-mcp-hide' },
               disabled: disabled || !tool?.restrictable,
-              run: () => change({ kind: 'tool', name: target.name }, !hidden),
+              run: () => tool?.restrictable && change({ kind: 'tool', name: target.name, serverKey: target.serverKey }, !hidden),
             },
           ]
           if (stat?.lastSessionId)
@@ -389,7 +394,7 @@ function McpPanel({ app, close }) {
           return rows
         },
       }),
-    [data, scope, busy, close, loading, sessionId],
+    [data, scope, busy, close, loading, sessionId, owner],
   )
   const menu = (e, target) => {
     if (e.type === 'keydown' && e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10')) return
@@ -398,7 +403,7 @@ function McpPanel({ app, close }) {
     e.currentTarget.focus({ preventScroll: true })
     const r = e.currentTarget.getBoundingClientRect()
     ctx.contextMenus.open(
-      { kind: 'workbench-mcp', value: { ...target, owner: close ? 'settings' : 'sidebar' } },
+      { kind: 'workbench-mcp', value: { ...target, owner } },
       {
         x: e.type === 'keydown' ? r.left : e.clientX,
         y: e.type === 'keydown' ? r.bottom : e.clientY,
@@ -443,287 +448,117 @@ function McpPanel({ app, close }) {
           ? 'loadingPhase'
           : 'unloaded'
 
-  const renderTool = (tool, g) => {
-    const stat = stats.find((r) => r.serverKey === g.key && r.name === tool.name)
-    const detail = h(
-      'td',
-      null,
-      tool.name,
-      !tool.restrictable && tool.registered !== false
-        ? h('p', { className: 'dwb-mcp-small' }, t('mcp.readonly'))
-        : null,
-      stat?.inFlight
-        ? h('p', { className: 'dwb-mcp-small' }, stat.inFlight + ' ' + t('mcp.inFlight'))
-        : null,
-      stat?.incomplete
-        ? h('p', { className: 'dwb-mcp-small' }, t('mcp.incomplete', { n: stat.incomplete }))
-        : null,
-      stat?.lastFailureAt
-        ? h(
-            'p',
-            { className: 'dwb-mcp-small' },
-            t('mcp.lastFailure') + ' · ' + workbenchClock(stat.lastFailureAt, app.clock),
-          )
-        : null,
-    )
-    return h(
-      'tr',
-      {
-        key: tool.name,
-        tabIndex: 0,
-        onContextMenu: (e) => menu(e, { kind: 'tool', name: tool.name, serverKey: g.key }),
-        onKeyDown: (e) => menu(e, { kind: 'tool', name: tool.name, serverKey: g.key }),
-      },
-      detail,
-      h(
-        'td',
-        null,
-        t(
-          tool.registered === false
-            ? 'mcp.unregistered'
-            : tool.visible
-              ? 'mcp.visible'
-              : 'mcp.hidden',
-        ),
-      ),
-      h('td', null, stat?.calls ?? 0),
-      h('td', { className: stat?.failures ? 'dwb-mcp-warn' : '' }, stat?.failures ?? 0),
-      h('td', null, stat?.completed ? (stat.durationMs / stat.completed).toFixed(1) + ' ms' : '—'),
-    )
-  }
-  const renderGroup = (g) => {
-    const tools = new Map(data.tools.filter((r) => r.serverKey === g.key).map((r) => [r.name, r]))
-    for (const r of stats.filter((r) => r.serverKey === g.key))
-      if (!tools.has(r.name))
-        tools.set(r.name, {
-          name: r.name,
-          serverKey: g.key,
-          registered: false,
-          visible: false,
-          restrictable: false,
-        })
-    const total = stats
-      .filter((r) => r.serverKey === g.key)
-      .reduce((a, r) => ({ calls: a.calls + r.calls, failures: a.failures + r.failures }), {
-        calls: 0,
-        failures: 0,
-      })
-    const matches = [...tools.values()].filter(
-      (r) =>
-        r.name.toLowerCase().includes(query.trim().toLowerCase()) ||
-        [g.serverName, g.entryId, g.target]
-          .join(' ')
-          .toLowerCase()
-          .includes(query.trim().toLowerCase()),
-    )
-    return h(
-      'div',
-      {
-        key: g.key,
-        className: 'dwb-mcp-server',
-        onContextMenu: (e) => menu(e, { kind: 'server', key: g.key }),
-        onKeyDown: (e) => {
-          if (e.target.closest('tr')) return
-          menu(e, { kind: 'server', key: g.key })
-        },
-      },
-      h(
-        WorkbenchDisclosure,
-        {
-          title: g.serverName ?? g.entryId,
-          keepContentWhenOpen: true,
-          rowClassName: 'dwb-mcp-group-row',
-          contentClassName: 'dwb-mcp-group-content',
-          contentLayoutClassName: 'dwb-mcp-group-layout',
-          titleClassName: 'dwb-mcp-group-title',
-          collapsedContent: h(
-            'div',
-            { className: 'dwb-mcp-summary' },
-            h(
-              'span',
-              { className: 'dwb-mcp-name' },
-              h(
-                'span',
-                null,
-                g.serverName ?? g.entryId,
-                h(
-                  'div',
-                  { className: 'dwb-mcp-target' },
-                  g.entryId
-                    ? (g.transport ?? 'MCP') + ' · ' + (g.target ?? t('mcp.unknownTarget'))
-                    : '',
-                ),
-              ),
-            ),
-            h(
-              'span',
-              { className: 'dwb-mcp-small dwb-mcp-phase' },
-              g.entryId ? t('mcp.phase') + ' · ' + t('mcp.' + phaseOf(g)) : '',
-            ),
-            h(
-              'span',
-              { className: 'dwb-mcp-small' },
-              [...tools.values()].filter((r) => r.visible).length +
-                '/' +
-                tools.size +
-                ' ' +
-                t('mcp.visible'),
-            ),
-            h('span', { className: 'dwb-mcp-summary-call' }, total.calls + ' ' + t('mcp.calls')),
-            h(
-              'span',
-              { className: 'dwb-mcp-summary-call' + (total.failures ? ' dwb-mcp-warn' : '') },
-              total.failures + ' ' + t('mcp.failures'),
-            ),
-          ),
-        },
-        g.key === 'unverified' ? h('p', { className: 'dwb-mcp-small' }, t('mcp.grouping')) : null,
-        h(
-          'table',
-          { className: 'dwb-mcp-table' },
-          h(
-            'thead',
-            null,
-            h(
-              'tr',
-              null,
-              ...['tools', 'visible', 'calls', 'failures', 'average'].map((k) =>
-                h('th', { key: k, scope: 'col' }, t('mcp.' + k)),
-              ),
-            ),
-          ),
-          h('tbody', null, ...matches.map((tool) => renderTool(tool, g))),
-        ),
-      ),
-    )
-  }
-  return h(
-    'div',
-    { className: 'dwb-mcp', 'aria-busy': loading },
-    h(
-      'header',
-      { className: 'dwb-mcp-head' },
+  return h('div', { className: 'dwb-mcp', 'aria-busy': loading },
+    h('header', { className: 'dwb-mcp-head' },
       h(ui.IconCordisPluginOutlineRegular, { size: 16 }),
       h('h2', null, t('mcp.title')),
-      h('button', { disabled: busy, onClick: () => reload((n) => n + 1) }, t('mcp.refresh')),
-    ),
+      h('button', { disabled: busy, onClick: () => { setError(''); reload((n) => n + 1) } }, t('mcp.refresh'))),
     loading ? h('p', { role: 'status' }, t('mcp.loading')) : null,
     error ? h('p', { className: 'dwb-mcp-notice', role: 'status' }, error) : null,
-    data
-      ? h(
-          Fragment,
-          null,
-          h(
-            'div',
-            { className: 'dwb-mcp-filters' },
-            h(WorkbenchSelect, {
-              label: t('mcp.session'),
-              value: data.sessionId ?? '',
-              onChange: setSession,
-              disabled: busy,
-              options: [
-                ...(!data.sessionId ? [{ id: '', label: t('mcp.noSession') }] : []),
-                ...data.sessions.map((s) => ({ id: s.id, label: titleOf(s.id) })),
-              ],
-            }),
-            h(WorkbenchSelect, {
-              label: t('mcp.scope'),
-              value: scope,
-              onChange: setScope,
-              disabled: busy,
-              options: [
-                { id: 'session', label: t('mcp.current') },
-                { id: 'project', label: t('mcp.project') },
-              ],
-            }),
-            h('input', {
-              type: 'search',
-              value: query,
-              onChange: (e) => setQuery(e.target.value),
-              placeholder: t('mcp.filter'),
-              'aria-label': t('mcp.filter'),
-            }),
-          ),
-          data.project ? h('p', { className: 'dwb-mcp-small' }, data.project.path) : null,
-          data.excluded ? h('p', { className: 'dwb-mcp-notice' }, t('mcp.excluded')) : null,
-          data.error || data.scopeError
-            ? h(
-                'p',
-                { className: 'dwb-mcp-notice', role: 'status' },
-                mcpError(t, data.error ?? data.scopeError),
-              )
-            : null,
-          h(
-            'p',
-            { className: 'dwb-mcp-small' },
-            t('mcp.since', { time: workbenchClock(data.statistics.startedAt, app.clock) }),
-          ),
-          h(
-            'div',
-            { className: 'dwb-mcp-list' },
-            !filtered.length
-              ? h('p', null, t(query ? 'mcp.emptyMatch' : 'mcp.empty'))
-              : filtered.map(renderGroup),
-          ),
-          h(
-            'section',
-            null,
-            h('h3', null, t('mcp.rules')),
-            currentRules.length
-              ? currentRules.map((r) =>
-                  h(
-                    'div',
-                    {
-                      key: r.id,
-                      className: 'dwb-mcp-rule',
-                      tabIndex: 0,
-                      'data-stale': r.stale,
-                      onContextMenu: (e) => menu(e, { kind: 'rule', id: r.id }),
-                      onKeyDown: (e) => menu(e, { kind: 'rule', id: r.id }),
-                    },
-                    h(
-                      'p',
-                      null,
-                      r.serverName ??
-                        t('mcp.' + (r.serverKey === 'resources' ? 'resources' : 'unverified')),
-                      ' · ',
-                      r.stale
-                        ? t('mcp.stale')
-                        : r.all
-                          ? t('mcp.all')
-                          : t('mcp.exact', { n: r.hidden.length }),
-                    ),
-                    r.shown.length
-                      ? h(
-                          'p',
-                          { className: 'dwb-mcp-small' },
-                          t('mcp.exceptions', { n: r.shown.length }),
-                        )
-                      : null,
-                  ),
-                )
-              : h('p', { className: 'dwb-mcp-small' }, t('mcp.noRules')),
-          ),
-          h(
-            'footer',
-            { className: 'dwb-mcp-foot dwb-mcp-small' },
-            h('p', null, t('mcp.measure')),
-            h('p', null, t('mcp.effect')),
-            data.statistics.droppedCalls || data.statistics.droppedPending
-              ? h(
-                  'p',
-                  null,
-                  t('mcp.limited', {
-                    calls: data.statistics.droppedCalls,
-                    pending: data.statistics.droppedPending,
-                  }),
-                )
-              : null,
-          ),
-        )
-      : null,
-  )
+    data ? h(Fragment, null,
+      h('div', { className: 'dwb-mcp-filters' },
+        h(WorkbenchSelect, {
+          label: t('mcp.session'), value: data.sessionId ?? '', onChange: id => { setError(''); setSession(id) }, disabled: busy,
+          options: [...(!data.sessionId ? [{ id: '', label: t('mcp.noSession') }] : []), ...data.sessions.map((s) => ({ id: s.id, label: titleOf(s.id) }))],
+        }),
+        h(WorkbenchSelect, {
+          label: t('mcp.scope'), value: scope, onChange: setScope, disabled: busy,
+          options: [{ id: 'session', label: t('mcp.current') }, { id: 'project', label: t('mcp.project') }],
+        }),
+        h('input', { type: 'search', value: query, onChange: (e) => setQuery(e.target.value), placeholder: t('mcp.filter'), 'aria-label': t('mcp.filter') })),
+      data.project ? h('p', { className: 'dwb-mcp-small' }, data.project.path) : null,
+      data.excluded ? h('p', { className: 'dwb-mcp-notice' }, t('mcp.excluded')) : null,
+      data.error || data.scopeError ? h('p', { className: 'dwb-mcp-notice', role: 'status' }, mcpError(t, data.error ?? data.scopeError)) : null,
+      h('p', { className: 'dwb-mcp-small' }, t('mcp.since', { time: workbenchClock(data.statistics.startedAt, app.clock) })),
+      h('div', { className: 'dwb-mcp-list' },
+        !filtered.length
+          ? h('p', null, t(query ? 'mcp.emptyMatch' : 'mcp.empty'))
+          : filtered.map((group) => h(McpServerGroup, { key: group.key, t, clock: app.clock, group, data, stats, query, phaseOf, menu }))),
+      h(McpRulesSection, { t, rules: currentRules, menu }),
+      h('footer', { className: 'dwb-mcp-foot dwb-mcp-small' },
+        h('p', null, t('mcp.measure')),
+        h('p', null, t('mcp.effect')),
+        data.statistics.droppedCalls || data.statistics.droppedPending
+          ? h('p', null, t('mcp.limited', { calls: data.statistics.droppedCalls, pending: data.statistics.droppedPending }))
+          : null)) : null)
 }
+/** MCP 工具表格的一行（名称、只读/运行中状态、可见性与调用统计）。 */
+function McpToolRow({ t, clock, tool, serverKey, stat, menu }) {
+  const detail = h('td', null,
+    tool.name,
+    !tool.restrictable && tool.registered !== false ? h('p', { className: 'dwb-mcp-small' }, t('mcp.readonly')) : null,
+    stat?.inFlight ? h('p', { className: 'dwb-mcp-small' }, `${stat.inFlight} ${t('mcp.inFlight')}`) : null,
+    stat?.incomplete ? h('p', { className: 'dwb-mcp-small' }, t('mcp.incomplete', { n: stat.incomplete })) : null,
+    stat?.lastFailureAt ? h('p', { className: 'dwb-mcp-small' }, `${t('mcp.lastFailure')} · ${workbenchClock(stat.lastFailureAt, clock)}`) : null)
+  return h('tr', {
+    tabIndex: 0,
+    onContextMenu: (e) => menu(e, { kind: 'tool', name: tool.name, serverKey }),
+    onKeyDown: (e) => menu(e, { kind: 'tool', name: tool.name, serverKey }),
+  },
+  detail,
+  h('td', null, t(tool.registered === false ? 'mcp.unregistered' : tool.visible ? 'mcp.visible' : 'mcp.hidden')),
+  h('td', null, stat?.calls ?? 0),
+  h('td', { className: stat?.failures ? 'dwb-mcp-warn' : '' }, stat?.failures ?? 0),
+  h('td', null, stat?.completed ? `${(stat.durationMs / stat.completed).toFixed(1)} ms` : '—'))
+}
+
+/** 单个 MCP 服务器折叠分组与其下属工具表。 */
+function McpServerGroup({ t, clock, group, data, stats, query, phaseOf, menu }) {
+  const tools = new Map(data.tools.filter((r) => r.serverKey === group.key).map((r) => [r.name, r]))
+  for (const r of stats.filter((r) => r.serverKey === group.key)) {
+    if (!tools.has(r.name)) tools.set(r.name, { name: r.name, serverKey: group.key, registered: false, visible: false, restrictable: false })
+  }
+  const total = stats.filter((r) => r.serverKey === group.key)
+    .reduce((a, r) => ({ calls: a.calls + r.calls, failures: a.failures + r.failures }), { calls: 0, failures: 0 })
+  const needle = query.trim().toLowerCase()
+  const groupText = [group.serverName, group.entryId, group.target].join(' ').toLowerCase()
+  const matches = [...tools.values()].filter((r) => r.name.toLowerCase().includes(needle) || groupText.includes(needle))
+  const collapsedContent = h('div', { className: 'dwb-mcp-summary' },
+    h('span', { className: 'dwb-mcp-name' },
+      h('span', null, group.serverName ?? group.entryId,
+        h('div', { className: 'dwb-mcp-target' }, group.entryId ? `${group.transport ?? 'MCP'} · ${group.target ?? t('mcp.unknownTarget')}` : ''))),
+    h('span', { className: 'dwb-mcp-small dwb-mcp-phase' }, group.entryId ? `${t('mcp.phase')} · ${t('mcp.' + phaseOf(group))}` : ''),
+    h('span', { className: 'dwb-mcp-small' }, `${[...tools.values()].filter((r) => r.visible).length}/${tools.size} ${t('mcp.visible')}`),
+    h('span', { className: 'dwb-mcp-summary-call' }, `${total.calls} ${t('mcp.calls')}`),
+    h('span', { className: `dwb-mcp-summary-call${total.failures ? ' dwb-mcp-warn' : ''}` }, `${total.failures} ${t('mcp.failures')}`))
+  return h('div', {
+    className: 'dwb-mcp-server',
+    onContextMenu: (e) => menu(e, { kind: 'server', key: group.key }),
+    onKeyDown: (e) => { if (!e.target.closest('tr')) menu(e, { kind: 'server', key: group.key }) },
+  },
+  h(WorkbenchDisclosure, {
+    title: group.serverName ?? group.entryId, keepContentWhenOpen: true,
+    rowClassName: 'dwb-mcp-group-row', contentClassName: 'dwb-mcp-group-content',
+    contentLayoutClassName: 'dwb-mcp-group-layout', titleClassName: 'dwb-mcp-group-title',
+    collapsedContent,
+  },
+  group.key === 'unverified' ? h('p', { className: 'dwb-mcp-small' }, t('mcp.grouping')) : null,
+  h('table', { className: 'dwb-mcp-table' },
+    h('thead', null, h('tr', null, ...['tools', 'visible', 'calls', 'failures', 'average'].map((k) => h('th', { key: k, scope: 'col' }, t('mcp.' + k))))),
+    h('tbody', null, ...matches.map((tool) => h(McpToolRow, {
+      key: tool.name, t, clock, tool, serverKey: group.key,
+      stat: stats.find((r) => r.serverKey === group.key && r.name === tool.name), menu,
+    }))))))
+}
+
+/** MCP 隐藏规则区。 */
+function McpRulesSection({ t, rules, menu }) {
+  return h('section', null,
+    h('h3', null, t('mcp.rules')),
+    rules.length
+      ? rules.map((r) =>
+        h('div', {
+          key: r.id, className: 'dwb-mcp-rule', tabIndex: 0, 'data-stale': r.stale,
+          onContextMenu: (e) => menu(e, { kind: 'rule', id: r.id }),
+          onKeyDown: (e) => menu(e, { kind: 'rule', id: r.id }),
+        },
+        h('p', null,
+          r.serverName ?? t('mcp.' + (r.serverKey === 'resources' ? 'resources' : 'unverified')), ' · ',
+          r.stale ? t('mcp.stale') : r.all ? t('mcp.all') : t('mcp.exact', { n: r.hidden.length })),
+        r.shown.length ? h('p', { className: 'dwb-mcp-small' }, t('mcp.exceptions', { n: r.shown.length })) : null))
+      : h('p', { className: 'dwb-mcp-small' }, t('mcp.noRules')))
+}
+
 function applyMcp(app) {
   const { ctx, t } = app,
     disposers = [],

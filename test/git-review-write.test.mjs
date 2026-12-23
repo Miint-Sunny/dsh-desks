@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, lstat, mkdir, readdir, readFile, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { COMMIT_IDENTITY, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
@@ -629,4 +629,295 @@ test('scope revert and undo keep an untracked internal link together with its ta
   assert.equal((await service.undo({ ...base, undoId: reverted.undoId })).ok, true)
   assert.equal((await lstat(join(repo, 'z-link'))).isSymbolicLink(), true)
   assert.equal(await readFile(join(repo, 'z-link'), 'utf8'), 'neighbor')
+})
+
+test('目录被普通文件替换时仍可审阅旧子项的删除和其他改动', async () => {
+  const { repo, service, base } = await writeFixture()
+  const item = join(repo, 'item')
+  await mkdir(item)
+  await write(join(item, 'child'), 'old\n')
+  await mustGit(repo, ['add', 'item'])
+  await rm(item, { recursive: true })
+  await write(item, 'new\n')
+  const diff = await service.diff({ ...base, scope: 'unstaged' })
+  assert.equal(diff.ok, true)
+  assert.deepEqual(diff.files.map(file => [file.path, file.status]), [['a.txt', 'modified'], ['item', 'untracked'], ['item/child', 'deleted']])
+  assert.equal(diff.files.at(-1).deleted, 1)
+  assert.equal(diff.files.at(-1).readOnlyReason, 'parent-file')
+  const request = { ...base, scope: 'unstaged', version: diff.version }
+  for (const method of ['stage', 'revert']) {
+    for (const path of ['item/child', undefined]) {
+      assert.equal((await service[method]({ ...request, path })).code, 'bad-request')
+    }
+  }
+  assert.equal((await service.stage({ ...request, path: 'a.txt' })).ok, true)
+  assert.equal((await mustGit(repo, ['show', ':a.txt'])).stdout, 'two\n')
+  const staged = await service.diff({ ...base, scope: 'staged' })
+  assert.equal(staged.files.find(f => f.path === 'item/child').readOnlyReason, 'parent-file')
+})
+
+test('普通文件变成内部链接保留两段补丁并只允许整文件暂存', async () => {
+  const { repo, base, service } = await writeFixture()
+  await write(join(repo, 'item'), 'one\ntwo\n')
+  await mustGit(repo, ['add', 'item'])
+  await rm(join(repo, 'item'))
+  await symlink('a.txt', join(repo, 'item'))
+  const scope = 'unstaged'
+  const diff = await service.diff({ ...base, scope })
+  const file = diff.files.find(item => item.path === 'item')
+  assert.deepEqual([file.deleted, file.added, file.hunks.map(h => h.id)], [2, 1, ['h0', 'h1']])
+  assert.equal(file.typeChanged, true)
+  const request = { ...base, scope, path: file.path, version: diff.version }
+  assert.equal((await service.stage({ ...request, hunk: 'h0' })).code, 'bad-request')
+  assert.equal((await service.stage(request)).ok, true)
+  assert.match((await mustGit(repo, ['ls-files', '-s', 'item'])).stdout, /^120000/)
+})
+
+test('全部回退跳过仅时间变化的文件，保留普通文件的读写权限', async () => {
+  const { service, repo, base } = await writeFixture()
+  const same = join(repo, 'same'), edit = join(repo, 'a.txt')
+  await write(same, 'same')
+  await chmod(same, 0o640)
+  await chmod(edit, 0o640)
+  await mustGit(repo, ['add', 'same'])
+  await utimes(same, 1, 1)
+  const scope = 'unstaged'
+  const diff = await service.diff({ ...base, scope })
+  assert.deepEqual(diff.files.map(file => file.path), ['a.txt'])
+  const before = await stat(same)
+  const old = process.umask(0o077)
+  try {
+    assert.equal((await service.revert({ ...base, scope, version: diff.version })).ok, true)
+  } finally { process.umask(old) }
+  assert.equal((await stat(same)).ino, before.ino)
+  assert.equal((await stat(edit)).mode & 0o777, 0o640)
+})
+
+for (const [scope, mask] of [['unstaged', 0o022], ['unstaged', 0o077], ['uncommitted', 0o077]]) {
+  test('回退保留原执行权限范围，撤销还原权限 ' + scope + ' mask ' + mask.toString(8), { skip: process.platform === 'win32' }, async () => {
+    const { repo, service, base } = await writeFixture()
+    const cases = [
+      ['private', 0o700, 0o700, 0o700],
+      ['team', 0o750, 0o750, 0o750],
+      ['enable', 0o700, 0o600, 0o700],
+      ['disable', 0o600, 0o700, 0o600],
+    ].filter(([name]) => scope === 'unstaged' || name === 'team')
+    for (const [name, mode] of cases) {
+      await write(join(repo, name), 'old\n')
+      await chmod(join(repo, name), mode)
+    }
+    await commitAll(repo, 'mode fixture')
+    for (const [name, , mode] of cases) {
+      await write(join(repo, name), 'new\n')
+      await chmod(join(repo, name), mode)
+    }
+    const { version } = await service.diff({ ...base, scope })
+    const old = process.umask(mask)
+    let result
+    try { result = await service.revert({ ...base, scope, version, path: scope === 'uncommitted' ? 'team' : undefined }) }
+    finally { process.umask(old) }
+    assert.equal(result.ok, true)
+    for (const [name, , , expected] of cases) {
+      assert.equal((await stat(join(repo, name))).mode & 0o777, expected, name)
+      assert.equal(await readFile(join(repo, name), 'utf8'), 'old\n')
+    }
+    assert.equal((await service.undo({ ...base, undoId: result.undoId })).ok, true)
+    for (const [name, , mode] of cases) assert.equal((await stat(join(repo, name))).mode & 0o777, mode, name)
+  })
+}
+
+for (const op of ['stage', 'unstage', 'revert']) test('FW2-1 重复上下文中只改第二块 ' + op, async () => {
+  const { repo, base, service } = await writeFixture()
+  const rows = ['start', ...Array(48).fill('same'), 'end']
+  rows[9] = "separator"
+  rows[36] = "anchor"
+  const before = op === 'stage' ? 'same' : 'target'
+  const after = op === 'stage' ? 'target' : 'same'
+  rows[20] = before
+  const writeRows = () => write(join(repo, 'f'), rows.join('\n') + '\n')
+  await writeRows()
+  await commitAll(repo, 'base')
+  rows[20] = after
+  rows.splice(1, 0, ...Array(10).fill('inserted'))
+  await writeRows()
+  if (op === 'unstage') await mustGit(repo, ['add', 'f'])
+  const scope = op === 'unstage' ? 'staged' : 'unstaged'
+  const diff = await service.diff({ ...base, scope })
+  assert.equal(diff.files[0].hunks.length, 2)
+  assert.ok((await service[op]({ ...base, scope, version: diff.version, path: 'f', hunk: 'h1' })).ok)
+  const actual = op === 'revert' ? await readFile(join(repo, 'f'), 'utf8') : (await mustGit(repo, ['show', ':f'])).stdout
+  assert.equal(actual.split('\n').indexOf('target'), op === 'stage' ? 20 : 30)
+})
+
+test('FW2-3 单独暂存替代目录的普通文件不能移除原索引子项', async () => {
+  const { repo, service, base } = await writeFixture()
+  const item = join(repo, 'item')
+  await mkdir(item)
+  await write(join(item, 'child'), 'only in index')
+  await mustGit(repo, ['add', 'item'])
+  await rm(item, { recursive: true })
+  await write(item, 'replacement')
+  const scope = 'unstaged'
+  const diff = await service.diff({ ...base, scope })
+  const result = await service.stage({ ...base, scope, version: diff.version, path: 'item' })
+  assert.equal(result.ok, false)
+  assert.equal((await mustGit(repo, ['show', ':item/child'])).stdout, 'only in index')
+  assert.ok(diff.files.find(f => f.path === 'item').readOnlyReason)
+  assert.equal((await service.stage({ ...base, scope, version: diff.version, path: 'a.txt' })).ok, true)
+})
+
+test('FW2-4 意向添加不计入暂存差异，回退撤销仍为意向添加', async () => {
+  const { service, repo, base } = await writeFixture()
+  await write(join(repo, 'f'), 'foo')
+  await mustGit(repo, ['add', '-N', 'f'])
+  const staged = await service.diff({ ...base, scope: 'staged' })
+  const scope = 'uncommitted'
+  const { version } = await service.diff({ ...base, scope })
+  const result = await service.revert({ ...base, scope, version, path: 'f' })
+  assert.equal(result.ok, true)
+  assert.equal((await service.undo({ ...base, undoId: result.undoId })).ok, true)
+  assert.match((await mustGit(repo, ['status', '--porcelain=v2', '--', 'f'])).stdout, /^1 \.A /)
+  assert.deepEqual(staged.files, [])
+})
+
+test('FW2-5 空行上下文配置不截断差异', async () => {
+  const { repo, service, base } = await writeFixture()
+  await write(join(repo, 'a.txt'), 'alpha\n\nbefore\nz\n')
+  await mustGit(repo, ['add', 'a.txt'])
+  await mustGit(repo, ['config', 'diff.suppressBlankEmpty', 'true'])
+  await write(join(repo, 'a.txt'), 'alpha\n\nafter\nz\n')
+  const scope = 'unstaged'
+  const { files, version } = await service.diff({ ...base, scope })
+  assert.deepEqual([files[0].added, files[0].deleted], [1, 1])
+  assert.ok((await service.stage({ ...base, scope, version, path: 'a.txt', hunk: 'h0' })).ok)
+})
+
+test('FW2-7 类型变化的第二段截断时整项标超限', async () => {
+  const { repo, service, base } = await writeFixture({ maxDiffBytes: 185 })
+  await write(join(repo, 'a'), 'one\ntwo\n')
+  await write(join(repo, 'b'), 'x')
+  await mustGit(repo, ['add', '-A'])
+  await rm(join(repo, 'a'))
+  await symlink('b', join(repo, 'a'))
+  const diff = await service.diff({ ...base, scope: 'unstaged' })
+  const file = diff.files.find(f => f.path === 'a')
+  assert.equal(file.typeChanged, true)
+  assert.equal(file.tooLarge, true)
+  assert.deepEqual(file.hunks, [])
+})
+
+test('FW2-44 未跟踪全文块遵循 Git 属性与所有者执行标志', async () => {
+  const { repo, service, base } = await writeFixture()
+  await write(join(repo, '.gitattributes'), '*.txt text eol=lf\n')
+  await mustGit(repo, ['add', '.gitattributes'])
+  const path = 'new.txt'
+  await write(join(repo, path), 'aa\r\nbb\r\n')
+  await chmod(join(repo, path), 0o654)
+  const scope = 'unstaged'
+  const { version } = await service.diff({ ...base, scope })
+  assert.ok((await service.stage({ ...base, scope, version, path, hunk: 'h0' })).ok)
+  assert.equal((await mustGit(repo, ['show', ':' + path])).stdout, 'aa\nbb\n')
+  assert.match((await mustGit(repo, ['ls-files', '-s', path])).stdout, /^100644/)
+})
+
+test('FW2-11 含补充平面字符和双引号的 Git 路径保留差异', async () => {
+  const { repo, service, base } = await writeFixture()
+  const path = '𐐀"x.txt'
+  await write(join(repo, path), 'before\n')
+  await mustGit(repo, ['add', path])
+  await write(join(repo, path), 'after\n')
+  const diff = await service.diff({ ...base, scope: 'unstaged' })
+  assert.equal(diff.files.find(f => f.path === path).added, 1)
+})
+
+for (const scope of ['unstaged', 'uncommitted']) {
+  test('W163-7 再补 回退只改变所有者执行位并可撤销 ' + scope, { skip: process.platform === 'win32' }, async () => {
+    const { repo, service, base } = await writeFixture()
+    const cases = [['team', 0o750, 0o650], ['private', 0o700, 0o600], ['other', 0o641, 0o741]]
+    for (const [name, mode] of cases) {
+      await write(join(repo, name), 'old\n')
+      await chmod(join(repo, name), mode)
+    }
+    await commitAll(repo, 'owner execute')
+    for (const [name, expected, mode] of cases) {
+      const path = join(repo, name)
+      await write(path, 'new\n')
+      await chmod(path, mode)
+      const { version } = await service.diff({ ...base, scope })
+      const previous = process.umask(0o027)
+      let result
+      try { result = await service.revert({ ...base, scope, version, path: name }) }
+      finally { process.umask(previous) }
+      assert.equal(result.ok, true)
+      assert.equal((await stat(path)).mode & 0o777, expected, name)
+      assert.equal((await service.undo({ ...base, undoId: result.undoId })).ok, true)
+      assert.equal((await stat(path)).mode & 0o777, mode, name)
+      assert.equal(await readFile(path, 'utf8'), 'new\n')
+    }
+  })
+}
+
+test('W163-5 再补 已暂存子项的父目录被仓内链接取代时拒绝单块、单文件和整组取消暂存', async () => {
+  const { repo, service, base } = await writeFixture()
+  const item = join(repo, 'item'), target = join(repo, 'target')
+  await mkdir(item)
+  await mkdir(target)
+  await write(join(item, 'child'), 'staged text\n')
+  await mustGit(repo, ['add', 'item/child', 'a.txt'])
+  const tree = async () => (await mustGit(repo, ['write-tree'])).stdout
+  const before = await tree()
+  await rm(item, { recursive: true })
+  await symlink('target', item, 'dir')
+  const scope = 'staged'
+  const diff = await service.diff({ ...base, scope })
+  assert.equal(diff.ok, true)
+  const child = diff.files.find(file => file.path === 'item/child')
+  assert.equal(child.added, 1)
+  assert.equal(child.hunks.length, 1)
+  for (const selection of [{ path: child.path }, { path: child.path, hunk: child.hunks[0].id }, {}]) {
+    const result = await service.unstage({ ...base, scope, version: diff.version, ...selection })
+    assert.equal(result.code, 'bad-request')
+    assert.equal(await tree(), before)
+    assert.ok((await lstat(item)).isSymbolicLink())
+    assert.deepEqual(await readdir(target), [])
+  }
+})
+
+for (const scope of ['unstaged', 'uncommitted']) {
+  for (const parentInIndex of [false, true]) test('FW2-3 补 暂存不丢仅在索引的父项或子项 ' + scope + '/' + parentInIndex, async () => {
+    const { repo, service, base } = await writeFixture()
+    const item = join(repo, 'item'), child = join(item, 'child')
+    const indexed = parentInIndex ? 'item' : 'item/child'
+    const path = parentInIndex ? 'item/child' : 'item'
+    if (!parentInIndex) await mkdir(item)
+    await write(join(repo, indexed), 'unique content')
+    await mustGit(repo, ['add', 'item'])
+    await rm(item, { recursive: true })
+    if (parentInIndex) await mkdir(item)
+    await write(parentInIndex ? child : item, 'replacement')
+    const diff = await service.diff({ ...base, scope })
+    const result = await service.stage({ ...base, scope, version: diff.version, path })
+    assert.equal(result.ok, false)
+    assert.equal((await mustGit(repo, ['show', ':' + indexed])).stdout, 'unique content')
+    assert.equal(diff.files.find(file => file.path === path).readOnlyReason, 'path-conflict')
+    assert.equal((await service.stage({ ...base, scope, version: diff.version, path: 'a.txt' })).ok, true)
+  })
+}
+
+test('FW2-3 补 私有索引额外改动非所选项时不发布', async () => {
+  const { repo, service, params, git } = await writeFixture()
+  await write(join(repo, 'extra'), 'only in index')
+  await mustGit(repo, ['add', 'extra'])
+  const request = await params()
+  const run = git.run
+  git.run = async (cwd, args, options) => {
+    const result = await run(cwd, args, options)
+    if (args[0] === 'add' && options.env?.GIT_INDEX_FILE) {
+      await run(cwd, ['update-index', '--force-remove', '--', 'extra'], options)
+    }
+    return result
+  }
+  assert.equal((await service.stage(request)).ok, false)
+  assert.equal((await mustGit(repo, ['show', ':extra'])).stdout, 'only in index')
+  assert.equal((await mustGit(repo, ['show', ':a.txt'])).stdout, 'one\n')
 })

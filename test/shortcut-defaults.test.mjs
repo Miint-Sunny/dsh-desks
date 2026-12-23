@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { probeDshApp } from './helpers/probe-dsh-app.mjs'
 
 const SOURCE = new URL('../src/client/', import.meta.url).pathname
 const APP = process.env.DSH_PROTOCOL_APP ?? process.env.DSH_APP ?? '/Applications/DeepSeek Harness.app'
-const BINARY = join(APP, 'Contents/MacOS/DeepSeek Harness')
 const PROTOCOL = join(APP, 'Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-client-shortcuts/lib/protocol.js')
 
 /** 官方 register() 对每个声明的默认键做的检查，在 App 自己的 Electron 里跑（app.asar 只有它读得了）。 */
@@ -30,10 +30,12 @@ function declaredDefaults() {
     })))
 }
 
-test('工作台声明的默认键都过得了官方注册时的检查（查不过会抛错，这一行就挂不上）', { skip: existsSync(BINARY) ? false : '这台机器没有 DSH App' }, () => {
+test('工作台声明的默认键都过得了官方注册时的检查（查不过会抛错，这一行就挂不上）', t => {
+  const { binary, skip } = probeDshApp(APP)
+  if (skip) return t.skip(skip)
   const defaults = declaredDefaults()
   assert.ok(defaults.length >= 5, `只读到 ${defaults.length} 条默认键，写法可能变了`)
-  const output = execFileSync(BINARY, ['-e', CHECK], {
+  const output = execFileSync(binary, ['-e', CHECK], {
     encoding: 'utf8',
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DWB_DEFAULTS: JSON.stringify(defaults) },
   })

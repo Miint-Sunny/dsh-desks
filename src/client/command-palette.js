@@ -1,4 +1,4 @@
-import { paletteGroups, paletteDefaultSelection, paletteShortcutEnabled, paletteHasMainSession, createPaletteController, shortcutsCommandOwner } from './command-palette-model.js'
+import { paletteGroups, paletteDefaultSelection, paletteShortcutEnabled, paletteHasMainSession, createPaletteController } from './command-palette-model.js'
 import { PALETTE_FILTERS, paletteCapacity, paletteKeyCapture, paletteSearchableCommands, paletteShortcutInvocation, paletteShortcutItems } from './command-palette-model.js'
 import { USAGE_PALETTE_SLOT, sessionStatusKey } from './features.js'
 import { mountModuleStyle } from './style.js'
@@ -25,7 +25,7 @@ const PALETTE_ZH = {
   'palette.interface': '界面',
   'palette.recent': '最近更新',
   'palette.right': '右侧栏',
-  'palette.panel': '侧边栏',
+  'palette.panel': '侧栏',
   'palette.loading': '正在读取…',
   'palette.error': '命令读取失败，可以重试；其他组仍可使用。',
   'palette.retry': '重试',
@@ -100,6 +100,12 @@ const PALETTE_EN = {
   'palette.shortcutCaptureFailed': 'Could not read this combination. Press it again.',
   'palette.shortcutRecordingFailed': 'Could not listen for shortcuts. Try again.',
 }
+const PALETTE_RIGHT_ICONS = {
+  files: 'IconFolderOpenOutlineRegular', git: 'IconBranchOutlineRegular', browser: 'IconGlobeOutlineRegular', terminal: 'IconCodeOutlineRegular',
+  subagent: 'IconChecklistOutlineRegular', sidechat: 'IconQueueOutlineRegular',
+  wbcontext: 'IconContextInjectionOutlineRegular', 'session-inspector-log': 'IconDataOutlineRegular',
+  wbmcp: 'IconCordisPluginOutlineRegular', wbrules: 'IconShieldOutlineRegular',
+}
 const PALETTE_PANEL_ICONS = {
   'dsh-one-whale/main': 'FishLogo',
   plugins: 'IconCordisPluginOutlineRegular',
@@ -118,7 +124,7 @@ function paletteIcon(row) {
       : ui.IconPanelLeftOutlineRegular
   if (row.kind === 'shortcut') return ui.IconPlayOutlineRegular
   if (row.kind === 'right')
-    return ui[NEW_TAB_ICONS[row.name]] ?? row.icon ?? ui.IconCordisPluginOutlineRegular
+    return ui[PALETTE_RIGHT_ICONS[row.name]] ?? row.icon ?? ui.IconCordisPluginOutlineRegular
   return ui[PALETTE_PANEL_ICONS[row.name]] ?? ui.IconCordisPluginOutlineRegular
 }
 
@@ -557,7 +563,7 @@ const PALETTE_CSS = `
   height: 19px;
   padding-inline: 4px;
   border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-sm);
+  border-radius: var(--dsw-radius-xs);
   font-size: 12px;
 }
 .dwb-cmd-input input {
@@ -795,7 +801,8 @@ const PALETTE_CSS = `
     white-space: nowrap;
   }
   .dwb-cmd-filters [role="tab"][aria-selected="true"] {
-    background: var(--dsw-alias-interactive-bg-hover);
+    background: var(--dsw-alias-bg-layer-1);
+    box-shadow: var(--dsw-elevation-soft);
   }
   .dwb-cmd-search {
     padding-inline: 10px;
@@ -809,38 +816,6 @@ const PALETTE_CSS = `
   }
 }
 `
-
-/**
- * ⌘/ belongs to the official `shortcuts.open`. While this plugin runs, it lands on the palette's shortcut tab.
- * Nothing is written to the user's key preferences, so stopping the plugin restores the official behavior; so
- * does a registry this code cannot read. Settings and an open official window keep their official handling.
- */
-function routeShortcutsCommand(ctx, controller) {
-  let owned
-  const restore = () => {
-    if (!owned) return
-    Object.assign(owned.command, { resolve: owned.resolve, modals: owned.modals })
-    owned = undefined
-  }
-  const apply = () => {
-    const command = ctx.shortcuts.registry?.commands?.get?.('shortcuts.open')
-    if (!command || owned?.command === command) return
-    restore()
-    const { resolve, modals } = command
-    owned = { command, resolve, modals }
-    command.modals = [...new Set([...modals, 'sidebar', 'other'])]
-    command.resolve = (context) => {
-      return shortcutsCommandOwner(context.modal, controller.getSnapshot().open) === 'official'
-        ? resolve(context) : { status: 'handled', run: () => controller.showShortcuts() }
-    }
-  }
-  apply()
-  const stop = ctx.shortcuts.catalog.subscribe(apply)
-  return () => {
-    stop()
-    restore()
-  }
-}
 
 /** Mount the entry point; index feeds are subscribed only during an open palette. */
 export function applyCommandPalette(app) {
@@ -959,7 +934,7 @@ export function applyCommandPalette(app) {
     watchFixedShortcuts: refresh => shortcuts.fixedCatalog?.subscribe(refresh),
     afterClose: () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
     shortcutInvocation: (id) => {
-      // ⌘/ is routed here, so this row would only reopen the tab it is listed on.
+      // The official shortcuts window has its own command in the catalog.
       if (id === 'shortcuts.open' && referenceStore()?.actions?.open) return { run: () => editShortcuts() }
       // The palette's own row can be selected explicitly. Native input remains paused.
       preparingShortcut = true
@@ -1067,8 +1042,11 @@ export function applyCommandPalette(app) {
           id: 'dsh-workbench.command-palette',
           label: () => t('palette.title'),
           aliases: [],
-          // Desktop session.search owns Cmd+K; Web rejects it. Binding stays in the official preferences.
-          defaults: {},
+          // Desktop session.search owns Cmd+K. Use a distinct default without modifying the official command table.
+          defaults: {
+            'desktop:macos': { code: 'KeyP', modifiers: ['primary', 'shift'] },
+            'desktop:windows': { code: 'KeyP', modifiers: ['primary', 'shift'] },
+          },
           regions: ['page', 'editable'],
           modals: ['sidebar', 'other'],
           resolve: (context) => {
@@ -1095,7 +1073,6 @@ export function applyCommandPalette(app) {
       '@miint-sunny/dsh-workbench/command-palette: shortcut',
     ),
   )
-  keep(routeShortcutsCommand(ctx, controller))
   return () => {
     for (const dispose of disposers.reverse()) dispose()
   }

@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { OFFICIAL_HEAD, SEVEN_ITEMS, swapInstruction } from '../lib/compaction-prompt.js'
+import { SEVEN_ITEMS, swapInstruction } from '../lib/compaction-prompt.js'
 
-const official = `${OFFICIAL_HEAD} for this AI coding assistant. Condense the conversation ABOVE.`
+// 官方 0.3.0 起的说明原文第一句，照 dsh-compaction-basic 抄，不从常量拼。
+const official = 'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.'
 const history = [Object.freeze({ role: 'system', content: [{ type: 'text', text: 'sys' }] }), Object.freeze({ role: 'user', content: [{ type: 'text', text: 'hi' }] })]
 const options = (text = official) => ({ purpose: 'compaction', sessionId: 's', messages: [...history, { role: 'user', content: [{ type: 'text', text }] }] })
 const lastText = messages => messages.at(-1).content[0].text

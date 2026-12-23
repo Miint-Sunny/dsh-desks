@@ -17,6 +17,7 @@
  * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：模块之间共用
  * 同一个作用域，所以本模块的顶层名字都带 Find/find/FIND 标记，不能和别的模块重名。
  */
+import { mainViewSessionId } from './features.js'
 import { mountModuleStyle } from './style.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）；shortcuts 在 0.2.2-rc.1 上验证过存在。 */
@@ -24,8 +25,8 @@ const FIND_INJECT = ['shortcuts']
 
 /** 本功能的中文界面文字；键以 `find.` 开头，原话照第三批样稿；无结果、关闭、正在加载…照 DSH 的词典。 */
 const FIND_ZH = {
-  'find.shortcut': '在会话里查找',
-  'find.label': '在会话里查找',
+  'find.shortcut': '会话内查找',
+  'find.label': '会话内查找',
   'find.count': '{current}/{total}',
   'find.countCapped': '{current}/{total}+',
   'find.none': '无结果',
@@ -34,6 +35,7 @@ const FIND_ZH = {
   'find.close': '关闭',
   'find.older': '更早的轮次未加载，不在搜索范围内',
   'find.loadAll': '加载全部',
+  'find.failed': '无法加载更早的轮次，请重试。',
   'find.loading': '正在加载…',
 }
 
@@ -49,6 +51,7 @@ const FIND_EN = {
   'find.close': 'Close',
   'find.older': 'Earlier turns are not loaded and are not searched',
   'find.loadAll': 'Load all',
+  'find.failed': 'Could not load earlier turns. Try again.',
   'find.loading': 'Loading…',
 }
 
@@ -118,17 +121,12 @@ export function collectSegments(root) {
 function findFold(text) {
   let folded = ''
   const map = []
-  for (let at = 0; at < text.length; at += 1) {
-    const lower = text[at].toLowerCase()
-    if (lower.length === 1) {
-      folded += lower
-      map.push(at)
-    } else {
-      for (const unit of lower) {
-        folded += unit
-        map.push(at)
-      }
-    }
+  let at = 0
+  for (const point of text) {
+    const lower = point.toLowerCase()
+    folded += lower
+    for (let i = 0; i < lower.length; i++) map.push(at + Math.min(i, point.length - 1))
+    at += point.length
   }
   return { folded, map }
 }
@@ -242,11 +240,7 @@ export function findResolveSession(target, byId, openSessionId) {
   const host = closest('[data-conversation-session]')
   const id = host === null || host === undefined ? undefined : host.getAttribute?.('data-conversation-session')
   if (typeof id === 'string' && id !== '') return id
-  if (typeof byId !== 'object' || byId === null) return undefined
-  for (const entry of Object.values(byId)) {
-    if (entry && (entry.retainedBy?.mainView ?? 0) > 0) return entry.id
-  }
-  return undefined
+  return mainViewSessionId(byId)
 }
 
 // ---------- 打开状态的小 store ----------
@@ -374,6 +368,14 @@ function FindDock(props) {
   const [index, setIndex] = useState(0)
   const [place, setPlace] = useState(undefined)
   const [loadingAll, setLoadingAll] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const lifetime = useRef(0)
+  useEffect(() => {
+    setLoadingAll(false)
+    setLoadFailed(false)
+    return () => { lifetime.current++ }
+  }, [sessionId, open])
+  const searched = useRef(null)
   const segmentsRef = useRef([])
   const matchesRef = useRef([])
   const indexRef = useRef(0)
@@ -388,8 +390,12 @@ function FindDock(props) {
     if (segment === undefined) return
     if (segment.hiddenUntilFound !== null && segment.hiddenUntilFound !== undefined) {
       // DSH 的 searchable-hidden 监听 beforematch 展开折叠行（展开不卸载子树，文字节点还在）。
+      const current = lifetime.current
       segment.hiddenUntilFound.dispatchEvent(new Event('beforematch', { cancelable: true }))
-      requestAnimationFrame(() => requestAnimationFrame(() => recomputeRef.current({ keepCurrent: true, scroll: true })))
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (current === lifetime.current && segment.hiddenUntilFound.getAttribute('hidden') !== 'until-found')
+          recomputeRef.current({ keepCurrent: true, scroll: true })
+      }))
       return
     }
     const chat = chatEl()
@@ -410,10 +416,12 @@ function FindDock(props) {
 
   /** 搜一遍并更新高亮、计数和当前处；keepCurrent 时用 pickCurrent 落在原来那一处附近，scroll 时滚到当前处。 */
   const recompute = useCallback(({ keepCurrent = false, scroll = false } = {}) => {
+    if (findBar.getSnapshot().sessionId !== sessionId) return
     const chat = chatEl()
     if (chat === null) return
     const segments = collectSegments(chat)
-    const { matches, capped } = findMatches(segments, findBar.getSnapshot().query)
+    searched.current = findBar.getSnapshot()
+    const { matches, capped } = findMatches(segments, searched.current.query)
     const previous = keepCurrent ? matchesRef.current[indexRef.current] : undefined
     const kept = previous === undefined ? undefined : pickCurrent(previous, matches)
     const nextIndex = kept === undefined ? 0 : Math.max(0, matches.indexOf(kept))
@@ -424,7 +432,7 @@ function FindDock(props) {
     setView({ total: matches.length, capped })
     findApplyHighlights(segments, matches, nextIndex)
     if (scroll && matches[nextIndex] !== undefined) jumpToMatch(segments, matches[nextIndex])
-  }, [jumpToMatch])
+  }, [jumpToMatch, sessionId])
   useEffect(() => { recomputeRef.current = recompute })
 
   /** 跳到下标 at 的匹配（goTo 收到的都是算好的下标，这里只夹界）。 */
@@ -437,26 +445,38 @@ function FindDock(props) {
     findApplyHighlights(segmentsRef.current, matches, next)
     jumpToMatch(segmentsRef.current, matches[next])
   }
-  const step = direction => { goTo(stepIndex(indexRef.current, matchesRef.current.length, direction)) }
+  const step = direction => {
+    if (searched.current !== findBar.getSnapshot()) {
+      recompute()
+      goTo(direction < 0 ? matchesRef.current.length - 1 : 0)
+    } else goTo(stepIndex(indexRef.current, matchesRef.current.length, direction))
+  }
   const closeBar = () => { findBar.close() }
   const changeQuery = value => { findBar.setQuery(value) }
   const loadAll = async () => {
     if (loadingAll) return
+    const current = lifetime.current
+    setLoadFailed(false)
     setLoadingAll(true)
     try {
       const session = app.ctx.sessions?.binding?.(sessionId)?.session
       await session?.loadThrough?.(0)
+      if (current === lifetime.current) requestAnimationFrame(() => {
+        if (current === lifetime.current) recomputeRef.current({ keepCurrent: true, scroll: true })
+      })
+    } catch {
+      if (current === lifetime.current) setLoadFailed(true)
     } finally {
-      setLoadingAll(false)
-      // 加载进来的轮次要等 DOM 挂上；变更观察器也会触发重搜，这里再显式来一遍保险。
-      requestAnimationFrame(() => recomputeRef.current({ keepCurrent: true, scroll: true }))
+      if (current === lifetime.current) setLoadingAll(false)
     }
   }
 
   // 打开着或查询词变了：防抖 120 毫秒重搜，滚到第一处（改查询时）。
   useEffect(() => {
     if (!open) return undefined
-    const timer = setTimeout(() => recomputeRef.current({ scroll: true }), FIND_INPUT_DEBOUNCE_MS)
+    const timer = setTimeout(() => {
+      if (searched.current !== findBar.getSnapshot()) recomputeRef.current({ scroll: true })
+    }, FIND_INPUT_DEBOUNCE_MS)
     return () => { clearTimeout(timer) }
   }, [open, state.query])
 
@@ -529,6 +549,7 @@ function FindDock(props) {
         'aria-label': t('find.label'), spellCheck: false,
         onChange: event => { changeQuery(event.target.value) },
         onKeyDown: event => {
+          if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return
           if (event.key === 'Escape') {
             event.preventDefault()
             closeBar()
@@ -555,7 +576,7 @@ function FindDock(props) {
         onClick: closeBar,
       }, h(ui.IconCloseOutlineRegular, { size: 14 }))),
     hasMore ? h('div', { className: 'dwb-find-note' },
-      h('span', null, t('find.older')),
+      h('span', { role: loadFailed ? 'alert' : undefined }, t(loadFailed ? 'find.failed' : 'find.older')),
       loadingAll
         ? h('span', { className: 'dwb-find-loading' }, t('find.loading'))
         : h('button', { type: 'button', className: 'dwb-linklike', onClick: () => { void loadAll() } }, t('find.loadAll'))) : null),
@@ -567,21 +588,21 @@ function FindDock(props) {
 /** 本功能自己的样式（style.js 是共用文件，别的分支同时在改，不往里加）。 */
 const FIND_CSS = `
 .dwb-find{position:fixed;z-index:50;display:flex;flex-direction:column;align-items:flex-end;gap:6px;box-sizing:border-box}
-.dwb-find-bar{display:flex;align-items:center;gap:6px;height:38px;box-sizing:border-box;padding:0 8px 0 12px;border:.5px solid var(--dsw-alias-border-l3);border-radius:12px;background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-3));backdrop-filter:blur(24px) saturate(1.8);box-shadow:var(--dsw-elevation-panel);font-size:13px}
+.dwb-find-bar{display:flex;align-items:center;gap:6px;height:38px;box-sizing:border-box;padding:0 8px 0 12px;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-menu-surface-fill);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);font-size:13px}
 .dwb-find-lead{flex:none;color:var(--dsw-alias-label-tertiary)}
 .dwb-find-bar input{flex:1 1 auto;min-width:60px;width:190px;border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;outline:none}
 .dwb-find-count{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;min-width:44px;text-align:right;white-space:nowrap}
 .dwb-find-count[data-tone=none]{color:var(--dsw-alias-state-error-primary)}
-.dwb-find-btn{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;border:none;border-radius:8px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;padding:0}
+.dwb-find-btn{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;padding:0}
 .dwb-find-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
 .dwb-find-btn:disabled{opacity:.4;cursor:default}
 .dwb-find-btn:disabled:hover{background:transparent;color:var(--dsw-alias-label-tertiary)}
-.dwb-find-note{display:flex;gap:8px;align-items:center;max-width:100%;box-sizing:border-box;padding:5px 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);border:.5px solid var(--dsw-alias-border-l3);border-radius:10px;background:var(--dsw-specific-menu,var(--dsw-alias-bg-layer-3));backdrop-filter:blur(24px) saturate(1.8);box-shadow:var(--dsw-elevation-panel)}
+.dwb-find-note{display:flex;gap:8px;align-items:center;max-width:100%;box-sizing:border-box;padding:5px 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-menu-surface-fill);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent)}
 .dwb-find-note>span:first-child{flex:1 1 auto;min-width:0}
 .dwb-find-loading{flex:none;color:var(--dsw-alias-label-secondary)}
 .dwb-find-note .dwb-linklike{flex:none;font-size:12px}
 ::highlight(dwb-find){background-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 30%,transparent)}
-::highlight(dwb-find-current){background-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 75%,transparent);color:#111}
+::highlight(dwb-find-current){background-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 75%,transparent);color:var(--dsw-static-neutral-900)}
 `
 
 // ---------- 挂载 ----------

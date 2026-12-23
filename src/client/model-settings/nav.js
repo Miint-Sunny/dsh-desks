@@ -10,7 +10,12 @@ function hideDuplicateNav(ctx, label) {
     let frame = 0
     let panelObserver
     let observedPanel
-    const hidden = new Set()
+    const hidden = new Map()
+    const restore = button => {
+      button.style.display = hidden.get(button)
+      delete button.dataset.dmsHidden
+      hidden.delete(button)
+    }
     const dedupe = () => {
       frame = 0
       const panel = document.querySelector('[data-shortcut-modal="settings"]')
@@ -23,17 +28,15 @@ function hideDuplicateNav(ctx, label) {
         }
       }
       const nav = panel?.querySelector('nav')
-      if (nav === undefined || nav === null) return
       const name = label()
-      const twins = [...nav.querySelectorAll('button')].filter(button => button.textContent.trim() === name)
-      twins.forEach((button, index) => {
-        if (index === 0) return
-        if (button.style.display !== 'none') {
-          button.style.display = 'none'
-          button.dataset.dmsHidden = 'true'
-          hidden.add(button)
-        }
-      })
+      const duplicates = new Set([...(nav?.querySelectorAll('button') ?? [])].filter(button => button.textContent.trim() === name).slice(1))
+      for (const button of hidden.keys()) if (!duplicates.has(button)) restore(button)
+      for (const button of duplicates) {
+        if (button.style.display === 'none') continue
+        hidden.set(button, button.style.display)
+        button.style.display = 'none'
+        button.dataset.dmsHidden = 'true'
+      }
     }
     const schedule = () => { if (frame === 0) frame = requestAnimationFrame(dedupe) }
     // 设置对话框挂在 body 下、#root 旁边，所以 body 只看直接子节点就够了，不跟着聊天流式输出跑。
@@ -44,10 +47,7 @@ function hideDuplicateNav(ctx, label) {
       bodyObserver.disconnect()
       panelObserver?.disconnect()
       if (frame !== 0) cancelAnimationFrame(frame)
-      for (const button of hidden) {
-        button.style.display = ''
-        delete button.dataset.dmsHidden
-      }
+      for (const button of hidden.keys()) restore(button)
     }
   }, 'dsh-model-settings: one Models nav row')
 }

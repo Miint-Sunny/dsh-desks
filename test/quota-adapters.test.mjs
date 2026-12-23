@@ -1,7 +1,9 @@
 /** 三家适配器的响应解析（lib/quota-adapters.js），字段照 dsh-usage 的 adapters.ts。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { QUOTA_ADAPTERS, adapterById } from '../lib/quota-adapters.js'
+import { QUOTA_ADAPTERS } from '../lib/quota-adapters.js'
+
+const adapterById = id => QUOTA_ADAPTERS.find(adapter => adapter.id === id)
 
 /** DeepSeek /user/balance 的响应形状。 */
 const deepseekBody = (infos) => ({ is_available: true, balance_infos: infos })

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { parseContextConfig } from '../lib/context-config.js'
 import { summarizeContext } from '../lib/context-stats.js'
 import { createContextStore } from '../lib/context-store.js'
-import { workLineChoices, CONTEXT_OFFICIAL_CHOICE } from '../src/client/context-model.js'
+import { idleThresholds } from '../src/client/context-model.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -202,32 +202,22 @@ test('压缩记录：按类型分，带前后大小；失败的也记',async()=>
  assert.equal(records[1].error,'429 capacity')
 })
 test('计价函数把当前模型每百万 token 的价和压缩记录的费用带上',async()=>{
- const price=rows=>rows.map(r=>({...r,costIn:r.input/1e6,costRd:r.rd/1e6*.02,costOut:r.out/1e6*4,c:r.input/1e6+r.rd/1e6*.02+r.out/1e6*4}))
+ const price=rows=>rows.map(r=>({...r,cur:'USD',costIn:r.input/1e6,costRd:r.rd/1e6*.02,costOut:r.out/1e6*4,c:r.input/1e6+r.rd/1e6*.02+r.out/1e6*4}))
  const obs=richFixture(),es=obs.events,t=es[0].time
  es.push({seq:es.length,time:t+99000,type:'compaction/start',data:{compactionId:'c1',turn:null}})
  es.push({seq:es.length,time:t+99001,type:'compaction/summary',data:{compactionId:'c1',shadowedTokenCount:5,provider:'go',model:'flash',usage:{inputTokens:1000000,outputTokens:1000000}}})
  es.push({seq:es.length,time:t+99002,type:'compaction/end',data:{compactionId:'c1',turn:null}})
  const result=await summarizeContext(obs,{config,estimateMessage,price})
- assert.deepEqual(result.prices,{miss:1,hit:.02,out:4})
+ assert.deepEqual(result.prices,{miss:1,hit:.02,out:4,cur:'USD'})
+ assert.equal(result.records[0].cur,'USD')
  assert.equal(result.records[0].cost,5)
 })
-const tiersOf=over=>workLineChoices({work:null,official:550_464,min:100_000,step:100_000,max:700_000,...over})
-test('自动压缩于：档位从最低列到官方线以下，没设线时选中官方默认',()=>{
- const c=tiersOf()
- assert.deepEqual(c.tiers,[100_000,200_000,300_000,400_000,500_000]);assert.equal(c.selected,CONTEXT_OFFICIAL_CHOICE)
+test('闲时压缩阈值档位不依赖模型输出上限',()=>{
+ assert.deepEqual(idleThresholds({min:100_000,step:100_000,max:700_000}),[100_000,200_000,300_000,400_000,500_000,600_000,700_000])
 })
-test('自动压缩于：设的线低于官方线才算数，不低于时显示官方默认，和实际走的线一样',()=>{
- assert.equal(tiersOf({work:300_000}).selected,'300000')
- assert.equal(tiersOf({work:600_000}).selected,CONTEXT_OFFICIAL_CHOICE)
- assert.equal(tiersOf({work:550_464}).selected,CONTEXT_OFFICIAL_CHOICE)
-})
-test('自动压缩于：官方线正好是一档时不重复列，比最低档还低时只剩官方默认',()=>{
- assert.deepEqual(tiersOf({official:500_000}).tiers,[100_000,200_000,300_000,400_000])
- assert.deepEqual(tiersOf({official:80_000}).tiers,[])
-})
-test('自动压缩于：不知道官方线时列到上限，设的线照样算数',()=>{
- const c=tiersOf({official:null,work:700_000})
- assert.equal(c.tiers.at(-1),700_000);assert.equal(c.selected,'700000')
+test('模型没有官方线时上下文页仍显示闲时阈值档位',async t=>{
+ const page=await lifePage(t,[[2,40,40],[10,2,2]])
+ assert.deepEqual(page.idleOptions,['off','100000','200000','300000','400000','500000','600000','700000'])
 })
 
 test('C-007 记忆文件只显示最后两段，Windows 的反斜杠路径也一样',async t=>{
@@ -243,7 +233,7 @@ test('TC-007 压缩中连续两次查到的还是压缩中，照样每 2 秒接�
  const {loadClient,textOf}=await import('./react-harness.mjs')
  const snapshot=await summarizeContext(fixture(),{config,estimateMessage})
  const states=['compacting','compacting','compacting','done'],seen=[]
- const comp=state=>({runtime:state==='done'?{state,at:Date.parse('2026-11-06T10:05:00Z'),before:5000,after:2000}:{state},settings:{work:null,idle:null,idleMinutes:30},root:false,live:true,presets:[],defaultPreset:'default'})
+ const comp=state=>({runtime:state==='done'?{state,at:Date.parse('2026-11-06T10:05:00Z'),before:5000,after:2000}:{state},settings:{idle:null,idleMinutes:30},root:false,live:true,presets:[],defaultPreset:'default'})
  const fetch=async url=>{
   const path=String(url)
   if(path.startsWith('/api/dsh-workbench.context?'))return new Response(JSON.stringify(snapshot),{status:200})
@@ -273,15 +263,23 @@ const elementText=el=>el==null||typeof el==='boolean'?'':typeof el==='string'||t
  * 使用合成请求分布：名单外预设有长间隔低命中样本，名单内预设使用 code 表。上下文页处于空闲 1 小时、已排定压缩的状态。
  * 文案键后面括号里是参数。
  */
-async function lifePage(t,code){
+async function lifePage(t,code,money){
  const {loadClient,textOf}=await import('./react-harness.mjs')
  const dir=await mkdtemp(join(tmpdir(),'context-life-'))
  t.after(()=>rm(dir,{recursive:true,force:true}))
  await writeDigest(dir,{id:'excluded',preset:'custom-preset',table:[[2,12,12],[10,6,6],[20,6,6],[30,6,6],[40,1,5],[50,1,5],[70,0,8],[100,0,8],[150,0,8]]})
  await writeDigest(dir,{id:'code',preset:'standard',table:code})
  const life=await createLifeReader({dir,presets:parseCompactionConfig().presets,refreshMs:60_000})('opencode-go')
- const snapshot={...await summarizeContext(fixture(),{config,estimateMessage}),prices:{hit:0.2,miss:1,out:2}}
- const comp={runtime:{state:'armed',dueAt:Date.parse('2026-11-06T11:00:00Z')},settings:{work:null,idle:300_000,idleMinutes:60},live:true,allowed:true,root:true,presets:['standard'],defaultPreset:'standard',official:null,used:null,tiers:{step:100_000,min:100_000},idleMinutes:[15,30,60,120,240],minCompactable:20_000,life,note:null}
+ const snapshot={...await summarizeContext(fixture(),{config,estimateMessage}),prices:{hit:0.2,miss:1,out:2,cur:'CNY'}}
+ snapshot.pressure={...snapshot.pressure,window:1_000_000}
+ snapshot.threshold={...snapshot.threshold,tokens:null}
+ const comp={runtime:{state:'armed',dueAt:Date.parse('2026-11-06T11:00:00Z')},settings:{idle:300_000,idleMinutes:60},live:true,allowed:true,root:true,presets:['standard'],defaultPreset:'standard',official:null,used:null,tiers:{step:100_000,min:100_000},idleMinutes:[15,30,60,120,240],minCompactable:20_000,life,note:null}
+ if (money) {
+   if (money.same) snapshot.prices.hit = snapshot.prices.miss
+   snapshot.prices.cur = money.cur
+   snapshot.records = [{ ok: true, kind: 'idle', at: comp.runtime.dueAt, before: 700, after: 200, cost: 1, cur: Object.hasOwn(money, 'historical') ? money.historical : money.cur }]
+   comp.life = { ...life, known: true, n: 42, bins: [], goneAfter: money.cold ? 60 : 120, warmAtLeast: 15, warmUntil: 30 }
+ }
  const fetch=async url=>{
   const path=String(url)
   if(path.startsWith('/api/dsh-workbench.context?'))return new Response(JSON.stringify(snapshot),{status:200})
@@ -291,11 +289,20 @@ async function lifePage(t,code){
  const client=loadClient(new URL('../lib/client.js',import.meta.url),{fetch})
  const react=client.react
  const tr=(key,vars)=>vars?`${key}(${Object.values(vars).join(',')})`:key
- react.mount(react.React.createElement(client.get('ContextPanel'),{sessionId:snapshot.sessionId,app:{t:tr,ctx:{}},useTabInfo:()=>({tab:{visible:true}})}))
+ react.mount(react.React.createElement(client.get('ContextPanel'),{sessionId:snapshot.sessionId,app:{t:tr,clock:tr,ctx:{}},useTabInfo:()=>({tab:{visible:true}})}))
  t.after(()=>react.unmount())
  await react.settle()
+ let record
+ if (money) {
+   const group = react.one(n => n.type === 'button' && textOf(n).startsWith('context.records'), '压缩历史')
+   react.fire(group, 'onClick')
+   await react.settle()
+   record = textOf(react.one(n => n.props.className === 'dwb-ctx-kid' && textOf(n).includes('context.kind.idle'), '历史中的一次压缩'))
+ }
  const time=react.one(n=>n.type==='ui.Menu'&&n.props.items[0]?.id==='15','空闲时长的菜单')
  return {
+  record,
+  idleOptions:react.instancesOf(client.get('ContextSelect')).find(item=>item.props.label==='context.idle')?.props.options.map(option=>option.id),
   captions:react.all(n=>typeof n.props.className==='string'&&n.props.className.startsWith('dwb-ctx-cap')).map(textOf),
   lifeButton:react.all(n=>n.props.className==='dwb-ctx-life').map(textOf),
   times:time.props.items.map(item=>({id:item.id,dimmed:item.label.props.className.includes('is-dimmed'),text:elementText(item.label)})),
@@ -318,3 +325,165 @@ test('名单外预设的长间隔不参与估计：1 小时以上的空闲时长
  assert(page.captions.some(c=>c.startsWith('context.capArmed(')),page.captions.join(' | '))
  assert(!page.captions.some(c=>c.startsWith('context.capArmedCold')),page.captions.join(' | '))
 })
+
+test('压缩费用保留美元和人民币符号，未说明币种时不显示金额', async () => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const format = client.get('contextMoney')
+  const estimate = client.get('contextCompactCost')
+  assert.equal(format(1, 'USD'), '$1.00')
+  assert.equal(format(1, 'CNY'), '¥1.00')
+  assert.equal(format(1), null)
+  assert.equal(estimate(100000, { miss: 10, hit: 1, out: 20 }), null)
+})
+
+for (const [cur, symbol] of [['USD', '$'], ['CNY', '¥'], [undefined, null]]) {
+  test('上下文面板预估、冷缓存提示及展开历史使用实际币种 ' + (cur ?? '未知'), async t => {
+    for (const cold of [false, true]) {
+      const page = await lifePage(t, [[2, 40, 40], [10, 2, 2]], { cur, cold })
+      const estimate = page.captions.find(text => text.startsWith('context.capArmed'))
+      const hint = page.times.find(item => item.id === '120').text
+      assert.match(page.record, /700 → 200/)
+      if (symbol === null) {
+        assert.match(estimate, /^context\.capArmedPlain/)
+        assert.doesNotMatch(estimate + page.record + hint, /[$¥]|context\.cold/)
+      } else {
+        assert.ok(cold ? /^context\.capArmed(Cold|Expired)\(/.test(estimate) : estimate.startsWith('context.capArmed('), estimate)
+        assert.ok(estimate.includes(symbol), estimate)
+        assert.ok(hint.includes('context.cold(' + symbol) || hint.includes('context.cold(<' + symbol), hint)
+        assert.ok(page.record.endsWith(symbol + '1.00'), page.record)
+      }
+    }
+  })
+}
+
+async function compactionPage(t, write) {
+  const { loadClient, textOf } = await import('./react-harness.mjs')
+  const data = { prompt: { selection: 'custom', custom: 'original' }, seven: { zh: 'seven' },
+    tiers: { min: 100000, step: 100000 }, defaults: { idle: null, idleMinutes: 30 }, idleMinutes: [30] }
+  const calls = []
+  const fetch = async (_, init) => {
+    if (!init.body) return Response.json(data)
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    if (write) await write(body)
+    if (body.prompt?.selection === 'custom' && !body.prompt.custom) return Response.json({}, { status: 400 })
+    return Response.json({ ...data, ...body })
+  }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch })
+  const { react } = client
+  react.mount(react.React.createElement(client.get('CompactionSettings'), { app: { t: k => k } }))
+  t.after(() => react.unmount())
+  await react.settle()
+  const textarea = () => react.one(n => n.type === 'textarea')
+  return { react, calls, textarea, textOf,
+    selectors: () => react.instancesOf(client.get('WorkbenchSelect')).map(node => node.props.label),
+    select: label => react.instancesOf(client.get('WorkbenchSelect')).find(n => n.props.label === label).props,
+    change: value => react.fire(textarea(), 'onChange', { target: { value } }),
+    save: () => react.fire(react.one(n => n.type === 'ui.Button' && textOf(n) === 'compaction.save'), 'onClick') }
+}
+
+test('压缩设置保留提示词和闲时选项，移除自动工作线', async t => {
+  const page = await compactionPage(t)
+  assert.deepEqual(page.selectors(), ['compaction.prompt', 'context.idle', 'context.time'])
+  assert.deepEqual(page.select('context.idle').options.map(option => option.id), ['off', '100000', '200000', '300000', '400000', '500000', '600000', '700000'])
+  assert.equal(page.select('context.idle').value, 'off')
+  assert.equal(page.select('compaction.prompt').value, 'custom')
+})
+
+test('FW3-14 切回自定义不发布半稿，空稿也可继续编辑', async t => {
+  for (const draft of ['half', '']) {
+    const p = await compactionPage(t)
+    p.change(draft)
+    await p.react.settle()
+    for (const mode of ['official', 'custom']) {
+      p.select('compaction.prompt').onChange(mode)
+      await p.react.settle()
+    }
+    assert.equal(p.textarea().props.value, draft)
+    assert.ok(p.calls.every(c => c.prompt.custom === 'original'))
+  }
+})
+
+test('FW3-15 已保存只标记实际提交的文字', async t => {
+  const hold = Promise.withResolvers()
+  const p = await compactionPage(t, () => hold.promise)
+  p.change('first')
+  await p.react.settle()
+  p.save()
+  p.change('second')
+  hold.resolve()
+  await p.react.settle()
+  assert.equal(p.textarea().props.value, 'second')
+  assert.equal(p.react.all(n => n.props.role === 'status' && p.textOf(n) === 'compaction.saved').length, 0)
+})
+
+test('闲时压缩设置后一次选择先返回时不被旧回答覆盖', async t => {
+  const a = Promise.withResolvers()
+  const p = await compactionPage(t, body => body.defaults.idle === 100000 ? a.promise : undefined)
+  const idle = () => p.select('context.idle')
+  idle().onChange('100000')
+  idle().onChange('200000')
+  await p.react.settle()
+  a.resolve()
+  await p.react.settle()
+  assert.equal(idle().value, '200000')
+})
+
+test('FW3-16 换会话后旧压缩写入不能覆盖新面板', async t => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const data = await summarizeContext(fixture(), { config, estimateMessage })
+  const gate = Promise.withResolvers()
+  const state = idle => Response.json({ settings: { idle, idleMinutes: 30 }, root: true, allowed: true, live: true, runtime: {}, tiers: { min: 100000, step: 100000 }, idleMinutes: [30] })
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async (url, init) => {
+    if (init.method === 'POST') return gate.promise
+    const sessionId = new URL(url, 'http://localhost').searchParams.get('sessionId')
+    return url.includes('.context?') ? Response.json({ ...data, sessionId, threshold: { tokens: 600000 } }) : state(sessionId === 'a' ? 100000 : 200000)
+  } })
+  const { react } = client
+  const page = sessionId => react.React.createElement(client.get('ContextPanel'), { sessionId, app: { t: k => k, ctx: {} }, useTabInfo: () => ({ tab: { visible: true } }) })
+  react.mount(page('a'))
+  t.after(() => react.unmount())
+  await react.settle()
+  const menu = () => react.instancesOf(client.get('ContextSelect')).find(n => n.props.label === 'context.idle').props
+  menu().onChange('300000')
+  react.update(page('b'))
+  await react.settle()
+  gate.resolve(state(300000))
+  await react.settle()
+  assert.equal(menu().value, '200000')
+})
+
+test('FW3-36 同价时不夸大过期费用倍数', async t => {
+  const page = await lifePage(t, [[2, 40, 40]], { cur: 'USD', cold: true, same: true })
+  assert.ok(page.captions.some(c => c.startsWith('context.capArmedExpired(')))
+})
+
+test('FW1-40 同一观察命中缓存，修改单价后重新计算压缩费', async t => {
+  const { priceRows, parseUsageConfig } = await import('../lib/usage-config.js')
+  let rate = 10
+  const store = createContextStore({
+    sessionQuery: { observeSession: () => ({ cursor: 1, source: 'live', [Symbol.dispose]() {} }) }, config,
+    aggregate: () => ({ model: 'x', records: [{ at: 1, model: 'x', usage: { input: 1e6 }, cost: 10 }] }),
+    price: rows => priceRows(rows, parseUsageConfig({ prices: [{ pattern: '^x$', cur: 'USD', off: [rate,0,0] }] })).rows,
+  })
+  t.after(() => store.dispose())
+  const first = await store.read('a')
+  rate = 20
+  const next = await store.read('a')
+  assert.ok(next.read.cached)
+  assert.equal(next.records[0].cost, 20)
+  assert.equal(first.records[0].cost, 10)
+  assert.equal(next.prices.miss, 20)
+})
+
+for (const [cur, historical, symbol] of [['USD', 'CNY', '¥'], ['CNY', 'USD', '$'], ['USD', undefined, null]]) {
+  test('W163-17 再补 当前价格与历史记录币种独立 ' + cur + '/' + historical, async t => {
+    const page = await lifePage(t, [[2, 40, 40], [10, 2, 2]], { cur, historical })
+    const estimate = page.captions.find(text => text.startsWith('context.capArmed'))
+    assert.ok(estimate.includes(cur === 'USD' ? '$' : '¥'))
+    assert.match(page.record, /700 → 200/)
+    if (symbol) assert.ok(page.record.endsWith(symbol + '1.00'), page.record)
+    else assert.doesNotMatch(page.record, /[$¥]|1\.00/)
+  })
+}

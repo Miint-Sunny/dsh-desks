@@ -1,10 +1,10 @@
-/** 审阅面板的纯函数：地址和入口参数、范围菜单、各范围能做的操作、回退确认、错误文案、审查发现的位置、评论消息、相对时间、选提交。 */
+/** 审阅面板的纯函数：地址和入口参数、范围菜单、各范围能做的操作、回退确认、错误文案、评论消息、相对时间、选提交。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  commitSelection, composeScopeMessage, fileActions, hunkActions, parseReviewPanelAddress, placeFindings,
-  reportScope, reviewAgo, reviewEntryOf, scopeMessageText, reviewErrorKey, reviewPanelAddress, revertAllSummary, scopeActions,
-  scopeKey, scopeMenuEntries, severityCounts, splitPath, turnEntriesOf,
+  commitSelection, composeScopeMessage, fileActions, hunkActions, parseReviewPanelAddress,
+  reviewAgo, reviewEntryOf, scopeMessageText, reviewErrorKey, reviewPanelAddress, revertAllSummary, scopeActions,
+  scopeKey, scopeMenuEntries, splitPath, turnEntriesOf,
 } from '../src/client/review-panel-model.js'
 
 const repo = (over = {}) => ({
@@ -22,17 +22,15 @@ test('地址：一个会话一个审阅标签，会话 id 编码后读得回来�
   }
 })
 
-test('入口参数：四种 Git 范围、轮次、文件下标和报告编号各自认得，不合法的丢掉', () => {
+test('入口参数：四种 Git 范围、轮次和文件下标各自认得，不合法的丢掉', () => {
   assert.deepEqual(reviewEntryOf({ scope: 'staged' }), { scope: { kind: 'staged' } })
   assert.deepEqual(reviewEntryOf({ scope: 'branch', base: 'main' }), { scope: { kind: 'branch', base: 'main', includeUncommitted: false } })
   assert.deepEqual(reviewEntryOf({ scope: 'branch', base: 'main', includeUncommitted: true }), { scope: { kind: 'branch', base: 'main', includeUncommitted: true } })
   assert.deepEqual(reviewEntryOf({ scope: 'turn', seq: 42, turn: 3, index: 1 }), { scope: { kind: 'turn', seq: 42, turn: 3 }, index: 1 })
-  const reportId = `wbr-${'a'.repeat(64)}-abcdefgh-${'b'.repeat(32)}`
-  assert.deepEqual(reviewEntryOf({ reportId }), { reportId })
   assert.deepEqual(reviewEntryOf({ scope: 'turn', seq: -1, turn: 3 }), {})
   assert.deepEqual(reviewEntryOf({ scope: 'turn', seq: 1, turn: 0 }), {})
   assert.deepEqual(reviewEntryOf({ scope: 'all' }), {})
-  assert.deepEqual(reviewEntryOf({ reportId: 'wbr-x', index: -2 }), {})
+  assert.deepEqual(reviewEntryOf({ index: -2 }), {})
   assert.deepEqual(reviewEntryOf(undefined), {})
 })
 
@@ -125,30 +123,6 @@ test('错误码对文案：第 8 节的错误码和宿主补的几种都有自�
   assert.equal(reviewErrorKey('stale', 'undo'), 'rp.err.undoStale')
 })
 
-test('审查发现的位置：落在当前范围文件里的挂到那个文件，不在当前范围的计数；忽略的也挂上（收成一行）', () => {
-  const report = {
-    findings: [
-      { id: 'f1', path: 'src/a.ts', line: 3, severity: 'high', status: 'open' },
-      { id: 'f2', path: 'src/a.ts', line: 9, severity: 'low', status: 'ignored' },
-      { id: 'f3', path: 'src/b.ts', line: 1, severity: 'medium', status: 'open' },
-    ],
-  }
-  const placed = placeFindings(report, [file({ path: 'src/a.ts' })])
-  assert.deepEqual([...placed.byFile.get('src/a.ts')].map(f => f.id), ['f1', 'f2'])
-  assert.deepEqual(placed.outside.map(f => f.id), ['f3'])
-  assert.deepEqual(placeFindings(undefined, [file()]), { byFile: new Map(), outside: [] })
-})
-
-test('报告的范围：未提交的审查对应「未提交」，和分支比的审查对应含未提交修改的分支范围', () => {
-  assert.deepEqual(reportScope({ selection: { mode: 'uncommitted', base: null, untracked: false } }), { kind: 'uncommitted' })
-  assert.deepEqual(reportScope({ selection: { mode: 'branch', base: 'main', untracked: true } }), { kind: 'branch', base: 'main', includeUncommitted: true })
-  assert.deepEqual(reportScope({ selection: { mode: 'branch', base: 'refs/heads/main', untracked: false } }), { kind: 'branch', base: 'main', includeUncommitted: true })
-})
-
-test('各等级条数：只数没忽略的', () => {
-  assert.deepEqual(severityCounts([{ severity: 'high', status: 'open' }, { severity: 'low', status: 'pending' }, { severity: 'low', status: 'ignored' }]), { high: 1, medium: 0, low: 1 })
-})
-
 test('评论消息：带范围、文件、行号和那一行的内容，按文件和行号排好；没有评论不发', () => {
   const message = composeScopeMessage({
     scopeText: '未暂存的改动',
@@ -207,4 +181,10 @@ test('选提交：点一个看这一个，按住 Shift 再点连成一段（从�
 test('路径拆成目录和文件名，目录用浅色显示', () => {
   assert.deepEqual(splitPath('src/auth/redirect.ts'), { dir: 'src/auth/', name: 'redirect.ts' })
   assert.deepEqual(splitPath('README.md'), { dir: '', name: 'README.md' })
+})
+
+test('类型变化只开放整文件操作', () => {
+  const input = { scope: { kind: 'unstaged' }, file: file({ typeChanged: true }), running: false }
+  assert.deepEqual(hunkActions(input), {})
+  assert.ok(fileActions(input).stage)
 })

@@ -2,9 +2,26 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply, gitCommandMessage, gitCommandsConfig } from '../lib/git-commands.js'
 
-function registered(options) {
+/** 假的插件上下文：DSH 的界面语言偏好可以换，换完用 change() 发设置变更事件。 */
+function host(preference = 'zh') {
   const commands = new Map()
-  apply({ commands: { register: definition => commands.set(definition.name, definition) } }, options)
+  const listeners = []
+  const ctx = {
+    commands: {
+      register: (definition) => {
+        commands.set(definition.name, definition)
+        return () => { if (commands.get(definition.name) === definition) commands.delete(definition.name) }
+      },
+    },
+    get: () => ({ *entries() { yield { options: { id: 'locale', config: { preference } } } } }),
+    on: (_event, listener) => { listeners.push(listener) },
+  }
+  return { ctx, commands, listeners, change: (next) => { preference = next; for (const listener of listeners) listener('locale') } }
+}
+
+function registered(options, preference) {
+  const { ctx, commands } = host(preference)
+  apply(ctx, options)
   return commands
 }
 
@@ -50,4 +67,22 @@ test('英文配置换一份文案，配错了拒绝加载', () => {
 
 test('空白的补充说明等于没有', () => {
   assert.equal(gitCommandMessage('固定', '补充：', ' \n '), '固定')
+})
+
+test('没配 locale 时说明、提示和消息跟着界面语言，换语言后重新登记', () => {
+  const { ctx, commands, change } = host('en')
+  apply(ctx)
+  const texts = () => [...commands.values()].flatMap(definition => [definition.description, definition.input.hint, run(definition, 'x').sent[0].content[0].text])
+  assert.equal(commands.size, 4)
+  for (const text of texts()) assert.doesNotMatch(text, /\p{Script=Han}/u)
+  change('zh')
+  assert.equal(commands.size, 4)
+  for (const text of texts()) assert.match(text, /\p{Script=Han}/u)
+})
+
+test('配了 locale 就固定用它，不跟界面语言', () => {
+  const { ctx, commands, listeners } = host('en')
+  apply(ctx, { locale: 'zh' })
+  assert.match(commands.get('push').description, /\p{Script=Han}/u)
+  assert.equal(listeners.length, 0)
 })

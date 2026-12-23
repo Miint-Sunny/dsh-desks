@@ -2,15 +2,33 @@
  * 标题来源、工具的注册和参数、发布走工具和路由同一个函数（同源加版）。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { locateWorkspaceFile, readWorkspaceAsset, readWorkspaceHtml, rebaseWorkspacePath, sameSourcePath, titleOfHtml } from '../lib/pages-read.js'
+import { locateWorkspaceFile, MAX_HTML_BYTES, readWorkspaceAsset, readWorkspaceHtml, rebaseWorkspacePath, sameSourcePath, titleOfHtml } from '../lib/pages-read.js'
 import { publishHtml, publishResultText, PUBLISH_PAGE_DESCRIPTION } from '../lib/pages-publish.js'
 import { createPagesStore } from '../lib/pages-store.js'
 import { PagesError } from '../lib/pages-error.js'
 
 const dirOf = () => mkdtempSync(join(tmpdir(), 'dwb-pages-tool-'))
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@deepseek-ai/dsh-tools') return { url: 'data:text/javascript,export const defineTool = definition => definition', format: 'module', shortCircuit: true }
+    return nextResolve(specifier, context)
+  },
+})
+const { registerPublishPageTool } = await import('../lib/pages-tool.js')
+
+test('publish_page 工具行的标题跟随界面语言', () => {
+  let tool
+  let language = 'en'
+  registerPublishPageTool({ tools: { register: definition => { tool = definition; return () => {} } } }, { locale: () => language })
+  assert.doesNotMatch(tool.presentCall({ path: 'a.html' }).title, /\p{Script=Han}/u)
+  language = 'zh'
+  assert.match(tool.presentCall({ path: 'a.html' }).title, /\p{Script=Han}/u)
+})
 
 test('readWorkspaceHtml：相对路径里的 HTML 读得到，标题从 <title> 来', async () => {
   const dir = dirOf()
@@ -92,6 +110,85 @@ test('readWorkspaceAsset：类型表覆盖脚本、样式、图片；不认识�
     }
     writeFileSync(join(dir, 'e.mp4'), 'x')
     await assert.rejects(readWorkspaceAsset('e.mp4', dir), /类型不认识/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('读取检查后文件被替换时不跟随外部符号链接', async () => {
+  const dir = dirOf()
+  const outside = dirOf()
+  try {
+    writeFileSync(join(dir, 'page.html'), '<p>inside</p>')
+    writeFileSync(join(dir, 'asset.png'), 'inside-asset')
+    writeFileSync(join(outside, 'secret.html'), '<p>outside-secret</p>')
+    writeFileSync(join(outside, 'secret.png'), 'outside-secret')
+    const replace = (name, target) => {
+      renameSync(join(dir, name), join(dir, `${name}.old`))
+      symlinkSync(join(outside, target), join(dir, name))
+    }
+    await assert.rejects(readWorkspaceHtml('page.html', dir, { onLocated: () => replace('page.html', 'secret.html') }), error => error instanceof PagesError && error.code === 'changed')
+    writeFileSync(join(dir, 'page.html'), '<p>inside</p>')
+    await assert.rejects(readWorkspaceAsset('asset.png', dir, { onLocated: () => replace('asset.png', 'secret.png') }), error => error instanceof PagesError && error.code === 'changed')
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('W1-07：读取后工作区父目录被移出并换成外部链接时不交出原 inode', async () => {
+  const dir = dirOf(), outside = dirOf()
+  try {
+    mkdirSync(join(dir, 'sub'))
+    writeFileSync(join(dir, 'sub', 'page.html'), '<p>same inode secret</p>')
+    await assert.rejects(readWorkspaceHtml('sub/page.html', dir, {
+      onLocated: () => {
+        renameSync(join(dir, 'sub'), join(outside, 'sub'))
+        symlinkSync(join(outside, 'sub'), join(dir, 'sub'))
+      },
+    }), error => error instanceof PagesError && error.code === 'changed')
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('W1-07：lstat 与 realpath 之间父目录换链必须检测 inode 不一致', async () => {
+  const dir = dirOf(), outside = dirOf()
+  try {
+    mkdirSync(join(outside, 'sub'))
+    writeFileSync(join(outside, 'sub', 'secret.html'), '<p>OUTSIDE_SECRET_EXFIL</p>')
+    symlinkSync(join(outside, 'sub'), join(dir, 'sub'))
+    await assert.rejects(readWorkspaceHtml('sub/secret.html', dir, {
+      onAfterLstat: () => {
+        rmSync(join(dir, 'sub'))
+        mkdirSync(join(dir, 'sub'))
+        writeFileSync(join(dir, 'sub', 'secret.html'), '<p>inside placeholder</p>')
+      },
+      onLocated: () => {
+        rmSync(join(dir, 'sub'), { recursive: true, force: true })
+        symlinkSync(join(outside, 'sub'), join(dir, 'sub'))
+      },
+    }), error => error instanceof PagesError && error.code === 'changed')
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('W1-07：HTML 与资源在定位后增长不能越过各自读取上限', async () => {
+  const dir = dirOf()
+  try {
+    writeFileSync(join(dir, 'asset.png'), Buffer.alloc(8, 0x61))
+    await assert.rejects(readWorkspaceAsset('asset.png', dir, {
+      maxBytes: 16,
+      onLocated: () => appendFileSync(join(dir, 'asset.png'), Buffer.alloc(20, 0x62)),
+    }), error => error instanceof PagesError && error.code === 'asset-too-large')
+
+    writeFileSync(join(dir, 'page.html'), '<p>start</p>')
+    await assert.rejects(readWorkspaceHtml('page.html', dir, {
+      onLocated: () => appendFileSync(join(dir, 'page.html'), Buffer.alloc(MAX_HTML_BYTES + 1, 0x61)),
+    }), error => error instanceof PagesError && error.code === 'html-too-large')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -257,4 +354,77 @@ test('publishResultText：警告很多时只列前 10 条，写明还有几条',
   assert.match(lines[1], /有 80000 处/)
   assert.match(lines[12], /还有 79990 条/)
   assert.ok(text.length < 2000)
+})
+
+test('FW1-23 定位后同一文件增长仍遵守资源和 HTML 上限', async t => {
+  const { truncateSync } = await import('node:fs')
+  const dir = dirOf()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const [name, read, size, code] of [['a.png', readWorkspaceAsset, 2, 'asset-too-large'], ['a.html', readWorkspaceHtml, 32 * 1024 * 1024, 'html-too-large']]) {
+    const path = join(dir, name)
+    writeFileSync(path, 'a')
+    await assert.rejects(read(name, dir, { maxBytes: size, onLocated: () => truncateSync(path, size + 1) }), { code })
+  }
+})
+
+test('FW1-28 父目录等价来源归一，旧拼法和新拼法只建一个页面', async t => {
+  const dir = dirOf()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'sub'))
+  writeFileSync(join(dir, 'x.html'), '<html>ok</html>')
+  const store = createPagesStore(join(dir, 'pages'))
+  const publish = path => publishHtml(store, { sessionId: 's', path, workspaceRoot: dir })
+  const one = await publish('x.html'), two = await publish('sub/../x.html')
+  assert.equal(two.meta.id, one.meta.id)
+  assert.equal(two.meta.source.path, 'x.html')
+  assert.ok(sameSourcePath('sub/../x.html', 'x.html'))
+})
+
+test('英文界面下 publish_page 的报错、警告和结果文字不带汉字，中文界面照旧', async t => {
+  const dir = dirOf()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const han = /\p{Script=Han}/u
+  let tool
+  let language = 'en'
+  let root = dir
+  registerPublishPageTool({ tools: { register: definition => { tool = definition; return () => {} } } }, {
+    store: createPagesStore(join(dir, 'pages')), locale: () => language, workspaceRootOf: () => root,
+  })
+  const run = args => tool.execute(args, { agent: { session: { id: 's1' } } })
+  writeFileSync(join(dir, 'note.txt'), 'x')
+  writeFileSync(join(dir, 'big.html'), '<img src="big.png">')
+  writeFileSync(join(dir, 'big.png'), Buffer.alloc(4 * 1024 * 1024 + 1))
+  writeFileSync(join(dir, 'ok.html'), '<p>ok</p>')
+  // 每一种内联警告都凑一处。
+  writeFileSync(join(dir, 'm.js'), 'export {}')
+  writeFileSync(join(dir, 's.css'), '@import "x.css"; a{b:url(a%2fb.png)} c{d:url(f.woff)}')
+  writeFileSync(join(dir, 'warn.html'), [
+    '<link rel="stylesheet" href="s.css"><script type="module" src="m.js"></script>',
+    '<script src="gone.js"></script><script src="q.js?v=1"></script><link rel="stylesheet" href="../up.css">',
+    '<img src="a%2fb.png"><img src="p.bmp"><p style="background:url(c.png)"></p>',
+    '<img srcset="d.png 2x"><video poster="e.png"><source src="f.mp4"></video>',
+  ].join(''))
+  writeFileSync(join(dir, 'base.html'), '<base href="/x/"><img src="a.png">')
+  const failures = [{ path: 'gone.html' }, { path: '/etc/hosts' }, { path: 'note.txt' }, { path: 'big.html' }, { path: 'ok.html', page: '../x' }, { path: 'ok.html', page: 'gone-1' }]
+
+  const messages = async () => {
+    const out = []
+    for (const args of failures) out.push(await run(args).then(() => assert.fail('应当报错'), error => error.message))
+    for (const path of ['warn.html', 'base.html']) {
+      const value = await run({ path })
+      out.push(tool.output.render({ path }, value)[0].text)
+    }
+    root = ''
+    out.push(await run({ path: 'ok.html' }).then(() => assert.fail('应当报错'), error => error.message))
+    root = dir
+    return out
+  }
+  const english = await messages()
+  for (const text of english) assert.doesNotMatch(text, han)
+  for (const text of english) assert.doesNotMatch(text, /[{}]/)
+  language = 'zh'
+  const chinese = await messages()
+  for (const text of chinese) assert.match(text, han)
+  // 两种语言列出的警告条数相同。
+  assert.deepEqual(english.map(text => text.split('\n').length), chinese.map(text => text.split('\n').length))
 })

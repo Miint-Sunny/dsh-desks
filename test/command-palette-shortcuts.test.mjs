@@ -40,7 +40,7 @@ test('Esc 退出听按键；单按修饰键报告按着什么，松开后报告�
   assert.deepEqual(paletteKeyCapture({ key: 'Control', code: 'ControlRight', ctrlKey: true }), { type: 'modifier', modifiers: ['control'] })
 })
 
-test('按键查询打开时，打开命令面板的快捷键不执行，⌘K 留给查询', () => {
+test('按键查询打开时，打开命令面板的快捷键不执行，⌘⇧P 留给查询', () => {
   const context = { region: 'editable', modal: 'other', ownDialog: true }
   assert.equal(paletteShortcutEnabled(context, true), true)
   assert.equal(paletteShortcutEnabled(context, true, true), false)
@@ -258,7 +258,7 @@ test('⌘/：关着时打开并进快捷键一项，在别的项就切过去，�
   c.showShortcuts()
   assert.equal(c.getSnapshot().open, false)
   await c.open()
-  assert.equal(c.getSnapshot().kind, 'all', '⌘K 重开回到默认的全部')
+  assert.equal(c.getSnapshot().kind, 'all', '⌘⇧P 重开回到默认的全部')
   c.close()
 })
 

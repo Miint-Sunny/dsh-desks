@@ -1,0 +1,92 @@
+diff --git a/lib/client-editor.js b/lib/client-editor.js
+index 67c6d83f819c6389b74d5743c06d7418720f04f1..bbd5fcc92bdb9df1add28f443715c65fd9ac7be1 100644
+--- a/lib/client-editor.js
++++ b/lib/client-editor.js
+@@ -57867,6 +57867,8 @@ globalThis.__dshChunks__["editor"] = (require) => {
+ 	*/
+ 	/** Fetch one same-origin resource for the inliner. */
+ 	async function fetchInlineResource(url, signal) {
++		// workspace-trust patch: the built-in inliner reads nothing; the Workspace trust row passes a checked reader through HtmlPreviewFrame.
++		return void 0;
+ 		const response = await fetch(url, {
+ 			credentials: "same-origin",
+ 			cache: "no-cache",
+@@ -57885,7 +57887,12 @@ globalThis.__dshChunks__["editor"] = (require) => {
+ 	* assets from the top frame, then frame an inlined blob. A fetch failure falls
+ 	* back to route-src rather than inventing a new error surface.
+ 	*/
++	// workspace-trust patch: the Workspace trust row may frame the preview with its notice and checked reader.
+ 	function HtmlPreviewFrame(props) {
++		const frame = globalThis.__dshWorkbenchHtmlPreviewFrame;
++		return (0, react_jsx_runtime.jsx)(typeof frame === "function" ? frame : HtmlPreviewFrameBase, typeof frame === "function" ? { ...props, Frame: HtmlPreviewFrameBase } : props);
++	}
++	function HtmlPreviewFrameBase(props) {
+ 		const { src, title, className, sandboxed } = props;
+ 		const baseUrl = props.baseUrl ?? hostHttpBase();
+ 		const inline = sandboxed && isDesktopShell(baseUrl);
+@@ -57911,7 +57918,7 @@ globalThis.__dshChunks__["editor"] = (require) => {
+ 						signal: controller.signal
+ 					});
+ 					if (!response.ok) throw new Error(`html preview fetch failed: ${response.status}`);
+-					const inlined = await inlineHtmlDocument(await response.text(), documentUrl, (url) => fetchInlineResource(url, controller.signal));
++					const inlined = await inlineHtmlDocument(await response.text(), documentUrl, (url) => (props.fetchInlineResource ?? fetchInlineResource)(url, controller.signal));
+ 					if (cancelled || controller.signal.aborted) return;
+ 					objectUrl = URL.createObjectURL(new Blob([inlined], { type: "text/html;charset=utf-8" }));
+ 					setBlobUrl(objectUrl);
+@@ -57933,7 +57940,9 @@ globalThis.__dshChunks__["editor"] = (require) => {
+ 		return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("iframe", {
+ 			className,
+ 			src: inline ? failed ? src : blobUrl : src,
+-			sandbox: sandboxed ? HTML_IFRAME_SANDBOX : void 0,
++			// workspace-trust patch: inlined previews are static (no scripts, data: only) unless the Workspace trust row marks the workspace trusted; trusted previews allow scripts only.
++			sandbox: sandboxed ? inline ? props.dshInteractive === true ? "allow-scripts" : "" : HTML_IFRAME_SANDBOX : void 0,
++			csp: inline ? props.dshInteractive === true ? "default-src http: https: ws: wss: data: blob: 'unsafe-inline' 'unsafe-eval'; object-src 'none'; base-uri 'none'; form-action 'none'" : "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'" : void 0,
+ 			referrerPolicy: "no-referrer",
+ 			allow: "",
+ 			title
+diff --git a/lib/client.js b/lib/client.js
+index df4845683139ce647b21c625b312b20bc2ef4d83..2aa98d0f8f9a9ecd536594abe9dcb3179adc07ef 100644
+--- a/lib/client.js
++++ b/lib/client.js
+@@ -21175,6 +21175,8 @@ window.__ModuleLoader__.load({
+ 		*/
+ 		/** Fetch one same-origin resource for the inliner. */
+ 		async function fetchInlineResource(url, signal) {
++			// workspace-trust patch: the built-in inliner reads nothing; the Workspace trust row passes a checked reader through HtmlPreviewFrame.
++			return void 0;
+ 			const response = await fetch(url, {
+ 				credentials: "same-origin",
+ 				cache: "no-cache",
+@@ -21193,7 +21195,12 @@ window.__ModuleLoader__.load({
+ 		* assets from the top frame, then frame an inlined blob. A fetch failure falls
+ 		* back to route-src rather than inventing a new error surface.
+ 		*/
++		// workspace-trust patch: the Workspace trust row may frame the preview with its notice and checked reader.
+ 		function HtmlPreviewFrame(props) {
++			const frame = globalThis.__dshWorkbenchHtmlPreviewFrame;
++			return (0, react_jsx_runtime.jsx)(typeof frame === "function" ? frame : HtmlPreviewFrameBase, typeof frame === "function" ? { ...props, Frame: HtmlPreviewFrameBase } : props);
++		}
++		function HtmlPreviewFrameBase(props) {
+ 			const { src, title, className, sandboxed } = props;
+ 			const baseUrl = props.baseUrl ?? hostHttpBase();
+ 			const inline = sandboxed && isDesktopShell(baseUrl);
+@@ -21219,7 +21226,7 @@ window.__ModuleLoader__.load({
+ 							signal: controller.signal
+ 						});
+ 						if (!response.ok) throw new Error(`html preview fetch failed: ${response.status}`);
+-						const inlined = await inlineHtmlDocument(await response.text(), documentUrl, (url) => fetchInlineResource(url, controller.signal));
++						const inlined = await inlineHtmlDocument(await response.text(), documentUrl, (url) => (props.fetchInlineResource ?? fetchInlineResource)(url, controller.signal));
+ 						if (cancelled || controller.signal.aborted) return;
+ 						objectUrl = URL.createObjectURL(new Blob([inlined], { type: "text/html;charset=utf-8" }));
+ 						setBlobUrl(objectUrl);
+@@ -21241,7 +21248,9 @@ window.__ModuleLoader__.load({
+ 			return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("iframe", {
+ 				className,
+ 				src: inline ? failed ? src : blobUrl : src,
+-				sandbox: sandboxed ? HTML_IFRAME_SANDBOX : void 0,
++				// workspace-trust patch: inlined previews are static (no scripts, data: only) unless the Workspace trust row marks the workspace trusted; trusted previews allow scripts only.
++				sandbox: sandboxed ? inline ? props.dshInteractive === true ? "allow-scripts" : "" : HTML_IFRAME_SANDBOX : void 0,
++				csp: inline ? props.dshInteractive === true ? "default-src http: https: ws: wss: data: blob: 'unsafe-inline' 'unsafe-eval'; object-src 'none'; base-uri 'none'; form-action 'none'" : "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'" : void 0,
+ 				referrerPolicy: "no-referrer",
+ 				allow: "",
+ 				title

@@ -1,0 +1,143 @@
+{
+  "name": "dsh-review-desk",
+  "version": "0.4.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "Code review and commits, full plan view, page publishing and browser viewport sizes. 代码评审与提交、计划全文、网页发布和浏览器视口尺寸。",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "code-review",
+    "git",
+    "pages"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Miint-Sunny/dsh-desks.git",
+    "directory": "packages/dsh-review-desk"
+  },
+  "bugs": {
+    "url": "https://github.com/Miint-Sunny/dsh-desks/issues"
+  },
+  "homepage": "https://github.com/Miint-Sunny/dsh-desks#readme",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./review": {
+      "default": "./lib/review/index.js"
+    },
+    "./plan": {
+      "default": "./lib/plan.js"
+    },
+    "./pages": {
+      "default": "./lib/pages.js"
+    },
+    "./locale/en.json": "./locale/en.json",
+    "./locale/zh.json": "./locale/zh.json",
+    "./review/locale/en.json": "./locale/review/en.json",
+    "./review/locale/zh.json": "./locale/review/zh.json",
+    "./plan/locale/en.json": "./locale/plan/en.json",
+    "./plan/locale/zh.json": "./locale/plan/zh.json",
+    "./pages/locale/en.json": "./locale/pages/en.json",
+    "./pages/locale/zh.json": "./locale/pages/zh.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./browser-viewport": {
+      "default": "./lib/browser-viewport.js"
+    },
+    "./browser-viewport/locale/en.json": "./locale/browser-viewport/en.json",
+    "./browser-viewport/locale/zh.json": "./locale/browser-viewport/zh.json",
+    "./git-commands": {
+      "default": "./lib/git-commands.js"
+    },
+    "./git-commands/locale/zh.json": "./locale/git-commands/zh.json",
+    "./git-commands/locale/en.json": "./locale/git-commands/en.json",
+    "./bundle-guard": {
+      "default": "./lib/bundle-guard.js"
+    },
+    "./bundle-guard/locale/zh.json": "./locale/bundle-guard/zh.json",
+    "./bundle-guard/locale/en.json": "./locale/bundle-guard/en.json",
+    "./collection/review": {
+      "default": "./lib/review/index.js"
+    },
+    "./collection/review/locale/en.json": "./locale/review/en.json",
+    "./collection/review/locale/zh.json": "./locale/review/zh.json",
+    "./collection/plan": {
+      "default": "./lib/plan.js"
+    },
+    "./collection/plan/locale/en.json": "./locale/plan/en.json",
+    "./collection/plan/locale/zh.json": "./locale/plan/zh.json",
+    "./collection/git-commands": {
+      "default": "./lib/git-commands.js"
+    },
+    "./collection/git-commands/locale/en.json": "./locale/git-commands/en.json",
+    "./collection/git-commands/locale/zh.json": "./locale/git-commands/zh.json",
+    "./collection/pages": {
+      "default": "./lib/pages.js"
+    },
+    "./collection/pages/locale/en.json": "./locale/pages/en.json",
+    "./collection/pages/locale/zh.json": "./locale/pages/zh.json",
+    "./collection/browser-viewport": {
+      "default": "./lib/browser-viewport.js"
+    },
+    "./collection/browser-viewport/locale/en.json": "./locale/browser-viewport/en.json",
+    "./collection/browser-viewport/locale/zh.json": "./locale/browser-viewport/zh.json",
+    "./collection/bundle-guard": {
+      "default": "./lib/bundle-guard.js"
+    },
+    "./collection/bundle-guard/locale/en.json": "./locale/bundle-guard/en.json",
+    "./collection/bundle-guard/locale/zh.json": "./locale/bundle-guard/zh.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-models",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-api-settings-controller",
+        "@deepseek-ai/dsh-api-workspace-files",
+        "@deepseek-ai/dsh-client-ui-session-status"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0"
+  }
+}

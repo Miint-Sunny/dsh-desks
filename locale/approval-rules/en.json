@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Approval rules",
-    "description": "Answer matching human prompts without reducing automatic review or changing the sandbox. Requires macOS or Linux."
+    "description": "Commands that match a rule are automatically allowed. Official automatic review still runs, and the sandbox setting is unchanged. Requires macOS or Linux."
   }
 }

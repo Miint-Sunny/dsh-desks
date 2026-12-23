@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MCP tool management",
+    "description": "Manage which MCP tools are visible in the current project and session, and view tool calls observed since startup."
+  }
+}

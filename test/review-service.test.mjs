@@ -27,7 +27,8 @@ const summaryOf = (cwd) => ({ turn: 3, cwd, files: [row('a.ts', 'a.ts')], total:
  */
 async function setup(summaryOfFixture, diffOf, over = {}) {
   const workspace = await tempDir('dsh-workbench-ws-')
-  const store = createRevertStore(await tempDir('dsh-workbench-store-'))
+  const records = await tempDir('dsh-workbench-store-')
+  const store = createRevertStore(records)
   const changes = {
     summary: over.summary ?? ((_sessionId, _seq) => summaryOfFixture?.(workspace)),
     diff: over.diff ?? (async (_sessionId, _seq, index) => diffOf[index]),
@@ -35,7 +36,7 @@ async function setup(summaryOfFixture, diffOf, over = {}) {
   const service = createReviewService({
     changes, isRunning: over.isRunning ?? (() => false), store, io: over.io,
   })
-  return { workspace, store, service, changes }
+  return { workspace, store, service, changes, records }
 }
 
 const coord = (over) => ({ sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 0, ...over })
@@ -66,7 +67,7 @@ test('回退这一处（冲突）：那几行和这一轮结束时不一样就�
   assert.equal(result.ok, false)
   assert.equal(result.status, 409)
   assert.equal(result.reason, 'conflict')
-  assert.equal(result.message, '无法回退这一处：本轮之后 a.ts 的第 1–3 行已被修改，与本轮结束时不一致。')
+  assert.deepEqual([result.code, result.params], ['conflict-lines', { file: 'a.ts', start: 1, end: 3 }])
   assert.equal(await readFile(file, 'utf8'), 'l1\n改过的\nl3\n')
   assert.equal(await store.load(coord({})), undefined)
 })
@@ -113,7 +114,7 @@ test('回退整个文件（本轮新建、这一轮之后又加过行）：删�
   await writeFile(file, 'a\nb\nc\nd\n')
   const result = await service.revert(coord({ hunkIndex: null }))
   assert.equal(result.status, 409)
-  assert.equal(result.message, '无法回退整个文件：本轮之后 new.ts 已被修改，与本轮结束时不一致。')
+  assert.deepEqual([result.code, result.params], ['conflict-changed-file', { file: 'new.ts' }])
   assert.equal(await readFile(file, 'utf8'), 'a\nb\nc\nd\n')
 })
 
@@ -142,7 +143,7 @@ test('本轮删除的文件这一轮之后又被建了回来：对不上这一�
   await writeFile(join(workspace, 'gone.ts'), 'z\n')
   const result = await service.revert(coord({ hunkIndex: null }))
   assert.equal(result.status, 409)
-  assert.equal(result.message, '无法回退整个文件：本轮之后 gone.ts 已被修改，与本轮结束时不一致。')
+  assert.deepEqual([result.code, result.params], ['conflict-changed-file', { file: 'gone.ts' }])
 })
 
 test('整文件替换的粗对比（coarse）：一个改动处就是整文件对调，整文件回退按它来', async () => {
@@ -178,7 +179,7 @@ test('改动记录不在了（DSH 重启后）：摘要和差异都拿不到时�
   const result = await service.revert(coord({}))
   assert.equal(result.status, 404)
   assert.equal(result.reason, 'summary-gone')
-  assert.equal(result.message, '本轮改动已不可用：DSH 重启后，无法再查看或回退重启前各轮的改动。')
+  assert.deepEqual([result.code, result.params], ['summary-gone', undefined])
 })
 
 test('二进制和过大的文件：没有内容可比，拒绝；文件不动', async () => {
@@ -188,7 +189,7 @@ test('二进制和过大的文件：没有内容可比，拒绝；文件不动',
   await writeFile(file, '\u0000png')
   const binary = await service.revert(coord({ hunkIndex: null }))
   assert.equal(binary.status, 409)
-  assert.equal(binary.message, '二进制文件，无法显示改动或回退。')
+  assert.deepEqual([binary.code, binary.params], ['binary', undefined])
 
   const bigFixture = (cwd) => ({ turn: 3, cwd, files: [row('big.bin', 'big.bin', { oversized: true })], total: 1, added: 0, deleted: 0 })
   const { workspace: bigWorkspace, service: bigService } = await setup(bigFixture, { 0: { kind: 'oversized', path: 'big.bin', display: 'big.bin' } })
@@ -196,7 +197,7 @@ test('二进制和过大的文件：没有内容可比，拒绝；文件不动',
   await writeFile(bigFile, '大')
   const oversized = await bigService.revert(coord({ hunkIndex: null }))
   assert.equal(oversized.status, 409)
-  assert.equal(oversized.message, '文件超过大小上限，无法显示改动或回退。')
+  assert.deepEqual([oversized.code, oversized.params], ['oversized', undefined])
 })
 
 test('会话运行中：回退和撤销回退都拒绝，改动记录一概不碰', async () => {
@@ -210,10 +211,10 @@ test('会话运行中：回退和撤销回退都拒绝，改动记录一概不�
   })
   const revert = await service.revert(coord({}))
   assert.equal(revert.status, 409)
-  assert.equal(revert.message, '会话进行中，结束后才能回退。')
+  assert.deepEqual([revert.code, revert.params], ['running', undefined])
   const undo = await service.undo(coord({}))
   assert.equal(undo.status, 409)
-  assert.equal(undo.message, '会话进行中，结束后才能撤销。')
+  assert.deepEqual([undo.code, undo.params], ['running-undo', undefined])
   assert.equal(summaryReads, 0)
 })
 
@@ -248,7 +249,7 @@ test('撤销回退（一处、回退时写回去的行又被改过）：找不�
   const result = await service.undo(coord({}))
   assert.equal(result.status, 409)
   assert.equal(result.reason, 'undo-changed')
-  assert.equal(result.message, '无法撤销回退：回退后 a.ts 已被修改，未找到回退时写回的行。')
+  assert.deepEqual([result.code, result.params], ['undo-lines-missing', { file: 'a.ts' }])
   assert.equal(await readFile(file, 'utf8'), 'l1\n改过的\nl3\n')
 })
 
@@ -261,7 +262,7 @@ test('撤销回退（整个文件、回退后又改过）：整文件核对不�
   const result = await service.undo(coord({ hunkIndex: null }))
   assert.equal(result.status, 409)
   assert.equal(result.reason, 'undo-changed')
-  assert.equal(result.message, '无法撤销回退：回退后 a.ts 已被修改。')
+  assert.deepEqual([result.code, result.params], ['undo-modified', { file: 'a.ts' }])
   assert.equal(await readFile(file, 'utf8'), 'l1\nl2\nl3\n又改的\n')
 })
 
@@ -319,14 +320,14 @@ test('state：回答这一轮已回退的坐标，撤销以后少一条', async 
   assert.deepEqual(await service.state({ sessionId: 's1', seq: 3 }), {
     ok: true,
     reverts: [
-      { fileIndex: 0, hunkIndex: 0, display: 'a.ts', description: '第 1–4 行这一处' },
-      { fileIndex: 0, hunkIndex: 1, display: 'a.ts', description: '第 6–8 行这一处' },
+      { fileIndex: 0, hunkIndex: 0, display: 'a.ts', description: '第 1–4 行这一处', range: { start: 1, end: 4 } },
+      { fileIndex: 0, hunkIndex: 1, display: 'a.ts', description: '第 6–8 行这一处', range: { start: 6, end: 8 } },
     ],
   })
   await service.undo(coord({ hunkIndex: 0 }))
   assert.deepEqual(await service.state({ sessionId: 's1', seq: 3 }), {
     ok: true,
-    reverts: [{ fileIndex: 0, hunkIndex: 1, display: 'a.ts', description: '第 6–8 行这一处' }],
+    reverts: [{ fileIndex: 0, hunkIndex: 1, display: 'a.ts', description: '第 6–8 行这一处', range: { start: 6, end: 8 } }],
   })
 })
 
@@ -334,7 +335,7 @@ test('从没有记录的空状态撤销回退：按没有这条记录回答', as
   const { service } = await setup()
   const result = await service.undo(coord({}))
   assert.equal(result.status, 404)
-  assert.equal(result.message, '未找到该回退记录。')
+  assert.deepEqual([result.code, result.params], ['no-record', undefined])
 })
 
 test('末行没有换行的文件：核对按行归一，回退写回补上换行，撤销回退原样回来', async () => {
@@ -359,7 +360,7 @@ test('读文件失败：原因带上出错信息，不动文件', async () => {
   const result = await service.revert(coord({}))
   assert.equal(result.status, 500)
   assert.equal(result.reason, 'read-failed')
-  assert.equal(result.message, '读取 a.ts 失败：不许读')
+  assert.deepEqual([result.code, result.params], ['read-failed', { file: 'a.ts', reason: '不许读' }])
 })
 
 test('写文件失败：回退失败，刚存的记录收走（撤销回退时不会撞上残记录）', async () => {
@@ -407,4 +408,231 @@ test('撤销回退不动已有文件的权限：改内容不重设权限位', as
   await service.undo(coord({}))
   assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
   assert.equal((await stat(file)).mode & 0o777, 0o640)
+})
+
+test('FW2-21 回退记录落盘期间被编辑，拒绝覆盖或删除', async () => {
+  for (const added of [false, true]) {
+    const diff = added ? { ...EDIT_DIFF, before: false, hunks: [{ newStart: 1, oldStart: 0, lines: ['+l1', '+L2', '+l3'] }] } : EDIT_DIFF
+    const { service, workspace, store } = await setup(summaryOf, { 0: diff })
+    const file = join(workspace, 'a.ts')
+    await writeFile(file, 'l1\nL2\nl3\n')
+    const save = store.save
+    store.save = async record => { await save(record); await writeFile(file, 'newer') }
+    const result = await service.revert(coord({ hunkIndex: null }))
+    assert.equal(result.status, 409)
+    assert.equal(await readFile(file, 'utf8'), 'newer')
+    assert.deepEqual(await store.list('s1', 3), [])
+  }
+})
+
+test('FW2-22 重复片段不允许同一坐标执行两次或跳过手改', async () => {
+  for (const edit of [false, true]) {
+    const { workspace, service } = await setup(summaryOf, { 0: EDIT_DIFF })
+    const file = join(workspace, 'a.ts')
+    const original = ['l1', edit ? 'user' : 'L2', 'l3', 'mid', 'l1', 'L2', 'l3', ''].join('\n')
+    await writeFile(file, original)
+    if (!edit) assert.ok((await service.revert(coord({}))).ok)
+    assert.equal((await service.revert(coord({}))).status, 409)
+    if (!edit) assert.ok((await service.undo(coord({}))).ok)
+    assert.equal(await readFile(file, 'utf8'), original)
+  }
+})
+
+test('FW2-24 轮次结束后出现非法 UTF-8，局部回退和撤销均保留原字节', async () => {
+  const { workspace, service, store } = await setup(summaryOf, { 0: EDIT_DIFF })
+  const file = join(workspace, 'a.ts')
+  for (const op of ['revert', 'undo']) {
+    if (op === 'undo') {
+      await writeFile(file, 'l1\nL2\nl3\n')
+      assert.ok((await service.revert(coord())).ok)
+    }
+    const bytes = Buffer.concat([Buffer.from('l1\n' + (op === 'undo' ? 'l2' : 'L2') + '\nl3\n'), Buffer.of(255, 10)])
+    await writeFile(file, bytes)
+    assert.equal((await service[op](coord())).ok, false)
+    assert.deepEqual(await readFile(file), bytes)
+    assert.equal(Boolean(await store.load(coord())), op === 'undo')
+  }
+})
+
+test('FW2-26 回退和撤销沿用当前权限而不受掩码影响', { skip: process.platform === 'win32' }, async () => {
+  for (const whole of [true, false]) {
+    const { service, workspace } = await setup(summaryOf, { 0: EDIT_DIFF })
+    const file = join(workspace, 'a.ts'), item = coord({ hunkIndex: whole ? null : 0 })
+    await writeFile(file, 'l1\nL2\nl3\n')
+    await chmod(file, 0o755)
+    const mask = process.umask(0o077)
+    try { assert.ok((await service.revert(item)).ok) } finally { process.umask(mask) }
+    assert.equal((await stat(file)).mode & 0o777, 0o755)
+    if (!whole) await writeFile(file, 'add\nl1\nl2\nl3\n')
+    await chmod(file, 0o600)
+    assert.ok((await service.undo(item)).ok)
+    assert.equal((await stat(file)).mode & 0o777, 0o600)
+  }
+})
+
+test('FW2-28 记录写成后运行或取消阻止写回，撤销同样复核', async () => {
+  for (const how of ['abort', 'running', 'undo']) {
+    let running = false
+    const ctl = new AbortController()
+    const { workspace, store, service } = await setup(summaryOf, { 0: EDIT_DIFF }, { isRunning: () => running })
+    const file = join(workspace, 'a.ts')
+    await writeFile(file, 'l1\nL2\nl3\n')
+    const save = store.save
+    store.save = async r => { await save(r); if (how === 'abort') ctl.abort(); if (how === 'running') running = true }
+    const result = await service.revert(coord(), ctl.signal)
+    if (how === 'undo') {
+      const load = store.load
+      store.load = async c => { const item = await load(c); ctl.abort(); return item }
+      assert.equal((await service.undo(coord(), ctl.signal)).ok, false)
+      assert.equal(await readFile(file, 'utf8'), 'l1\nl2\nl3\n')
+    } else {
+      assert.equal(result.ok, false)
+      assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
+      assert.equal(await store.load(coord()), undefined)
+    }
+  }
+})
+
+test('FW2-29 空文件和缺失路径不可互换', async () => {
+  for (const after of [true, false]) {
+    const diff = { ...EDIT_DIFF, after, hunks: [{ oldStart: 1, newStart: 1, lines: ['-old'] }] }
+    const { service, workspace } = await setup(summaryOf, { 0: diff })
+    const file = join(workspace, 'a.ts')
+    if (!after) await writeFile(file, '')
+    for (const hunkIndex of [0, null]) assert.equal((await service.revert(coord({ hunkIndex }))).status, 409)
+    if (after) await assert.rejects(readFile(file), { code: 'ENOENT' })
+    else assert.equal(await readFile(file, 'utf8'), '')
+  }
+})
+
+test('FW2-30 存储竞争失败不删胜者的撤销记录', async () => {
+  const { service, workspace, store } = await setup(summaryOf, { 0: EDIT_DIFF })
+  const file = join(workspace, 'a.ts')
+  await writeFile(file, 'l1\nL2\nl3\n')
+  const save = store.save
+  store.save = async record => {
+    await save({ ...record, description: 'winner', operationId: 'winner' })
+    return save(record)
+  }
+  assert.equal((await service.revert(coord())).ok, false)
+  assert.equal((await store.load(coord()))?.description, 'winner')
+  assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
+})
+
+test('FW2-31 撤销写完后记录清理失败不允许再执行', async () => {
+  const { service, workspace, store } = await setup(summaryOf, { 0: EDIT_DIFF })
+  const file = join(workspace, 'a.ts')
+  await writeFile(file, 'l1\nL2\nl3\n')
+  assert.ok((await service.revert(coord())).ok)
+  store.remove = async () => { throw new Error('cleanup') }
+  const result = await service.undo(coord())
+  assert.ok(result.ok)
+  assert.ok(result.cleanupFailed)
+  assert.deepEqual((await service.state(coord())).reverts, [])
+  assert.equal(await store.load(coord()), undefined)
+  assert.equal((await service.undo(coord())).status, 404)
+  assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
+})
+
+test('FW2-32 同目录较长文件名可回退和撤销', async () => {
+  const name = 'x'.repeat(225)
+  const { workspace, service } = await setup(cwd => ({ ...summaryOf(cwd), files: [row(name, name)] }), { 0: { ...EDIT_DIFF, path: name } })
+  const file = join(workspace, name)
+  await writeFile(file, 'l1\nL2\nl3\n')
+  assert.equal((await service.revert(coord())).ok, true)
+  assert.equal((await service.undo(coord())).ok, true)
+  assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
+})
+
+test('FW2-31 记录目录暂不可写时已撤销的坐标不再可执行，恢复权限后只补清理', { skip: process.getuid?.() === 0 }, async () => {
+  const { service, workspace, store, records } = await setup(summaryOf, { 0: EDIT_DIFF })
+  const file = join(workspace, 'a.ts'), dir = join(records, 's1')
+  await writeFile(file, 'l1\nL2\nl3\n')
+  assert.ok((await service.revert(coord())).ok)
+  await chmod(dir, 0o500)
+  try {
+    const result = await service.undo(coord())
+    assert.ok(result.ok && result.cleanupFailed)
+    assert.deepEqual((await service.state(coord())).reverts, [])
+    assert.equal(await createRevertStore(records).load(coord()), undefined)
+    assert.equal((await service.undo(coord())).status, 404)
+  } finally { await chmod(dir, 0o700) }
+  assert.equal(await store.load(coord()), undefined)
+  assert.equal(await createRevertStore(records).load(coord()), undefined)
+  assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
+})
+
+for (const edge of ['first', 'last']) {
+  for (const op of ['revert', 'whole', 'undo']) test('FW2-22 补 原位置冲突不改另一处重复段 ' + edge + '/' + op, async () => {
+    const first = edge === 'first', start = first ? 1 : 6
+    const lines = first ? ['-old', '+new', ' a', ' b', ' c'] : [' a', ' b', ' c', '-old', '+new']
+    const hunk = { oldStart: start, newStart: start, oldLines: 4, newLines: 4, lines }
+    const { service, workspace } = await setup(summaryOf, { 0: { ...EDIT_DIFF, hunks: [hunk] } })
+    const file = join(workspace, 'a.ts')
+    const duplicate = op === 'undo' ? 'old' : 'new'
+    const text = word => first ? [word, 'a','b','c','gap',duplicate,'a','b','c',''].join('\n')
+      : ['a','b','c',duplicate,'gap','a','b','c',word,''].join('\n')
+    if (op === 'undo') {
+      await writeFile(file, text('new'))
+      assert.ok((await service.revert(coord())).ok)
+    }
+    await writeFile(file, text('user'))
+    const result = op === 'undo' ? await service.undo(coord()) : await service.revert(coord(op === 'whole' ? { hunkIndex: null } : {}))
+    assert.equal(result.status, 409)
+    assert.equal(await readFile(file, 'utf8'), text('user'))
+  })
+}
+
+test('FW2-31 补 两层记录目录均不可写时不开始撤销，恢复后仅能执行一次', { skip: process.getuid?.() === 0 }, async () => {
+  const { service, workspace, records } = await setup(summaryOf, { 0: EDIT_DIFF })
+  const path = join(workspace, 'a.ts'), dir = join(records, 's1')
+  await writeFile(path, 'l1\nL2\nl3\n')
+  assert.ok((await service.revert(coord())).ok)
+  await chmod(dir, 0o500)
+  await chmod(records, 0o500)
+  try {
+    const result = await service.undo(coord())
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'write-failed')
+    assert.equal(await readFile(path, 'utf8'), 'l1\nl2\nl3\n')
+    assert.ok(await createRevertStore(records).load(coord()))
+  } finally {
+    await chmod(records, 0o700)
+    await chmod(dir, 0o700)
+  }
+  assert.equal((await service.undo(coord())).ok, true)
+  assert.equal(await readFile(path, 'utf8'), 'l1\nL2\nl3\n')
+  assert.equal(await createRevertStore(records).load(coord()), undefined)
+})
+
+test('FW2-31 补 撤销写回后移除与改名同时失败，新实例仍不执行已用记录', async () => {
+  const { service, workspace, store, records } = await setup(summaryOf, { 0: EDIT_DIFF })
+  const path = join(workspace, 'a.ts')
+  await writeFile(path, 'l1\nL2\nl3\n')
+  assert.ok((await service.revert(coord())).ok)
+  store.remove = store.retire = async () => { throw new Error('write failure') }
+  assert.ok((await service.undo(coord())).cleanupFailed)
+  assert.equal(await createRevertStore(records).load(coord()), undefined)
+  assert.equal((await service.undo(coord())).status, 404)
+  assert.equal(await readFile(path, 'utf8'), 'l1\nL2\nl3\n')
+})
+
+for (const changed of [false, true]) test('FW2-31 补 意外退出后核对撤销前后指纹 ' + changed, async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { service, workspace, records } = await setup(summaryOf, { 0: EDIT_DIFF })
+  const path = join(workspace, 'a.ts')
+  await writeFile(path, 'l1\nL2\nl3\n')
+  assert.ok((await service.revert(coord())).ok)
+  const url = new URL('../lib/review/store.js', import.meta.url).href
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    const store = (await import(process.argv[1])).createRevertStore(process.argv[2])
+    const record = await store.load(JSON.parse(process.argv[3]))
+    await store.beginUndo(record, record.after, record.before)
+    process.exit(0)
+  `, url, records, JSON.stringify(coord())])
+  if (changed) await writeFile(path, 'l1\nL2\nl3\n')
+  const reopened = createRevertStore(records)
+  assert.equal(Boolean(await reopened.load(coord())), !changed)
+  assert.equal((await service.undo(coord())).ok, !changed)
+  assert.equal(await readFile(path, 'utf8'), 'l1\nL2\nl3\n')
 })

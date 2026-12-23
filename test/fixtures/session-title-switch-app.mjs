@@ -33,7 +33,7 @@ const { Context } = await import(asar('@deepseek-ai/cordis/lib/index.js'))
 const { default: Loader, Group } = await import(asar('@deepseek-ai/cordis-plugin-loader/lib/index.js'))
 const { default: Include } = await import(asar('@deepseek-ai/cordis-plugin-include/lib/index.js'))
 const { default: SessionTitleService } = await import(asar('@deepseek-ai/dsh-session-title/lib/index.js'))
-const yaml = await import(asar('js-yaml/index.js'))
+const include = await import(asar('@deepseek-ai/cordis-plugin-include/lib/index.js'))
 
 const OURS = 'dsh-session-title-headtail'
 const OFFICIAL = 'session-title-first-prompt-llm'
@@ -76,7 +76,7 @@ const BASE = [
 function workbenchPatches(disabledAtBoot, mixed) {
   const local = file => pathToFileURL(join(repo, 'lib', file)).href
   const names = { '@miint-sunny/dsh-workbench/bundle-guard': local('bundle-guard.js'), '@miint-sunny/dsh-workbench/session-title': local('session-title.js') }
-  return yaml.load(readFileSync(join(repo, 'cordis.patch.yml'), 'utf8')).map(layer => {
+  return include.parseEntryYaml(readFileSync(join(repo, 'cordis.patch.yml'), 'utf8')).map(layer => {
     if (!layer.insert) return layer
     const rows = layer.id === 'dsh-workbench-bundle' ? layer.insert.filter(row => row.id === ROW) : layer.insert
     return { ...layer, insert: rows.map(row => ({ ...row, name: names[row.name] ?? row.name, ...row.id === ROW && disabledAtBoot ? { disabled: true } : {} })) }
@@ -102,7 +102,7 @@ async function run(name, { disabledAtBoot = false, mixed = false, steps }) {
   ctx.loader.builtins.include = Include
   ctx.loader.builtins.group = Group
   const file = join(dir, `${name}.yml`)
-  writeFileSync(file, yaml.dump(BASE))
+  writeFileSync(file, include.stringifyEntryYaml(BASE))
   await ctx.loader.create({ name: 'cordis:include', config: { path: pathToFileURL(file).href, patches: workbenchPatches(disabledAtBoot, mixed) } })
   await ctx.loader.await()
   const entry = id => [...ctx.loader.entries()].find(item => item.options.id === id)

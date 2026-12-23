@@ -76,7 +76,7 @@ function fakeClient(available) {
           return () => { entry.disposed = true }
         },
       },
-      remote: { $on: (name, fn) => add(remote, name, fn) },
+      remote: { $on: (name, fn) => add(remote, name, fn), models: { catalog: async () => ({ ok: true, value: { groups: [] } }) } },
       configForms: { describe: () => ({ ensure: async () => {}, getSnapshot: () => ({}), subscribe: () => () => {} }) },
       settingsSchema: { getPath: () => undefined, hasPath: () => false },
       disposeAll() { for (const dispose of disposers.splice(0).reverse()) dispose() },
@@ -88,7 +88,7 @@ function fakeClient(available) {
 
 const PUSHED = ['settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated', 'llm/adapters-updated']
 
-test('功能清单有 model-settings 时挂上设置页：id models、priority -1、order 10，盖住 DSH 自带的模型页', () => {
+test('功能清单有 model-settings 时挂上设置页：复用 DSH 模型页声明的子插槽并盖住页面', () => {
   const { globals } = browser()
   const client = loadClient(CLIENT, globals)
   const fake = fakeClient(new Set(client.get('MODEL_SETTINGS_INJECT')))
@@ -96,7 +96,27 @@ test('功能清单有 model-settings 时挂上设置页：id models、priority -
   const sections = fake.sections.filter(entry => entry.info.name === 'settings.section')
   assert.equal(sections.length, 1)
   assert.deepEqual({ id: sections[0].info.id, priority: sections[0].info.priority, order: sections[0].info.order }, { id: 'models', priority: -1, order: 10 })
+  assert.equal(sections[0].info.children, undefined)
   dispose()
+})
+
+test('provider-card extensions dispatch by their settings namespace and receive configured row state', () => {
+  const client = loadClient(CLIENT)
+  const calls = []
+  const renderSlot = (...args) => { calls.push(args); return { type: 'extension', args } }
+  const row = {
+    entry: { provider: 'gateway-route', displayName: 'Gateway', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'gateway-route'] },
+    configured: true,
+    credentialChecks: { GATEWAY_API_KEY: { configured: true } },
+  }
+  const extension = client.get('providerCardSlot')(renderSlot, row)
+  assert.equal(extension.type, 'extension')
+  assert.equal(calls[0][0], 'settings.models.provider-card')
+  assert.equal(calls[0][1].provider, row.entry)
+  assert.equal(calls[0][1].configured, true)
+  assert.equal(calls[0][1].keyConfigured, true)
+  assert.deepEqual(calls[0][2], { entryKey: 'llm-pi-ai' })
+  assert.equal(client.get('providerCardSlot')(renderSlot, { ...row, entry: { provider: 'n/a', settingsNs: '' } }), null)
 })
 
 test('撤下这一行：设置页注销、样式表移除、导航去重的 MutationObserver 断开，四个推送刷新和 connection/reset 的监听都撤掉', () => {
@@ -121,6 +141,8 @@ test('模型设置独有的服务只进这一行的子 fiber，不进工作台�
   const client = loadClient(CLIENT)
   const shared = client.get('INJECT')
   const own = client.get('MODEL_SETTINGS_INJECT')
+  assert.ok(own.includes('remote.models'))
+  assert.equal(own.includes('remote.session'), false)
   assert.deepEqual(EXCLUSIVE.filter(name => shared.includes(name)), [])
   assert.deepEqual(EXCLUSIVE.filter(name => !own.includes(name)), [])
   // 依赖不全（比如 DSH 没有 configForms）时子 fiber 不挂，撤销也照常。
@@ -128,6 +150,12 @@ test('模型设置独有的服务只进这一行的子 fiber，不进工作台�
   const dispose = client.get('FEATURE_UI')['model-settings']({ ctx: fake.root })
   assert.equal(fake.sections.length, 0)
   dispose()
+})
+
+test('重试错误码词典包含 INVALID_TOOL_ARGUMENTS 的中英文标签', () => {
+  const client = loadClient(CLIENT)
+  assert.equal(client.get('MODEL_SETTINGS_ZH').retryCodeInvalidToolArguments, '工具参数无效')
+  assert.equal(client.get('MODEL_SETTINGS_EN').retryCodeInvalidToolArguments, 'Invalid tool arguments')
 })
 
 test('页面的接口调用走 /api/dsh-workbench.model-settings.*，凭据名的规则在网页包里只有一份（lib/model-settings/key-ref.js）', async () => {
@@ -148,4 +176,24 @@ test('页面的接口调用走 /api/dsh-workbench.model-settings.*，凭据名�
   const { deriveKeyRef } = await import('../lib/model-settings/key-ref.js')
   assert.equal(deriveKeyRef('minimax-cn'), 'MINIMAX_CN_API_KEY')
   assert.equal(client.get('deriveKeyRef')('minimax-cn'), 'MINIMAX_CN_API_KEY')
+})
+
+test('FW3-46 导航首项消失后恢复剩余项原样式', () => {
+  const first = { textContent: 'Models', style: {}, dataset: {} }
+  const last = { ...first, style: { display: 'flex' }, dataset: {} }
+  const buttons = [first, last]
+  const panel = { querySelector: () => ({ querySelectorAll: () => buttons }) }
+  const env = browser()
+  env.globals.document.querySelector = () => panel
+  let scan, dispose
+  env.globals.requestAnimationFrame = fn => { scan = fn; return 1 }
+  const client = loadClient(CLIENT, env.globals)
+  client.get('hideDuplicateNav')({ effect: fn => { dispose = fn() } }, () => 'Models')
+  scan()
+  assert.equal(last.style.display, 'none')
+  buttons.shift()
+  scan()
+  assert.equal(last.style.display, 'flex')
+  assert.equal(last.dataset.dmsHidden, undefined)
+  dispose()
 })

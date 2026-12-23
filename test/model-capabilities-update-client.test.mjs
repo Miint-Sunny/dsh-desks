@@ -345,14 +345,14 @@ test('入口 A：来源标签写明这次用的是哪一份——现抓成功才
     await page.open()
     return page.notes()
   }
-  assert.ok((await source({ ok: true, data: LIVE_DATA })).includes(`能力数据 · ${date} · 现抓`))
-  assert.ok((await source(failure, { ok: true, data: LIVE_DATA })).includes(`${date} 现抓的缓存`))
-  assert.ok((await source(failure, { ok: true, data: BUNDLED_DATA })).includes('随包（12-10）'))
+  assert.ok((await source({ ok: true, data: LIVE_DATA })).includes(`模型能力参数 · ${date} · 实时获取`))
+  assert.ok((await source(failure, { ok: true, data: LIVE_DATA })).includes(`${date} 实时数据的缓存`))
+  assert.ok((await source(failure, { ok: true, data: BUNDLED_DATA })).includes('安装包内的版本（12-10）'))
   // 连当前生效的数据都读不到：照随包的那一份算。
-  assert.ok((await source(failure, { ok: false, message: 'HTTP 500' })).includes(`随包（${bundledDate}）`))
-  assert.ok((await source({ ok: true, data: LIVE_DATA }, undefined, MODEL_SETTINGS_EN)).includes(`Capability data · ${date} · fetched now`))
-  assert.ok((await source(failure, { ok: true, data: LIVE_DATA }, MODEL_SETTINGS_EN)).includes(`${date} cache from an earlier fetch`))
-  assert.ok((await source(failure, { ok: true, data: BUNDLED_DATA }, MODEL_SETTINGS_EN)).includes('Bundled (12-10)'))
+  assert.ok((await source(failure, { ok: false, message: 'HTTP 500' })).includes(`安装包内的版本（${bundledDate}）`))
+  assert.ok((await source({ ok: true, data: LIVE_DATA }, undefined, MODEL_SETTINGS_EN)).includes(`Model capability data · ${date} · fetched live`))
+  assert.ok((await source(failure, { ok: true, data: LIVE_DATA }, MODEL_SETTINGS_EN)).includes(`Cache of live data from ${date}`))
+  assert.ok((await source(failure, { ok: true, data: BUNDLED_DATA }, MODEL_SETTINGS_EN)).includes('Included with the installation (12-10)'))
 })
 
 test('入口 A：全部已经一致时只写「没有变更。」，底栏只有「关闭」，不写任何设置', async (t0) => {
@@ -405,8 +405,11 @@ test('入口 A：还在用安装包自带模型目录的提供商，模型行向
   ])
   await page.clickFooter('capApply {"count":3}')
   assert.deepEqual(page.calls.find(call => call[0] === 'write')[2], [{
-    op: 'set', path: ['providers', 'deepseek', 'models'],
-    value: [{ id: 'relay-chat', contextWindow: 1000000, input: ['text', 'image'], reasoningEfforts: { low: 'low' } }],
+    op: 'set', path: ['providers', 'deepseek', 'modelOverrides', 'relay-chat', 'contextWindow'], value: 1000000,
+  }, {
+    op: 'set', path: ['providers', 'deepseek', 'modelOverrides', 'relay-chat', 'input'], value: ['text', 'image'],
+  }, {
+    op: 'set', path: ['providers', 'deepseek', 'modelOverrides', 'relay-chat', 'reasoningEfforts'], value: { low: 'low' },
   }])
 })
 
@@ -511,6 +514,12 @@ function openDetail(t0, { user = {}, value = {}, discover, catalogProtocols, ref
   }
   return {
     client, react, calls, button, modal, footer,
+    async revise(user) {
+      const next = { ...namespace, revision: namespace.revision + 1, user, value: user }
+      snapshot.namespaces.set(next.ns, next)
+      react.update(react.React.createElement(client.get('ProviderDetail'), { app, go() {}, snapshot, row, namespace: next }))
+      await react.settle()
+    },
     rows: () => react.all(node => node.props.className === 'dms-crow').map(textOf),
     notes: () => react.all(node => typeof node.props.className === 'string' && /dms-(note|cgmeta|cgname)\b/.test(node.props.className)).map(textOf),
     entries: () => react.all(node => node.type === 'ui.Button' && textOf(node) === 'capUpdate').length,
@@ -624,8 +633,11 @@ test('入口 B：还在用安装包自带模型目录时，确认后目录变成
   assert.deepEqual(page.editor().props.rows, [{ id: 'relay-chat', contextWindow: 1000000, input: ['text', 'image'], reasoningEfforts: { low: 'low' } }])
   await page.save()
   assert.deepEqual(page.calls.find(call => call[0] === 'write')[2], [{
-    op: 'set', path: ['providers', 'deepseek', 'models'],
-    value: [{ id: 'relay-chat', contextWindow: 1000000, input: ['text', 'image'], reasoningEfforts: { low: 'low' } }],
+    op: 'set', path: ['providers', 'deepseek', 'modelOverrides', 'relay-chat', 'contextWindow'], value: 1000000,
+  }, {
+    op: 'set', path: ['providers', 'deepseek', 'modelOverrides', 'relay-chat', 'input'], value: ['text', 'image'],
+  }, {
+    op: 'set', path: ['providers', 'deepseek', 'modelOverrides', 'relay-chat', 'reasoningEfforts'], value: { low: 'low' },
   }])
 })
 
@@ -687,4 +699,73 @@ test('入口 B：安装包目录还没读到时入口先不亮；设置文档只
   const readOnly = openDetail(t0, { writable: false })
   await readOnly.react.settle()
   assert.equal(readOnly.entries(), 0)
+})
+
+test('能力更新清单打开后收到新版本，不能覆盖后来增加的模型', async t => {
+  const model = { id: 'relay-chat', contextWindow: 128000, input: ['text'], maxTokens: 4096 }
+  const user = { providers: { deepseek: { models: [model] } } }
+  const page = openDetail(t, { user, value: user })
+  await page.react.settle()
+  await page.open()
+  await page.revise({ providers: { deepseek: { models: [{ ...model, name: 'updated' }, { id: 'new' }] } } })
+  await page.clickFooter('capApply {"count":3}')
+  assert.deepEqual(page.editor().props.rows.map(m => m.id), ['relay-chat', 'new'])
+  assert.equal(page.saves(), 0)
+})
+
+test('FW3-24 本地草稿被取消后显示推送来的模型列表', async t => {
+  const user = { providers: { deepseek: { models: [{ id: 'old' }] } } }
+  const p = openDetail(t, { user, value: user })
+  await p.react.settle()
+  p.editor().props.onChange([{ id: 'local' }])
+  await p.react.settle()
+  await p.revise({ providers: { deepseek: { models: [{ id: 'remote' }] } } })
+  await p.cancel()
+  assert.equal(p.editor().props.rows[0].id, 'remote')
+})
+
+test('FW3-27 模型菜单按原身份操作，目标消失时关闭菜单', async t => {
+  for (const removed of [false, true]) {
+    const profile = ids => ({ providers: { deepseek: { models: ids.map(id => ({ id })) } } })
+    const user = profile(['one', 'two'])
+    const page = openDetail(t, { user, value: user })
+    await page.react.settle()
+    page.react.fire(page.react.all(n => n.props.className === 'dms-mrow')[1], 'onContextMenu', { clientX: 0, clientY: 1 })
+    await page.react.settle()
+    await page.revise(profile(removed ? ['one'] : ['new', 'one', 'two']))
+    const menus = page.react.all(n => n.type === 'ui.Menu')
+    if (removed) assert.equal(menus.length, 0)
+    else {
+      menus[0].props.onSelect('remove')
+      await page.react.settle()
+      assert.deepEqual(page.editor().props.rows.map(row => row.id), ['new', 'one'])
+    }
+  }
+})
+
+test('FW3-28 初始读取迟到或已取消的更新不能发布旧能力', async t => {
+  const gate = Promise.withResolvers()
+  const client = loadClient(CLIENT, { fetch: () => gate.promise })
+  const store = client.get('createModelsStore')(fakeCtx())
+  const pending = store.loadCapabilities()
+  store.setCapabilities(LIVE)
+  gate.resolve(Response.json(BUNDLED))
+  await pending
+  assert.deepEqual(store.getSnapshot().capabilities, LIVE)
+  const delayed = Promise.withResolvers()
+  const page = openDetail(t, { refresh: delayed.promise })
+  await page.react.settle()
+  await page.open()
+  page.modal().props.onClose()
+  delayed.resolve({ ok: true, data: LIVE_DATA })
+  await page.react.settle()
+  assert.ok(!page.calls.some(([op]) => op === 'set'))
+})
+
+test('FW3-29 同名推理档位参数变化可区分，空值与文本不同', () => {
+  const format = loadClient(CLIENT).get('capabilityValueText')
+  const shown = low => format({ t }, 'reasoningEfforts', { low, high: 'high' })
+  assert.match(shown('small'), /small/)
+  assert.notEqual(shown('small'), shown('low'))
+  assert.notEqual(shown(null), shown('null'))
 })
