@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { parseUsageConfig, priceRows } from '../lib/usage-config.js'
-import { equivalentApiCost } from '../lib/usage-api-cost.js'
+import { equivalentApiCost } from './helpers/api-cost.mjs'
 import { DIGEST_VERSION, digestSession } from '../lib/usage-digest.js'
 import { fixture } from './fixtures/usage/events.mjs'
 import { createCapabilitiesStore } from '../lib/model-settings/capabilities-store.js'
@@ -165,7 +165,7 @@ test('概览与费用路由在返回金额前保存每日价，损坏历史标�
   const scope = { connection: { fetch: { register(route) { registrations.push(route); return () => {} } } } }
   const dispose = applyUsageRoutes(scope, {
     dir, getConfig: () => config, getCapabilities: () => capabilities, now: () => date,
-    store: { refresh: async () => [digest], refreshOne: async () => digest, unreadable: () => 0 },
+    store: { refresh: async () => [digest], unreadable: () => 0 },
   })
   t.after(dispose)
   const call = async (kind, query = '') => {

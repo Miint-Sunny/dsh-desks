@@ -8,6 +8,7 @@
  * 认法和页面相同（companion.js 的 ownCompanion），手写的同形条目不补。
  */
 import { assertNoLegacyPlugin } from '../legacy-plugins.js'
+import { activeProviderConfig, dictionaryRoute } from './provider-config.js'
 import { ownCompanion } from './companion.js'
 
 export const name = '@miint-sunny/dsh-workbench/opencode-session'
@@ -41,7 +42,10 @@ export function apply(ctx) {
   // 每次请求现读 DSH 的设置（同步）：条目在别处被改名、删掉后立刻不再补。
   const profileOf = (route) => {
     try {
-      return ctx.get('settings')?.describe().find(view => view.ns === 'llm-pi-ai')?.value?.providers?.[route]
+      if (!dictionaryRoute(ctx.get('llm')?.listConfigurableProviders?.(), route)) return undefined
+      const config = activeProviderConfig(ctx, 'llm-pi-ai')
+        ?? ctx.get('settings')?.describe().find(view => view.ns === 'llm-pi-ai')?.value
+      return config?.providers?.[route]
     } catch {
       return undefined
     }

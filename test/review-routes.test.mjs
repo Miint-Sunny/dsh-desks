@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { reviewHunkDigest } from '../lib/review/copy.js'
 import { registerReviewRoutes } from '../lib/review/routes.js'
 import { createReviewService } from '../lib/review/service.js'
 import { createRevertStore } from '../lib/review/store.js'
@@ -210,7 +211,8 @@ test('全链路：Request 进、真文件回退和撤销，已回退状态跟着
   const { ctx, routes } = fakeCtx()
   registerReviewRoutes(ctx, service)
   const coord = { sessionId: 'sess-1', seq: 3, fileIndex: 0, hunkIndex: 0 }
-  const revert = await call(routes.get('/api/dsh-workbench.review.revert'), coord)
+  const hunkDigest = reviewHunkDigest(await changes.diff(), 0)
+  const revert = await call(routes.get('/api/dsh-workbench.review.revert'), { ...coord, hunkDigest })
   assert.equal(revert.status, 200)
   assert.equal(await readFile(file, 'utf8'), 'l1\nl2\nl3\n')
   const state = await callState(routes.get('/api/dsh-workbench.review.state'), '?sessionId=sess-1&seq=3')
@@ -218,4 +220,17 @@ test('全链路：Request 进、真文件回退和撤销，已回退状态跟着
   const undo = await call(routes.get('/api/dsh-workbench.review.undo'), coord)
   assert.equal(undo.status, 200)
   assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
+})
+
+test('逐块回退须带有效摘要，整文件和撤销仍只传坐标', async () => {
+  const service = okService(), { ctx, routes } = fakeCtx()
+  registerReviewRoutes(ctx, service)
+  const route = routes.get('/api/dsh-workbench.review.revert')
+  const part = { sessionId: 's1', seq: 1, fileIndex: 0, hunkIndex: 0 }
+  for (const hunkDigest of [undefined, 42, 'malformed']) {
+    assert.equal((await call(route, { ...part, hunkDigest })).status, 400)
+  }
+  const valid = { ...part, hunkDigest: 'a'.repeat(16) }
+  assert.equal((await call(route, valid)).status, 200)
+  assert.deepEqual(service.calls, [['revert', valid]])
 })

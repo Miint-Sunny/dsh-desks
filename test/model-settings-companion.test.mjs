@@ -1,4 +1,4 @@
-/** 模型设置（从 dsh-model-settings 的 test/feat120-companion.test.mjs 搬来，feat#217）。 feat#120：协议混合的提供商（OpenCode Go、OpenRouter）也能加目录外的模型：每种协议一个伴随条目。目录数据是 pi-ai 1.3.0 的真实数据（test/fixtures/model-settings-mixed-catalogs.json）。 */
+/** 模型设置。 协议混合的提供商（OpenCode Go、OpenRouter）也能加目录外的模型：每种协议一个伴随条目。目录数据是 pi-ai 1.3.0 的真实数据（test/fixtures/model-settings-mixed-catalogs.json）。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -95,6 +95,20 @@ test('目录模型的兼容开关：同一协议的目录模型全都一样、DS
   assert.equal('sendSessionAffinityHeaders' in router, false)
 })
 
+test('只继承各协议允许写入且目录内一致的兼容开关', () => {
+  const baseUrl = 'https://opencode.ai/inference/go/google/v1beta'
+  const gemini = { id: 'gemini-4-argon', api: 'google-generative-ai', baseUrl,
+    compat: { thinkingConfig: 'level', requiresToolCallId: true, supportsStrictMode: true } }
+  assert.deepEqual(protocolInfo([gemini]).usable[gemini.api].compat, { supportsStrictMode: true })
+  assert.deepEqual(protocolInfo([gemini, { ...gemini, id: 'other', compat: { supportsStrictMode: false } }]).usable[gemini.api].compat, {})
+  const shared = { requiresNonNullAssistantContent: true, requiresToolsWithToolHistory: true, promptCacheKeyMode: 'enabled' }
+  const threads = { supportsMessageThreads: true, supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: false }
+  const flags = api => protocolInfo([{ api, baseUrl: 'https://relay.example', compat: { ...shared, ...threads, supportsMidConvoEffort: true } }]).usable[api].compat
+  assert.deepEqual(flags('openai-completions'), shared)
+  assert.deepEqual(flags('openai-responses'), { promptCacheKeyMode: 'enabled' })
+  assert.deepEqual(flags('anthropic-messages'), threads)
+})
+
 test('伴随条目的地址只在两个里选：原提供商在自定义设置里写的地址、目录里这种协议的地址；存的不是其中之一就算过时，改成第一个', () => {
   assert.deepEqual(addressChoices('http://relay/router/v1', 'https://openrouter.ai/api'), ['http://relay/router/v1', 'https://openrouter.ai/api'])
   assert.deepEqual(addressChoices(undefined, 'https://openrouter.ai/api'), ['https://openrouter.ai/api'])
@@ -180,6 +194,27 @@ test('OpenCode 的会话头：只给我们建的 opencode、opencode-go 伴随�
   assert.equal(opencodeSessionHeader(() => undefined)({ provider: 'opencode-go--anthropic', sessionId: 's' }, new Headers(), () => new Headers()).get('x-opencode-session'), null)
 })
 
+test('补会话头只查生效的伴随条目，改名后立即停止', async () => {
+  const mod = await import('../lib/model-settings/opencode-session.js')
+  const provider = 'opencode-go--anthropic'
+  const profile = { displayName: 'OpenCode Go（Anthropic Messages）', api: 'anthropic-messages' }
+  const effectiveConfig = { providers: { get: () => ({ [provider]: profile }) } }
+  let handler, projections = 0
+  mod.apply({
+    on(event, fn) { handler = fn },
+    [Symbol.for('cordis.root')]: { loader: { entries: () => [{ options: { id: 'llm-pi-ai' }, fiber: { effectiveConfig } }] } },
+    get: name => name === 'settings' ? { describe() { projections++; return [] } } : undefined,
+  })
+  const run = () => {
+    const headers = new Headers()
+    return handler({ provider, sessionId: 'abc' }, headers, () => headers).get('x-opencode-session')
+  }
+  assert.equal(run(), 'abc')
+  profile.displayName = '另一个条目'
+  assert.equal(run(), null)
+  assert.equal(projections, 0)
+})
+
 test('补会话头是单独的一行插件：apply 把监听注册到 llm-pi-ai/request-headers，从 DSH 的设置读条目', async () => {
   const mod = await import('../lib/model-settings/opencode-session.js')
   const seen = []
@@ -193,6 +228,16 @@ test('补会话头是单独的一行插件：apply 把监听注册到 llm-pi-ai/
   const headers = new Headers()
   seen[0][1]({ provider: 'opencode-go--anthropic', sessionId: 'abc' }, headers, () => headers)
   assert.equal(headers.get('x-opencode-session'), 'abc')
+  const get = ctx.get
+  const provider = 'opencode-go--anthropic'
+  const row = { provider, settingsNs: 'external', settingsPath: [] }
+  ctx.get = name => name === 'llm' ? { listConfigurableProviders: () => [row] } : get(name)
+  const owned = new Headers()
+  seen[0][1]({ provider, sessionId: 'abc' }, owned, () => owned)
+  assert.equal(owned.has('x-opencode-session'), false)
+  Object.assign(row, { settingsNs: 'llm-pi-ai', settingsPath: ['providers', provider] })
+  seen[0][1]({ provider, sessionId: 'abc' }, owned, () => owned)
+  assert.equal(owned.get('x-opencode-session'), 'abc')
   // 模型设置那一行（lib/model-settings/index.js 要 import DSH 的包，测试里加载不了）不注册这个监听；两行都在工作台的 cordis.patch.yml 里，各自能开关。
   assert.equal(readFileSync(new URL('../lib/model-settings/index.js', import.meta.url), 'utf8').includes('request-headers'), false)
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
@@ -301,6 +346,7 @@ function snapshotOf(providers, extraRows = [], revision = 3) {
 const PROTOCOLS = { ok: true, mixed: true, keyRef: 'OPENCODE_GO_API_KEY', protocols: INFO, unusable: {}, models: GO }
 function open(t0, snapshot, { ops = {}, row = snapshot.rows[0], fresh, go = () => {}, schemaOps = schema } = {}) {
   const client = loadClient(CLIENT)
+  client.set('useRowDragPreview', () => ({ start() {}, clear: () => true }))
   const calls = []
   const app = {
     t, schema: schemaOps, ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } },
@@ -340,6 +386,76 @@ async function menuOf(react, id) {
   return react.one(node => node.type === 'ui.Menu', '右键菜单').props.items
 }
 const button = (react, label) => react.one(node => node.type === 'ui.Button' && textOf(node) === label, `「${label}」按钮`)
+
+test('获取目录外模型时按该协议已选的地址预填能力', async t => {
+  const models = [{ id: 'original' }]
+  const snapshot = snapshotOf({
+    'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', baseURL: 'https://relay.example/v1' },
+    'opencode-go--anthropic': companionProfile('anthropic-messages', models),
+  }, [companionRow('anthropic-messages', models)])
+  snapshot.capabilities = {
+    modelsDev: { models: { 'qwen3.5-plus': { contextWindow: 1000000, input: ['text', 'image'] } } },
+    endpoints: { narrowed: { 'opencode.ai/inference/go': { 'qwen3.5-plus': { contextWindow: 262144, input: ['text'] } } } },
+  }
+  const { react, client } = open(t, snapshot, { ops: {
+    async discoverLive() { return { ok: true, models: [{ id: 'qwen3.5-plus' }], url: 'https://relay.example/v1/models', at: 0, acceptsUnlisted: false } },
+  } })
+  await react.settle()
+  react.fire(button(react, 'fetchModels'), 'onClick')
+  await react.settle()
+  react.fire(react.one(node => node.props['aria-label'] === 'addModel qwen3.5-plus'), 'onClick')
+  await react.settle()
+  const added = react.instancesOf(client.get('ModelsEditor')).find(item => item.props.heading === 'companionModels').props.rows.at(-1)
+  assert.deepEqual(added, { id: 'qwen3.5-plus', __api: 'anthropic-messages', contextWindow: 262144, input: ['text'] })
+})
+
+test('伴随模型的菜单、方向键与拖动只调整同一协议内的顺序', async t => {
+  const chat = [{ id: 'relay-a' }, { id: 'relay-b' }]
+  const messages = [{ id: 'relay-c' }, { id: 'relay-d' }]
+  const snapshot = snapshotOf({
+    'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+    'opencode-go--openai': companionProfile('openai-completions', chat),
+    'opencode-go--anthropic': companionProfile('anthropic-messages', messages),
+  }, [companionRow('openai-completions', chat), companionRow('anthropic-messages', messages)])
+  const { react, client, calls } = open(t, snapshot)
+  await react.settle()
+  const editor = () => react.instancesOf(client.get('ModelsEditor')).find(item => item.props.heading === 'companionModels').props
+  const ids = () => editor().rows.map(model => model.id)
+  const handle = id => react.one(node => node.props['aria-label'] === 'reorderModel ' + id)
+  const dropOn = async (from, to) => {
+    react.fire(handle(from), 'onDragStart')
+    await react.settle()
+    const target = handle(to).parent
+    const over = react.fire(target, 'onDragOver', { clientY: 0 })
+    await react.settle()
+    react.fire(target, 'onDrop')
+    react.fire(handle(from), 'onDragEnd')
+    await react.settle()
+    return over.defaultPrevented
+  }
+  const items = await menuOf(react, 'relay-c')
+  assert.equal(items.find(item => item.id === 'first').disabled, true)
+  react.one(node => node.type === 'ui.Menu').props.onClose()
+  await react.settle()
+  react.fire(handle('relay-c'), 'onKeyDown', { key: 'ArrowUp' })
+  await react.settle()
+  assert.equal(await dropOn('relay-d', 'relay-a'), false)
+  assert.deepEqual(ids(), ['relay-a', 'relay-b', 'relay-c', 'relay-d'])
+  assert.equal(react.all(node => node.type === 'ui.Button' && textOf(node) === 'save').length, 0)
+  await menuOf(react, 'relay-d')
+  react.one(node => node.type === 'ui.Menu').props.onSelect('first')
+  await react.settle()
+  assert.deepEqual(ids(), ['relay-a', 'relay-b', 'relay-d', 'relay-c'])
+  react.fire(handle('relay-c'), 'onKeyDown', { key: 'ArrowUp' })
+  await react.settle()
+  assert.deepEqual(ids(), ['relay-a', 'relay-b', 'relay-c', 'relay-d'])
+  assert.equal(await dropOn('relay-d', 'relay-c'), true)
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.deepEqual(calls.find(([op]) => op === 'write')[1], [
+    { op: 'set', path: ['providers', 'opencode-go--anthropic', 'models'], value: [messages[1], messages[0]] },
+  ])
+})
 
 test('页面：协议混合的提供商，「仅提供商返回」的行写出要用的协议，「+」和「添加全部」可用；保存时在同一次写入里建伴随条目', async (t0) => {
   const { react, calls } = open(t0, snapshotOf({ 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' } }))
@@ -498,7 +614,7 @@ test('页面：自定义的提供商不认伴随条目；目录里的提供商�
   const snapshot = snapshotOf(providers)
   const { react, calls } = open(t0, snapshot)
   await react.settle()
-  // 协议混合的提供商总有「目录外的模型」这一块（fix#205 起手动「添加模型」在这里），但手写的同形条目不列进来：这一块是空的。
+  // 协议混合的提供商总有「目录外的模型」这一块（手动「添加模型」在这里），但手写的同形条目不列进来：这一块是空的。
   const sections = react.all(node => node.props?.className === 'dms-sec' && textOf(node).startsWith('companionModels'))
   assert.equal(sections.length, 1)
   assert.match(textOf(sections[0]), /companionModelsEmpty/)
@@ -798,7 +914,7 @@ test('删除时配置已删、凭据没能删除：回到列表页，带着写�
   assert.match(list.all(node => node.parent === undefined || node.parent === null).map(textOf).join('|'), /deleteCredentialLeft \{"ref":"OPENCODE_GO_API_KEY"/)
 })
 
-// ---- fix#147：目录外的模型也能设推理等级 ----
+// ---- 目录外的模型也能设推理等级 ----
 /** pi-ai 的 schema 里 reasoningEfforts 是 `false | { [档位]: 参数值 }`；dict 分支的键列出全部档位（官方 store.ts reasoningLevelChoices 读的就是这里）。 */
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 const levelSchema = { ...schema, nodeAtPath: (_root, path) => (path.at(-1) === 'reasoningEfforts'
@@ -810,7 +926,7 @@ const openRow = async (react, id) => {
 }
 const reasoningSwitch = react => react.all(node => node.type === 'ui.Switch' && node.props.label === 'modelReasoning')
 
-test('fix#147 页面：目录外的模型（伴随条目）能打开推理等级，保存时写进那种协议的条目；目录里的模型照官方不给控件', async (t0) => {
+test('页面：目录外的模型（伴随条目）能打开推理等级，保存时写进那种协议的条目；目录里的模型照官方不给控件', async (t0) => {
   const providers = {
     'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [{ id: 'kimi-k3' }] },
     'opencode-go--anthropic': companionProfile('anthropic-messages', [{ id: 'minimax-m3.1-flash' }]),
@@ -839,7 +955,7 @@ test('fix#147 页面：目录外的模型（伴随条目）能打开推理等级
   assert.equal(JSON.stringify(write).includes('__'), false)
 })
 
-test('fix#147 页面：Gemini API 的目录外模型只给 minimal、low、medium、high，参数值等于档位名；只剩 Off 时不让保存', async (t0) => {
+test('Gemini API 的目录外模型可以选 xhigh，初始档位不变，其他模型只剩 Off 时不让保存', async (t0) => {
   const providers = {
     'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' },
     'opencode-go--gemini': companionProfile('google-generative-ai', [{ id: 'gemini-x-preview' }]),
@@ -853,18 +969,34 @@ test('fix#147 页面：Gemini API 的目录外模型只给 minimal、low、mediu
   await react.settle()
   const selects = react.all(node => node.type === 'select' && node.props['aria-label'] === 'modelReasoningLevel')
   assert.deepEqual(selects.map(node => node.props.value), ['low', 'medium', 'high'])
-  assert.deepEqual(selects[0].children.map(option => option.props.value), ['low', 'minimal'])
+  assert.deepEqual(selects[0].children.map(option => option.props.value), ['low', 'minimal', 'xhigh'])
   // 另一行（OpenAI Chat Completions）只写了 Off：报「至少一个 Off 以外的档位」，保存不可点。
   assert.match(pageText(react), /modelReasoningNeedsLevel/)
   assert.equal(button(react, 'save').props.disabled, true)
 })
 
-// ---- feat#288：只走一种协议的提供商，目录外的模型也能设推理等级 ----
+test('已有 Gemini 目录外模型使用 xhigh 时可以只替换密钥', async t => {
+  const models = [{ id: 'gemini-x', reasoningEfforts: { high: 'high', xhigh: 'xhigh' } }]
+  const snapshot = snapshotOf({
+    'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+    'opencode-go--gemini': companionProfile('google-generative-ai', models),
+  }, [companionRow('google-generative-ai', models)])
+  const { react, calls } = open(t, snapshot, { schemaOps: levelSchema })
+  await react.settle()
+  react.fire(react.one(node => node.props.id === 'dms-key-opencode-go'), 'onChange', { target: { value: 'fixture' } })
+  await react.settle()
+  assert.equal(button(react, 'save').props.disabled, false)
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.deepEqual(calls.filter(([op]) => op === 'write' || op === 'store'), [['store', 'OPENCODE_GO_API_KEY']])
+})
+
+// ---- 只走一种协议的提供商，目录外的模型也能设推理等级 ----
 /** 只走一种协议的目录：只有 kimi-k3，协议是 OpenAI Chat Completions。 */
 const SINGLE = { ok: true, mixed: false, keyRef: 'OPENCODE_GO_API_KEY', protocols: { 'openai-completions': INFO['openai-completions'] }, unusable: {}, models: [{ id: 'kimi-k3', api: 'openai-completions' }] }
 const singleOps = { async catalogProtocols() { return SINGLE }, async discoverModels() { return { kind: 'found', models: [{ id: 'kimi-k3', name: 'kimi-k3' }] } } }
 
-test('feat#288 页面：只走一种协议的提供商，目录外的模型在自己的模型列表里也能写推理等级；目录里的模型照旧不给控件', async (t0) => {
+test('页面：只走一种协议的提供商，目录外的模型在自己的模型列表里也能写推理等级；目录里的模型照旧不给控件', async (t0) => {
   const providers = { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [{ id: 'kimi-k3' }, { id: 'minimax-m4' }] } }
   const { react, calls } = open(t0, snapshotOf(providers), { schemaOps: levelSchema, ops: singleOps })
   await react.settle()
@@ -891,7 +1023,7 @@ test('feat#288 页面：只走一种协议的提供商，目录外的模型在�
   assert.equal('reasoningEfforts' in models.find(model => model.id === 'kimi-k3'), false)
 })
 
-test('feat#288 页面：只写了 off 的目录外模型不让保存；协议混合的提供商自己的列表里仍不给控件', async (t0) => {
+test('页面：只写了 off 的目录外模型不让保存；协议混合的提供商自己的列表里仍不给控件', async (t0) => {
   const providers = { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [{ id: 'kimi-k3' }, { id: 'minimax-m4' }] } }
   const single = open(t0, snapshotOf(providers), { schemaOps: levelSchema, ops: singleOps })
   await single.react.settle()
@@ -912,7 +1044,7 @@ test('feat#288 页面：只写了 off 的目录外模型不让保存；协议混
   assert.equal(reasoningSwitch(mixed.react).length, 0)
 })
 
-test('chore#295 页面：读不到目录的协议时，目录外的模型不给推理等级控件（不先放开全部档位）', async (t0) => {
+test('页面：读不到目录的协议时，目录外的模型不给推理等级控件（不先放开全部档位）', async (t0) => {
   const unknownOps = { async catalogProtocols() { return { ok: false, reason: 'noCatalog' } }, async discoverModels() { return { kind: 'found', models: [{ id: 'kimi-k3', name: 'kimi-k3' }] } } }
   const providers = { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [{ id: 'kimi-k3' }, { id: 'minimax-m4' }] } }
   const { react } = open(t0, snapshotOf(providers), { schemaOps: levelSchema, ops: unknownOps })
@@ -921,7 +1053,7 @@ test('chore#295 页面：读不到目录的协议时，目录外的模型不给�
   assert.equal(reasoningSwitch(react).length, 0)
 })
 
-test('FW2-15 伴随配置优先使用已配置的派生名，保留显式引用', async () => {
+test('伴随配置优先使用已配置的派生名，保留显式引用', async () => {
   const profile = {}
   const deps = {
     describeSettings: () => [{ ns: 'llm-pi-ai', value: { providers: { 'opencode-go': profile } } }],

@@ -1,5 +1,5 @@
 /**
- * 「插件正在忙」的登记（feat#270）：别的插件在一轮之外干活时（发消息、重启本机服务等）调 `begin`，干完调它返回的
+ * 「插件正在忙」的登记：别的插件在一轮之外干活时（发消息、重启本机服务等）调 `begin`，干完调它返回的
  * `release`。同一个使用方的几次 `begin` 合并成一个不挂会话的后台任务（`ctx.jobs.start` 不写 owner），任务名是使用方的
  * 名字，原因写进进度文字。DSH 桌面端的退出确认和更新重启检查都数运行中和正在停止的无主任务，所以登记期间两处都会先问。
  *
@@ -16,8 +16,9 @@
  */
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { writeFileAtomicSync } from './atomic-file.js'
 
 /** 任务种类，也是任务 id 的前缀（`busy-<16 位十六进制>`）；任务列表在名字下面显示它。 */
 export const BUSY_JOB_KIND = 'busy'
@@ -176,18 +177,11 @@ export function createBusy({
     }
     const text = JSON.stringify(body)
     if (text === entry.marker) return
-    const file = markerFile(entry.id), temporary = `${file}.tmp-${pid}`
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
-      writeFileSync(temporary, text + '\n', { mode: 0o600 })
-      renameSync(temporary, file)
+      writeFileAtomicSync(markerFile(entry.id), text + '\n', { mode: 0o600 })
       entry.marker = text
     } catch (error) {
-      try {
-        rmSync(temporary, { force: true })
-      } catch {
-        // 记号目录本身用不了（不是目录、没有权限）：临时文件也没写出来，没有可删的。
-      }
       warn(`dsh-workbench/busy: could not write the marker for ${entry.id}: ${error.message}`)
     }
   }

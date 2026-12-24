@@ -1,5 +1,5 @@
 /**
- * 能力数据按需现抓与缓存测试（feat#301 第三步）：
+ * 能力数据按需现抓与缓存测试：
  * 全程用本地假 HTTP 服务器（127.0.0.1:0）和临时目录，不连真网、不碰真实 ~/.dsh。
  */
 import test from 'node:test'
@@ -741,7 +741,7 @@ test('现抓防重定向绕过白名单：302 重定向到其他地址时立即�
   assert.equal(capturedOptions?.redirect, 'error')
 })
 
-test('feat#338 第一步：现抓结果带原厂价并写入同一份缓存，readActiveCapabilities 只读最新缓存且不联网，损坏价格被校验拒绝', async (t) => {
+test('现抓结果带原厂价并写入同一份缓存，readActiveCapabilities 只读最新缓存且不联网，损坏价格被校验拒绝', async (t) => {
   const dir = makeTempDir(t)
   const pricedModelsDev = {
     deepseek: {
@@ -831,7 +831,7 @@ test('feat#338 第一步：现抓结果带原厂价并写入同一份缓存，re
   assert.equal(readActiveCapabilities(dir, bundled).source, 'bundled')
 })
 
-test('返工4 把新随包行并入旧缓存来源快照后，刷新缺报仍保留原厂值', t => {
+test('把新随包行并入旧缓存来源快照后，刷新缺报仍保留原厂值', t => {
   const dir = makeTempDir(t), generated = '2026-12-18', modelId = 'gpt-6.3-astra'
   const url = CAPABILITY_SOURCES.modelsDev
   const oldModels = Object.fromEntries(['alpha', 'beta', 'gamma', 'delta'].map(id => [id, {
@@ -868,7 +868,7 @@ test('返工4 把新随包行并入旧缓存来源快照后，刷新缺报仍保
   assert.deepEqual(refreshed.sourceSnapshots.modelsDev.models[modelId], packagedModels[modelId])
 })
 
-test('返工4 刷新采用新包快照时补存用此前缓存与随包合成的活动表', async t => {
+test('刷新采用新包快照时补存用此前缓存与随包合成的活动表', async t => {
   const dir = makeTempDir(t), modelId = 'gpt-6.3-astra', url = CAPABILITY_SOURCES.modelsDev
   const rows = Object.fromEntries(['alpha', 'beta', 'gamma', 'delta'].map(id => [id, {
     contextWindow: 128000, price: { cur: 'USD', rates: [2, .2, 8], from: 'openai' },
@@ -909,7 +909,7 @@ test('返工4 刷新采用新包快照时补存用此前缓存与随包合成的
   assert.equal(officialPriceFor(modelId, beforeAdopt).rates[0], 6)
 })
 
-test('返工4 实际列出数与保留旧模型集合分开，重复更新只和来源实际数量比', t => {
+test('实际列出数与保留旧模型集合分开，重复更新只和来源实际数量比', t => {
   const limits = { capabilitiesMaxModelDropPercent: 30, capabilitiesMaxPriceRatio: 10, capabilitiesMaxContextRatio: 4 }
   const snapshot = (ids, day, value = 1) => buildCapabilityData({
     openai: { api: 'https://api.openai.com/v1', models: Object.fromEntries(ids.map(id => [id, {
@@ -952,7 +952,7 @@ test('返工4 实际列出数与保留旧模型集合分开，重复更新只和
   }
 })
 
-test('能力缓存建目录和新建临时文件保留系统错误，替换失败报 storage 并清理', async t => {
+test('能力缓存写不进去时报系统错误，不留下临时文件', async t => {
   const root = makeTempDir(t)
   const refresh = dir => {
     const store = createCapabilitiesStore({
@@ -970,11 +970,11 @@ test('能力缓存建目录和新建临时文件保留系统错误，替换失�
     finally { chmodSync(root, 0o700) }
   }
   mkdirSync(join(root, CAPABILITIES_CACHE_FILE))
-  await assert.rejects(refresh(root), { code: 'storage' })
+  await assert.rejects(refresh(root), error => typeof error.syscall === 'string')
   assert.deepEqual(readdirSync(root).sort(), ['file', CAPABILITIES_REFRESH_FILE, CAPABILITIES_CACHE_FILE].sort())
 })
 
-test('FW2-13 畸形推理档位不能覆盖可用缓存', async t => {
+test('畸形推理档位不能覆盖可用缓存', async t => {
   const dir = makeTempDir(t)
   const source = structuredClone(SAMPLE_MODELS_DEV)
   const store = createCapabilitiesStore({ dir, now: () => Date.parse('2099-01-01'),
@@ -988,7 +988,7 @@ test('FW2-13 畸形推理档位不能覆盖可用缓存', async t => {
   assert.equal(store.get().source, 'live')
 })
 
-test('FW2-39 目录来源至少有一个可收录的非空模型标识', () => {
+test('目录来源至少有一个可收录的非空模型标识', () => {
   for (const id of ['', ' ', ':suffix']) {
     assert.throws(() => buildCapabilityData(SAMPLE_MODELS_DEV, { data: [{ id, context_length: 1000 }] },
       { generated: '2026-12-10', minModels: 1 }), { code: 'validation' })

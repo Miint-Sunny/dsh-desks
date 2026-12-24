@@ -2,7 +2,7 @@
  * 收尾框（dsh-workbench/tasks 的网页部分）：画在轮次末尾（conversation.chat.turnTail）其他卡片的最后，
  * 离输入框最近。投影 workbenchWrapUp 给出每一轮的总结、问题和「最新一次还没被回答」。
  *
- * 样子和每轮末尾的其他卡片一样（feat#365）：有问题时标题是问题、说明是总结，下面是选项。
+ * 样子和每轮末尾的其他卡片一样：有问题时标题是问题、说明是总结，下面是选项。
  * 提示词只让模型在有事要用户决定时才收尾；没有问题的多半是旧会话的记录，照旧显示总结和当时列的成果：
  * - 成果里文件、文件夹用 DSH 打开工作区路径的方式（ctx.remote.desktopFiles.open），网页是外部链接
  *   （浏览器打开），其余种类（分支、通过、说明）不能点。
@@ -11,10 +11,34 @@
  *   回答状态按会话记录判断（lib/choice-answer.js），刷新、往上翻旧轮次都一样。点了关闭不在会话记录里，
  *   由这个浏览器自己记（localStorage），记成没选。
  */
+import { TODO_LIST_EN, TODO_LIST_INJECT, TODO_LIST_ZH } from './todo-list.js'
 import { replyMessageText, wrapUpReplyPrefix } from '../../lib/reply-text.js'
-import { ChoiceCard, ChoiceDesc, ChoiceFailure, ChoiceQuestion, mountChoiceStyle } from './choice.js'
+import { ChoiceCard, ChoiceDesc, ChoiceFailure, ChoiceQuestion, mountChoiceStyle, CHOICE_EN, CHOICE_ZH } from './choice.js'
 import { choicePhaseOf } from './choice-model.js'
-import { sendUserMessage } from './features.js'
+import { sendUserMessage, defineFeature, mountSequence } from './features.js'
+
+const WRAPUP_ZH = {
+  'wrap.summary': '这一轮的总结',
+  'wrap.disconnected': '和 DSH 的连接已断开',
+  'wrap.openFailed': '打开失败：{reason}',
+  'wrap.openFailed.unknown': '未知原因',
+  'wrap.toolRow': '收尾',
+  'wrap.close': '关闭',
+  'wrap.other': '输入其他答案',
+  'wrap.send': '发送消息',
+  'next.shortcut': '执行推荐的下一步（输入框为空时）',
+}
+const WRAPUP_EN = {
+  'wrap.summary': 'This turn’s summary',
+  'wrap.disconnected': 'the connection to DSH is down',
+  'wrap.openFailed': 'Open failed: {reason}',
+  'wrap.openFailed.unknown': 'unknown reason',
+  'wrap.toolRow': 'Wrap-up',
+  'wrap.close': 'Close',
+  'wrap.other': 'Enter another answer',
+  'wrap.send': 'Send message',
+  'next.shortcut': 'Run the recommended next step (when the composer is empty)',
+}
 
 /** 浏览器本地记下各会话关掉了哪几轮的收尾框（只是这台浏览器的偏好，存不了也不影响使用）。 */
 const WRAPUP_CLOSED_STORAGE = 'dsh-workbench.wrapup.closed'
@@ -254,7 +278,7 @@ function WrapUpEntry({ app, sessionId, turnNumber, view, setClosedTurns }) {
     keepOptions: true,
     sending,
     live: view.live,
-    onAnswer: choice => { void choose(choice.indexes[0]) },
+    onAnswer: index => { void choose(index) },
   }, phase === 'pending' || phase === 'sending'
     ? h(WrapUpOther, { app, busy: phase === 'sending', sending: sending === otherIndex, onAnswer: choose })
     : null),
@@ -301,3 +325,9 @@ function applyWrapUp(app) {
   ]
   return () => { for (const dispose of disposers.reverse()) dispose() }
 }
+
+defineFeature('tasks', {
+  inject: TODO_LIST_INJECT,
+  zh: { ...TODO_LIST_ZH, ...CHOICE_ZH, ...WRAPUP_ZH }, en: { ...TODO_LIST_EN, ...CHOICE_EN, ...WRAPUP_EN },
+  mount: app => mountSequence(app, applyTodoList, applyWrapUp),
+})

@@ -38,7 +38,7 @@ test('上游代码和 HTTP 状态保存为数据，不保存错误正文', () =>
   retry.data.failure.message='other private text'
   assert.deepEqual(mod.digestSession(source).retryLog.map(x=>[x.why,x.status]), [[null,null]])
 })
-test('feat#273 主请求行的 added：DSH 记下的新增工具，只算给紧接着的那次主请求，恢复和分叉后那一次不算', () => {
+test('主请求行的 added：DSH 记下的新增工具，只算给紧接着的那次主请求，恢复和分叉后那一次不算', () => {
   assert.equal(typeof mod.digestSession, 'function')
   let seq = 0
   const events = []
@@ -113,7 +113,23 @@ test('版本 4 工具结果沿用逐码点累加后的舍入', () => {
   assert.equal(mod.digestSession(source).tools[0].tok, 40)
 })
 
-test('FW1-38 同调用替换工具结果只更新上下文，不新增耗时和错误', () => {
+test('新请求头省略工具列表或列表为空时，只保留工具变更消息的用量', () => {
+  const toolName = 'read'
+  const events = [
+    ['request/header', { reason: 'initial', header: { tools: [{ name: toolName, description: 'x'.repeat(500) }] } }],
+    ['request/header', { reason: 'change', header: {} }],
+    ['developer/message', { message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-removal', toolName }] } }],
+    ['assistant/message', { message: { content: [] }, usage: { inputTokens: 100 } }],
+  ].map(([type, data], seq) => ({ type, data, seq, time: 1000 + seq }))
+  const count = () => mod.digestSession({ session: { id: 's' }, events, inheritedEventCount: 0 }).rows[0].comp.tools
+  const expected = mod.digestSession({ session: { id: 's' }, events: events.slice(2), inheritedEventCount: 0 }).rows[0].comp.tools
+  assert.ok(expected > 0)
+  assert.equal(count(), expected)
+  events[1].data.header.tools = []
+  assert.equal(count(), expected)
+})
+
+test('同调用替换工具结果只更新上下文，不新增耗时和错误', () => {
   const source = fixture()
   const before = mod.digestSession(source)
   const original = source.events.find(event => event.type === 'tool/result')
@@ -122,4 +138,45 @@ test('FW1-38 同调用替换工具结果只更新上下文，不新增耗时和�
       data: { ...original.data, message: { ...original.data.message, content: 'x', isError: true } } }
     assert.deepEqual(mod.digestSession({ ...source, events: [...source.events, next] }).tools, before.tools)
   }
+})
+
+test('裁剪工具结果后再压缩，按可见顺序移除裁剪后的结果并保留尾部', () => {
+  const events = []
+  const add = (type, data, extra = { surfaceOp: 'append' }) => events.push({ type, data, seq: events.length, time: 1000 + events.length, ...extra })
+  const text = value => [{ type: 'text', text: value }]
+  const tool = content => ({ turn: 1, step: 1, message: { role: 'tool', toolCallId: 'c', source: { kind: 'tool', callId: 'c' }, content: text(content) } })
+  add('user/message', { role: 'user', source: { kind: 'user' }, content: text('question') })
+  add('assistant/message', { message: { role: 'assistant', content: [{ type: 'tool-call', name: 'read', id: 'c', arguments: '{}' }] } })
+  add('tool/call', { callId: 'c', name: 'read' }, {})
+  add('tool/result', tool('long result'))
+  add('assistant/message', { message: { role: 'assistant', content: text('answer') } })
+  add('user/message', { role: 'user', source: { kind: 'user' }, content: text('tail') })
+  add('compaction/prune', { shadowedRange: { start: 3, end: 3 }, shadowedSeqs: [3] }, {})
+  add('tool/result', tool('short'), { surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 }, sourceEventSeqs: [3] })
+  add('compaction/start', { turn: null, compactionId: 'a' }, {})
+  add('compaction/summary', { compactionId: 'a', shadowedRange: { start: 0, end: 4 }, shadowedSeqs: [0, 1, 7, 4] }, {})
+  add('user/message', { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'a' }, content: text('sum') },
+    { surfaceOp: { op: 'replace', startSeq: 0, endSeq: 4 }, sourceEventSeqs: [8, 9, 0, 1, 7, 4] })
+  add('compaction/end', { turn: null, compactionId: 'a' }, {})
+  add('assistant/message', { message: { role: 'assistant', content: text('done') }, usage: { inputTokens: 500 } })
+  const result = mod.digestSession({ session: { id: 's' }, inheritedEventCount: 0, events })
+  assert.equal(result.tools.length, 1)
+  const [{ comp }] = result.rows
+  assert.equal(comp.res, 0)
+  assert.ok(comp.msg > 0 && comp.comp > 0)
+})
+
+test('按选择事件更新请求和会话的预设，分叉继承选择，旧日志沿用会话头', () => {
+  const session = { id: 's', agentPreset: 'old' }
+  const request = { type: 'assistant/message', time: 1001, seq: 2, data: { message: { content: [] }, usage: { inputTokens: 20 } } }
+  const selection = { type: 'agent-preset/selected', time: 1000, seq: 0, data: { agentPreset: 'standard' } }
+  const events = [selection, { type: 'session/end-seed', seq: 1, data: {} }, request]
+  for (const inheritedEventCount of [0, 1]) {
+    const d = mod.digestSession({ session, events, inheritedEventCount })
+    assert.equal(d.session.preset, 'standard')
+    assert.deepEqual(d.rows.map(row => row.preset), ['standard'])
+  }
+  const old = mod.digestSession({ session, events: [request], inheritedEventCount: 0 })
+  assert.equal(old.session.preset, 'old')
+  assert.equal(old.rows[0].preset, 'old')
 })

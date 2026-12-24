@@ -726,7 +726,7 @@ for (const [scope, mask] of [['unstaged', 0o022], ['unstaged', 0o077], ['uncommi
   })
 }
 
-for (const op of ['stage', 'unstage', 'revert']) test('FW2-1 重复上下文中只改第二块 ' + op, async () => {
+for (const op of ['stage', 'unstage', 'revert']) test('重复上下文中只改第二块 ' + op, async () => {
   const { repo, base, service } = await writeFixture()
   const rows = ['start', ...Array(48).fill('same'), 'end']
   rows[9] = "separator"
@@ -749,7 +749,7 @@ for (const op of ['stage', 'unstage', 'revert']) test('FW2-1 重复上下文中�
   assert.equal(actual.split('\n').indexOf('target'), op === 'stage' ? 20 : 30)
 })
 
-test('FW2-3 单独暂存替代目录的普通文件不能移除原索引子项', async () => {
+test('单独暂存替代目录的普通文件不能移除原索引子项', async () => {
   const { repo, service, base } = await writeFixture()
   const item = join(repo, 'item')
   await mkdir(item)
@@ -766,7 +766,7 @@ test('FW2-3 单独暂存替代目录的普通文件不能移除原索引子项',
   assert.equal((await service.stage({ ...base, scope, version: diff.version, path: 'a.txt' })).ok, true)
 })
 
-test('FW2-4 意向添加不计入暂存差异，回退撤销仍为意向添加', async () => {
+test('意向添加不计入暂存差异，回退撤销仍为意向添加', async () => {
   const { service, repo, base } = await writeFixture()
   await write(join(repo, 'f'), 'foo')
   await mustGit(repo, ['add', '-N', 'f'])
@@ -780,7 +780,7 @@ test('FW2-4 意向添加不计入暂存差异，回退撤销仍为意向添加',
   assert.deepEqual(staged.files, [])
 })
 
-test('FW2-5 空行上下文配置不截断差异', async () => {
+test('空行上下文配置不截断差异', async () => {
   const { repo, service, base } = await writeFixture()
   await write(join(repo, 'a.txt'), 'alpha\n\nbefore\nz\n')
   await mustGit(repo, ['add', 'a.txt'])
@@ -792,7 +792,7 @@ test('FW2-5 空行上下文配置不截断差异', async () => {
   assert.ok((await service.stage({ ...base, scope, version, path: 'a.txt', hunk: 'h0' })).ok)
 })
 
-test('FW2-7 类型变化的第二段截断时整项标超限', async () => {
+test('类型变化的第二段截断时整项标超限', async () => {
   const { repo, service, base } = await writeFixture({ maxDiffBytes: 185 })
   await write(join(repo, 'a'), 'one\ntwo\n')
   await write(join(repo, 'b'), 'x')
@@ -806,7 +806,7 @@ test('FW2-7 类型变化的第二段截断时整项标超限', async () => {
   assert.deepEqual(file.hunks, [])
 })
 
-test('FW2-44 未跟踪全文块遵循 Git 属性与所有者执行标志', async () => {
+test('未跟踪全文块遵循 Git 属性与所有者执行标志', async () => {
   const { repo, service, base } = await writeFixture()
   await write(join(repo, '.gitattributes'), '*.txt text eol=lf\n')
   await mustGit(repo, ['add', '.gitattributes'])
@@ -820,7 +820,7 @@ test('FW2-44 未跟踪全文块遵循 Git 属性与所有者执行标志', async
   assert.match((await mustGit(repo, ['ls-files', '-s', path])).stdout, /^100644/)
 })
 
-test('FW2-11 含补充平面字符和双引号的 Git 路径保留差异', async () => {
+test('含补充平面字符和双引号的 Git 路径保留差异', async () => {
   const { repo, service, base } = await writeFixture()
   const path = '𐐀"x.txt'
   await write(join(repo, path), 'before\n')
@@ -884,7 +884,7 @@ test('W163-5 再补 已暂存子项的父目录被仓内链接取代时拒绝单
 })
 
 for (const scope of ['unstaged', 'uncommitted']) {
-  for (const parentInIndex of [false, true]) test('FW2-3 补 暂存不丢仅在索引的父项或子项 ' + scope + '/' + parentInIndex, async () => {
+  for (const parentInIndex of [false, true]) test('暂存不丢仅在索引的父项或子项 ' + scope + '/' + parentInIndex, async () => {
     const { repo, service, base } = await writeFixture()
     const item = join(repo, 'item'), child = join(item, 'child')
     const indexed = parentInIndex ? 'item' : 'item/child'
@@ -904,7 +904,7 @@ for (const scope of ['unstaged', 'uncommitted']) {
   })
 }
 
-test('FW2-3 补 私有索引额外改动非所选项时不发布', async () => {
+test('私有索引额外改动非所选项时不发布', async () => {
   const { repo, service, params, git } = await writeFixture()
   await write(join(repo, 'extra'), 'only in index')
   await mustGit(repo, ['add', 'extra'])
@@ -921,3 +921,58 @@ test('FW2-3 补 私有索引额外改动非所选项时不发布', async () => {
   assert.equal((await mustGit(repo, ['show', ':extra'])).stdout, 'only in index')
   assert.equal((await mustGit(repo, ['show', ':a.txt'])).stdout, 'one\n')
 })
+
+for (const moved of [false, true]) for (const action of ['stage', 'revert']) test(`未提交范围保护已忽略的本地副本（${moved ? '改名' : '删除'}，${action}）`, async () => {
+  const { repo, service, base } = await writeFixture()
+  const original = join(repo, 'a.txt')
+  await write(original, 'one\n')
+  await write(join(repo, '.gitignore'), 'a.txt\n')
+  await mustGit(repo, moved ? ['mv', 'a.txt', 'new.txt'] : ['rm', '--cached', 'a.txt'])
+  await write(original, 'local only\n')
+  const scope = 'uncommitted'
+  const diff = await service.diff({ ...base, scope })
+  const path = moved ? 'new.txt' : 'a.txt'
+  const file = diff.files.find(item => item.path === path)
+  assert.equal(file.status, moved ? 'renamed' : 'deleted')
+  const tree = () => mustGit(repo, ['ls-files', '--stage']).then(res => res.stdout)
+  const before = await tree()
+  const result = await service[action]({ ...base, scope, version: diff.version, path })
+  assert.equal(result.ok, false)
+  assert.equal(await tree(), before)
+  assert.equal(await readFile(original, 'utf8'), 'local only\n')
+  assert.equal(file.readOnlyReason, 'hidden-copy')
+})
+
+for (const op of ['revert', 'undo']) for (const stopped of ['running', 'abort']) {
+  test(`批量 ${op} 在首项写入后遇到 ${stopped} 会停止并还原已写项`, async t => {
+    const fs = await import('node:fs/promises')
+    const { syncBuiltinESMExports } = await import('node:module')
+    const { service, repo, setRunning, base, params } = await writeFixture()
+    const a = join(repo, 'a.txt'), b = join(repo, 'b.txt')
+    await write(b, 'extra\n')
+    const all = { ...await params(), path: undefined }
+    const prior = op === 'undo' ? await service.revert(all) : undefined
+    const ctrl = new AbortController()
+    let touchedB = false, injected = false
+    const link = fs.default.link
+    t.mock.method(fs.default, 'link', async (from, to) => {
+      const result = await link(from, to)
+      if (to === a && !injected) {
+        injected = true
+        if (stopped === 'running') setRunning(true)
+        else ctrl.abort()
+      }
+      if (to === b || (injected && String(to).includes('dsh-git-review-'))) touchedB = true
+      return result
+    })
+    syncBuiltinESMExports()
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+    const request = prior ? { ...base, undoId: prior.undoId } : all
+    const result = await service[op](request, ctrl.signal).catch(error => ({ code: error.name }))
+    assert.equal(injected, true)
+    assert.equal(result.code, stopped === 'running' ? 'running' : 'AbortError')
+    assert.equal(touchedB, false)
+    assert.equal(await readFile(a, 'utf8'), prior ? 'one\n' : 'two\n')
+    assert.equal(existsSync(b), !prior)
+  })
+}

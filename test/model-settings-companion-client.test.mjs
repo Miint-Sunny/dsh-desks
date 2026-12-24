@@ -1,5 +1,5 @@
-/** 模型设置（从 dsh-model-settings 的 test/fix205-client.test.mjs 搬来，feat#217）。
- * fix#205：协议混合的提供商（OpenCode Go）手动添加的模型放进「目录外的模型」，每行选协议，保存进那种协议的伴随条目；
+/** 模型设置。
+ * 协议混合的提供商（OpenCode Go）手动添加的模型放进「目录外的模型」，每行选协议，保存进那种协议的伴随条目；
  * 这一家自己的目录里出现安装包目录没有的 ID 时先在页面上写明怎么改、不让保存；DSH 退回「缺协议」时换成中文说明。
  * 目录数据是 test/fixtures/model-settings-mixed-catalogs.json 里 OpenCode Go 的真实目录（四种协议都能放目录外的模型）。
  */
@@ -16,7 +16,6 @@ const CLIENT = new URL('../lib/client.js', import.meta.url)
 const t = (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`)
 const getPath = (value, path) => path.reduce((at, key) => (typeof at === 'object' && at !== null ? at[key] : undefined), value)
 const schema = { rehydrate: value => value, nodeAtPath: () => undefined, getPath, validate: () => undefined }
-const NEEDS_API = 'llm-pi-ai: provider "opencode-go" model "test-model-abc" needs an api; the installed catalog does not describe it, so set the route\'s api to the wire protocol its endpoint speaks'
 
 function goRow() {
   return {
@@ -26,9 +25,9 @@ function goRow() {
 }
 
 /** 挂上 OpenCode Go 的详情页。protocols 是宿主端「目录协议」的回答；writeSettings 默认写成功。 */
-function open(t0, providers, { protocols = MIXED, written = { kind: 'written', view: { revision: 4, user: { providers: {} } } } } = {}) {
+function open(t0, providers, { protocols = MIXED, live, row = goRow(), written = { kind: 'written', view: { revision: 4, user: { providers: {} } } } } = {}) {
   const snapshot = {
-    status: 'ready', writable: true, checks: new Map(), rows: [goRow()], catalog: { groups: [] },
+    status: 'ready', writable: true, checks: new Map(), rows: [row], catalog: { groups: [] },
     namespaces: new Map([['llm-pi-ai', { ns: 'llm-pi-ai', revision: 3, schema: {}, value: { providers }, user: { providers }, base: {} }]]),
   }
   const client = loadClient(CLIENT)
@@ -40,7 +39,7 @@ function open(t0, providers, { protocols = MIXED, written = { kind: 'written', v
       async storeCredential(ref) { calls.push(['store', ref]) },
       async removeCredential(ref) { calls.push(['remove', ref]) },
       async discoverModels() { return { kind: 'found', models: GO.map(model => ({ id: model.id, name: model.id })) } },
-      async discoverLive() { return { ok: false, reason: 'network' } },
+      async discoverLive() { return live ?? { ok: false, reason: 'network' } },
       async catalogProtocols() { return protocols },
       async setDefaultModel() { return { ok: true } },
       async check() { return { ok: true, model: 'm', ms: 1 } },
@@ -148,9 +147,29 @@ test('协议统一的提供商照旧：「添加模型」在这一家自己的�
   assert.equal(companionSections(react).length, 0)
 })
 
-test('DSH 退回「缺协议」时换成中文说明，不显示原始英文', async (t0) => {
+test('整条线路已指定协议时，混合目录的上游新模型可以直接保存到主列表', async t => {
+  const profile = { apiKeyEnv: 'OPENCODE_GO_API_KEY', api: 'openai-completions', baseURL: 'https://relay.example/v1' }
+  const live = { ok: true, models: [{ id: 'new-chat' }], url: profile.baseURL + '/models', at: 0, acceptsUnlisted: true }
+  const { react, calls } = open(t, { 'opencode-go': profile }, { live })
+  await react.settle()
+  react.fire(button(react, 'fetchModels'), 'onClick')
+  await react.settle()
+  react.fire(react.one(node => node.props['aria-label'] === 'addModel new-chat'), 'onClick')
+  await react.settle()
+  react.one(node => node.type === 'ui.Modal' && node.props.title === 'fetchTitle').props.onClose()
+  await react.settle()
+  assert.equal(button(react, 'save').props.disabled, false)
+  assert.equal(companionSections(react).length, 0)
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.deepEqual(writesOf(calls), [['set providers.opencode-go.models']])
+  assert.equal(calls.find(([op]) => op === 'write')[1][0].value.at(-1).id, 'new-chat')
+})
+
+test('保存混合目录时单独说明无法推断模型协议的错误', async t => {
   // 读不到安装包目录时页面不知道协议混合，这时「添加模型」还在这一家自己的目录里，保存由 DSH 拒绝。
-  const { react } = open(t0, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' } }, { protocols: { ok: false }, written: { kind: 'error', message: NEEDS_API } })
+  const message = 'llm-pi-ai: provider "opencode-go" cannot serve model "test-model-abc"; the installed catalog does not list it, and this provider\'s models use more than one API protocol, so its protocol cannot be inferred; add the model through a custom model API instead'
+  const { react } = open(t, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' } }, { protocols: { ok: false }, written: { kind: 'refused', message } })
   await react.settle()
   assert.equal(companionSections(react).length, 0)
   react.fire(button(react, 'addModel'), 'onClick')
@@ -161,5 +180,19 @@ test('DSH 退回「缺协议」时换成中文说明，不显示原始英文', a
   await react.settle()
   const text = pageText(react)
   assert.match(text, /saveNeedsApi \{"model":"test-model-abc","provider":"OpenCode Go"\}/)
-  assert.doesNotMatch(text, /needs an api/)
+  assert.doesNotMatch(text, /cannot serve model/)
+})
+
+test('保存自定义线路时提示指定协议，不提示添加伴随条目', async t => {
+  const message = 'llm-pi-ai: provider "relay" model "test-model-abc" needs an api; the installed catalog does not describe it, so set the route\'s api to the wire protocol its endpoint speaks'
+  const row = { entry: { provider: 'relay', declared: true, settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'relay'] }, configured: true }
+  const { react } = open(t, { relay: { baseURL: 'https://relay.example/v1', models: [{ id: 'm' }] } }, { row, written: { kind: 'refused', message } })
+  await react.settle()
+  react.fire(button(react, 'addModel'), 'onClick')
+  await react.settle()
+  react.fire(react.one(node => node.props.id === 'dms-model-1-id'), 'onChange', { target: { value: 'test-model-abc' } })
+  await react.settle()
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.match(pageText(react), /saveRouteNeedsApi \{"model":"test-model-abc","provider":"relay"\}/)
 })

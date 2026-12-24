@@ -339,7 +339,7 @@ test('quota service: adapters 依赖可注入（测试用假适配器）', async
   } finally { q.cleanup() }
 })
 
-test('FW1-31 同一路由换账号不复用余额、在途请求或累计基线', async t => {
+test('同一路由换账号不复用余额、在途请求或累计基线', async t => {
   let key = 'fake-first', hold, started
   const ready = new Promise(resolve => { started = resolve })
   const balance = value => jsonResponse(200, { balance_infos: [{ currency: 'CNY', total_balance: String(value) }] })
@@ -359,7 +359,7 @@ test('FW1-31 同一路由换账号不复用余额、在途请求或累计基线'
   assert.doesNotMatch(readFileSync(join(q.dir, 'quota-state.json'), 'utf8'), /fake-/)
 })
 
-test('FW1-32 落盘串行，失败后缓存命中仍会补写且不留临时文件', async t => {
+test('落盘串行，失败后缓存命中仍会补写且不留临时文件', async t => {
   const { default: fs } = await import('node:fs/promises')
   const { syncBuiltinESMExports } = await import('node:module')
   const rename = fs.rename

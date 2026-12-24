@@ -1,5 +1,5 @@
 /**
- * fix#226：会话标题开关不接管 DSH 自带的首条起名；上下文重算始终写入官方会话标题事件。
+ * 会话标题开关不接管 DSH 自带的首条起名；上下文重算始终写入官方会话标题事件。
  * 在 DSH App 自带的 Electron 里用官方的 Loader、Include、标题服务和首条起名拼一棵真的配置树（test/fixtures/session-title-switch-app.mjs），
  * 补丁取自仓库里的 cordis.patch.yml。机器上没有 App 时跳过。
  */

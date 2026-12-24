@@ -26,7 +26,7 @@ test('session status fold derives waiting, incomplete and interrupted state and 
     ],
   }))
   state = applySessionStatusEvent(state, 's1', event('tool/call', {
-    name: 'wrap_up',
+    turn: 1, step: 1, callId: 'c1', name: 'wrap_up',
     arguments: JSON.stringify({ recap: '完成一部分', ask: '继续吗？', actions: ['继续', '停止'] }),
   }))
   state = applySessionStatusEvent(state, 's1', event('turn/end', {
@@ -41,6 +41,23 @@ test('session status fold derives waiting, incomplete and interrupted state and 
 
   state = applySessionStatusEvent(state, 's1', event('turn/start', { turn: 2 }))
   assert.deepEqual(state.sessions.s1, undefined)
+})
+
+test('代码模式的子调用提出的问题和新会话提议也算等待处理，处理后撤下', () => {
+  const dispatch = (type, id, name, extra) => ({ type, data: { rootCallId: 'root', parentCallId: 'root', subCallId: `root:ptc:${id}`, name, ...extra } })
+  const wrap = { arguments: { recap: '做完一半', ask: '继续吗？', actions: ['继续', '停止'] } }
+  const fold = events => events.reduce((state, item) => applySessionStatusEvent(state, 's1', item), defaultSessionStatusState())
+  const end = event('turn/end', { turn: 3, reason: { kind: 'completed' } })
+  const asked = fold([event('turn/start', { turn: 3 }), dispatch('tool/ptc-dispatch-start', 1, 'wrap_up', wrap),
+    dispatch('tool/ptc-dispatch', 1, 'wrap_up', { ...wrap, isError: false, content: [] }), end])
+  assert.deepEqual(asked.sessions.s1?.waiting, { kind: 'question', question: '继续吗？', options: ['继续', '停止'] })
+
+  const card = { ok: true, card: { title: '补测试', brief: '覆盖空订单。', options: {} } }
+  const proposed = fold([event('turn/start', { turn: 3 }),
+    dispatch('tool/ptc-dispatch', 2, 'propose_session', { arguments: {}, isError: false, content: [], meta: card }), end])
+  assert.deepEqual(proposed.sessions.s1?.waiting, { kind: 'proposal', title: '补测试' })
+  const settled = applySessionStatusEvent(proposed, 's1', { type: 'plugin:dsh-workbench/session-card', ignorable: true, data: { cardId: 'root:ptc:2', action: 'dismiss' } })
+  assert.equal(settled.sessions.s1, undefined)
 })
 
 test('session status fold records errors and host exits for an active turn', () => {
@@ -138,7 +155,7 @@ test('proposal waiting follows successful pending cards and disappears after the
   tracker.onEvent('s', event('turn/end', { turn: 1, reason: { kind: 'completed' } }))
   assert.equal(tracker.read().sessions.s.waiting.title, '整理记录')
   tracker.onEvent('s', { type: 'plugin:dsh-workbench/session-card', ignorable: true, data: { cardId: 'c', action: 'dismiss' } })
-  assert.equal(tracker.read().sessions.s.waiting, undefined)
+  assert.equal(tracker.read().sessions.s?.waiting, undefined)
 })
 
 test('rejected proposals and answered or replaced wrap-ups never leave a waiting state', t => {
@@ -273,4 +290,82 @@ test('historical unfinished records without details remain displayable with a fa
   }))
   const tracker = createSessionStatusTracker({ dir })
   assert.deepEqual(tracker.read().sessions.old, { incomplete: { pending: true } })
+})
+
+test('整理重挂时按原会话末轮恢复，关闭期间或读取期间结束都不报宿主退出', async t => {
+  for (const when of ['before', 'during', 'after', 'crash']) {
+    const dir = statusDirectory(t)
+    const first = createSessionStatusTracker({ dir })
+    const start = { type: 'turn/start', seq: 1, data: { turn: 3 } }
+    const end = { type: 'turn/end', seq: 2, data: { turn: 3, reason: { kind: 'completed' } } }
+    first.onEvent('s', start)
+    first.dispose()
+    const next = createSessionStatusTracker({ dir, resume: async () => ({
+      events: when === 'before' ? [start, end] : [start], live: when !== 'crash',
+    }) })
+    if (when === 'during') next.onEvent('s', end)
+    await next.ready
+    if (when === 'after') {
+      assert.equal(next.read().sessions.s, undefined)
+      next.onEvent('s', end)
+    }
+    if (when === 'crash') assert.equal(next.read().sessions.s.interrupted.kind, 'host-exit')
+    else assert.equal(next.read().sessions.s, undefined, when)
+  }
+})
+
+test('轮末收到过期或撤回事件时移除对应提议，保留下一张卡片', () => {
+  const state = defaultSessionStatusState()
+  state.decisions.s = ['a', 'b'].map(id => ({ id, kind: 'proposal', title: id }))
+  state.sessions.s = { result: 'completed', waiting: { kind: 'proposal', title: 'a' } }
+  const tracker = createSessionStatusTracker({ state, write() {} })
+  const act = (cardId, action) => tracker.onEvent('s', {
+    type: 'plugin:dsh-workbench/session-card', ignorable: true, data: { cardId, action },
+  })
+  act('a', 'expire')
+  assert.equal(tracker.read().sessions.s.waiting.title, 'b')
+  act('b', 'withdraw')
+  assert.equal(tracker.read().sessions.s?.waiting, undefined)
+})
+
+test('状态文件暂时不可读时不隔离或覆盖，恢复权限后原记录仍可读', { skip: process.getuid?.() === 0 }, async t => {
+  const { chmodSync } = await import('node:fs')
+  const dir = statusDirectory(t), path = join(dir, 'session-status.json')
+  const original = JSON.stringify({ version: 1, sessions: { saved: { incomplete: { pending: true } } } })
+  writeFileSync(path, original)
+  chmodSync(path, 0)
+  const tracker = createSessionStatusTracker({ dir })
+  tracker.onEvent('new', event('turn/start', { turn: 1 }))
+  assert.equal(existsSync(path + '.bad'), false)
+  assert.equal(tracker.available(), false)
+  chmodSync(path, 0o600)
+  assert.equal(readFileSync(path, 'utf8'), original)
+  tracker.onEvent('new', event('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }))
+  assert.equal(tracker.available(), true)
+  const restored = createSessionStatusTracker({ dir }).read().sessions
+  assert.equal(restored.saved.incomplete.pending, true)
+  assert.equal(restored.new.interrupted.kind, 'stopped')
+})
+
+test('无关事件沿用原状态，工具调用和任务只更新涉及的表', () => {
+  const first = applySessionStatusEvent(defaultSessionStatusState(), 's', event('turn/start', { turn: 1 }))
+  const step = applySessionStatusEvent(first, 's', event('step/start', { turn: 1, step: 1 }))
+  assert.equal(step, first)
+  const tool = applySessionStatusEvent(first, 's', event('tool/call', { name: 'bash', arguments: '{}' }))
+  assert.equal(tool.sessions, first.sessions)
+  assert.equal(tool.turns, first.turns)
+  assert.equal(tool.decisions, first.decisions)
+  assert.equal(first.active.s.lastStep, undefined)
+  assert.equal(tool.active.s.lastStep, 'bash')
+})
+
+test('关闭最后一张提议后不保存空结果，重复动作不创建新记录', () => {
+  const initial = defaultSessionStatusState()
+  initial.sessions.s = { waiting: { kind: 'proposal', title: 'A' }, result: 'completed' }
+  initial.decisions.s = [{ id: 'a', title: 'A', kind: 'proposal' }]
+  initial.turns.s = { turn: 1 }
+  const close = { type: 'plugin:dsh-workbench/session-card', ignorable: true, data: { cardId: 'a', action: 'dismiss' } }
+  const after = applySessionStatusEvent(initial, 's', close)
+  assert.deepEqual(after, defaultSessionStatusState())
+  assert.equal(applySessionStatusEvent(after, 's', close), after)
 })

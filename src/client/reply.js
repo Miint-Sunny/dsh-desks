@@ -8,9 +8,10 @@
  * 官方的判断（哪些选区能用、哪些会话能用）、Esc 和点别处收起由 DSH 管理。回复卡片和菜单整体按会话可见范围定位，
  * 随尺寸、滚动和缩放更新；焦点进入回复框后用 CSS Highlight 保留选区。界面卸载时移除覆盖与监听。
  */
+import { PACKAGE_NAME } from './package.js'
 import { replyMessageText } from '../../lib/reply-text.js'
 import { mountModuleStyle } from './style.js'
-import { clientPlatform } from './features.js'
+import { clientPlatform, defineFeature } from './features.js'
 
 /** 本功能的中文界面文字。 */
 export const REPLY_ZH = {
@@ -122,7 +123,7 @@ export function pendingPlanReview(status) {
 }
 
 /**
- * 发送回复。不是待审：只排队，和以前一样。待审：先把回复排队（不打扰等待中的 exit_plan_mode），再调官方「要求修改」按钮调的同一个 dismiss——取消时排队的消息和取消说明合成同一条 user 消息送达（docs/spikes/2026-11-07-计划待审时的排队和取消.md）；反过来模型会先收到光秃秃的取消说明。排队后没取消成功时消息看着已发出、模型其实没收到，所以单独报 queued，再发只重试取消。
+ * 发送回复。不是待审：只排队，和以前一样。待审：先把回复排队（不打扰等待中的 exit_plan_mode），再调官方「要求修改」按钮调的同一个 dismiss——取消时排队的消息和取消说明合成同一条 user 消息送达；反过来模型会先收到光秃秃的取消说明。排队后没取消成功时消息看着已发出、模型其实没收到，所以单独报 queued，再发只重试取消。
  * @param {object} request 发送参数。
  * @param {{dismissal: string, dismiss: () => Promise<void>} | undefined} request.review 等待中的计划审阅，见 pendingPlanReview。
  * @param {boolean} request.alreadyQueued 这条回复上一次已经排上队了。
@@ -232,10 +233,11 @@ export function replyEnabled(session) {
  * @param {object} props 选区插槽的回调、inputActions、useSession、useSessionStatus 与 sessionId。
  * @returns {object | null} 浮层内容。
  */
-function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSession, useSessionStatus, sessionId, renderSlot }) {
+function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSession, useSessionStatus, useInput, sessionId }) {
   const app = replyApp
   const { t } = app
   const enabled = useSession(replyEnabled)
+  const plain = useInput(input => input.phase === 'plain')
   // 待审时回复等于要求修改，输入框被审阅面板占着：添加项不显示、回车不做添加，只留「发送回复」。
   const reviewing = useSessionStatus(map => map.get(sessionId)?.pendingInteraction?.kind === 'plan-review')
   const menu = replyMenuOf(reviewing)
@@ -300,6 +302,8 @@ function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSe
   }
   const add = () => {
     if (busy || queued || reviewing || !draft.trim()) return
+    // 移动焦点会让 DSH 收起选区。先确认输入框能接受引用，保留尚未添加的回复。
+    if (!plain) { setError(t('reply.addFailed')); return }
     if (!inserted.current) {
       const editor = range.current?.startContainer.parentElement?.closest('[data-conversation-scroll]')?.querySelector('[data-composer-seat] [contenteditable="true"]')
       if (!editor) { setError(t('reply.addFailed')); return }
@@ -391,7 +395,7 @@ export function applyReply(app) {
     name: 'conversation.chat.selection-actions',
     id: 'dsh-workbench-reply',
     order: -100,
-    locale: '@miint-sunny/dsh-workbench',
+    locale: PACKAGE_NAME,
   }, ReplySelection)), '@miint-sunny/dsh-workbench/reply: selection action')
   const disposeQuote = ctx.effect(() => ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({ name: 'conversation.user.text.node', key: 'quote', priority: -1 }, ({ node }) => h('span', { className: 'dwb-reply-sent-quote' }, node.data.text))), '@miint-sunny/dsh-workbench/reply: sent quote')
   return () => {
@@ -403,3 +407,5 @@ export function applyReply(app) {
     replyApp = undefined
   }
 }
+
+defineFeature('reply', { zh: REPLY_ZH, en: REPLY_EN, mount: applyReply })

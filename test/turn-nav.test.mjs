@@ -1,13 +1,11 @@
 /**
- * 轮次导航（dsh-workbench/turn-nav）：行的报到，加载时查 DSH 的样式，打开对话时查轮次导航的结构，
+ * 轮次导航（dsh-workbench/turn-nav）：加载时查 DSH 的样式，打开对话时查轮次导航的结构，
  * 以及这一行生没生效的状态。
  */
 import { loadClient } from './react-harness.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { apply } from '../lib/turn-nav.js'
-import { enabledFeatures, FEATURE_META } from '../lib/features.js'
 import {
   turnNavStyleMatches, turnNavCheck, createTurnNavStatus, TURN_NAV_SELECTOR, TURN_NAV_DSH_STYLE, TURN_NAV_DSH_STYLE_PATH,
   TURN_NAV_GROW, turnNavPreviewPlaceMatches, TURN_NAV_PREVIEW_CENTER, turnNavNear, turnNavGeometry, turnNavIndexAt, turnNavCount, turnNavReveal, turnNavKeyTarget, turnNavTurnMatcher,
@@ -46,24 +44,6 @@ test('DSH preview placement guard stays tied to the shared center variable and c
   assert.equal(turnNavPreviewPlaceMatches(preview.replaceAll('--turn-preview-center', '--turn-preview-middle')), false)
   assert.equal(turnNavPreviewPlaceMatches(preview.replace('top:clamp(', 'translate:clamp(')), false)
   assert.equal(turnNavPreviewPlaceMatches(null), false)
-})
-
-test('轮次导航行只向功能登记处报到，不用模型的服务；卸载时除名', () => {
-  const disposers = []
-  const ctx = new Proxy({ effect: fn => { const stop = fn(); disposers.push(stop); return stop } }, {
-    get: (target, key) => { assert(key in target, `unexpected service ${String(key)}`); return target[key] },
-  })
-  apply(ctx)
-  assert.equal(enabledFeatures().find(feature => feature.id === 'turn-nav')?.title, '轮次导航')
-  for (const stop of disposers) stop()
-  assert(!enabledFeatures().some(feature => feature.id === 'turn-nav'))
-})
-
-test('插件页的行标题和说明与功能登记处一致', () => {
-  const zh = JSON.parse(readFileSync(new URL('../locale/turn-nav/zh.json', import.meta.url), 'utf8')).meta
-  assert.deepEqual(zh, { title: FEATURE_META['turn-nav'].title, description: FEATURE_META['turn-nav'].description })
-  const en = JSON.parse(readFileSync(new URL('../locale/turn-nav/en.json', import.meta.url), 'utf8')).meta
-  assert.equal(en.title, 'Turn navigation')
 })
 
 test('rail compatibility fails closed when its sizing or visibility gates move to viewport media queries', () => {
@@ -122,7 +102,7 @@ test('指着的那根放大，上下三根跟着：只给距离 0 到 3 的刻�
   assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 8, 9].map(index => turnNavNear(index, 5)), [undefined, 3, 2, 1, 0, 1, 2, 3, undefined])
   assert.deepEqual([0, 1, 2, 3, 4].map(index => turnNavNear(index, 0)), [0, 1, 2, 3, undefined])
   assert.equal(turnNavNear(5, -1), undefined, '没有指着的刻度')
-  assert.deepEqual(TURN_NAV_GROW, [1.3, 1.1, 0.9, 0.7], '样稿的数值：DSH 20 像素的刻度上 26、22、18、14')
+  assert.deepEqual(TURN_NAV_GROW, [1.3, 1.1, 0.9, 0.7], 'DSH 20 像素的刻度上 26、22、18、14')
 })
 
 test('从画出来的刻度量出间距和起点；间距不一致就不量', () => {
@@ -290,7 +270,7 @@ test('拖到未画出的刻度后松手，下一帧画出时只跳一次', () =>
   controller.detach()
 })
 
-test('FW4-23 悬停预览收起用过的 Escape 不交给卡片，仍保留宿主默认行为', () => {
+test('悬停预览收起用过的 Escape 不交给卡片，仍保留宿主默认行为', () => {
   const client = loadClient(new URL('../lib/client.js', import.meta.url))
   const nav = { closest: () => null, querySelector: () => ({ id: 'tip' }), querySelectorAll: () => [],
     setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {} }
@@ -330,7 +310,7 @@ function keyboardRail() {
     paint() { drawn.push(new Mark(19)); for (const fn of frames) fn() } }
 }
 
-test('FW4-24 按住 B 只切换一次书签', () => {
+test('按住 B 只切换一次书签', () => {
   const rail = keyboardRail()
   rail.key('b')
   rail.key('b', true)
@@ -340,7 +320,7 @@ test('FW4-24 按住 B 只切换一次书签', () => {
   rail.controller.detach()
 })
 
-test('FW4-25 撤挂、切焦点和下一次导航使待绘制的 End 失效', () => {
+test('撤挂、切焦点和下一次导航使待绘制的 End 失效', () => {
   for (const reason of ['detach', 'input', 'next', 'live']) {
     const rail = keyboardRail()
     rail.key('End')
@@ -351,4 +331,39 @@ test('FW4-25 撤挂、切焦点和下一次导航使待绘制的 End 失效', ()
     assert.equal(rail.focused.includes(19), reason === 'live', reason)
     if (reason !== 'detach') rail.controller.detach()
   }
+})
+
+test('切换语言后原轨道按新名称识别书签，重画样式并在撤挂时停止订阅', () => {
+  const listeners = {}, handlers = {}
+  let language = 'zh', sheet, changed
+  class Element {}
+  const document = {
+    addEventListener: (key, fn) => { listeners[key] = fn }, removeEventListener() {},
+    createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild: node => { sheet = node } },
+  }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { document, Element, getComputedStyle: () => ({ containerType: 'inline-size' }) })
+  const clock = (key, options) => language + key + (key.endsWith('.label') ? '' : options.turn)
+  const ctx = {
+    locale: { subscribe: fn => { changed = fn; return () => { changed = undefined } } },
+    slots: { inject: () => () => {} }, contextMenus: { register: () => () => {} },
+  }
+  const nav = Object.assign(new Element(), {
+    isConnected: true, getAttribute: () => clock('chat.turnNavigation.label'), matches: () => true,
+    closest: s => s === TURN_NAV_SELECTOR ? nav : s.includes('slot') ? main : s.includes('session') ? { getAttribute: () => 's' } : null,
+    addEventListener: (key, fn) => { handlers[key] = fn }, removeEventListener() {}, removeAttribute() {},
+  })
+  const main = { querySelectorAll: () => [nav], querySelector: () => ({ querySelector: () => ({ querySelectorAll: () => [] }) }) }
+  const off = client.get('turnNavWire')({ ctx, t: k => k, clock })
+  listeners.pointerover({ target: nav })
+  const mark = Object.assign(new Element(), { closest: () => mark, getAttribute: () => clock('chat.turnNavigation.jump', { turn: '2' }) })
+  const toggle = () => handlers.keydown({ key: 'b', target: mark, preventDefault() {} })
+  toggle()
+  assert.match(sheet.textContent, /zhchat.turnNavigation.jump2/)
+  language = 'en'
+  changed?.()
+  assert.match(sheet.textContent, /enchat.turnNavigation.jumpLoad2/)
+  toggle()
+  assert.equal(client.get('turnNavBookmarks').has('s', 2), false)
+  off()
+  assert.equal(changed, undefined)
 })

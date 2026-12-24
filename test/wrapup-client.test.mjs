@@ -1,7 +1,6 @@
 /**
- * 收尾框的网页部分（feat#335）：在构建好的 lib/client.js 里挂这一轮末尾的收尾框，投影给状态，发消息和
- * 打开文件用替身。照定稿（docs/mocks/2026-12-10-回合末尾和任务清单.html 第一、二部分）核：没有问题
- * 时列成果；有问题时待回答是重点，回答以后保留选项，直接发消息时仍收起。
+ * 收尾框的网页部分：在构建好的 lib/client.js 里挂这一轮末尾的收尾框，投影给状态，发消息和
+ * 打开文件用替身。没有问题时列成果；有问题时待回答是重点，回答以后保留选项，直接发消息时仍收起。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -15,8 +14,8 @@ const t = (key, params) => (params === undefined ? key : `${key}:${Object.values
 
 test('用语：收尾框卡片的名字保留「这一轮的总结」（DSH 的标签里没有同一个意思的叫法）', () => {
   const client = loadClient(CLIENT)
-  assert.equal(client.get('zh')['wrap.summary'], '这一轮的总结')
-  assert.equal(client.get('en')['wrap.summary'], 'This turn’s summary')
+  assert.equal(client.get('WRAPUP_ZH')['wrap.summary'], '这一轮的总结')
+  assert.equal(client.get('WRAPUP_EN')['wrap.summary'], 'This turn’s summary')
 })
 
 /** 节点带不带某个类名。 */
@@ -263,7 +262,7 @@ test('成果和问题同时给：成果排在问题上面；只有总结时照�
   assert.deepEqual(missing.boxes(), [])
 })
 
-test('FW4-43 失败后投影已过期，旧重试回调也无法排队', async t0 => {
+test('失败后投影已过期，旧重试回调也无法排队', async t0 => {
   const { react, rows, alerts, view, sent } = await mount(t0, { prompt: async () => ({ ok: false, error: { message: 'offline' } }) })
   react.fire(rows()[1], 'onClick')
   await react.settle()
@@ -277,7 +276,7 @@ test('FW4-43 失败后投影已过期，旧重试回调也无法排队', async t
 })
 
 for (const phase of ['失败后替换', '晚到失败', '晚到成功', '同文案新调用']) {
-  test('FW4-43 补 收尾卡同轮替换隔离发送和重试 ' + phase, async t0 => {
+  test('收尾卡同轮替换隔离发送和重试 ' + phase, async t0 => {
     const pending = Promise.withResolvers()
     const { react, view, sent, rows, alerts } = await mount(t0, {
       state: live([{ ...card, callId: 'first' }]), prompt: () => pending.promise,
@@ -320,10 +319,10 @@ test('其他答案：空白、数字、组字回车都不提交；回车引用�
   const { react, sent, messages, input, send, type, rows, client, view, shape, endOf } = await mount(t0, {
     state: live([entry]), prompt: () => pending.promise,
   })
-  assert.equal(client.get('zh')[input().props.placeholder], '输入其他答案')
-  assert.ok(client.get('en')[input().props.placeholder])
-  assert.ok(client.get('zh')[send().props['aria-label']])
-  assert.ok(client.get('en')[send().props['aria-label']])
+  assert.equal(client.get('WRAPUP_ZH')[input().props.placeholder], '输入其他答案')
+  assert.ok(client.get('WRAPUP_EN')[input().props.placeholder])
+  assert.ok(client.get('WRAPUP_ZH')[send().props['aria-label']])
+  assert.ok(client.get('WRAPUP_EN')[send().props['aria-label']])
   const key = init => react.fire(input(), 'onKeyDown', { key: 'Enter', ...init })
   await type('   ')
   key()

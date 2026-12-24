@@ -1,10 +1,10 @@
-/** API 协议的规则：Gemini API 的两条（照 DSH 0.2.2-rc.2 官方 protocol-rules.ts，MIT，见 NOTICE），和自动识别时按什么顺序问。 */
+/** API 协议规则与自动识别顺序。Gemini API 限制与 DSH 的 protocol-rules.ts 一致（MIT，见 NOTICE）。 */
 
 /** Gemini 原生协议的标识符。 */
 export const GEMINI = 'google-generative-ai'
 
-/** Gemini API 只接受这四档，参数值和档位同名。 */
-const GEMINI_LEVELS = ['minimal', 'low', 'medium', 'high']
+/** Gemini API 的参数值必须与档位同名。实际选项还需与设置允许的档位取交集。 */
+const GEMINI_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh']
 
 /**
  * 这种协议没有密钥就不能用。DSH 照样注册这样的路由，第一次请求才失败，所以页面自己拦。

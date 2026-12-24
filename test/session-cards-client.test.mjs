@@ -1,5 +1,5 @@
 /**
- * 新会话卡片的网页部分（feat#160 返工，审查第 2、6 条；feat#335 改成选择卡片的行和状态）：在构建好的
+ * 新会话卡片的网页部分：在构建好的
  * lib/client.js 里挂一张卡，宿主的两个路由换成替身。待回答时整张卡片是重点，「新建会话」是推荐项（标 ⌘↵），
  * 「在当前会话处理」是另一行；要用完全权限而当前会话不是时，点「新建会话」和按 ⌘↵ 都先弹官方的完全权限确认，
  * 确认了才发开始的请求；当前会话的权限是 custom 时，默认选项也能直接开始。
@@ -452,7 +452,7 @@ for (const [field, changes, label] of [
   })
 }
 
-test('FW4-22 初读失败可单独重试，当前会话动作不依赖目录', async t => {
+test('初读失败可单独重试，当前会话动作不依赖目录', async t => {
   const card = await mountCard(t, { contextFails: failing(503, 'context-failed') })
   assert.deepEqual(card.rows().map(row => row.props.disabled), [true, false])
   assert.equal(card.client.get('nextStepOf')('s-parent'), undefined)
@@ -491,4 +491,31 @@ test('一轮有几项提议：先露出第一张还没处理或已经开了会�
   react.update(view([card('甲')]))
   await react.settle()
   assert.deepEqual(rest(), [], '只有一项时不收')
+})
+
+test('重名模型在选项摘要和菜单中标明提供商，不重名的仍只显示模型名', async t => {
+  const models = [
+    { ...CHOICES.models[0], providerName: 'First' },
+    { ...CHOICES.models[0], provider: 'q', providerName: 'Second' },
+    { provider: 'p', model: 'solo', name: 'Solo' },
+  ]
+  const card = await mountCard(t, { choices: { ...CHOICES, models } })
+  assert.match(summaryOf(card)[0], /First/)
+  card.react.fire(findIn(card.root(), 'dwb-scard-toggle'), 'onClick')
+  await card.react.settle()
+  const select = card.react.instancesOf(card.client.get('WorkbenchSelect')).find(item => item.props.label === 'scard.model')
+  assert.deepEqual(select.props.options.map(item => item.label), ['Pro · First', 'Pro · Second', 'Solo'])
+})
+
+test('选项目录按会话复用，读入新会话时释放过期目录', async t => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async () => Response.json({ ok: true, value: { current: {}, choices: CHOICES } }),
+  })
+  const load = client.get('loadCardContext'), cache = client.get('cardContexts')
+  const app = { ctx: { remote: {} } }
+  const first = await load(app, 'one')
+  assert.equal(await load(app, 'one'), first)
+  cache.get('one').at -= 16000
+  await load(app, 'two')
+  assert.deepEqual([...cache.keys()], ['two'])
 })

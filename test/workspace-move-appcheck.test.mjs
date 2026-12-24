@@ -1,9 +1,103 @@
 import assert from 'node:assert/strict'
+import { copyFile, mkdir, realpath, writeFile } from 'node:fs/promises'
+import { basename, join } from 'node:path'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { constants, zstdCompressSync } from 'node:zlib'
+import { compareAppChecks, runAppCheck } from '../lib/workspace-move-check.js'
+import { projectKey } from '../lib/workspace-move-log.js'
+import { applyWorkspaceMove, planWorkspaceMove } from '../lib/workspace-move.js'
 import { appCheck, NEEDS_APP, seedHome, treeHashes } from './helpers/dsh-app.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 const T0 = 1_700_000_000_000
+
+// 用 Node 加载单独安装的 DSH 模块，避免依赖桌面应用或现有会话。
+const appModules = process.env.DWB_APP_MODULES
+const needsModules = { skip: !appModules && '需要通过 DWB_APP_MODULES 指定 DSH 模块目录' }
+const checkWithNode = home => runAppCheck({ home, appBinary: process.execPath })
+
+async function jsonlFixture(compression) {
+  const home = await realpath(await tempDir('dwb-appcheck-jsonl-'))
+  const registry = join(home, 'storages', 'workspace.json')
+  const targetPath = join(home, 'target')
+  await mkdir(join(home, 'storages'))
+  await mkdir(targetPath)
+  const workspaces = {}
+  const time = new Date(T0).toISOString()
+  const frame = text => zstdCompressSync(Buffer.from(text), { params: { [constants.ZSTD_c_checksumFlag]: 1 } })
+  for (const [id, version] of [['source', 3], ['other', 3], ['current', 4]]) {
+    const cwd = join(home, id)
+    await mkdir(cwd)
+    workspaces[id] = { path: cwd, title: id, sessionIds: [id], createdAt: time, updatedAt: time }
+    const dir = join(home, 'sessions', projectKey(cwd), id)
+    await mkdir(dir, { recursive: true })
+    const head = JSON.stringify({ type: 'session', version, id, cwd, createdAt: T0, isSeeded: false, delegationDepth: 0 }) + '\n'
+    const body = '{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}\n{"type":"turn/end","seq":1,"time":2,"data":{"turn":1,"reason":{"kind":"completed"}}}\n'
+    const plain = compression === 'none' || (compression === 'mixed' && id === 'other')
+    await writeFile(join(dir, `session.v${version}.jsonl${plain ? '' : '.zstd'}`),
+      plain ? head + body : Buffer.concat([frame(head), frame(body)]))
+  }
+  await writeFile(registry, JSON.stringify({
+    unit: { name: 'workspace', version: 2 },
+    global: { initialized: true, workspaceIds: Object.keys(workspaces) },
+    tables: { workspaces },
+  }))
+  return { home, targetPath }
+}
+
+for (const compression of ['zstd', 'none']) {
+  test(`核对和迁移保留原工作区及其他工作区的旧日志，不生成新版日志（${compression}）`, needsModules, async () => {
+    const { home, targetPath } = await jsonlFixture(compression)
+    const appRunning = () => false
+    const plan = await planWorkspaceMove({ home, workspaceId: 'source', targetPath, appRunning })
+    assert.deepEqual(plan.blockers, [])
+    const hashes = () => treeHashes(home, name => basename(name) === 'session.lock')
+    const original = hashes()
+    const before = await checkWithNode(home)
+    assert.equal(before.ok, true, before.error)
+    assert.deepEqual(before.writeOpen, { source: 'ok', other: 'ok', current: 'ok' })
+    assert.equal(before.sessions.source.events, 2)
+    assert.deepEqual(hashes(), original)
+    await applyWorkspaceMove({ home, plan, appRunning })
+    const moved = hashes()
+    assert.equal(compareAppChecks(before, await checkWithNode(home), ['source'], plan), undefined)
+    assert.deepEqual(hashes(), moved)
+  })
+}
+
+test('同一会话根目录混用两种编码时核对失败', needsModules, async () => {
+  const { home } = await jsonlFixture('mixed')
+  const report = await checkWithNode(home)
+  assert.equal(report.ok, false)
+  assert.match(report.error, /compression/)
+})
+
+test('实际工作区登记表无法加载时核对失败', needsModules, async () => {
+  const { home } = await jsonlFixture('zstd')
+  await writeFile(join(home, 'storages', 'workspace.json'), '{"unit":{"name":"workspace","version":2},"global":{},"tables":{}}')
+  assert.equal((await checkWithNode(home)).ok, false)
+})
+
+test('新旧会话的写锁被占用时核对失败，释放后可以核对', needsModules, async () => {
+  const { home } = await jsonlFixture('zstd')
+  const load = name => import(pathToFileURL(join(appModules, name, 'lib/index.js')))
+  const { Context } = await load('cordis')
+  const ctx = new Context()
+  try {
+    await ctx.plugin(await load('dsh-session-persistence-jsonl'), { root: join(home, 'sessions') })
+    for (const id of ['source', 'current']) {
+      const { header } = await ctx.sessionPersistence.stat(id)
+      const lease = await ctx.sessionPersistence.acquireWriteLease(header)
+      try {
+        const report = await checkWithNode(home)
+        assert.equal(report.ok, false)
+        assert.match(report.writeOpen[id], /already owned/)
+      } finally { await lease.release() }
+    }
+    assert.equal((await checkWithNode(home)).ok, true)
+  } finally { await ctx.fiber.dispose() }
+})
 
 test('App 代码核对：报出各组的会话、每个会话的事件数和继承数，能以写方式打开，不改任何文件', { skip: NEEDS_APP }, async () => {
   const home = await tempDir('dwb-appcheck-')
@@ -39,7 +133,6 @@ test('App 代码核对：同一个会话出现在两个项目目录时报不通�
     workspaces: [{ folder: 'Documents/old', sessions: ['session-s1'] }],
   })
   const { cpSync, readdirSync } = await import('node:fs')
-  const { join } = await import('node:path')
   const [project] = readdirSync(join(home, 'sessions'))
   cpSync(join(home, 'sessions', project, 'session-s1'), join(home, 'sessions', '--elsewhere--', 'session-s1'), { recursive: true })
   const report = appCheck(home)
@@ -48,7 +141,6 @@ test('App 代码核对：同一个会话出现在两个项目目录时报不通�
 })
 
 test('App 核对目标分组、会话位置，并保留归档、置顶与其他会话', async () => {
-  const { compareAppChecks } = await import('../lib/workspace-move-check.js')
   const session = { events: 2, digest: 'abc', inherited: 0, cwd: '/old', effectiveCwd: '/old' }
   const before = {
     ok: true, listed: 2, sessions: { a: session, b: { ...session, cwd: '/other', effectiveCwd: '/other' } }, archived: ['b'], pinned: ['a'],
@@ -77,12 +169,9 @@ test('App 核对目标分组、会话位置，并保留归档、置顶与其他�
 })
 
 test('App 核对回放后的目录，允许迁移当前目录，拒绝漏迁和历史正文变化', async () => {
-  const { compareAppChecks } = await import('../lib/workspace-move-check.js')
   const { execFile } = await import('node:child_process')
   const { promisify } = await import('node:util')
   const { fileURLToPath } = await import('node:url')
-  const { join } = await import('node:path')
-  const { mkdir, writeFile } = await import('node:fs/promises')
   const modules = await tempDir('dwb-move-effective-')
   const context = `export class Context {
     plugin() {}
@@ -116,14 +205,18 @@ test('App 核对回放后的目录，允许迁移当前目录，拒绝漏迁和�
   assert.equal(typeof compareAppChecks(elsewhere, await check('/B', '/B'), ['s'], plan), 'string')
 })
 
-test('App 核对完整输出大型报告，模块目录可包含 #', async () => {
+test('App 核对完整输出大型报告，安装目录和模块目录可包含 #', async () => {
   const { mkdirSync, writeFileSync } = await import('node:fs')
-  const { join } = await import('node:path')
   const { execFile } = await import('node:child_process')
   const { promisify } = await import('node:util')
-  const { fileURLToPath } = await import('node:url')
   const home = await tempDir('dwb-big-report-')
-  const appcheck = fileURLToPath(new URL('../lib/workspace-move-appcheck.mjs', import.meta.url))
+  const installed = join(home, 'guard #1', 'lib')
+  await mkdir(installed, { recursive: true })
+  await mkdir(join(home, 'sessions'))
+  for (const name of ['workspace-move-appcheck.mjs', 'workspace-move-log.js']) {
+    await copyFile(new URL('../lib/' + name, import.meta.url), join(installed, name))
+  }
+  const appcheck = join(installed, 'workspace-move-appcheck.mjs')
   const context = `export class Context {
     plugin() {}
     get() { return { list: () => [], archivedSessionIds: [], pinnedSessionIds: [] } }
@@ -149,8 +242,6 @@ test('App 核对完整输出大型报告，模块目录可包含 #', async () =>
 
 test('核对进程声称成功但缺少会话或工作区记录时，按核对失败处理', async () => {
   const { chmodSync, writeFileSync } = await import('node:fs')
-  const { join } = await import('node:path')
-  const { runAppCheck } = await import('../lib/workspace-move-check.js')
   const home = await tempDir('dwb-check-report-')
   const binary = join(home, 'checker')
   writeFileSync(binary, `#!/usr/bin/env node

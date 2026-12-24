@@ -1,4 +1,5 @@
 /** dsh-workbench 网页端的样式。颜色用 DSH 的 --dsw-alias-* 变量（跟随深浅色），任务条的位置和宽度照官方 TodoPanel 的算法。 */
+import { PACKAGE_ID } from './package.js'
 
 const CSS = `
 .dwb-select-field{display:grid;gap:6px;min-width:0}
@@ -13,8 +14,6 @@ const CSS = `
 .dwb-row-summary{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(24px + var(--dsh-content-font-delta,0px))}
 .dwb-row-summary[data-error]{color:var(--dsw-alias-state-error-primary)}
 .dwb-row-suffix{flex:none;display:inline-flex;align-items:center;margin-left:8px}
-.dwb-row-link{margin:0;padding:0;border:none;background:none;font:inherit;color:inherit;cursor:pointer;text-decoration:underline dotted;text-decoration-thickness:1px;text-underline-offset:3px}
-.dwb-row-link:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 
 .dwb-wrapup-close{flex:none;margin:-3px -3px -3px 0}
 .dwb-wrapup-other{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;min-width:0;border-radius:var(--dsw-radius-md);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
@@ -59,7 +58,7 @@ div[data-clock='end'] > span:last-child{margin-left:4px;gap:6px}
 function mountStyle(ctx) {
   ctx.effect(() => {
     const style = document.createElement('style')
-    style.dataset.plugin = 'dsh-workbench'
+    style.dataset.plugin = PACKAGE_ID + '-shared'
     style.textContent = CSS + ICON_ROW_CSS
     document.head.appendChild(style)
     return () => { style.remove() }

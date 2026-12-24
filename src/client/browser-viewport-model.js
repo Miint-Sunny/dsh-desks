@@ -5,7 +5,7 @@
  * 尺寸的状态：`{ preset: 'auto' }`，或 `{ preset: 'phone' | 'tablet' | 'desktop' | 'custom', width, height }`。
  * 固定尺寸里的 width、height 就是网页看到的视口（已经按方向对调过）。
  *
- * 缩放用 `transform: scale()`，不用 webview 的 `setZoomFactor`（2026-11-17 在 Electron 44 上实测，见 feat#161 的结果）：
+ * 缩放用 `transform: scale()`，不用 webview 的 `setZoomFactor`：
  * 两种做法点击、滚轮、键盘焦点都对，但 setZoomFactor 会改设备像素比、视口会差 1 像素、系数有 0.25 的下限、
  * 换域名后要重设；transform 对 iframe 和 webview 是同一套，网页视口精确等于设定值。
  */

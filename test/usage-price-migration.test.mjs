@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseUsageConfig, priceRows } from '../lib/usage-config.js'
-import { equivalentApiCost } from '../lib/usage-api-cost.js'
+import { equivalentApiCost } from './helpers/api-cost.mjs'
 import { initializeUsagePrices, lockUsagePrices, readUsagePriceState, USAGE_PRICES_FILE } from '../lib/usage-prices-store.js'
 import { DIGEST_VERSION, digestSession } from '../lib/usage-digest.js'
 import { fixture } from './fixtures/usage/events.mjs'
@@ -17,7 +17,7 @@ const capability = (models = {}) => ({ generated: '2026-12-01', source: 'live', 
 const settings = prices => parseUsageConfig(prices === undefined ? {} : { prices })
 const rule = rate => ({ pattern: '^model$', cur: 'CNY', off: [rate, 0, 0] })
 const directory = t => {
-  const dir = mkdtempSync(join(tmpdir(), 'rework3-price-'))
+  const dir = mkdtempSync(join(tmpdir(), 'usage-price-'))
   t.after(() => execFileSync('/usr/bin/trash', [dir]))
   return dir
 }
@@ -37,7 +37,7 @@ function checkCosts(rows, config, active, amounts, currency = 'USD') {
   assert.deepEqual(Object.keys(totals), [currency])
 }
 
-test('阻塞1 默认配置迁移 DeepSeek 两个模型的峰谷两笔，两条费用出口均保留人民币', async t => {
+test('默认配置迁移 DeepSeek 两个模型的峰谷两笔，两条费用出口均保留人民币', async t => {
   const dir = directory(t)
   const config = settings()
   const rows = ['deepseek-v4-pro', 'deepseek-v4-flash'].flatMap(id => [row(id, '2026-12-17'), row(id, '2026-12-17', '14')])
@@ -77,7 +77,7 @@ test('第一次升级没有能力缓存时按随包表给存量用量补锁', as
   checkCosts(rows, settings(), lockUsagePrices(dir, rows, bundled), [5])
 })
 
-test('阻塞2 旧表仅基础键，带前缀和日期 ID 在升级前迁移，原始请求各自锁价', async t => {
+test('旧表仅基础键，带前缀和日期 ID 在升级前迁移，原始请求各自锁价', async t => {
   const dir = directory(t), config = settings([])
   const ids = ['vendor/history-model', 'history-model-20261201', 'history-model']
   const rows = ids.map(id => row(id, '2026-12-01'))
@@ -94,7 +94,7 @@ test('阻塞2 旧表仅基础键，带前缀和日期 ID 在升级前迁移，�
   assert.equal(Object.keys(readUsagePriceState(dir).prices).length, 6)
 })
 
-test('阻塞3 先以配置价补存，再修改、删单条、清空、移除属性并刷新，原厂基价独立固定', t => {
+test('先以配置价补存，再修改、删单条、清空、移除属性并刷新，原厂基价独立固定', t => {
   const dir = directory(t), rows = [row('model', '2026-12-05')]
   const caps = capability({ model: { price: price(2) } })
   lockUsagePrices(dir, rows, caps)
@@ -171,7 +171,7 @@ test('固定随机种子覆盖48天、改价、升级和改配置，每一步两
   }
 })
 
-test('返工4 256个随机组从全新日价格式或没有日价文件升级，两条费用出口均稳定', t => {
+test('256个随机组从全新日价格式或没有日价文件升级，两条费用出口均稳定', t => {
   const root = directory(t), config = settings([])
   for (let group = 0; group < 256; group++) {
     const dir = join(root, 'random-' + group)

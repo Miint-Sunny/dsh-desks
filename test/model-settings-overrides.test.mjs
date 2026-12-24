@@ -29,7 +29,7 @@ test('官方写入的覆盖可继续编辑并保留未知字段，恢复目录�
   assert.deepEqual(original.modelOverrides.alpha, { contextWindow: 200000, compat: { customFlag: true }, maxTokens: 4096 })
 })
 
-test('返工3 失效覆盖在删行、调序、加行和改ID时都原样保留并阻止静默清理', async () => {
+test('失效覆盖在删行、调序、加行和改ID时都原样保留并阻止静默清理', async () => {
   const { modelProfileForRows } = await import(MODULE)
   const original = { modelOverrides: { ghost: { contextWindow: 200000 } } }
   for (const rows of [[CATALOG[0]], [...CATALOG].reverse(), [...CATALOG, { id: 'outside' }], [{ ...CATALOG[0], id: 'renamed' }, CATALOG[1]]]) {
@@ -76,7 +76,7 @@ test('写入前拒绝models和modelOverrides共存及覆盖值内嵌id', async (
   assert.equal(modelProfileProblem({ models: CATALOG }), undefined)
 })
 
-test('返工2 审查2 仅修改alpha窗口时保留目录已消失ID的原覆盖与未改字段', async () => {
+test('仅修改alpha窗口时保留目录已消失ID的原覆盖与未改字段', async () => {
   const { modelProfileForRows, catalogRowsWithOverrides, modelProfileOps } = await import(MODULE)
   const original = { modelOverrides: { before: { name: 'Old', maxTokens: 4096, compat: { custom: true } }, alpha: { name: 'Custom alpha' } } }
   const before = catalogRowsWithOverrides(CATALOG, original.modelOverrides)
@@ -90,7 +90,7 @@ test('返工2 审查2 仅修改alpha窗口时保留目录已消失ID的原覆盖
   assert.equal(modelProfileForRows(original, before, CATALOG, false, before), original)
 })
 
-test('返工4 清空最后一个模型覆盖时删除整个覆盖对象', async () => {
+test('清空最后一个模型覆盖时删除整个覆盖对象', async () => {
   const { modelProfileOps } = await import(MODULE)
   const operations = modelProfileOps(
     ['providers', 'openai'],
@@ -101,7 +101,7 @@ test('返工4 清空最后一个模型覆盖时删除整个覆盖对象', async 
   assert.deepEqual(operations, [{ op: 'unset', path: ['providers', 'openai', 'modelOverrides'] }])
 })
 
-test('返工2 审查3 有效配置递归合并后校验继承冲突，空models继续允许覆盖', async () => {
+test('有效配置递归合并后校验继承冲突，空models继续允许覆盖', async () => {
   const { modelProfileProblem } = await import(MODULE)
   const inherited = { modelOverrides: { alpha: { maxTokens: 4096 } } }
   assert.equal(modelProfileProblem({ models: [CATALOG[0]], modelOverrides: {} }, inherited), 'modelSelectionConflict')
@@ -109,7 +109,7 @@ test('返工2 审查3 有效配置递归合并后校验继承冲突，空models�
   assert.equal(modelProfileProblem({ modelOverrides: { alpha: { name: 'Custom' } } }, { models: CATALOG }), 'modelSelectionConflict')
 })
 
-test('返工2 空列表按跟随App处理，恢复预览明确App顺序', async () => {
+test('空列表按跟随App处理，恢复预览明确App顺序', async () => {
   const { modelProfileForRows, planCatalogFollowing } = await import(MODULE)
   assert.deepEqual(modelProfileForRows({ models: [], modelOverrides: { alpha: { name: 'Custom' } } }, [
     { ...CATALOG[0], name: 'Custom', contextWindow: 200000 }, CATALOG[1],
@@ -117,7 +117,7 @@ test('返工2 空列表按跟随App处理，恢复预览明确App顺序', async 
   assert.equal(planCatalogFollowing({ models: [...CATALOG].reverse() }, CATALOG).orderChanged, true)
 })
 
-test('返工3 恢复预览列出失效覆盖，但计划不删除它们', async () => {
+test('恢复预览列出失效覆盖，但计划不删除它们', async () => {
   const { planCatalogFollowing } = await import(MODULE)
   const plan = planCatalogFollowing({ models: [CATALOG[0]], modelOverrides: { ghost: { contextWindow: 64000 } } }, CATALOG)
   assert.deepEqual(plan.invalid, [{ id: 'ghost', fields: { contextWindow: 64000 } }])

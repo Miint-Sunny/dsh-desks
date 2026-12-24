@@ -483,7 +483,7 @@ for (const src of ['src="pic.png"', "SRC='pic.png'", 'src=pic.png']) {
   })
 }
 
-test('FW1-20 最后一项资源读取期间取消不能转为警告或发布', async () => {
+test('最后一项资源读取期间取消不能转为警告或发布', async () => {
   for (const fail of [true, false]) {
     const ctl = new AbortController()
     await assert.rejects(inlineHtml('<img src="last.png">', async () => {
@@ -494,14 +494,14 @@ test('FW1-20 最后一项资源读取期间取消不能转为警告或发布', a
   }
 })
 
-test('FW1-21 中文脚本和保留的 HTML 都按 UTF-8 计入整页上限', async () => {
+test('中文脚本和保留的 HTML 都按 UTF-8 计入整页上限', async () => {
   const script = '<script src="local.js"></script>'
   const reader = async () => ({ bytes: Buffer.from('//' + '中'.repeat(1300000)), mime: 'text/javascript' })
   await assert.rejects(inlineHtml(script.repeat(9), reader), { code: 'page-too-large' })
   await assert.rejects(inlineHtml(script.repeat(8) + '文'.repeat(800000), reader), { code: 'page-too-large' })
 })
 
-test('FW1-22 外链样式中五次引用 3 MiB 图片只按实际输出计费', async () => {
+test('外链样式中五次引用 3 MiB 图片只按实际输出计费', async () => {
   const css = 'div{background:url(pic.png)}'.repeat(5)
   for (const html of ['<link rel="stylesheet" href="x.css">', '<style>' + css + '</style>']) {
     const result = await inlineHtml(html, async path => path === 'x.css'
@@ -511,7 +511,7 @@ test('FW1-22 外链样式中五次引用 3 MiB 图片只按实际输出计费', 
   }
 })
 
-test('FW1-24 原始文本内的模板起始标签不改变外层类型', async () => {
+test('原始文本内的模板起始标签不改变外层类型', async () => {
   for (const [outer, inner] of [['script', 'style'], ['style', 'script']]) {
     const html = '<' + outer + '>const t="<' + inner + '>"; const img=\'<img src="x.png">\'</' + outer + '>'
     const out = await inlineHtml(html, async () => ({ mime: 'image/png', bytes: Buffer.of(1) }))
@@ -521,7 +521,7 @@ test('FW1-24 原始文本内的模板起始标签不改变外层类型', async (
 })
 
 for (const [tag, fragment] of [['script','<style'], ['style','<script'], ['script','<script'], ['script','<!--']]) {
-  test('FW1-24 补 ' + tag + ' 正文中的半截 ' + fragment + ' 不遮住后续资源', async () => {
+  test('' + tag + ' 正文中的半截 ' + fragment + ' 不遮住后续资源', async () => {
     const code = '<' + tag + '>const example=\'<img src="fake.png">\'; const tag="' + fragment + '";</' + tag.toUpperCase() + ' >'
     const reads = []
     const result = await inlineHtml(code + '<img src="real.png">', async path => {
@@ -533,3 +533,21 @@ for (const [tag, fragment] of [['script','<style'], ['style','<script'], ['scrip
     assert.equal(result.assets.images.length, 1)
   })
 }
+
+test('站点根路径及带查询串的本地引用保留原样并提示，样式表不猜同名文件', async () => {
+  const css = 'a{background:url(/img/bg.png)}b{background:url(icon.png?v=3)}c{filter:url(#shadow)}'
+  const tags = '<script src="/app.js"></script><link rel="stylesheet" href="/main.css"><img src="/art.png"><img src="pic.png?v=2">'
+  const html = tags + '<link rel="stylesheet" href="css/s.css"><img src="//cdn.test/p.png?v=1">'
+  const reads = []
+  const result = await inlineHtml(html, async path => {
+    reads.push(path)
+    return { mime: 'text/css', bytes: bytesOf(css) }
+  }, { locale: 'en' })
+  assert.deepEqual(reads, ['css/s.css'])
+  assert.equal(result.html, tags + '<style>' + css + '</style><img src="//cdn.test/p.png?v=1">')
+  assert.equal(result.warnings.length, 6)
+  for (const path of ['/app.js', '/main.css', '/art.png', 'pic.png?v=2', '/img/bg.png', 'icon.png?v=3']) {
+    assert.ok(result.warnings.some(warning => warning.includes(path)), path)
+  }
+  assert.doesNotMatch(result.warnings.join(' '), /\p{Script=Han}/u)
+})

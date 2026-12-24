@@ -188,7 +188,7 @@ export function pickCheckModel(ids, defaultModel) {
 
 /**
  * 「获取可用模型」的候选写成一行，带上提供商公布的上下文窗口和输入类型；目录外的模型再按能力数据（lib/model-settings/capabilities.js）补上缺的容量、输入类型和推理档位。
- * 候选里的 maxTokens 不采纳（fix#332）：那是模型的最大输出，写进行里会被 DSH 当作每次请求的输出上限；用户要在编辑器里自己填。
+ * 候选里的 maxTokens 不采纳：那是模型的最大输出，写进行里会被 DSH 当作每次请求的输出上限；用户要在编辑器里自己填。
  * @param {{ id: string, name?: string, contextWindow?: number, maxTokens?: number, inputModalities?: string[], origin?: string }} candidate 候选；origin 是 discovery.js mergeCandidates 标的来源。
  * @param {'pi-ai' | 'deepseek'} family 适配器家族，决定输入类型写在哪个字段。
  * @param {string} [endpoint] 提供商的 API 地址：能力数据按这家的写法收窄（capabilities.js 的 knownCapabilities）。
@@ -202,7 +202,7 @@ export function adoptCandidate(candidate, family, endpoint, capabilitiesData) {
     ...candidate.contextWindow === undefined ? {} : { contextWindow: candidate.contextWindow },
     ...candidate.inputModalities === undefined ? {} : { [inputField(family)]: [...candidate.inputModalities] },
   }
-  // 只有提供商公布、安装包目录里没有的模型（自定义地址的也是）按能力数据补上缺的字段（feat#290）；目录里的模型照目录。
+  // 只有提供商公布、安装包目录里没有的模型（自定义地址的也是）按能力数据补上缺的字段；目录里的模型照目录。
   return candidate.origin === 'provider' || candidate.origin === 'endpoint' ? withKnownCapabilities(row, family, inputField(family), endpoint, capabilitiesData) : row
 }
 
@@ -321,6 +321,7 @@ export function withInputTypes(model, family, types) {
   const next = { ...model, [inputField(family)]: [...types] }
   if (family === 'deepseek' && !types.includes('image')) {
     delete next.imagePixelBudget
+    delete next.imageTargetBytes
     delete next.imageMaxBytes
   }
   return next

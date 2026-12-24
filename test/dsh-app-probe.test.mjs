@@ -71,7 +71,7 @@ for (const linked of [false, true]) {
     ['seedHome', 'test/helpers/dsh-app-seed.mjs', 'seed fixture'],
     ['appCheck', 'lib/workspace-move-appcheck.mjs', 'appcheck fixture'],
   ]) {
-    test(`fix#331 ${method} 从含中文、空格、百分号和井号的${linked ? '软链' : '普通'}路径传入可读脚本`, { skip: process.platform === 'win32' }, async () => {
+    test(`${method} 从含中文、空格、百分号和井号的${linked ? '软链' : '普通'}路径传入可读脚本`, { skip: process.platform === 'win32' }, async () => {
       const fixture = await scriptPathFixture(linked)
       const env = { ...process.env, DSH_APP: fixture.app }
       delete env.NODE_OPTIONS

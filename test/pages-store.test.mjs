@@ -100,6 +100,10 @@ test('createPage/addVersion：id 是 slug 加 4 位数字，版本号递增，�
     assert.equal(meta.versions[0].size, '<p>1</p>'.length)
     assert.equal(readFileSync(join(dir, meta.id, 'v1.html'), 'utf8'), '<p>1</p>')
 
+    // 升级前的来源记录随旧版保留，续版、删除和恢复后仍可读取。
+    const sourceRevision = { root: '/workspace', source: meta.source, files: [{ path: meta.source.path, hash: 'a'.repeat(64) }] }
+    meta.versions[0].sourceRevision = sourceRevision
+    writeFileSync(join(dir, meta.id, 'meta.json'), JSON.stringify(meta))
     const second = await store.addVersion(meta.id, { sessionId: 's1', path: 'out/index.html', html: '<p>22</p>', assets, now: 2000 })
     assert.equal(second.meta.versions.length, 2)
     assert.equal(second.meta.versions[1].n, 2)
@@ -111,6 +115,9 @@ test('createPage/addVersion：id 是 slug 加 4 位数字，版本号递增，�
     assert.equal(third.meta.source.sessionId, 's2')
     assert.equal(third.meta.source.path, 'other.html')
     assert.equal(existsSync(join(dir, meta.id, 'v3.html')), true)
+    store.deletePage(meta.id)
+    assert.ok(store.restorePage(meta.id))
+    assert.deepEqual(store.readVersion(meta.id, 1).meta.versions[0].sourceRevision, sourceRevision)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -279,7 +286,7 @@ test('TW-004 a corrupt trash candidate is preserved rather than restored under a
   assert.equal(existsSync(join(dir, meta.id)), false)
 })
 
-test('FW1-25 仅以页面编号命名的旧回收目录不能按尾号判过期', async t => {
+test('仅以页面编号命名的旧回收目录不能按尾号判过期', async t => {
   const { renameSync } = await import('node:fs')
   const dir = dirOf()
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -292,20 +299,23 @@ test('FW1-25 仅以页面编号命名的旧回收目录不能按尾号判过期'
   assert.ok(fresh.restorePage(meta.id))
 })
 
-test('FW1-26 加版元数据写失败不留下可读正文，孤立文件也不公开', async t => {
+test('加版元数据写失败不留下可读正文，孤立文件也不公开', async t => {
   const dir = dirOf()
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const store = createPagesStore(dir)
   const input = { title: 'a', sessionId: 's', path: 'a.html', html: 'one', assets }
   const { meta } = await store.createPage(input)
-  const blocked = join(dir, meta.id, 'meta.json.tmp'), orphan = join(dir, meta.id, 'v2.html')
-  mkdirSync(blocked)
-  await assert.rejects(store.addVersion(meta.id, { ...input, html: 'two' }))
+  const orphan = join(dir, meta.id, 'v2.html')
+  // 正文写得进去、元数据换不上去：元数据的位置上放一个目录。
+  const file = join(dir, meta.id, 'meta.json'), kept = readFileSync(file)
+  const add = store.addVersion(meta.id, { ...input, html: 'two' })
+  await assert.rejects(async () => { rmSync(file); mkdirSync(file); await add })
+  rmSync(file, { recursive: true })
+  writeFileSync(file, kept)
   assert.equal(store.readVersion(meta.id, 2), undefined)
   assert.equal(existsSync(orphan), false)
   writeFileSync(orphan, 'orphan')
   assert.equal(store.readVersion(meta.id, 2), undefined)
-  rmSync(blocked, { recursive: true })
   await store.addVersion(meta.id, { ...input, html: 'second' })
   assert.equal(store.readVersion(meta.id, 2).html, 'second')
 })

@@ -1,5 +1,5 @@
 /**
- * 网页端的平台判断只有一处：src/client/features.js 的 clientPlatform。回复菜单的发送键、系统通知配置页的三句都按它分（fix#223）。
+ * 网页端的平台判断只有一处：src/client/features.js 的 clientPlatform。回复菜单的发送键、系统通知配置页的三句都按它分。
  * 平台当参数传，不读本机：Node 自己也有 navigator.platform，在 Mac 上是 MacIntel。
  */
 import { test } from 'node:test'

@@ -1,6 +1,6 @@
 /**
- * 选择卡片模块的网页部分（feat#335）：在构建好的 lib/client.js 里单独挂 ChoiceQuestion（不装收尾框），
- * 核选项行的几种状态、「其余 N 项」收起、多选方框、⌘↵ 推荐项的登记，以及这一份样式。
+ * 选择卡片模块的网页部分：在构建好的 lib/client.js 里单独挂 ChoiceQuestion（不装收尾框），
+ * 核选项行的几种状态、「其余 N 项」收起、⌘↵ 推荐项的登记，以及这一份样式。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -51,7 +51,6 @@ async function mount(t0, props = {}) {
   const opts = () => find(question(), node => has(node, 'dwb-ch-opts'))
   const rest = () => find(question(), node => has(node, 'dwb-ch-rest'))
   const more = () => find(question(), node => has(node, 'dwb-ch-more'))
-  const submit = () => find(question(), node => node.type === 'ui.Button' && has(node, 'dwb-ch-submit'))
   const labelOf = row => textOf(find(row, node => has(node, 'dwb-ch-opt-label')))
   /** 行尾是什么：转圈、某个 DSH 组件（图标或键位），或者没有。 */
   const endOf = (row) => {
@@ -60,10 +59,10 @@ async function mount(t0, props = {}) {
   }
   /** [文字, 状态, 强调, 停用, 勾选] */
   const shape = row => [labelOf(row), row.props['data-state'] ?? 'idle', row.props['data-emph'] !== undefined, row.props.disabled === true, row.props['data-checked'] !== undefined]
-  return { client, react, answers, view, question, rows, opts, rest, more, submit, labelOf, endOf, shape }
+  return { client, react, answers, view, question, rows, opts, rest, more, labelOf, endOf, shape }
 }
 
-test('单选待回答：第一行是推荐项并标出 ⌘↵，点哪行交哪行的下标和文字；⌘↵ 交第一行', async (t0) => {
+test('单选待回答：第一行是推荐项并标出 ⌘↵，点哪行交哪行的下标；⌘↵ 交第一行', async (t0) => {
   const { react, answers, rows, client, endOf, shape } = await mount(t0)
   assert.deepEqual(rows().map(shape), [
     ['Word（.docx）', 'idle', true, false, false],
@@ -76,39 +75,9 @@ test('单选待回答：第一行是推荐项并标出 ⌘↵，点哪行交哪�
   assert.equal(client.get('nextStepOf')('s1'), 'q:1')
   react.fire(rows()[1], 'onClick')
   await react.settle()
-  assert.deepEqual(answers, [{ indexes: [1], labels: ['PDF'] }])
+  assert.deepEqual(answers, [1])
   assert.equal(client.get('runNextStep')('s1'), true)
-  assert.deepEqual(answers[1], { indexes: [0], labels: ['Word（.docx）'] })
-})
-
-test('多选：没有推荐项；点行勾上方框，「提交」交出勾中的几项；没勾时不能提交、⌘↵ 不登记', async (t0) => {
-  const { react, answers, rows, submit, client, shape } = await mount(t0, { multi: true })
-  assert.deepEqual(rows().map(shape), [
-    ['Word（.docx）', 'idle', false, false, false],
-    ['PDF', 'idle', false, false, false],
-    ['两种都要', 'idle', false, false, false],
-  ])
-  assert.deepEqual(rows().map(row => [row.props.role, row.props['aria-checked']]), [['checkbox', false], ['checkbox', false], ['checkbox', false]])
-  assert.equal(submit().props.disabled, true)
-  assert.equal(client.get('nextStepOf')('s1'), undefined)
-  react.fire(rows()[2], 'onClick')
-  await react.settle()
-  react.fire(rows()[0], 'onClick')
-  await react.settle()
-  assert.deepEqual(rows().map(row => [row.props['data-checked'] !== undefined, row.props['aria-checked']]), [[true, true], [false, false], [true, true]])
-  assert.equal(find(rows()[0], node => has(node, 'dwb-ch-box') && find(node, child => child.type === 'ui.IconCheckOutlineRegular') !== undefined) !== undefined, true)
-  assert.equal(submit().props.disabled, false)
-  assert.equal(client.get('nextStepOf')('s1'), 'q:1')
-  react.fire(rows()[2], 'onClick')
-  await react.settle()
-  assert.deepEqual(rows().map(row => row.props['data-checked'] !== undefined), [true, false, false])
-  react.fire(submit(), 'onClick')
-  await react.settle()
-  assert.deepEqual(answers, [{ indexes: [0], labels: ['Word（.docx）'] }])
-  react.fire(rows()[2], 'onClick')
-  await react.settle()
-  assert.equal(client.get('runNextStep')('s1'), true)
-  assert.deepEqual(answers[1], { indexes: [0, 2], labels: ['Word（.docx）', '两种都要'] })
+  assert.deepEqual(answers[1], 0)
 })
 
 test('不登记 ⌘↵（offer: false）：行照样能点，只是不登记推荐项、推荐项上也不标键位', async (t0) => {
@@ -118,7 +87,7 @@ test('不登记 ⌘↵（offer: false）：行照样能点，只是不登记推�
   assert.deepEqual(rows().map(row => row.props.disabled), [false, false, false])
   react.fire(rows()[1], 'onClick')
   await react.settle()
-  assert.deepEqual(answers, [{ indexes: [1], labels: ['PDF'] }])
+  assert.deepEqual(answers, [1])
   assert.equal(client.get('runNextStep')('s1'), false)
 })
 
@@ -147,7 +116,7 @@ test('回答以后：只留选中的那项和勾，其余收在「其余 N 项�
 })
 
 test('没选（另写了回复、点了关闭、或者卡片已经不活动了）：只留一行「N 个选项，没有选」，点开是全部灰掉的选项', async (t0) => {
-  for (const patch of [{ answer: null }, { live: false }, { answer: [] }]) {
+  for (const patch of [{ answer: null }, { live: false }]) {
     const { react, opts, rest, more, view, shape } = await mount(t0)
     react.update(view(patch))
     await react.settle()
@@ -177,27 +146,6 @@ test('发送中：选中的那行转圈，其余变灰，都不能再点，也�
   assert.equal(endOf(opts().children[1]), 'spin')
   assert.equal(endOf(opts().children[0]), undefined)
   assert.equal(more(), undefined)
-})
-
-test('多选回答以后：选中的几项都留着（方框打勾），其余收起；发送中「提交」停用', async (t0) => {
-  const { react, opts, rest, more, submit, view, shape, endOf } = await mount(t0, { multi: true })
-  react.update(view({ sending: [0, 2] }))
-  await react.settle()
-  assert.deepEqual(opts().children.map(shape), [
-    ['Word（.docx）', 'idle', false, true, true],
-    ['PDF', 'idle', false, true, false],
-    ['两种都要', 'idle', false, true, true],
-  ])
-  assert.equal(submit().props.disabled, true)
-  assert.equal(rest(), undefined)
-  react.update(view({ answer: [0, 2] }))
-  await react.settle()
-  assert.deepEqual(opts().children.map(shape), [['Word（.docx）', 'chosen', false, true, true], ['两种都要', 'chosen', false, true, true]])
-  assert.deepEqual(rest().children.map(shape), [['PDF', 'muted', false, true, false]])
-  assert.equal(endOf(opts().children[0]), undefined)
-  assert.equal(find(opts().children[0], node => node.type === 'ui.IconCheckOutlineRegular') !== undefined, true)
-  assert.equal(textOf(more()), 'choice.more:1')
-  assert.equal(submit(), undefined)
 })
 
 test('题目的短标题和宿主给的键位提示', async (t0) => {
@@ -271,68 +219,6 @@ test('卡片外壳：待回答时是重点，回答以后不是；失败一行�
   react.update(view(false))
   await react.settle()
   assert.equal(card.props['data-focus'], undefined)
-})
-
-test('一组问题共用一个「提交」（submit: false）：不画自己的「提交」、不登记 ⌘↵；勾选由宿主管（picked + onPick）', async (t0) => {
-  const picks = []
-  const { react, answers, rows, submit, client, view } = await mount(t0, { multi: true, submit: false, picked: [0], onPick: index => picks.push(index) })
-  assert.equal(submit(), undefined)
-  assert.equal(client.get('nextStepOf')('s1'), undefined)
-  assert.deepEqual(rows().map(row => [row.props['data-checked'] !== undefined, row.props['aria-checked']]), [[true, true], [false, false], [false, false]])
-  react.fire(rows()[1], 'onClick')
-  await react.settle()
-  assert.deepEqual(picks, [1], '点了只把下标交给宿主')
-  assert.deepEqual(answers, [])
-  assert.deepEqual(rows().map(row => row.props['data-checked'] !== undefined), [true, false, false], '勾选跟着宿主给的 picked 走')
-  react.update(view({ picked: [1, 2] }))
-  await react.settle()
-  assert.deepEqual(rows().map(row => row.props['data-checked'] !== undefined), [false, true, true])
-  assert.equal(submit(), undefined)
-  assert.equal(client.get('runNextStep')('s1'), false)
-})
-
-test('单选先选后交（picked + onPick）：选中的那行是 picked 并报读屏已选，没有推荐项；点了只交下标', async (t0) => {
-  const picks = []
-  const { react, answers, rows, client, shape } = await mount(t0, { submit: false, picked: [1], onPick: index => picks.push(index) })
-  assert.deepEqual(rows().map(shape), [
-    ['Word（.docx）', 'idle', false, false, false],
-    ['PDF', 'picked', false, false, false],
-    ['两种都要', 'idle', false, false, false],
-  ])
-  assert.deepEqual(rows().map(row => [row.props.role, row.props['aria-checked']]), [['radio', false], ['radio', true], ['radio', false]])
-  assert.equal(client.get('nextStepOf')('s1'), undefined)
-  react.fire(rows()[2], 'onClick')
-  await react.settle()
-  assert.deepEqual(picks, [2])
-  assert.deepEqual(answers, [])
-})
-
-test('一组问题最后的「提交」（ChoiceSubmit）：没选时停用、不标键位；能交时标 ⌘↵，点了交回；发送中转圈', async (t0) => {
-  const client = loadClient(CLIENT)
-  const { react } = client
-  const app = { t, ctx: { shortcuts: { describeBinding: () => ({ keys: ['⌘', '↵'] }) } } }
-  const clicked = []
-  const view = patch => react.React.createElement(client.get('ChoiceSubmit'), { app, onSubmit: () => clicked.push(1), ...patch })
-  const submit = () => react.one(node => has(node, 'dwb-ch-submit'), '提交')
-  const tail = () => submit().children.at(-1)
-  react.mount(view({ disabled: true }))
-  t0.after(() => react.unmount())
-  await react.settle()
-  assert.equal(submit().type, 'ui.Button')
-  assert.equal(submit().props.variant, 'primary')
-  assert.equal(submit().props.disabled, true)
-  assert.equal(textOf(submit().children[0]), 'choice.submit')
-  assert.equal(submit().children.length, 1, '停用时不画键位也不转圈')
-  react.update(view({ keys: true }))
-  await react.settle()
-  assert.equal(tail().type, 'ui.ShortcutKeys')
-  assert.equal(tail().props.className, 'dwb-ch-keys')
-  react.fire(submit(), 'onClick')
-  assert.deepEqual(clicked, [1])
-  react.update(view({ sending: true }))
-  await react.settle()
-  assert.equal(has(tail(), 'dwb-ch-spin'), true)
-  assert.equal(find(tail(), node => node.type === 'ui.IconLoadingOutlineRegular') !== undefined, true)
 })
 
 test('题目下面附加的一行（note）：宿主给的内容原样画在问题最后；不给就不画', async (t0) => {

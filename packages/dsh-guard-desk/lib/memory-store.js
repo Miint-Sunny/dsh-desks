@@ -1,10 +1,12 @@
 /** 同项目记忆：Git 公共目录/真实工作区标识、限额、版本检查和原子写入。 */
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { constants } from 'node:fs'
-import { realpath, open, mkdir, lstat, writeFile, rename, unlink, rmdir } from 'node:fs/promises'
+import { realpath, open, mkdir, lstat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { withLock } from './file-lock.js'
+import { writeFileAtomic } from './atomic-file.js'
 import { subagentSession } from './session-scope.js'
 
 const git = promisify(execFile)
@@ -130,23 +132,13 @@ export function createMemoryStore({ root, maxBytes }) {
       if (Buffer.byteLength(text) > maxBytes) throw new Error(`记忆最多 ${maxBytes} 字节（含项目说明），请先整理、合并重复内容再写。`)
       const expected = await checkDirectory(where.directory, { create: true })
       const recheck = () => checkDirectory(where.directory, { expected })
-      const lock = join(where.directory, '.write-lock')
-      try { await mkdir(lock) }
-      catch (error) { if (error.code === 'EEXIST') throw new Error('另一处正在写项目记忆，请重新读取后再试；进程异常退出遗留的 .write-lock 需手动清理。'); throw error }
-      const temporary = join(where.directory, `.${randomUUID()}.tmp`)
-      try {
+      return withLock(join(where.directory, '.write-lock'), async () => {
         if ((await read(where, expected)).revision !== revision) throw new Error('项目记忆已变化，请重新 memory_view 后合并再写。')
         await recheck()
-        await writeFile(temporary, text, { flag: 'wx', mode: 0o600 })
+        await writeFileAtomic(where.file, text, { mode: 0o600, check: recheck })
         await recheck()
-        await rename(temporary, where.file)
         return { ...where, exists: true, content: text.slice(header(where.project).length), bytes: Buffer.byteLength(text), revision: digest(text) }
-      } finally {
-        await recheck()
-        try {
-          try { await unlink(temporary) } catch (error) { if (error.code !== 'ENOENT') throw error }
-        } finally { await rmdir(lock) }
-      }
+      }, { busy: () => new Error('另一处正在写项目记忆，请重新读取后再试。') })
     },
   }
 }

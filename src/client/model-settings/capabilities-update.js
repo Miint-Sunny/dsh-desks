@@ -1,5 +1,5 @@
 /**
- * 「更新能力数据」（feat#301）：把各提供商的模型行按能力数据算出改动清单，确认后改行。
+ * 「更新能力数据」：把各提供商的模型行按能力数据算出改动清单，确认后改行。
  * 改的字段只有上下文窗口、输入类型和推理等级；最大输出 token 数（maxTokens）永远不填、不改。
  */
 import { diffModelCapabilities } from '../../../lib/model-settings/capabilities.js'
@@ -56,7 +56,7 @@ function effortsFit(target, change) {
 
 /**
  * 各提供商按能力数据算出的改动清单：每家一组，另有合计和查不到能力数据的模型。
- * @param {readonly { provider: string, rows: readonly Record<string, unknown>[], endpoint?: string, family?: 'pi-ai' | 'deepseek', levelsFor?: (row: Record<string, unknown>) => { levels: readonly string[], levelsOnly: boolean } }[]} targets 要检查的提供商。
+ * @param {readonly { provider: string, rows: readonly Record<string, unknown>[], endpoint?: string, endpoints?: readonly (string | undefined)[], family?: 'pi-ai' | 'deepseek', levelsFor?: (row: Record<string, unknown>) => { levels: readonly string[], levelsOnly: boolean } }[]} targets 每组共用一个地址，伴随条目则按行提供地址。
  * @param {object} [data] 能力数据（接口返回的对象）；省略时用随包的那一份。
  * @returns {{ groups: { target: object, changes: object[], unknown: object[] }[], changes: number, models: number, unknown: { provider: string, model: string }[] }}
  *   changes 是改动处数，models 是有改动的模型数（按提供商分别计），unknown 是查不到能力数据的模型。
@@ -69,7 +69,8 @@ export function planCapabilityUpdate(targets, data) {
   for (const target of targets) {
     const diff = { changes: [], unknown: [] }
     target.rows.forEach((row, index) => {
-      const result = diffModelCapabilities([row], data, { provider: target.provider, endpoint: target.endpoint, family: target.family })
+      const endpoint = target.endpoints?.[index] ?? target.endpoint
+      const result = diffModelCapabilities([row], data, { provider: target.provider, endpoint, family: target.family })
       diff.changes.push(...result.changes.map(change => ({ ...change, index })))
       diff.unknown.push(...result.unknown)
     })
@@ -341,7 +342,7 @@ function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled, capabilit
  * @returns {object[]} 行。
  */
 function capableRows(snapshot) {
-  return snapshot.rows.filter(row => row.configured === true && row.entry.provider !== 'deepseek-account' && snapshot.namespaces.get(row.entry.settingsNs) !== undefined)
+  return snapshot.rows.filter(row => row.configured === true && !row.disabled && row.entry.provider !== 'deepseek-account' && snapshot.namespaces.get(row.entry.settingsNs) !== undefined)
 }
 
 /** schema 给的全部推理档位；读不到时当作没有（Gemini API 这时什么档位都不写）。 */

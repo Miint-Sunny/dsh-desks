@@ -1,5 +1,5 @@
 /**
- * feat#277 撤回 feat#274 的「MiniMax M Plan」卡片：M Plan 和按量计费用同一套 API 地址，订阅 Key（sk-cp- 开头）也填在原来的「MiniMax」卡片上。
+ * MiniMax M Plan 没有单独的卡片：M Plan 和按量计费用同一套 API 地址，订阅 Key（sk-cp- 开头）也填在原来的「MiniMax」卡片上。
  * 前半测目录（catalog.js）：没有 M Plan 这一家和它的预设、常用里 MiniMax 后面直接是火山方舟、MiniMax 的说明和获取 API 密钥的链接、搜索、
  * 用旧卡片建的提供商怎么显示、火山方舟照旧；后半在替身 React 里跑构建好的 lib/client.js，DSH 的接口全是假的。额度那一半在 test/quota-m-plan.test.mjs。
  */
@@ -24,14 +24,14 @@ const DIRECTORY = [
   row('minimax-cn'), row('minimax'), row('openai'), row('google'), row('anthropic'), row('xai'),
 ]
 
-test('feat#277 目录：没有「MiniMax M Plan」这一家和它的两种预设；预设只剩火山方舟三种，MiniMax 的 API 地址都不算预设', () => {
+test('目录：没有「MiniMax M Plan」这一家和它的两种预设；预设只剩火山方舟三种，MiniMax 的 API 地址都不算预设', () => {
   assert.equal(familyOf('minimax-m-plan'), undefined)
   assert.deepEqual(PRESETS.map(preset => [preset.route, presetFamilyOf(preset).id]), [['ark-agent-plan', 'ark'], ['ark-coding-plan', 'ark'], ['ark', 'ark']])
   for (const url of ['https://api.minimax.cn/anthropic', 'https://api.minimax.io/anthropic', 'https://api.minimaxi.com/anthropic']) assert.equal(presetMatching(url), undefined, url)
   assert.equal(ids(entriesIn(pickerEntries(DIRECTORY), 'all')).includes('minimax-m-plan'), false)
 })
 
-test('feat#277 常用：MiniMax 后面直接是火山方舟，没有 MiniMax M Plan；MiniMax 还是国内、国际两条线路', () => {
+test('常用：MiniMax 后面直接是火山方舟，没有 MiniMax M Plan；MiniMax 还是国内、国际两条线路', () => {
   const entries = pickerEntries(DIRECTORY)
   const common = entriesIn(entries, 'common')
   assert.equal(ids(common).includes('minimax-m-plan'), false)
@@ -40,7 +40,7 @@ test('feat#277 常用：MiniMax 后面直接是火山方舟，没有 MiniMax M P
     [['国内', 'minimax-cn', false], ['国际', 'minimax', false]])
 })
 
-test('feat#277 MiniMax 卡片：站点下面写明订阅 Key 也填在这里、与按量计费的 API 密钥不通用、每个站点只能填一种；两条线路的获取 API 密钥指向各自的套餐详情页', () => {
+test('MiniMax 卡片：站点下面写明订阅 Key 也填在这里、与按量计费的 API 密钥不通用、每个站点只能填一种；两条线路的获取 API 密钥指向各自的套餐详情页', () => {
   const minimax = familyOf('minimax')
   assert.equal(minimax.variantNote, MINIMAX_NOTE)
   assert.deepEqual(minimax.variants.map(variant => [variant.route, variant.keyUrl]), [['minimax-cn', CN_PLAN_PAGE], ['minimax', INTL_PLAN_PAGE]])
@@ -48,12 +48,12 @@ test('feat#277 MiniMax 卡片：站点下面写明订阅 Key 也填在这里、�
   assert.deepEqual(['minimax-cn', 'minimax'].map(route => routeMeta(route).keyUrl), [CN_PLAN_PAGE, INTL_PLAN_PAGE])
 })
 
-test('feat#277 搜索：m plan、mplan 也找到 MiniMax', () => {
+test('搜索：m plan、mplan 也找到 MiniMax', () => {
   const all = entriesIn(pickerEntries(DIRECTORY), 'all')
   for (const query of ['m plan', 'MPlan', 'minimax', '稀宇']) assert.deepEqual(ids(searchEntries(all, query)), ['minimax'], query)
 })
 
-test('feat#277 用 feat#274 的卡片建的 M Plan 提供商按普通的自定义提供商列出（显示名称、灰色字母方块），不算 MiniMax 已添加；火山方舟的照旧算方舟那一种', () => {
+test('用旧版 MiniMax M Plan 卡片建的提供商按普通的自定义提供商列出（显示名称、灰色字母方块），不算 MiniMax 已添加；火山方舟的照旧算方舟那一种', () => {
   const oldCard = { displayName: 'MiniMax M Plan 国内', defaultBaseURL: 'https://api.minimax.cn/anthropic' }
   const arkCard = { displayName: '我的方舟', defaultBaseURL: 'https://ark.cn-beijing.volces.com/api/coding/v3' }
   const entries = pickerEntries([...DIRECTORY, row('minimax-m-plan-cn', { configured: true, declared: true, ...oldCard }), row('my-ark', { configured: true, declared: true, ...arkCard })])
@@ -81,7 +81,7 @@ const schema = {
   getPath,
 }
 
-/** pi-ai 目录里的一行（feat190-client 的写法）。 */
+/** pi-ai 目录里的一行（写法同 model-settings-list-client）。 */
 function piRow(provider) {
   return {
     entry: { provider, displayName: provider, settingsNs: 'llm-pi-ai', settingsPath: ['providers', provider], active: false,
@@ -116,7 +116,7 @@ function mount(t0, component, props) {
   return { client, react, calls, goes }
 }
 
-test('feat#277 模型页的常用：MiniMax 后面直接是火山方舟；MiniMax 的两个按钮是国内、国际，点「国内」进它的填写页', async (t0) => {
+test('模型页的常用：MiniMax 后面直接是火山方舟；MiniMax 的两个按钮是国内、国际，点「国内」进它的填写页', async (t0) => {
   const { react, goes } = mount(t0, 'ListPage', { snapshot: snapshotOf(directory()) })
   await react.settle()
   const entries = react.all(node => node.type === 'li' && typeof node.props['data-entry'] === 'string').map(node => node.props['data-entry'])
@@ -129,7 +129,7 @@ test('feat#277 模型页的常用：MiniMax 后面直接是火山方舟；MiniMa
   assert.deepEqual(goes, [{ page: 'fill', family: 'minimax', route: 'minimax-cn' }])
 })
 
-test('feat#277 MiniMax 的填写页：站点下面是订阅 Key 的说明，获取 API 密钥跟着站点指向套餐详情页；填的订阅 Key 存进这条路由自己的凭据名', async (t0) => {
+test('MiniMax 的填写页：站点下面是订阅 Key 的说明，获取 API 密钥跟着站点指向套餐详情页；填的订阅 Key 存进这条路由自己的凭据名', async (t0) => {
   const snapshot = snapshotOf(directory())
   const client = loadClient(CLIENT)
   const entry = client.get('pickerEntries')(client.get('catalogRows')(snapshot)).find(item => item.family.id === 'minimax')

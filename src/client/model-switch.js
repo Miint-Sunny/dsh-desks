@@ -1,5 +1,5 @@
 /**
- * 切换模型提示（dsh-workbench/model-switch 的网页部分，feat#325；feat#345 改成 DSH 原生排队抽屉的样子）：会话中途
+ * 切换模型提示（dsh-workbench/model-switch 的网页部分）：会话中途
  * 换模型时，输入框上方滑出一张抽屉，说明新模型没有这段对话的缓存、要重新读取前面的内容，可以先压缩或换回原模型。
  *
  * 抽屉是 conversation.input.dock 的一个条目。这是 list 插槽，注册必须用 id；写成 key 整个客户端入口会激活失败。
@@ -16,6 +16,8 @@
  * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：模块之间共用同一个作用域，
  * 所以本模块的顶层名字都带 modelSwitch／MODEL_SWITCH／ModelSwitch 标记，不能和别的模块重名。
  */
+import { defineFeature } from './features.js'
+import { PACKAGE_NAME } from './package.js'
 import { mountModuleStyle } from './style.js'
 import { MODEL_SWITCH_HINT_KEY, MODEL_SWITCH_MS, MODEL_SWITCH_SHORT_NOTICE_MS, modelSwitchBodyText, modelSwitchCachedView, modelSwitchCatalogName, modelSwitchCompactOutcome, modelSwitchCompactionEnd, modelSwitchCompactionSinceUsage, modelSwitchCorrectedReload, modelSwitchErrorText, modelSwitchFailureText, modelSwitchHintOff, modelSwitchPairKey, modelSwitchReloadTokens, modelSwitchRemoteReason, modelSwitchRunCompact, modelSwitchShouldShow, modelSwitchWriteHintOff } from './model-switch-model.js'
 
@@ -136,11 +138,9 @@ const MODEL_SWITCH_CONFIG_PATH = 'api/dsh-workbench.model-switch.config'
 /** 订阅门槛变化的回调。 */
 const modelSwitchConfigListeners = new Set()
 
-/** 门槛读到了没有、是多少。读不到配置时 ready 也是 true、门槛是 undefined：不知道门槛，抽屉照旧出现。 */
+/** 首次读取结束后即可判断是否提示。后续刷新失败时保留上次的门槛。 */
 let modelSwitchConfigSnapshot = { ready: false, minReloadTokens: undefined }
 
-/** 正在读配置。 */
-let modelSwitchConfigLoading = false
 let modelSwitchConfigGeneration = 0
 
 /** 通知订阅者：门槛读到了。 */
@@ -149,8 +149,7 @@ function modelSwitchConfigNotify() {
 }
 
 /**
- * 行配置（宿主是真身，这里只是缓存）：读一次 GET api/dsh-workbench.model-switch.config。
- * 客户端不写死门槛：读不到就当不知道门槛。
+ * 挂载、重连和插件配置变化时读取门槛，旧请求的结果不能覆盖新配置。
  */
 const modelSwitchConfig = {
   getSnapshot: () => modelSwitchConfigSnapshot,
@@ -159,9 +158,7 @@ const modelSwitchConfig = {
     return () => { modelSwitchConfigListeners.delete(listener) }
   },
   load: () => {
-    if (modelSwitchConfigLoading || modelSwitchConfigSnapshot.ready) return
     const generation = ++modelSwitchConfigGeneration
-    modelSwitchConfigLoading = true
     void (async () => {
       let minReloadTokens
       try {
@@ -172,11 +169,10 @@ const modelSwitchConfig = {
           if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) minReloadTokens = value
         }
       } catch {
-        // 读不到配置：不知道门槛，抽屉照旧出现。
+        // 首次读取失败时保留原来的无门槛行为。
       }
       if (generation !== modelSwitchConfigGeneration) return
-      modelSwitchConfigLoading = false
-      modelSwitchConfigSnapshot = { ready: true, minReloadTokens }
+      modelSwitchConfigSnapshot = { ready: true, minReloadTokens: minReloadTokens ?? modelSwitchConfigSnapshot.minReloadTokens }
       modelSwitchConfigNotify()
     })()
   },
@@ -218,21 +214,6 @@ function modelSwitchEventSource(app, sessionId) {
     return app.ctx.sessions.binding(sessionId)?.eventSource
   } catch {
     return undefined
-  }
-}
-
-/**
- * 会话的一个投影面；读不到就是 null。
- * @param {{ctx: object}} app 入口上下文。
- * @param {string} sessionId 会话 id。
- * @param {string} key 投影名。
- * @returns {unknown} faceOf(key) 的结果。
- */
-function modelSwitchFace(app, sessionId, key) {
-  try {
-    return app.ctx.sessions.binding(sessionId)?.session?.projections?.faceOf(key) ?? null
-  } catch {
-    return null
   }
 }
 
@@ -545,41 +526,6 @@ function ModelSwitchProjected({ app, sessionId, useProjection }) {
   return h(ModelSwitchDrawer, { app, sessionId, view, reloadTokens })
 }
 
-/**
- * 条目没给 useProjection 时，照 dsh-muse 用过的办法从会话的 projections 读。
- * @param {{app: object, sessionId: string}} props 入口上下文和会话 id。
- * @returns {unknown} React 节点。
- */
-function ModelSwitchBound({ app, sessionId }) {
-  const face = useMemo(() => modelSwitchFace(app, sessionId, 'modelSelection'), [app, sessionId])
-  const subscribe = useCallback((listener) => face?.subscribe?.(listener) ?? (() => {}), [face])
-  const getSnapshot = useCallback(() => modelSwitchCachedView(face?.getSnapshot?.()), [face])
-  const view = useSyncExternalStore(subscribe, getSnapshot)
-  // 同一条路读 contextPressure（给下一条请求算的占用）和 contextBreakdown（它现在的估算构成）。
-  const pressureFace = useMemo(() => modelSwitchFace(app, sessionId, 'contextPressure'), [app, sessionId])
-  const subscribePressure = useCallback((listener) => pressureFace?.subscribe?.(listener) ?? (() => {}), [pressureFace])
-  const getPressure = useCallback(() => pressureFace?.getSnapshot?.(), [pressureFace])
-  const pressure = useSyncExternalStore(subscribePressure, getPressure)
-  const breakdownFace = useMemo(() => modelSwitchFace(app, sessionId, 'contextBreakdown'), [app, sessionId])
-  const subscribeBreakdown = useCallback((listener) => breakdownFace?.subscribe?.(listener) ?? (() => {}), [breakdownFace])
-  const getBreakdown = useCallback(() => breakdownFace?.getSnapshot?.(), [breakdownFace])
-  const breakdown = useSyncExternalStore(subscribeBreakdown, getBreakdown)
-  const reloadTokens = useModelSwitchReload(app, sessionId, pressure, breakdown)
-  return h(ModelSwitchDrawer, { app, sessionId, view, reloadTokens })
-}
-
-/**
- * dock 条目：优先用 useProjection，没有就退回从会话读。两条路各是一个组件，钩子不在组件里条件调用。
- * @param {object} props 插槽给的属性。
- * @returns {unknown} React 节点。
- */
-function ModelSwitchDock(props) {
-  const { app, sessionId, useProjection } = props
-  return typeof useProjection === 'function'
-    ? h(ModelSwitchProjected, { app, sessionId, useProjection })
-    : h(ModelSwitchBound, { app, sessionId })
-}
-
 // ---------- 模型页的开关 ----------
 
 /**
@@ -618,12 +564,13 @@ function applyModelSwitch(app) {
   const disposers = [
     () => {
       modelSwitchConfigGeneration++
-      modelSwitchConfigLoading = false
       modelSwitchConfigSnapshot = { ready: false, minReloadTokens: undefined }
     },
+    ctx.on('connection/reset', modelSwitchConfig.load),
+    ctx.remote.$on('plugin-manager/changed', modelSwitchConfig.load),
     ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
-      { name: 'conversation.input.dock', id: 'dsh-workbench-model-switch', order: MODEL_SWITCH_ORDER, locale: '@miint-sunny/dsh-workbench' },
-      (props) => h(ModelSwitchDock, { ...props, app: dockApp }))),
+      { name: 'conversation.input.dock', id: 'dsh-workbench-model-switch', order: MODEL_SWITCH_ORDER, locale: PACKAGE_NAME },
+      (props) => h(ModelSwitchProjected, { ...props, app: dockApp }))),
     mountModuleStyle('dsh-workbench-model-switch', MODEL_SWITCH_CSS),
   ]
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -632,3 +579,5 @@ function applyModelSwitch(app) {
   }
   return () => { for (const dispose of disposers.reverse()) dispose() }
 }
+
+defineFeature('model-switch', { inject: MODEL_SWITCH_INJECT, zh: MODEL_SWITCH_ZH, en: MODEL_SWITCH_EN, mount: applyModelSwitch })

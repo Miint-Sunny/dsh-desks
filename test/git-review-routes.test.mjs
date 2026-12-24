@@ -16,7 +16,6 @@ import { tempDir } from './helpers/temp-dir.mjs'
 import { apply } from '../lib/review/index.js'
 import { applyGitReview } from '../lib/git-review/index.js'
 import { createFoldersStore } from '../lib/workspace-folders-store.js'
-import { enabledFeatures } from '../lib/features.js'
 import {
   GIT_REVIEW_ROUTE,
   GIT_REVIEW_TOKEN_HEADER,
@@ -337,7 +336,8 @@ test('路由端到端：GET/POST 全套动作通过 Request/Response 驱动真�
       { status: 200, body: { ok: true } },
     )
 
-    const genRes = await callPost(token, { action: 'generate-message', sessionId: 's1', repo: repoId })
+    const staged = await callGet(`?sessionId=s1&repo=${repoId}&scope=staged`)
+    const genRes = await callPost(token, { action: 'generate-message', sessionId: 's1', repo: repoId, version: staged.body.version })
     assert.equal(genRes.status, 200)
     const requestId = genRes.body.requestId
     await mountedPreset.manager.whenSettled(requestId)
@@ -345,7 +345,6 @@ test('路由端到端：GET/POST 全套动作通过 Request/Response 驱动真�
     assert.deepEqual(genStatus, { status: 200, body: { ok: true, status: 'done', message: 'feat: update b to 20' } })
 
     const { branch, head, pushTarget } = st.body.repos[0]
-    const staged = await callGet(`?sessionId=s1&repo=${repoId}&scope=staged`)
     const commitRes = await callPost(token, {
       expected: { branch, head, pushTarget, version: staged.body.version },
       action: 'commit',
@@ -392,10 +391,8 @@ test('lib/review/index.js apply：同时挂载改动审阅和 Git 审阅路由�
       () => apply(ctx, { dataDir: join(dir, 'review'), gitReviewDataDir: join(dir, 'git-review'), maxFileBytes: 0 }),
       /maxFileBytes/,
     )
-    // 错误发生前登记过的功能行在清理后不再残留
     for (const c of children) await c.dispose()
     await ctx.dispose()
-    assert.equal(enabledFeatures().some(f => f.id === 'review'), false)
 
     apply(ctx, {
       dataDir: join(dir, 'review'),
@@ -412,7 +409,6 @@ test('lib/review/index.js apply：同时挂载改动审阅和 Git 审阅路由�
     // 全部销毁后再次挂载不重路由冲突
     await ctx.dispose()
     assert.equal(routes.size, 0)
-    assert.equal(enabledFeatures().some(f => f.id === 'review'), false)
 
     apply(ctx, {
       dataDir: join(dir, 'review'),
@@ -545,7 +541,8 @@ test('a live parent permits generation and unmount cancels and joins its child s
   applyGitReview(ctx, { gitReviewDataDir: join(dir, 'data') })
   const route = routes.get(GIT_REVIEW_ROUTE)
   const { token, repos } = await (await route.fetch(getReq('?sessionId=s1'))).json()
-  const started = await route.fetch(postReq({ action: 'generate-message', sessionId: 's1', repo: repos[0].id }, { token }))
+  const { version } = await (await route.fetch(getReq('?sessionId=s1&repo=' + repos[0].id + '&scope=staged'))).json()
+  const started = await route.fetch(postReq({ action: 'generate-message', sessionId: 's1', repo: repos[0].id, version }, { token }))
   assert.equal(started.status, 200)
   const { requestId } = await started.json()
   const status = await (await route.fetch(getReq('?requestId=' + requestId))).json()
@@ -614,7 +611,9 @@ test('losing the preset while preparing a message returns an unavailable result'
     commitMessageManager: manager,
   })
   const { repos } = await service.status('s1')
-  const result = await service.generateMessage({ sessionId: 's1', repo: repos[0].id })
+  const request = { sessionId: 's1', repo: repos[0].id }
+  const { version } = await service.diff({ ...request, scope: 'staged' })
+  const result = await service.generateMessage({ ...request, version })
   assert.equal(result.ok, false)
   assert.equal(result.code, 'not-found')
 })
@@ -661,4 +660,30 @@ test('backup directory overlap fails before any review routes are mounted', asyn
   t.after(() => ctx.dispose())
   assert.throws(() => apply(ctx, { dataDir: root, gitReviewDataDir: join(root, 'records') }), /gitReviewDataDir/)
   assert.equal(routes.size, 0)
+})
+
+test('生成请求必须提供预览的暂存版本', async t => {
+  const { route } = routeFixture(t, {
+    status: () => ({ ok: true }),
+    generateMessage: ({ version }) => ({ ok: true, requestId: version }),
+  })
+  const { token } = await (await route.fetch(getReq('?sessionId=s1'))).json()
+  const body = { action: 'generate-message', sessionId: 's1', repo: '0123456789abcdef' }
+  assert.equal((await route.fetch(postReq(body, { token }))).status, 400)
+  assert.equal((await (await route.fetch(postReq({ ...body, version: 'v1' }, { token }))).json()).requestId, 'v1')
+})
+
+test('暂存命令退出异常与宿主读取异常均不误报条目不存在', async t => {
+  const { route } = routeFixture(t, {
+    status: () => ({ ok: true }),
+    stage: () => { throw Object.assign(new Error('filter detail'), { code: 'git-failed' }) },
+    diff: () => { throw new Error('read detail') },
+  })
+  const { token } = await (await route.fetch(getReq('?sessionId=s1'))).json()
+  const request = { sessionId: 's1', repo: '0123456789abcdef', scope: 'unstaged' }
+  for (const req of [getReq('?' + new URLSearchParams(request)), postReq({ ...request, action: 'stage', version: 'v' }, { token })]) {
+    const result = await route.fetch(req)
+    assert.equal(result.status, 500)
+    assert.deepEqual(await result.json(), { ok: false, code: 'git-failed' })
+  }
 })

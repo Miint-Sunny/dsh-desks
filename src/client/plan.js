@@ -7,6 +7,8 @@
  * 节点站在轮这一级（groupTree 'turn'），这一轮结束后不会被折叠进「已完成」。待审时按调用号
  * 让出官方轮尾卡和自动侧栏 opener，仍保留官方的手动打开入口；数据缺失时官方展示照常回退。
  */
+import { defineFeature } from './features.js'
+import { PACKAGE_NAME } from './package.js'
 import { mountModuleStyle } from './style.js'
 
 /** 计划全文行要的 DSH 服务：会话绑定、对话视图（事件定义和聊天快照里的计划节点）。 */
@@ -48,7 +50,7 @@ const PLAN_CSS = `
 .dwb-plan-foot{display:flex;justify-content:center;padding:0 14px 10px}
 `
 
-/** 正文高过这个值才收起（CSS 像素）：样稿第一节的短计划实测 404，不收；第四节的长计划要收。收起后限高 176。 */
+/** 正文高过这个值才收起（CSS 像素）：短计划约 404，不收；长计划要收。收起后限高 176。 */
 const PLAN_ROLLUP_HEIGHT = 480
 
 const PLAN_NODE_KIND = 'dsh-workbench-plan'
@@ -113,9 +115,12 @@ export function planOutcomeOf(snapshot, turn, callId) {
   for (const key of snapshot.locations.getTurn(turn)) {
     const node = snapshot.nodes.get(key)
     const root = node?.kind === 'tool-call' ? node.data.root : undefined
-    if (root === undefined || root.callId !== callId) continue
-    if (root.kind !== 'tool-result') return 'open'
-    return 'closed'
+    if (!root) continue
+    const calls = [root]
+    for (const call of calls) {
+      if (call.callId === callId) return call.kind === 'tool-result' ? 'closed' : 'open'
+      for (const child of call.subCalls ?? []) calls.push(child)
+    }
   }
   return 'closed'
 }
@@ -225,6 +230,13 @@ function usePlanSnapshot(ctx, sessionId) {
   )
 }
 
+// 阻塞式计划审阅没有 wait，调用号随问题的 plan-review 意图传递。
+function pendingPlanCallId(pending) {
+  if (pending?.kind !== 'plan-review') return undefined
+  const intent = pending.questions?.[0]?.intent
+  return intent?.kind === 'plan-review' ? intent.callId : pending.callId
+}
+
 /** Wrap the official turn-tail list, omitting just the pending plan already visible inline. */
 function PlanCardsWithoutInlineDuplicate({ ctx, Original, ...props }) {
   const snapshot = usePlanSnapshot(ctx, props.sessionId)
@@ -235,7 +247,7 @@ function PlanCardsWithoutInlineDuplicate({ ctx, Original, ...props }) {
     statusSource?.getSnapshot ?? NO_STATUS_SNAPSHOT,
   )
   const pending = status.get(props.sessionId)?.pendingInteraction
-  const pendingCallId = pending?.kind === 'plan-review' ? pending.callId : undefined
+  const pendingCallId = pendingPlanCallId(pending)
   const turnKey = String(props.turn.turn)
   const usePlans = key => {
     const plans = props.usePlans(key)
@@ -290,13 +302,13 @@ export const planDefinition = {
   },
 }
 
-/** 一份计划的全文卡。样子照 docs/mocks/2026-11-07-计划全文.html。 */
+/** 一份计划的全文卡。 */
 function PlanCard({ app, plan, turn, useChat, useSessionStatus, sessionId }) {
   const { t } = app
   const outcome = useChat(snapshot => planOutcomeOf(snapshot, turn, plan.callId))
   const pendingCallId = useSessionStatus(map => {
     const pending = map.get(sessionId)?.pendingInteraction
-    return pending?.kind === 'plan-review' ? pending.callId : undefined
+    return pendingPlanCallId(pending)
   })
   const [height, setHeight] = useState(0)
   const [expanded, setExpanded] = useState(false)
@@ -394,9 +406,11 @@ export function applyPlan(app) {
   }))
   disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
     {
-      name: 'conversation.chat.node', key: 'dsh-workbench-plan', locale: '@miint-sunny/dsh-workbench',
+      name: 'conversation.chat.node', key: 'dsh-workbench-plan', locale: PACKAGE_NAME,
       inject: (sessionId) => planSources(ctx, sessionId),
     },
     (props) => h(PlanNodeView, { app, ...props }))))
   return () => { for (const dispose of disposers) dispose() }
 }
+
+defineFeature('plan', { inject: PLAN_INJECT, zh: PLAN_ZH, en: PLAN_EN, mount: applyPlan })

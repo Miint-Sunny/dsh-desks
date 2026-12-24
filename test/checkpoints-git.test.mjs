@@ -425,7 +425,7 @@ test('git 层：ignoredPaths 和 hasContentFilters', async () => {
   }
 })
 
-// ---- 第 40 件阶段一（记录要安全）的回归测试 ----
+// ---- 记录要安全 ----
 
 test('git 层：快照和恢复不跑仓库里的钩子（-c core.hooksPath 指空目录）', async () => {
   const scene = await scenario()
@@ -628,9 +628,9 @@ test('git 层：xcode-select 卡住时 resolveGitExecutable 最多等 10 秒（�
   }
 })
 
-// ---- fix#253：出错时带上已经动过的路径 ----
+// ---- 出错时带上已经动过的路径 ----
 
-test('fix#253 git 层：逐项写回遇到只读目录，报错带上删掉的和它真写了的路径', { skip: process.getuid?.() === 0 }, async t => {
+test('git 层：逐项写回遇到只读目录，报错带上删掉的和它真写了的路径', { skip: process.getuid?.() === 0 }, async t => {
   const scene = await scenario()
   t.after(async () => {
     await chmod(join(scene.repo, 'locked'), 0o755)
@@ -657,7 +657,7 @@ test('fix#253 git 层：逐项写回遇到只读目录，报错带上删掉的�
   assert.equal(await readFile(join(scene.repo, 'z.txt'), 'utf8'), 'z1\n')
 })
 
-test('fix#255 第二轮 git 层：前面某一级目录现在是符号链接的写入目标不问忽略规则（git check-ignore 会整条报错），照常写回', async t => {
+test('git 层：前面某一级目录现在是符号链接的写入目标不问忽略规则（git check-ignore 会整条报错），照常写回', async t => {
   const scene = await scenario()
   t.after(() => rm(scene.work, { recursive: true, force: true }))
   const workspace = await scene.openWorkspace()
@@ -677,7 +677,7 @@ test('fix#255 第二轮 git 层：前面某一级目录现在是符号链接的�
   assert.equal(await readFile(join(outside, 'x.txt'), 'utf8'), '外面的\n')
 })
 
-test('fix#255 复核 git 层：ignoredPaths 照字面问名字像 pathspec 魔法的路径；有路径让 git check-ignore 整条报错（子模块里）时逐个问，问不了的当没被忽略', async t => {
+test('git 层：ignoredPaths 照字面问名字像 pathspec 魔法的路径；有路径让 git check-ignore 整条报错（子模块里）时逐个问，问不了的当没被忽略', async t => {
   const scene = await scenario()
   t.after(() => rm(scene.work, { recursive: true, force: true }))
   const workspace = await scene.openWorkspace()
@@ -693,7 +693,7 @@ test('fix#255 复核 git 层：ignoredPaths 照字面问名字像 pathspec 魔�
   assert.deepEqual([...await ignoredPaths(scene.runner, workspace, ['a.log', 'pkg/x.log', 'c.txt'])], ['a.log'])
 })
 
-test('FW1-1 私有快照不接纳被跳过的不可读文件', { skip: process.getuid?.() === 0 }, async t => {
+test('私有快照不接纳被跳过的不可读文件', { skip: process.getuid?.() === 0 }, async t => {
   const s = await scenario()
   const file = join(s.repo, 'existing')
   t.after(async () => { await chmod(file, 0o600).catch(() => {}); await rm(s.work, { recursive: true, force: true }) })
@@ -708,7 +708,7 @@ test('FW1-1 私有快照不接纳被跳过的不可读文件', { skip: process.g
   assert.equal(await readFile(file, 'utf8'), 'later-important')
 })
 
-test('FW1-6 文件位置上的多层空目录按计划移除', async t => {
+test('文件位置上的多层空目录按计划移除', async t => {
   const s = await scenario()
   t.after(() => rm(s.work, { recursive: true, force: true }))
   const item = join(s.repo, 'item'), ws = await s.openWorkspace()
@@ -722,7 +722,7 @@ test('FW1-6 文件位置上的多层空目录按计划移除', async t => {
   assert.equal(existsSync(join(s.repo, 'new')), false)
 })
 
-test('FW1-1 补 目录不可枚举但 Git 退出零，建点和撤销快照都必须失败', { skip: process.getuid?.() === 0 }, async t => {
+test('目录不可枚举但 Git 退出零，建点和撤销快照都必须失败', { skip: process.getuid?.() === 0 }, async t => {
   const s = await scenario(), sub = join(s.repo, 'sub'), file = join(sub, 'existing')
   t.after(async () => { await chmod(sub, 0o700).catch(() => {}); await rm(s.work, { recursive: true, force: true }) })
   await mkdir(sub)
@@ -766,4 +766,76 @@ test('新工作树检出后同一时间戳内的等长改动也要进入快照�
   assert.notEqual(edited, before)
   assert.equal((await stat(index)).mtimeMs, time * 1000)
   assert.equal((await scene.runner.run(['show', edited + ':note'], { cwd: scene.repo, env: workspace.env })).stdout, 'new')
+})
+
+test('check-attr 给每个路径补上属性和值后超过 8 MiB，仍能核对完整的候选列表', async t => {
+  const scene = await scenario()
+  t.after(() => rm(scene.work, { recursive: true, force: true }))
+  const workspace = await scene.openWorkspace()
+  const dir = '路径'.repeat(24)
+  const paths = Array.from({ length: 50_000 }, (_, index) => dir + '/' + index + '.txt')
+  const bytes = Buffer.byteLength(paths.join('\0')) + 1
+  assert.ok(bytes < 8 * 1024 * 1024)
+  assert.ok(bytes + paths.length * Buffer.byteLength('filter\0unspecified\0') > 8 * 1024 * 1024)
+  assert.equal(await hasContentFilters(scene.runner, workspace, paths), false)
+  await write(join(scene.repo, '.gitattributes'), '49999.txt filter=fixture\n')
+  assert.equal(await hasContentFilters(scene.runner, workspace, paths), true)
+})
+
+test('索引和旧树中有非 UTF-8 文件名时只跳过该路径，仍核对其他路径的过滤器', async t => {
+  const scene = await scenario()
+  t.after(() => rm(scene.work, { recursive: true, force: true }))
+  const git = async (args, stdin) => {
+    const result = await runGit(scene.repo, args, { stdin })
+    assert.equal(result.exitCode, 0, result.stderr)
+    return result.stdout
+  }
+  // 直接构造索引，避免文件系统拒绝非 UTF-8 的名称。
+  const blob = (await git(['hash-object', '-w', '--stdin'], 'text')).trim()
+  const prefix = Buffer.from('100644 ' + blob + '\t')
+  await git(['update-index', '-z', '--index-info'], Buffer.concat([
+    prefix, Buffer.from('bad-'), Buffer.from([0xff, 0]), prefix, Buffer.from('good.txt\0'),
+  ]))
+  assert.match(await git(['ls-files', '-z']), /bad-\uFFFD\0/)
+  const tree = (await git(['write-tree'])).trim()
+  const workspace = await scene.openWorkspace()
+  await write(join(scene.repo, '.gitignore'), '.gitattributes\n')
+  const attrs = join(scene.repo, '.gitattributes')
+  await write(attrs, 'bad-* filter=fixture\n')
+  assert.equal(await hasFilterAttributes(scene.runner, workspace), false)
+  await git(['read-tree', '--empty'])
+  assert.equal(await hasFilterAttributes(scene.runner, workspace, undefined, tree), false)
+  await write(attrs, 'good.txt filter=fixture\n')
+  assert.equal(await hasFilterAttributes(scene.runner, workspace, undefined, tree), true)
+  await write(join(scene.repo, 'good.txt'), 'current')
+  assert.equal(await hasFilterAttributes(scene.runner, workspace), true)
+})
+
+test('Git 路径解码后重名时既不覆盖也不删除含替换字符的文件，其他文件照常恢复', async t => {
+  const scene = await scenario()
+  t.after(() => rm(scene.work, { recursive: true, force: true }))
+  const workspace = await scene.openWorkspace()
+  const names = ['note-\uFFFD.txt', 'extra-\uFFFD.txt', 'normal']
+  const [note, extra, normal] = names.map(name => join(scene.repo, name))
+  const git = async (args, stdin) => {
+    const result = await runGit(scene.repo, args, { stdin })
+    assert.equal(result.exitCode, 0, result.stderr)
+    return result.stdout
+  }
+  await write(note, 'legitimate content')
+  await write(normal, 'before')
+  // 让树同时包含同名的合法 UTF-8 文件和含原始字节 ff 的索引项。
+  const raw = Buffer.concat([Buffer.from('note-'), Buffer.from([0xff]), Buffer.from('.txt\0')])
+  const blob = (await git(['hash-object', '-w', '--stdin'], 'source byte ff')).trim()
+  await git(['update-index', '-z', '--index-info'], Buffer.concat([Buffer.from('100644 ' + blob + '\t'), raw]))
+  await git(['update-index', '--skip-worktree', '-z', '--stdin'], raw)
+  const tree = await snapshotTree(scene.runner, workspace)
+  await git(['read-tree', '--empty'])
+  await write(extra, 'keep')
+  await write(normal, 'changed')
+  const result = await restoreTree(scene.runner, workspace, tree)
+  assert.deepEqual(await Promise.all([note, extra, normal].map(path => readFile(path, 'utf8').catch(() => null))),
+    ['legitimate content', 'keep', 'before'])
+  assert.deepEqual(result.changed, ['normal'])
+  assert.deepEqual(result.skipped, names.slice(0, 2).sort().map(path => ({ path, reason: 'unsafe-path' })))
 })

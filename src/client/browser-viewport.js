@@ -8,6 +8,7 @@
  * 不按 DOM 节点记。官方的类名带构建哈希前缀（形如 k_IHJa_toolbar），按「_类名」匹配；结构对不上时什么也不做，卡片保持官方的样子。
  * 尺寸怎么算、怎么缩放见 browser-viewport-model.js。
  */
+import { defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 import { BROWSER_VIEWPORT_AUTO, BROWSER_VIEWPORT_CONTAINER_KEYS, BROWSER_VIEWPORT_FRAME_KEYS, BROWSER_VIEWPORT_MAX, BROWSER_VIEWPORT_MIN, browserViewportContainerStyle, browserViewportCustom, browserViewportFit, browserViewportFrameStyle, browserViewportMenuItems, browserViewportOrient, browserViewportOrientation, browserViewportPercent, browserViewportPreset } from './browser-viewport-model.js'
 
@@ -63,9 +64,9 @@ export const BROWSER_VIEWPORT_EN = {
 }
 
 /**
- * 样式。颜色和圆角都用 DSH 的变量；面板的层级和 DSH 自己的菜单一样（1100）。面板盖在任意网页上，所以背景不透明（样稿的 raised，
- * 即 --dsw-alias-bg-layer-2），不用 DSH 菜单那种磨砂半透明：背后是浅色网页时，半透明会让整块发灰、次要文字看不清。按钮的尺寸、颜色照官方 `.tool`（28 像素、圆角 sm），同时借用官方按钮的类名，
- * 这里的 `:where()` 只是借不到类名时的后备；状态行照样稿：12 像素、次要色、底边一条细线。
+ * 样式。颜色和圆角都用 DSH 的变量；面板的层级和 DSH 自己的菜单一样（1100）。面板盖在任意网页上，所以背景不透明
+ * （--dsw-alias-bg-layer-2），不用 DSH 菜单那种磨砂半透明：背后是浅色网页时，半透明会让整块发灰、次要文字看不清。按钮的尺寸、颜色照官方 `.tool`（28 像素、圆角 sm），同时借用官方按钮的类名，
+ * 这里的 `:where()` 只是借不到类名时的后备；状态行：12 像素、次要色、底边一条细线。
  */
 export const BROWSER_VIEWPORT_CSS = `
 [data-dwb-bv=host],[data-dwb-bv=status]{display:contents}
@@ -441,10 +442,10 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
   const heightInput = useRef(null)
   const focusInput = useRef(false)
   const fixed = state.preset !== 'auto'
-  const orientation = browserViewportOrientation(state)
   const labelId = React.useId()
   const [customOpen, setCustomOpen] = useState(state.preset === 'custom')
   const [draft, setDraft] = useState(() => ({ width: String(fixed ? state.width : 1280), height: String(fixed ? state.height : 800) }))
+  const orientation = browserViewportOrientation(customOpen ? browserViewportCustom(draft.width, draft.height).state : state)
   const [errors, setErrors] = useState({})
   const [place, setPlace] = useState(() => browserViewportPlaceNow(anchor))
 
@@ -506,11 +507,13 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
     if (customOpen && focusInput.current) widthInput.current?.focus?.()
     focusInput.current = false
   }, [customOpen])
-  // 自定义尺寸被横竖对调等改了：输入框跟着，错误提示清掉。
-  useEffect(() => {
-    if (state.preset === 'custom') setDraft({ width: String(state.width), height: String(state.height) })
-    setErrors({})
-  }, [state])
+  const orient = kind => {
+    if (!customOpen) return onOrient(kind)
+    if (orientation !== undefined && kind !== orientation) {
+      setDraft({ width: draft.height, height: draft.width })
+      setErrors({})
+    }
+  }
 
   const submit = () => {
     const failed = onApply(draft.width, draft.height)
@@ -529,6 +532,7 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
       onClick: () => {
         if (item.id === 'custom') {
           focusInput.current = !customOpen
+          if (!customOpen && fixed) setDraft({ width: String(state.width), height: String(state.height) })
           setCustomOpen(true)
         } else {
           onPick(item.id)
@@ -566,7 +570,7 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
   h('div', { className: 'dwb-bv-seg', role: 'radiogroup', 'aria-labelledby': labelId, 'aria-disabled': orientation === undefined ? true : undefined },
     ['portrait', 'landscape'].map(kind => h('button', {
       key: kind, type: 'button', role: 'radio', 'aria-checked': orientation === kind, 'data-on': (orientation ?? 'portrait') === kind ? '' : undefined,
-      disabled: orientation === undefined, onClick: () => { onOrient(kind) },
+      disabled: orientation === undefined, onClick: () => { orient(kind) },
     }, t(`browserViewport.${kind}`)))))
 }
 
@@ -696,3 +700,5 @@ export function applyBrowserViewport(app) {
     removeStyle()
   }
 }
+
+defineFeature('browser-viewport', { inject: BROWSER_VIEWPORT_INJECT, zh: BROWSER_VIEWPORT_ZH, en: BROWSER_VIEWPORT_EN, mount: applyBrowserViewport })

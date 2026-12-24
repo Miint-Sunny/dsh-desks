@@ -1,7 +1,4 @@
-/**
- * 审批卡（feat#364）：在替身 React 里跑构建好的 lib/client.js。
- * 读卡失败或字段认不出时画官方卡片工厂；接管后先登记意图、核对仍是同一张卡，再用官方待审批对象应答；登记失败不应答。
- */
+/** 在替身 React 里验证单张审批卡。读卡失败仍可逐次应答，登记失败时不应答。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { loadClient, textOf } from './react-harness.mjs'
@@ -14,9 +11,9 @@ const OFFICIAL_APPROVAL_CHILDREN = { 'conversation.approval.detail': { kind: 'si
 function cardData(patch = {}) {
   return {
     ...IDS, approvalId: 'a1', toolName: 'bash', otherPending: 0, maxNoteChars: 2000,
-    title: 'Run git push', reason: 'Run git push', displayReason: null,
-    command: 'git push origin main', workdir: null, sandboxPermissions: null, files: [], guard: null,
-    destructive: false, level: 'off', explanation: null, intentRegistered: false, intentSeq: 0,
+    title: 'Run git push',
+    command: 'git push origin main', sandboxPermissions: null, files: [], guard: null,
+    level: 'off', explanation: null, intentRegistered: false, intentSeq: 0,
     sessionAllow: { eligible: true, reason: null, scope: { toolName: 'bash', cwd: '/w', sandboxMode: 'workspace-write', sandboxPermissions: null, policyKey: 'k', target: { kind: 'subcommand', prefix: ['git', 'push'] } } },
     ...patch,
   }
@@ -35,10 +32,13 @@ function order(react) {
 
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
 
+const started = (callId, name, args, subCalls = []) => ({ phase: 'start', callId, name, argsRaw: JSON.stringify(args), subCalls })
+const chatNode = root => ({ kind: 'tool-call', data: { root } })
+
 /** 挂一张卡：fetch 按路径回答；pending 是官方待审批对象的替身。 */
 async function mountCard(route, globals = {}, requestFields = {}) {
   const calls = []
-  const chatNodes = globals.chatNodes ?? []
+  const chatNodes = globals.chatNodes ?? [chatNode(started(IDS.callId, 'bash', { command: 'git push origin main' }))]
   const chatRequestFields = new Set(['chatNodes', 'renderSlot'])
   const clientGlobals = Object.fromEntries(Object.entries(globals).filter(([key]) => !chatRequestFields.has(key)))
   const client = loadClient(CLIENT, {
@@ -57,15 +57,12 @@ async function mountCard(route, globals = {}, requestFields = {}) {
   const answers = []
   const pending = {
     kind: 'approval', key: 'approval:1', toolName: 'bash', reason: 'Run git push', ...IDS, answerable: true,
-    commandLine: 'git push origin main',
-    toolArgs: { command: 'git push origin main' },
-    hasToolCall: true,
     ...requestFields,
     answer: async outcome => { calls.push({ path: 'answer', outcome }); answers.push(outcome); pending.answerable = false },
   }
   const chatRequest = client.get('apChatRequest')({
     nodes: new Map(chatNodes.map((node, index) => [String(index), node])),
-  }, pending.callId)
+  }, pending.callId, pending.toolName)
   let current = pending
   const official = []
   const detailSlots = []
@@ -80,8 +77,10 @@ async function mountCard(route, globals = {}, requestFields = {}) {
     renderSlot: (name, input) => {
       detailSlots.push({ name, input })
       const children = OFFICIAL_APPROVAL_CHILDREN
-      if (children?.[name]?.kind !== 'single' || name !== 'conversation.approval.detail' || pending.hasToolCall !== true) return null
-      return react.React.createElement('official-detail', input, pending.commandLine ?? 'official command detail')
+      if (children?.[name]?.kind !== 'single' || name !== 'conversation.approval.detail') return null
+      const root = chatNodes.find(node => node.data.root.callId === input.callId)?.data.root
+      const command = root?.phase === 'start' && JSON.parse(root.argsRaw).command
+      return command ? react.React.createElement('official-detail', input, command) : null
     },
     ...(Object.hasOwn(globals, 'renderSlot') ? { renderSlot: globals.renderSlot } : {}),
     chatRequest,
@@ -156,29 +155,11 @@ test('审批 composer 不重复声明 approval.detail 子 slot，由宿主链提
   assert.equal(typeof composer.component, 'function')
 })
 
-test('官方详情和请求都没有命令文本时显示文件目标', async () => {
-  const path = '/workspace/src/approval-target.js'
-  const card = await mountCard(() => json({ error: { code: 'write-failed' } }, 500), {}, {
-    hasToolCall: false,
-    commandLine: null,
-    toolArgs: { file_path: path },
-  })
-  assert.equal(textOf(card.react.one(node => node.props?.className?.includes('dwb-ap-files'))), path)
-})
-
 test('composer 未提供详情 slot 时，按官方 callId 从聊天节点显示请求原始命令', async () => {
   const command = 'git status --short --branch'
-  const toolCall = {
-    kind: 'tool-call',
-    data: { root: { callId: IDS.callId, argsRaw: JSON.stringify({ command }) } },
-  }
   const card = await mountCard(() => new Promise(() => {}), {
     renderSlot: null,
-    chatNodes: [toolCall],
-  }, {
-    commandLine: null,
-    toolArgs: undefined,
-    command: undefined,
+    chatNodes: [chatNode(started(IDS.callId, 'bash', { command }))],
   })
   assert.equal(card.detailSlots.length, 0)
   assert.equal(textOf(card.react.one(node => node.props?.className === 'dwb-ap-command-fallback')), command)
@@ -187,18 +168,10 @@ test('composer 未提供详情 slot 时，按官方 callId 从聊天节点显示
 
 test('composer 未提供详情 slot 时，按官方 callId 从聊天节点显示文件目标', async () => {
   const path = '/workspace/src/approval-target.js'
-  const toolCall = {
-    kind: 'tool-call',
-    data: { root: { callId: IDS.callId, argsRaw: JSON.stringify({ file_path: path }) } },
-  }
   const card = await mountCard(() => json({ error: { code: 'write-failed' } }, 500), {
     renderSlot: null,
-    chatNodes: [toolCall],
-  }, {
-    commandLine: null,
-    toolArgs: undefined,
-    command: undefined,
-  })
+    chatNodes: [chatNode(started(IDS.callId, 'edit', { file_path: path }))],
+  }, { toolName: 'edit' })
   assert.equal(card.detailSlots.length, 0)
   assert.equal(textOf(card.react.one(node => node.props?.className === 'dwb-ap-files')), path)
   assert.equal(card.react.one(node => node.props?.['data-read-state'] !== undefined).props['data-read-state'], 'fallback')
@@ -209,9 +182,14 @@ for (const [state, route] of [
   ['fallback', path => path === 'card' ? json({ error: { code: 'write-failed' } }, 500) : json({})],
   ['409', path => path === 'card' ? json({ error: { code: 'request-ended' } }, 409) : json({})],
 ]) {
-  test(`${state} 状态：官方详情为空时显示审批请求自带的完整命令`, async () => {
+  test(`${state} 状态：按子调用编号显示 PTC 内层命令，避开父级和同批的其他命令`, async () => {
     const command = 'pnpm --silent test --filter package-a'
-    const card = await mountCard(route, {}, { hasToolCall: false, commandLine: command, toolArgs: { command } })
+    const callId = 'c1:ptc:2'
+    const root = started('c1', 'run_code', { code: 'parent' }, [
+      started('c1:ptc:1', 'bash', { command: 'other' }),
+      started(callId, 'bash', { command }),
+    ])
+    const card = await mountCard(route, { chatNodes: [chatNode(root)] }, { callId })
     const rendered = card.react.all(node => node.props?.className === 'dwb-ap-command-fallback')
     assert.equal(rendered.length, 1)
     assert.equal(textOf(rendered[0]), command)
@@ -219,6 +197,36 @@ for (const [state, route] of [
       state === '409' ? 'fallback' : state)
   })
 }
+
+test('审批可展示申请放宽权限的程序和内层补丁目标，忽略已完成调用', async () => {
+  const code = 'await tools.read({file_path:"example.txt"})'
+  const root = started('c1', 'run_code', { code }, [
+    { kind: 'tool-result', callId: 'old', name: 'bash', call: { argsRaw: '{"command":"old"}' }, subCalls: [] },
+    started('sub', 'apply_patch', { input: '*** Begin Patch\n  *** Add File: src/a\n+1\n*** End Patch' }),
+  ])
+  const globals = { chatNodes: [chatNode(root)] }
+  const failed = () => json({}, 409)
+  const program = await mountCard(failed, globals, { toolName: 'run_code' })
+  assert.equal(textOf(program.react.one(n => n.props.className === 'dwb-ap-command-fallback')), code)
+  const patch = await mountCard(failed, globals, { toolName: 'apply_patch', callId: 'sub' })
+  assert.match(textOf(patch.react.one(n => n.props.className === 'dwb-ap-files')), /src\/a/)
+  const lookup = program.client.get('apChatRequest')
+  const snapshot = { nodes: new Map([['root', chatNode(root)]]) }
+  assert.equal(lookup(snapshot, 'old', 'bash'), null)
+  assert.equal(lookup(snapshot, 'sub', 'bash'), null)
+})
+
+test('自动审查的拒绝理由保留在标题，模型描述另列', async () => {
+  const title = { zh: '自动审查已拒绝：目标不明确', en: 'Review denied: unclear target' }
+  const card = await mountCard(() => json(cardData({
+    title, level: 'brief', explanation: { description: '查看项目状态', reason: '核对当前修改' },
+    sessionAllow: { eligible: false, reason: 'review-denied', scope: null },
+  })), {}, { displayReason: title })
+  assert.equal(textOf(card.react.one(n => n.props.className === 'dwb-ap-title')), title.en)
+  const content = textOf(card.react.one(n => n.props.className === 'dwb-ap-explain'))
+  assert.match(content, /查看项目状态/)
+  assert.match(content, /核对当前修改/)
+})
 
 test('命令和文件列表溢出时使用卡片总内容区滚动，不单独截断命令或文件', async () => {
   const card = await mountCard(() => json(cardData({
@@ -580,19 +588,26 @@ test('迟到的旧回包不触发应答', async () => {
   assert.deepEqual(card.answers, [])
 })
 
-test('命令区实际溢出时才写提示，宽度变化后重新判断', async () => {
+test('命令框本身不截断，按审批正文的可见范围显示提示，滚动或改变宽度时重新判断', async () => {
   const observers = []
-  class FakeResizeObserver { constructor(fn) { this.fn = fn; observers.push(this) } observe(node) { this.node = node } disconnect() {} }
+  class FakeResizeObserver { constructor(fn) { this.fn = fn; observers.push(this) } observe() {} disconnect() {} }
   const card = await mountCard(() => json(cardData()), { ResizeObserver: FakeResizeObserver })
-  const hint = () => card.react.all(node => node.props?.className === 'dwb-ap-cmd-more').length
-  assert.equal(hint(), 0)
-  const box = observers[0].node
-  Object.assign(box, { scrollHeight: 400, clientHeight: 120 })
-  observers[0].fn()
+  const body = card.react.one(n => n.props.className === 'dwb-ap-body')
+  const box = card.react.one(n => n.props.className === 'dwb-ap-cmd')
+  const hint = () => card.react.all(node => node.props?.className === 'dwb-ap-cmd-more')
+  assert.equal(hint().length, 0)
+  body.getBoundingClientRect = () => ({ top: 50, bottom: 150 })
+  box.getBoundingClientRect = () => ({ top: 100, bottom: 170 })
+  observers.at(-1).fn()
   await card.react.settle()
-  assert.equal(hint(), 1)
-  Object.assign(box, { scrollHeight: 120, clientHeight: 120 })
-  observers[0].fn()
+  assert.equal(hint().length, 1)
+  assert.equal(inside(hint()[0], 'dwb-ap-body'), false)
+  box.getBoundingClientRect = () => ({ top: 70, bottom: 140 })
+  card.react.fire(body, 'onScroll')
   await card.react.settle()
-  assert.equal(hint(), 0)
+  assert.equal(hint().length, 0)
+  box.getBoundingClientRect = () => ({ top: 20, bottom: 90 })
+  card.react.fire(body, 'onScroll')
+  await card.react.settle()
+  assert.equal(hint().length, 1)
 })

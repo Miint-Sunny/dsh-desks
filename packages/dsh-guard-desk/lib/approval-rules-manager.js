@@ -2,10 +2,11 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { assertWritableSource } from './writable-source.js'
-import { cardDetails } from './approval-explanation.js'
+import { cardDetails, reviewDenied } from './approval-explanation.js'
 import { elevatedSessionIssue, resolveScope, scopePolicy } from './approval-session-scope.js'
 import { capacityIssue, entriesFor } from './approval-session-store.js'
-import { policyHash, whalePreset } from './policy-scope.js'
+import { effectiveApprovalPolicy, policyHash, whalePreset } from './policy-scope.js'
+import { subagentSession } from './session-scope.js'
 import { approvalPattern, simpleArgv, rulesFail, ruleMatches } from './approval-rules-state.js'
 import { createExecutableInspector } from './approval-rules-executable.js'
 import { isWorkspaceGuardReason } from './workspace-guard-copy.js'
@@ -26,9 +27,12 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
     lastIssue = null,
     matches = 0
   const keyOf = (sessionId, callId) => JSON.stringify([sessionId, callId])
-  const excluded = ({ session }) => session.header?.origin === 'subagent' ||
-    session.header?.delegationDepth > 0 || whalePreset(ctx.agentPresets.presetForSession(session)) ||
-    ctx.get?.('permissionPresets')?.current?.(session) === 'danger-full-access'
+  function sessionRejection({ session }) {
+    if (closed) return 'disabled'
+    if (subagentSession(session.header) || whalePreset(ctx.agentPresets.presetForSession(session)) ||
+        ctx.get?.('permissionPresets')?.current?.(session) === 'danger-full-access') return 'excluded'
+    return effectiveApprovalPolicy(ctx.approval, session) === 'never' ? 'never-policy' : null
+  }
   const install = (value) => {
     if (value.revision >= state.revision || (value.revision === 0 && value.rules.length === 0)) {
       state = value
@@ -49,18 +53,13 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
     }
     return state
   }
-  const rejection = (req) =>
-    closed
-      ? 'disabled'
-      : excluded(req.agent)
-        ? 'excluded'
-        : ctx.approval.effectivePolicy(req.agent.session) === 'never'
-          ? 'never-policy'
-          : isWorkspaceGuardReason(req.reason)
-            ? 'protected-target'
-            : typeof req.reason === 'string' && req.reason.startsWith('Auto review denied tool ')
-              ? 'review-denied'
-              : null
+  // 保护路径和自动审查拒绝仍会显示卡片，只禁止规则和会话许可代答。
+  function rejection({ agent, reason }) {
+    const blocked = sessionRejection(agent)
+    if (blocked) return blocked
+    if (isWorkspaceGuardReason(reason)) return 'protected-target'
+    return reviewDenied(reason) ? 'review-denied' : null
+  }
   function present(record) {
     return (
       !closed &&
@@ -85,19 +84,9 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
     return inspector.inspect(ctx, record.req, record.call.args, signal)
   }
   async function prepare(record) {
-    try {
-      const candidate = await track(resolve(record))
-      if (record.candidate?.fingerprint !== candidate.fingerprint) {
-        record.candidate = candidate
-      }
-      record.issue = null
-    } catch (error) {
-      record.candidate = null
-      record.issue = record.req.signal?.aborted
-        ? 'request-ended'
-        : (error.code ?? 'unverified-executable')
-    }
-    return record
+    // 无法核验时只取消永久规则候选，会话许可按它自己的范围判断。
+    try { record.candidate = await track(resolve(record)) }
+    catch { record.candidate = null }
   }
   async function audit(record, kind, rule, revision) {
     try {
@@ -119,13 +108,9 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
       rulesFail('audit-unavailable')
     }
   }
-  // 官方自动审核拒绝、工作区保护和其他官方拒绝都必须留给人工处理。
-  function sessionBlock(record) {
-    return rejection(record.req)
-  }
   async function matchSession(record) {
     const { req, call } = record
-    const blocked = sessionBlock(record)
+    const blocked = rejection(req)
     if (blocked || !sessionStore || stateError || record.ruleAttempted) {
       record.sessionIssue = blocked ?? stateError ?? 'unavailable'
       return false
@@ -158,8 +143,7 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
     return record
   }
   async function answer(req, next) {
-    if (closed || excluded(req.agent) || !req.callId || typeof req.callId !== 'string' ||
-        ctx.approval.effectivePolicy(req.agent.session) === 'never') return next()
+    if (!req.callId || typeof req.callId !== 'string' || sessionRejection(req.agent)) return next()
     const key = keyOf(req.agent.id, req.callId), call = calls.get(key)
     if (!call || (sessionStore && !call.local) || call.session !== req.agent.session || call.name !== req.toolName ||
         !call.ask || call.ask.reason !== req.reason || pending.has(key) || pending.size >= config.maxPending)
@@ -171,7 +155,6 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
       approvalId: call.ask.id,
       intentSeq: 0,
       candidate: null,
-      issue: null,
     }
     pending.set(key, record)
     try {
@@ -207,7 +190,7 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
             if (!req.signal?.aborted) lastIssue = error.code ?? 'source-changed'
           }
       }
-      if (present(record) && await matchSession(record) && present(record) && !sessionBlock(record))
+      if (present(record) && await matchSession(record) && live(record))
         return 'allowed-once'
       if (req.signal?.aborted) return 'cancelled'
       record.manual = true
@@ -215,7 +198,7 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
       if (present(record) && record.intent && ['allowed-once', 'rejected'].includes(outcome)) {
         const { allowSession, note } = record.intent
         const response = { outcome, note, signal: req.signal }
-        if (allowSession && outcome === 'allowed-once' && !sessionBlock(record)) {
+        if (allowSession && outcome === 'allowed-once' && !rejection(req)) {
           response.entry = { scope: record.scope }
           if (record.candidate) response.entry.source = {
             callId: req.callId, approvalId: record.approvalId, args: call.args,
@@ -243,7 +226,7 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
     if (!agent) return 'session-inactive'
     const elevatedIssue = elevatedSessionIssue(scope)
     if (elevatedIssue) return elevatedIssue
-    return rejection({ agent })
+    return sessionRejection(agent)
   }
   async function sessionEntry({ revision, sessionId, id }) {
     const current = await sessionStore.read()
@@ -364,7 +347,7 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
     },
     card(ids, level = 'off') {
       const record = pendingCard(ids)
-      const reason = sessionBlock(record) ?? record.sessionIssue
+      const reason = rejection(record.req) ?? record.sessionIssue
       const otherPending = [...pending.values()].filter(other => other !== record && other.manual &&
         other.req.agent === record.req.agent && present(other)).length
       return {
@@ -387,12 +370,12 @@ export function createApprovalRulesManager({ ctx, config, store, sessionStore })
       if (body.note !== undefined && typeof body.note !== 'string') rulesFail('invalid-input')
       if (body.note?.length > config.maxNoteChars) rulesFail('note-limit')
       if (body.allowSession) {
-        if (!record.scope || sessionBlock(record))
-          rulesFail(sessionBlock(record) ?? record.sessionIssue ?? 'unavailable')
         const { req, call, scope } = record
+        const blocked = rejection(req)
+        if (!scope || blocked) rulesFail(blocked ?? record.sessionIssue ?? 'unavailable')
         const current = await resolveScope(ctx, req.agent, call, config, req.signal)
           .catch(() => rulesFail('source-changed'))
-        if (sessionBlock(record) || !isDeepStrictEqual(scope, current)) rulesFail('source-changed')
+        if (rejection(req) || !isDeepStrictEqual(scope, current)) rulesFail('source-changed')
       }
       if (signal?.aborted || !present(record)) rulesFail('request-ended')
       if (record.intentSeq !== intentSeq) rulesFail('request-changed')

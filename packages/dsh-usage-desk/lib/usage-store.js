@@ -1,8 +1,9 @@
 /** 按需刷新会话摘要。仅官方服务读取日志；本模块只读日志元数据并写自己的缓存。 */
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, writeFile, rename, rm, stat } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
+import { writeFileAtomic } from './atomic-file.js'
 import { DIGEST_VERSION, usageTimestamp, usageCountValid } from './usage-digest.js'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
@@ -53,11 +54,11 @@ function readEntry(name, entry, includeCandidates = false) {
  * 创建缓存。冷会话使用官方 location 的文件元数据，活会话使用对象身份和 seq。
  * 持久层没有可复用文件位置时，revision 只在当前服务实例内复用。
  * 一个会话读取失败时留着上次的摘要，其他会话照常；被删除的会话留下数字，不留标题。
- * @param {object} options dir、sessionQuery、digest，变更观察所需的 sessionPersistence、sessions，以及可选的 logger。
+ * @param {object} options dir、sessionQuery、digest，变更观察所需的 sessionPersistence、sessions，以及可选的 hasSessionData、logger。
  * @returns {{refresh: function(AbortSignal=): Promise<object[]>, unreadable: function(): number}} 共享刷新入口，单个调用取消不影响其他调用；上一轮读取失败的会话数。
  */
-export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence, sessions, logger = console }) {
-  const cache = new Map(), identities = new WeakMap(), epoch = randomUUID(), singleFlights = new Map()
+export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence, sessions, hasSessionData, logger = console }) {
+  const cache = new Map(), identities = new WeakMap(), epoch = randomUUID()
   let loaded, flight, unreadable = 0, version = 0
   const file = id => join(dir, `${hash(id)}.json`)
   const ensureLoaded = () => {
@@ -77,15 +78,9 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
   }
   async function save(id, entry, signal) {
     signal?.throwIfAborted()
-    await mkdir(dir, { recursive: true })
-    const target = file(id), temp = `${target}.${randomUUID()}.tmp`
-    try {
-      await writeFile(temp, `${JSON.stringify(entry)}\n`, { flag: 'wx', mode: 0o600, ...(signal ? { signal } : {}) })
-      signal?.throwIfAborted()
-      await rename(temp, target)
-      cache.set(id, entry)
-      version++
-    } finally { await rm(temp, { force: true }) }
+    await writeFileAtomic(file(id), `${JSON.stringify(entry)}\n`, { mode: 0o600, check: () => signal?.throwIfAborted() })
+    cache.set(id, entry)
+    version++
   }
   function liveKey(live) {
     if (!identities.has(live)) identities.set(live, randomUUID())
@@ -100,16 +95,34 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
     if (snapshot.location?.kind === 'jsonl' && record.formatStatus === 'current') {
       const info = await stat(snapshot.location.path, { bigint: true })
       signal?.throwIfAborted()
-      return hash(['tool-result-once', snapshot.location.path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':'))
+      return hash(['visible-surface-and-preset', snapshot.location.path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':'))
     }
     if (!identities.has(sessionPersistence)) identities.set(sessionPersistence, randomUUID())
     return hash(`${epoch}:${identities.get(sessionPersistence)}:${snapshot.revision}`)
   }
-  /** @param {AbortSignal} signal 这一轮的取消信号。@param {Promise[]} singles 登记这一轮时已在途的单会话刷新（已吞掉拒绝）。 */
-  async function run(signal, singles) {
+  async function refreshDigest(id, key, signal) {
+    let value
+    if (sessionQuery.observeSession && (hasSessionData?.() ?? true)) {
+      // 定点观察不会重新列举持久层。活会话仍可能增长，只读这次观察的前缀。
+      const lease = await sessionQuery.observeSession(id, { projectionMode: 'none', signal })
+      try {
+        signal.throwIfAborted()
+        const events = await lease.data.readEvents(0, lease.cursor + 1)
+        signal.throwIfAborted()
+        value = digest({ session: lease.header, inheritedEventCount: lease.inheritedEventCount, events })
+      } finally {
+        lease[Symbol.dispose]()
+      }
+    } else {
+      // 只挂持久层、未挂 sessionData 的宿主仍可读完整日志。
+      const source = await sessionQuery.readSession(id)
+      signal.throwIfAborted()
+      value = digest(source)
+    }
+    await save(id, { version: DIGEST_VERSION, key, digest: { ...value, deleted: false } }, signal)
+  }
+  async function run(signal) {
     await ensureLoaded()
-    // 等登记时已在途的单会话写入收尾，避免与全量刷新并发写同一个摘要文件。
-    if (singles.length > 0) await Promise.all(singles)
     signal.throwIfAborted()
     const records = await sessionQuery.listSessions(signal)
     const persisted = new Map((await sessionPersistence?.list({ signal }) ?? []).map(s => [s.header.id, s]))
@@ -122,9 +135,7 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
         const key = await keyOf(record, persisted, signal), previous = cache.get(id)
         // 被删除时标题已经清掉，会话重新出现要重读。
         if (previous?.key !== key || previous.digest.deleted) {
-          const source = await sessionQuery.readSession(id)
-          signal.throwIfAborted()
-          await save(id, { version: DIGEST_VERSION, key, digest: { ...digest(source), deleted: false } }, signal)
+          await refreshDigest(id, key, signal)
         }
       } catch (error) {
         if (signal.aborted) throw error
@@ -142,47 +153,6 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
     signal.throwIfAborted()
     unreadable = failed.size
     return [...cache.values()].map(e => e.digest)
-  }
-  async function runOne(id, signal) {
-    await ensureLoaded()
-    signal.throwIfAborted()
-    const live = sessions?.get(id)
-    if (live) {
-      const key = liveKey(live), previous = cache.get(id)
-      if (previous?.key === key && !previous.digest.deleted) return previous.digest
-      try {
-        const source = await sessionQuery.readSession(id)
-        signal.throwIfAborted()
-        await save(id, { version: DIGEST_VERSION, key, digest: { ...digest(source), deleted: false } }, signal)
-      } catch (error) {
-        if (signal.aborted) throw error
-        logger.warn?.(`dsh-workbench/usage: 会话 ${id} 读取失败：${String(error?.message ?? error)}`)
-      }
-      return cache.get(id)?.digest
-    }
-    const records = await sessionQuery.listSessions(signal)
-    const record = records.find(r => r.header.id === id)
-    if (!record) {
-      const previous = cache.get(id)
-      if (previous && !previous.digest.deleted) {
-        const session = { ...previous.digest.session, title: null }
-        await save(id, { ...previous, digest: { ...previous.digest, session, deleted: true } }, signal)
-      }
-      return cache.get(id)?.digest
-    }
-    const persisted = new Map((await sessionPersistence?.list({ signal }) ?? []).map(s => [s.header.id, s]))
-    try {
-      const key = await keyOf(record, persisted, signal), previous = cache.get(id)
-      if (previous?.key !== key || previous.digest.deleted) {
-        const source = await sessionQuery.readSession(id)
-        signal.throwIfAborted()
-        await save(id, { version: DIGEST_VERSION, key, digest: { ...digest(source), deleted: false } }, signal)
-      }
-    } catch (error) {
-      if (signal.aborted) throw error
-      logger.warn?.(`dsh-workbench/usage: 会话 ${id} 读取失败：${String(error?.message ?? error)}`)
-    }
-    return cache.get(id)?.digest
   }
   function attachFlight(slot, signal) {
     slot.users++
@@ -205,29 +175,12 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
       const controller = new AbortController(), next = { controller, users: 0 }
       // 取消不能撤销已提交的 rename；下一轮须等旧轮的提交和清理结束。
       const previous = flight?.promise.catch(() => {})
-      // 两边都只等登记自己时已经在途的那一方：后登记的单会话刷新会等这一轮，这里不能再等它，否则永久互等。
-      const singles = [...singleFlights.values()].map(item => item.promise.catch(() => {}))
-      next.promise = Promise.resolve(previous).then(() => run(controller.signal, singles)).finally(() => { if (flight === next) flight = undefined })
+      next.promise = Promise.resolve(previous).then(() => run(controller.signal)).finally(() => { if (flight === next) flight = undefined })
       flight = next
     }
     return attachFlight(flight, signal)
   }
-  /** 仅刷新目标会话的摘要（供单会话 turns 查询使用，避免扫描其余全部历史会话）。 */
-  function refreshOne(id, signal) {
-    if (signal?.aborted) return Promise.reject(signal.reason)
-    let slot = singleFlights.get(id)
-    if (!slot || slot.controller.signal.aborted) {
-      const controller = new AbortController(), next = { controller, users: 0 }
-      const previous = slot?.promise.catch(() => {})
-      // 只等登记时已在途的全库刷新：它只等比它先登记的，不会反过来等这一轮；等它写完再定向读，不多读也没并发写。
-      const full = flight?.promise.catch(() => {})
-      next.promise = Promise.resolve(previous).then(() => full).then(() => runOne(id, controller.signal)).finally(() => { if (singleFlights.get(id) === next) singleFlights.delete(id) })
-      singleFlights.set(id, next)
-      slot = next
-    }
-    return attachFlight(slot, signal)
-  }
-  return { refresh, refreshOne, unreadable: () => unreadable, version: () => version }
+  return { refresh, unreadable: () => unreadable, version: () => version }
 }
 
 /**

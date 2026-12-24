@@ -1,4 +1,4 @@
-// fix#271：宿主端交给会话的消息带着 DSH 能写进日志、重启后读得回来的来源；
+// 宿主端交给会话的消息带着 DSH 能写进日志、重启后读得回来的来源；
 // lib/ 和 src/ 里每个 followup、steer、inject 调用的参数都先过这道检查。
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -34,7 +34,7 @@ test('来源用不了的消息在交给会话之前就被拦下', () => {
 })
 
 test('错误信息写明这样的会话为什么重启后打不开', () => {
-  assert.throws(() => assertWritableSource(message({})), error => error.message.includes('Host 重启后读日志报「format v4 message requires a producer-owned source kind」，整个会话打不开') && error.message.includes('fix#271'))
+  assert.throws(() => assertWritableSource(message({})), error => error.message.includes('Host 重启后读日志报「format v4 message requires a producer-owned source kind」，整个会话打不开'))
   assert.throws(() => assertWritableSource(message({ kind: 'plugin' })), /这一轮失败，之后这个会话什么都写不进日志/)
 })
 
@@ -279,7 +279,7 @@ test('lib/ 和 src/ 里每个 followup、steer、inject 调用交出的消息都
     }
   }
   assert.deepEqual(offenders, [], [
-    '这些调用把消息直接交给会话，来源没经过检查（fix#271）：',
+    '这些调用把消息直接交给会话，来源没经过检查：',
     ...offenders.map(line => `  ${line}`),
     '改法：参数写成 assertWritableSource(消息)，从 lib/writable-source.js 导入。',
     '来源缺 kind、kind 为空或者是 \'plugin\' 的消息写进会话日志以后，Host 重启时整个会话打不开。',

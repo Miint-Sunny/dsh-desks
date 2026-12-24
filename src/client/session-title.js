@@ -5,6 +5,14 @@
  * 命令结果和手打的 `/retitle` 一样记在会话里。宿主拒绝、没有 `/retitle` 或命令报错时 reject，菜单显示 DSH 自己的失败提示。
  * 从独立插件 dsh-session-title-headtail 的 lib/client.js 搬来。
  */
+import { defineFeature } from './features.js'
+
+const SESSION_TITLE_ZH = {
+  'sessionTitle.retitle': '重新生成标题',
+}
+const SESSION_TITLE_EN = {
+  'sessionTitle.retitle': 'Regenerate title',
+}
 
 /** 「重新生成标题」要用的 DSH 服务，只给这一行的子 fiber。 */
 const SESSION_TITLE_INJECT = ['slots', 'contextMenus', 'remote', 'remote.commands']
@@ -60,3 +68,5 @@ function applySessionTitle(app) {
   })
   return () => { fiber.dispose() }
 }
+
+defineFeature('session-title', { zh: SESSION_TITLE_ZH, en: SESSION_TITLE_EN, mount: applySessionTitle })

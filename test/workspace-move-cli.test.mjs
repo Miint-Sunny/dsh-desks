@@ -90,7 +90,7 @@ test('独立迁移按给定的记忆上限核对新项目头，预览和执行�
   assert.equal(await readFile(join(source, 'MEMORY.md'), 'utf8'), header(old) + body)
 })
 
-test('FW2-35 慢读管道取到完整迁移清单和末项', async () => {
+test('慢读管道取到完整迁移清单和末项', async () => {
   const { home, work, id } = await emptyWorkspace()
   const path = join(home, 'storages/workspace.json')
   const data = JSON.parse(await readFile(path))
@@ -109,7 +109,7 @@ test('FW2-35 慢读管道取到完整迁移清单和末项', async () => {
   assert.equal(JSON.parse(json).result.sessionIds.at(-1), ids.at(-1))
 })
 
-test('FW2-36 显式缺失的目录值不能退回默认数据目录', async () => {
+test('显式缺失的目录值不能退回默认数据目录', async () => {
   const { home, work, id } = await emptyWorkspace()
   for (const rest of [['--home'], ['--home', '  '], ['--home', home, '--home', home], ['--unknown', 'foo'], ['--home', '--yes']]) {
     const result = spawnSync(process.execPath, [CLI, 'plan', '--from', id, '--to', work, '--json', ...rest], {
@@ -139,4 +139,25 @@ for (const action of ['plan', 'apply']) test('W163-1 再补 等号上限不能�
   assert.deepEqual(treeHashes(home), before)
   assert.equal(await readFile(join(dir, 'MEMORY.md'), 'utf8'), text)
   await assert.rejects(readFile(join(root, memoryKey('workspace', to), 'MEMORY.md')), { code: 'ENOENT' })
+})
+
+test('命令行预览按实际留在原位置的检查点计数，只显示一次', async () => {
+  const { projectKey } = await import('../lib/workspace-move-log.js')
+  const { home, old, work, id } = await emptyWorkspace()
+  const args = ['plan', '--home', home, '--from', id, '--to', work]
+  const dir = join(home, 'sessions', projectKey(old), 's')
+  const points = join(home, 'dsh-workbench', 'checkpoints', 's')
+  await mkdir(dir, { recursive: true })
+  await mkdir(points, { recursive: true })
+  const file = join(home, 'storages', 'workspace.json')
+  const registry = JSON.parse(await readFile(file))
+  registry.tables.workspaces[id].sessionIds.push('s')
+  await writeFile(file, JSON.stringify(registry))
+  await writeFile(join(dir, 'session.v4.jsonl'), JSON.stringify({ type: 'session', version: 4, id: 's', cwd: old, createdAt: T0 }) + '\n')
+  const row = turn => JSON.stringify({ turn, seq: turn * 2, time: T0, root: old, kind: 'files', captures: {} }) + '\n'
+  await writeFile(join(points, 'checkpoints.jsonl'), row(1) + row(1) + row(2))
+  const result = run(...args)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /2 个检查点/)
+  assert.equal(result.stdout.match(/检查点/g)?.length, 1)
 })

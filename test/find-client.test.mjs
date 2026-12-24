@@ -324,7 +324,7 @@ test('applyFind 的 resolve：焦点会话、主对话区回退、没有对话�
   }
 })
 
-async function findDock(t, loadThrough, value = 'word') {
+async function findDock(t, loadThrough, value = 'word', sessionState = { hasMore: true }) {
   const { loadClient } = await import('./react-harness.mjs')
   const frames = [], timers = [], opened = []
   const hidden = el('div', { hidden: 'until-found' }, [text(value)])
@@ -338,23 +338,23 @@ async function findDock(t, loadThrough, value = 'word') {
   const store = client.get('findBar')
   store.open('A')
   store.setQuery('word')
-  const app = { t: k => k, ctx: { sessions: { binding: () => ({ session: { loadThrough } }) } } }
-  react.mount(react.React.createElement(client.get('FindDock'), { app, sessionId: 'A', useSession: () => true }))
+  const app = { t: k => k, ctx: { sessions: { binding: () => ({ session: { loadThrough, getSnapshot: () => sessionState } }) } } }
+  react.mount(react.React.createElement(client.get('FindDock'), { app, sessionId: 'A', useSession: select => select(sessionState) }))
   t.after(() => react.unmount())
   await react.settle()
   const attach = () => { react.one(n => n.props['data-dwb-find-anchor'] === '').closest = () => root }
   const flush = () => { attach(); timers.splice(0).forEach(fn => fn()); for (let i = 0; i < 20 && frames.length; i++) frames.shift()() }
-  return { react, store, opened, flush, frames, hidden }
+  return { react, store, opened, flush, frames, hidden, Dock: client.get('FindDock') }
 }
 
-test('FW3-20 未能展开的匹配每次导航只尝试一次', async t => {
+test('未能展开的匹配每次导航只尝试一次', async t => {
   const d = await findDock(t)
   d.flush()
   assert.deepEqual(d.opened, ['beforematch'])
   assert.equal(d.frames.length, 0)
 })
 
-test('FW3-21 加载完成后已切换会话时不在旧对话重画', async t => {
+test('加载完成后已切换会话时不在旧对话重画', async t => {
   const load = Promise.withResolvers()
   const d = await findDock(t, () => load.promise)
   d.flush()
@@ -368,7 +368,7 @@ test('FW3-21 加载完成后已切换会话时不在旧对话重画', async t =>
   assert.deepEqual(d.opened, ['beforematch'])
 })
 
-test('FW3-40 查找输入组词时回车和 Esc 留给输入法', async t => {
+test('查找输入组词时回车和 Esc 留给输入法', async t => {
   const d = await findDock(t)
   const input = d.react.one(n => n.type === 'input')
   for (const key of ['Enter', 'Escape']) {
@@ -378,7 +378,7 @@ test('FW3-40 查找输入组词时回车和 Esc 留给输入法', async t => {
   assert.equal(d.store.getSnapshot().sessionId, 'A')
 })
 
-test('FW3-41 换词后当即跳转不使用旧匹配', async t => {
+test('换词后当即跳转不使用旧匹配', async t => {
   const d = await findDock(t)
   d.flush()
   d.store.setQuery('absent')
@@ -386,9 +386,61 @@ test('FW3-41 换词后当即跳转不使用旧匹配', async t => {
   assert.deepEqual(d.opened, ['beforematch'])
 })
 
-test('FW3-42 补充平面大小写和展开小写保持 UTF-16 原文范围', () => {
+test('补充平面大小写和展开小写保持 UTF-16 原文范围', () => {
   const segments = [{ text: 'İ𐐀Z' }]
   const spans = word => findMatches(segments, word).matches.map(m => [m.start, m.end])
   assert.deepEqual(spans('𐐨'), [[1, 3]])
   assert.deepEqual(spans('i\u0307𐐨z'), [[0, 4]])
+})
+
+test('终端、弹窗和插件页不把查找转给保留的主会话', () => {
+  const { ctx, log } = fakeCtx({ main: { id: 'main', retainedBy: { mainView: 1 } } })
+  const dispose = applyFind({ ctx, t: k => k })
+  try {
+    for (const context of [{ region: 'terminal' }, { modal: 'other' }]) assert.equal(log.shortcuts[0].resolve(context).status, 'pass')
+    ctx.layout = { panelInfo: { getSnapshot: () => ({ activePanelId: 'plugins' }) } }
+    assert.equal(log.shortcuts[0].resolve({}).status, 'pass')
+  } finally { dispose() }
+})
+
+test('主区和右侧栏打开同一会话时只在聚焦的窗格查找', async t => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const { ctx, log } = fakeCtx({ A: { id: 'A', retainedBy: { mainView: 1 } } })
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document: { body: {}, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} } },
+  })
+  const app = { ctx, t: k => k }
+  const dispose = client.get('applyFind')(app)
+  const { react } = client
+  t.after(() => { react.unmount(); dispose() })
+  const dock = key => react.React.createElement(client.get('FindDock'), { app, key, sessionId: 'A', useSession: f => f({}) })
+  react.mount(react.React.createElement(react.React.Fragment, null, dock('main'), dock('sidebar')))
+  const anchors = react.all(n => n.props['data-dwb-find-anchor'] !== undefined)
+  for (const index of [1, 0]) {
+    const target = targetOf({ '[data-conversation-session]': {
+      getAttribute: () => 'A', querySelector: () => ({ getAttribute: k => anchors[index].props[k] }),
+    } })
+    log.shortcuts[0].resolve({ target }).run()
+    await react.settle()
+    const bar = react.one(n => n.props.role === 'search')
+    assert.equal(bar.props['data-dwb-find-owner'], anchors[index].props['data-dwb-find-owner'])
+  }
+})
+
+test('查找关闭后释放文字节点和匹配数组', async t => {
+  const d = await findDock(t, undefined, 'word '.repeat(5000))
+  d.flush()
+  const sizes = () => d.react.instancesOf(d.Dock)[0].hooks.filter(h => Array.isArray(h.current)).map(h => h.current.length)
+  assert.ok(sizes().includes(5000))
+  d.store.close()
+  await d.react.settle()
+  assert.deepEqual(sizes(), [0, 0])
+})
+
+test('加载全部正常返回但历史快照仍报错时显示重试提示', async t => {
+  const state = { hasMore: true, historyLoadStatus: 'idle' }
+  const d = await findDock(t, async () => { state.historyLoadStatus = 'error' }, 'word', state)
+  d.react.fire(d.react.one(n => n.props.className === 'dwb-linklike'), 'onClick')
+  await d.react.settle()
+  assert.equal(d.react.one(n => n.props.role === 'alert').children[0], 'find.failed')
 })

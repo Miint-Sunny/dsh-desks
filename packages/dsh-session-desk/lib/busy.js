@@ -12,7 +12,6 @@
 import { join } from 'node:path'
 import { createBusy, parseBusyConfig } from './busy-state.js'
 import { workbenchDataDir } from './data-dir.js'
-import { registerFeature } from './features.js'
 import { presetLocale } from './preset-locale.js'
 
 export const name = '@miint-sunny/dsh-workbench/busy'
@@ -27,13 +26,12 @@ export function busyDir(env = process.env) {
 }
 
 /**
- * 装上这一行：报到，jobs 服务在时提供 `workbenchBusy`。
+ * 装上这一行：jobs 服务在时提供 `workbenchBusy`。
  * @param {import('@deepseek-ai/cordis').Context} ctx 插件上下文。
  * @param {{ maxTtlMs?: number, locale?: 'zh' | 'en' }} [config] 行配置，见 lib/busy-state.js 的 parseBusyConfig。
  */
 export function apply(ctx, config) {
   const { maxTtlMs, locale } = parseBusyConfig(config)
-  ctx.effect(() => registerFeature('busy'), '@miint-sunny/dsh-workbench/busy: feature registration')
   ctx.inject(['jobs'], (scope) => {
     const busy = createBusy({
       jobs: scope.jobs,

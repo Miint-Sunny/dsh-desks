@@ -1,5 +1,5 @@
 /**
- * 卡片 A（feat#160 的另一半，dsh-workbench/session-cards 行的网页部分）：模型调 propose_session 并填
+ * 新会话询问卡：模型调 propose_session 并填
  * ask: true 时，宿主在这一轮末尾出一张待处理的卡片 A（投影 workbenchSessionCards 里 kind 是 ask），
  * 这一轮照常结束，输入框一直能用。卡片本身和卡片 B 是同一个组件（session-cards.js 的 SessionCard）；这里是
  * 只有卡片 A 才有的：「不再询问」菜单、Esc、工具行的状态，以及插件页那一行的设置。
@@ -12,19 +12,13 @@
  * 「在当前会话处理」。按钮上的 Esc 也只在焦点在页面上时标出。Esc 挂在冒泡阶段，轮次预览、查找条这些上层收起了
  * 东西（defaultPrevented）的那一下不算。
  *
- * 处理以后：开了会话的、用户在卡片上选了在当前会话处理的，显示已处理卡；按设置处理的不出卡。
+ * 处理后显示已开始或用户在卡上选择的结果。按设置留在当前会话及旧版自填回复不出卡。
  * 插件页那一行的设置（plugins.row.config）读写宿主的 /api/dsh-workbench.session-cards.prefs。
  */
+import { registerRowConfig, ROW_PACKAGES } from './package.js'
 import { dismissedPreviewEvents } from './features.js'
 import { mountChoiceStyle } from './choice.js'
 
-/**
- * 这一行在插件页里的键（包名#行 id）：单独装时是本包名，装合集时是 dsh-desks。要写成一整个字面量：拆包构建
- * （scripts/build-packs.mjs 的 clientBundle）只替换引号里的「整包名#」，拼出来的键换不到。
- */
-const SESSION_CARDS_ROWS = ['@miint-sunny/dsh-workbench#dsh-workbench-session-cards', 'dsh-desks#dsh-workbench-session-cards']
-/** 本包名和合集名（「设置」打开其中装着的那个）：取自上面的键。 */
-const ASK_PACKAGES = SESSION_CARDS_ROWS.map(key => key.slice(0, key.indexOf('#')))
 /** 设置的路由。 */
 const ASK_PREFS_PATH = 'api/dsh-workbench.session-cards.prefs'
 /** 新建会话带不过去时宿主给的原因（scard 的 notStartedReasons 同名）。 */
@@ -124,11 +118,11 @@ function escKeys(shortcuts) {
  * 读不到列表时按单装处理。
  */
 async function settingsPackage(app) {
-  const [own] = ASK_PACKAGES
+  const [own] = ROW_PACKAGES
   try {
-    const result = await app.ctx.get?.('remote.pluginManager')?.listBundles({ names: ASK_PACKAGES })
+    const result = await app.ctx.get?.('remote.pluginManager')?.listBundles({ names: ROW_PACKAGES })
     if (!result?.ok) return own
-    const installed = ASK_PACKAGES.map(name => result.value.find(bundle => bundle.name === name && bundle.installed)).filter(Boolean)
+    const installed = ROW_PACKAGES.map(name => result.value.find(bundle => bundle.name === name && bundle.installed)).filter(Boolean)
     return (installed.find(bundle => bundle.enabled) ?? installed[0])?.name ?? own
   } catch {
     // 插件管理的接口不可用（例如没有权限）时，和读到空列表一样处理。
@@ -305,9 +299,7 @@ function applySessionAsk(app) {
     mountModuleStyle('dsh-workbench-session-ask', SESSION_ASK_CSS),
     mountChoiceStyle(),
     installAskKeys(app),
-    ...SESSION_CARDS_ROWS.map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-      { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
-      (props) => h(AskPrefsEntry, { app, ...props })))),
+    ...registerRowConfig(ctx, 'session-cards', (props) => h(AskPrefsEntry, { app, ...props })),
   ]
   return () => {
     askCards.clear()

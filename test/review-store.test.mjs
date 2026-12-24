@@ -119,7 +119,7 @@ test('prune：记录目录还不存在（从空状态起步）也不报错', asy
   await createRevertStore(join(root, '还没有的子目录')).prune(NOW)
 })
 
-test('FW2-23 清理保留共享目录中其他用途的 JSON 及错位的记录', async () => {
+test('清理保留共享目录中其他用途的 JSON 及错位的记录', async () => {
   const root = await tempDir('review-prune-')
   const store = createRevertStore(root, { clock: () => 1 })
   await store.save(record({}))
@@ -130,7 +130,7 @@ test('FW2-23 清理保留共享目录中其他用途的 JSON 及错位的记录'
   assert.deepEqual((await readdir(join(root, 's1'))).sort(), ['4.0.json', '4.1.json', 'index.json'])
 })
 
-test('FW2-25 并发发布只有一份完整记录且不遗留临时正文', async () => {
+test('并发发布只有一份完整记录且不遗留临时正文', async () => {
   const root = await tempDir('review-race-')
   const payload = ['x'.repeat(2_000_000), 'abc']
   const results = await Promise.allSettled(payload.map(text => createRevertStore(root).save(record({ before: { kind: 'file', text } }))))
@@ -141,7 +141,7 @@ test('FW2-25 并发发布只有一份完整记录且不遗留临时正文', asyn
   assert.deepEqual(await readdir(join(root, 's1')), ['3.0.1.json'])
 })
 
-test('FW2-23 补 相邻数字文件不能证明 BOM、截断文件或形状残缺的文件属于回退存储', async () => {
+test('相邻数字文件不能证明 BOM、截断文件或形状残缺的文件属于回退存储', async () => {
   const { mkdir } = await import('node:fs/promises')
   const root = await tempDir('review-ownership-'), dir = join(root, 'notes')
   await mkdir(dir)

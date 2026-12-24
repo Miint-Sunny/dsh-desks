@@ -1,4 +1,4 @@
-/** 会话快捷键（feat#316）的测试：侧边栏上一个／下一个和第几个，以及全局快捷键的注册和撤销。 */
+/** 会话快捷键的测试：侧边栏上一个／下一个和第几个，以及全局快捷键的注册和撤销。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { sidebarNthId, sidebarStepId } from '../src/client/session-keys-model.js'
@@ -201,7 +201,8 @@ test('/btw 打开官方的侧边对话：装了官方插件才出现，执行的
   assert.deepEqual(log.commands.map(item => [item.name, item.label(), item.description(), item.available()]), [['btw', 'sessionKeys.sideChat', 'sessionKeys.sideChatHint', false]])
   log.shortcuts.push({ id: 'sidechat.new' })
   assert.equal(log.commands[0].available(), true)
-  log.commands[0].ui.run()
+  ctx.sidebarRight.commandTarget = () => ({ sessionId: 'A' })
+  log.commands[0].ui.run({ sessionId: 'A' })
   assert.deepEqual(log.invoked, [['sidechat.new', { region: 'editable', modal: null, target: 'composer' }]])
   dispose()
   assert.deepEqual(log.commands, [])
@@ -216,4 +217,21 @@ test('/btw 已经被别的插件登记：用别人的，这里其余的快捷键
   assert.equal(log.warnings.length, 1)
   dispose()
   assert.equal(log.shortcuts.length, 0)
+})
+
+test('/btw 在右侧栏的其他会话中执行时提示，不从主区分支', () => {
+  const { ctx, log } = fakeCtx()
+  const notices = []
+  ctx.sidebarRight.commandTarget = () => ({ sessionId: 'A' })
+  ctx.conversation.input.for = owner => ({ notify: (level, message) => notices.push([owner.id, message]) })
+  const dispose = applySessionKeys({ ctx, t: key => key })
+  try {
+    globalThis.document = { activeElement: {} }
+    log.shortcuts.push({ id: 'sidechat.new' })
+    const command = log.commands[0]
+    assert.equal(command.available({ sessionId: 'B' }), true)
+    command.ui.run({ sessionId: 'B' })
+    assert.deepEqual(log.invoked, [])
+    assert.equal(notices[0][0], 'B')
+  } finally { dispose(); delete globalThis.document }
 })

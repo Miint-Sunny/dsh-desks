@@ -85,7 +85,7 @@ test('子智能体或正委派深度排除记忆；侧边对话、rewind 与普�
   assert.equal(memoryEligible(base, config), true)
 })
 
-test('FW1-18 空项目的初始记忆修订不可跨项目使用', async t => {
+test('空项目的初始记忆修订不可跨项目使用', async t => {
   const { a, b, store } = await fixture(t)
   const { revision } = await store.view(a)
   await assert.rejects(store.write(b, { revision, content: 'for-a' }), /已变化/)

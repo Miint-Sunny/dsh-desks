@@ -1,4 +1,4 @@
-/** 模型设置的网页端和逻辑（从 dsh-model-settings 的 test/logic.test.mjs 搬来，feat#217）。 */
+/** 模型设置的网页端和逻辑。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { apiKeyFailure, requestUrlPreview, routeIdFailure, routeIdFromName } from '../src/client/model-settings/keys.js'
@@ -61,7 +61,7 @@ test('容量可以写 256K、1M，写回时用最短的写法', () => {
   assert.equal(formatCapacity(131_072), '131072')
 })
 
-test('fix#332 预设的模型行不带 maxTokens：预设是建议填入的，用户自己填的除外', () => {
+test('预设的模型行不带 maxTokens：预设是建议填入的，用户自己填的除外', () => {
   for (const preset of PRESETS) for (const model of preset.models ?? []) assert.equal('maxTokens' in model, false, `${preset.route} ${model.id}`)
 })
 
@@ -89,6 +89,9 @@ test('输入类型：pi-ai 写 input，DeepSeek 写 inputModalities，去掉图�
   assert.deepEqual(inputTypesOf({ id: 'm' }, 'pi-ai', undefined), ['text'])
   assert.deepEqual(inputTypesOf({ id: 'm', input: ['text'] }, 'pi-ai', ['text', 'image']), ['text'])
   assert.deepEqual(withInputTypes({ id: 'd', inputModalities: ['text', 'image'], imagePixelBudget: 1, imageMaxBytes: 2 }, 'deepseek', ['text']), { id: 'd', inputModalities: ['text'] })
+  const model = { id: 'd', inputModalities: ['text', 'image'], imagePixelBudget: 1, imageTargetBytes: 2 }
+  assert.deepEqual(withInputTypes(model, 'deepseek', ['text', 'image']), model)
+  assert.deepEqual(withInputTypes(model, 'deepseek', ['text']), { id: 'd', inputModalities: ['text'] })
   assert.deepEqual(patchModel({ id: 'a', name: 'A', maxTokens: 5 }, { name: '', maxTokens: undefined, contextWindow: 9 }), { id: 'a', contextWindow: 9 })
 })
 
@@ -138,7 +141,7 @@ test('添加页：同一家的变体合成一行，已添加的标出来，表�
   assert.deepEqual(searchEntries(entries, '智谱').map(entry => entry.family.id), ['zhipu'])
   assert.deepEqual(searchEntries(entries, 'bigmodel').map(entry => entry.family.id), ['zhipu'])
   assert.deepEqual(searchEntries(entries, 'zzz'), [])
-  // 常用照定好的顺序（feat#190）；火山方舟是预设，不看目录里有没有。
+  // 常用照定好的顺序；火山方舟是预设，不看目录里有没有。
   assert.deepEqual(entriesIn(entries, 'common').map(entry => entry.family.id), ['zhipu', 'ark', 'google'])
   assert.deepEqual(entriesIn(entries, 'cloud').map(entry => entry.family.id), ['vertex'])
 })

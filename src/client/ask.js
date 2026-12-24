@@ -1,14 +1,10 @@
 /** 中途提问记录：问题由 DSH 官方提问面板回答，工作台只在对话里保留问题和答案。 */
+import { defineFeature } from './features.js'
+import { PACKAGE_NAME, registerRowConfig } from './package.js'
 import { ChoiceCard, mountChoiceStyle } from './choice.js'
 import { choiceOptionsOf } from './choice-model.js'
 import { askCardViewOf, askQuestionReplyPresentOf } from './ask-model.js'
 import { mountModuleStyle } from './style.js'
-
-/**
- * 这一行在插件页里的键（包名#行 id）。单装包构建会替换引号里的整包名前缀。
- */
-/** 这一行在插件页里的键（包名#行 id）：单独装时是本包名，装合集时是 dsh-desks。 */
-const ASK_ROWS = ['@miint-sunny/dsh-workbench#dsh-workbench-ask', 'dsh-desks#dsh-workbench-ask']
 
 /** 本功能的中文界面文字。 */
 export const ASK_ZH = {
@@ -109,14 +105,18 @@ function AskNodeView({ app, node, useProjection, useChat }) {
   const callId = node?.data?.callId
   if (typeof callId !== 'string' || callId === '') return null
   const projection = typeof useProjection === 'function' ? useProjection('workbenchAsk') : undefined
+  const questions = typeof useProjection === 'function' ? useProjection('userQuestions') : undefined
   const entries = Array.isArray(projection?.entries) ? projection.entries : []
   const entry = entries.find(item => item?.callId === callId)
   const view = askCardViewOf(entry)
   const duplicate = typeof useChat === 'function'
     ? useChat(snapshot => askQuestionReplyPresentOf(snapshot, node, view))
     : false
-  if (view === undefined) return askStatusLine(app, 'ask.status.waitingAnswer')
+  if (view === undefined) return projection == null ? askStatusLine(app, 'ask.status.waitingAnswer') : null
   if (duplicate) return null
+  // 阻塞式提问中断后也有未知结果，只有官方仍接受回答时才显示继续等待。
+  if (view.continued && Array.isArray(questions?.active)
+    && !questions.active.some(item => item.callId === callId)) return askStatusLine(app, 'ask.status.failed')
   return h(AskRecord, { app, view })
 }
 
@@ -134,11 +134,9 @@ export function applyAsk(app) {
   const uiConversation = ctx.uiConversation ?? ctx.get?.('uiConversation')
   const disposers = [mountModuleStyle('dsh-workbench-ask', ASK_CSS), mountChoiceStyle()]
   try {
-    disposers.push(...ASK_ROWS.map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-      { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
-      props => h(AskRow, { app, ...props })))))
+    disposers.push(...registerRowConfig(ctx, 'ask', props => h(AskRow, { app, ...props })))
     disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
-      { name: 'conversation.chat.node', key: 'dsh-workbench-ask', locale: '@miint-sunny/dsh-workbench' },
+      { name: 'conversation.chat.node', key: 'dsh-workbench-ask', locale: PACKAGE_NAME },
       props => h(AskNodeView, { app, ...props }))))
     disposers.push(uiConversation.events.register(askDefinition))
   } catch (error) {
@@ -149,3 +147,5 @@ export function applyAsk(app) {
     for (const dispose of disposers.reverse()) dispose?.()
   }
 }
+
+defineFeature('ask', { zh: ASK_ZH, en: ASK_EN, mount: applyAsk })

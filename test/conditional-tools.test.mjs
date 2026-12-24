@@ -148,6 +148,17 @@ function host(initialAgents) {
   }
 }
 
+test('会话列表摘要不携带收尾记录，打开会话仍能读取完整视图', async () => {
+  const testHost = host([])
+  let projection
+  testHost.ctx.sessionProjections.register = def => { projection = def }
+  await applyTasks(testHost.ctx)
+  assert.equal(projection.wire.summary, false)
+  const state = { entries: [{ turn: 1, recap: '总结' }], buttonsLive: false }
+  assert.deepEqual(projection.wire.view({ ...state, currentTurn: 2 }), state)
+  await testHost.dispose()
+})
+
 test('tasks keeps wrap_up off subagents; a side conversation keeps the same tools and guidance as its source', async () => {
   assert.ok(tasksInject.includes('systemPrompt'))
   const root = agent('root')

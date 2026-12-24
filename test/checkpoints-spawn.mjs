@@ -6,6 +6,7 @@
  */
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCheckpointsService } from '../lib/checkpoints.js'
@@ -133,6 +134,17 @@ export function runGit(cwd, args, options = {}) {
 
 /** 搭场景要提交时的固定身份。 */
 export const COMMIT_IDENTITY = ['-c', 'user.email=test@dsh-workbench', '-c', 'user.name=dwb test']
+
+/** 按宿主顺序发意图、实际改文件、通知同一工具的已落地结果。迁移测试还会传入旧版服务。 */
+export async function fileToolChange(service, exec, path, text, next = () => undefined) {
+  const target = { targetKey: path, displayPath: path, path }
+  const removing = text === null
+  const intent = await service.onFsIntent(target, exec, next, removing ? 'fs/delete-intent' : 'fs/write-intent')
+  if (removing) await rm(path, { force: true })
+  else await writeFile(path, text)
+  await service.onFsObserved?.(target, removing ? { kind: 'absent' } : { kind: 'present', version: 'written' }, exec)
+  return intent
+}
 
 /** 不切目录的场景也提供和宿主一样的活动会话与工作目录服务。 */
 export function createLocalCheckpointsService(options) {

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { Script } from 'node:vm'
 import test from 'node:test'
 
-test('chore140 packing clean source builds the client without shipping build inputs', { timeout: 30000 }, t => {
+test('packing clean source builds the client without shipping build inputs', { timeout: 30000 }, t => {
   const root = fileURLToPath(new URL('..', import.meta.url))
   const dir = mkdtempSync(join(tmpdir(), 'dwb-pack-client-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

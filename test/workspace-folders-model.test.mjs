@@ -1,5 +1,5 @@
 /**
- * 工作区文件夹和权限（feat#159）的纯逻辑：选中的文件夹怎么分类（子文件夹、外部文件夹、主文件夹的上级、重复、找不到、符号链接），
+ * 工作区文件夹和权限的纯逻辑：选中的文件夹怎么分类（子文件夹、外部文件夹、主文件夹的上级、重复、找不到、符号链接），
  * 一个会话要登记哪些可写目录，哪些目录现在能登记，对话框的文件夹列表。
  * 分类和登记都按真实路径比较：DSH 的工作区登记的是真实路径，沙箱拒绝符号链接形式的可写目录（隔离宿主实测，见 docs）。
  */
@@ -90,7 +90,7 @@ test('要登记的可写目录：子文件夹的会话，主文件夹「只读�
   const readOnly = { 'w-main': { externals: ['/ext/a'], writableSubfolders: [] } }
   assert.deepEqual(writableRootsFor({ cwd: '/work/main/sub', workspaces, settings: readOnly }), [])
   const writable = { 'w-main': { externals: ['/ext/a'], writableSubfolders: ['w-sub'] } }
-  // 主文件夹的外部文件夹不给子文件夹的会话（样稿第 4 张表）。
+  // 主文件夹的外部文件夹不给子文件夹的会话。
   assert.deepEqual(writableRootsFor({ cwd: '/work/main/sub', workspaces, settings: writable }), ['/work/main'])
 })
 
@@ -146,7 +146,7 @@ test('显示路径：主目录下的写成 ~ 开头，文件夹末尾带 /', () 
   assert.equal(displayFolder('/Users/meow/x', ['/Users/me']), '/Users/meow/x/')
 })
 
-// 返工（审查第 3 条）：外部文件夹拒绝范围太大的目录，照 lib/workspace-trust.js 的 trustRefusal 写。
+// 外部文件夹拒绝范围太大的目录，照 lib/workspace-trust.js 的 trustRefusal 写。
 
 test('外部文件夹不能是根目录、主目录或主目录的上级', () => {
   const dirs = { homes: ['/Users/me'], dshHomes: ['/srv/dsh'] }

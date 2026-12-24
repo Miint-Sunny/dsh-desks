@@ -34,7 +34,7 @@ test('会话内允许按宿主范围显示完整命令或允许的参数，不�
   }
 })
 
-test('FW3-8 规则变更后忽略迟到的刷新', async () => {
+test('规则变更后忽略迟到的刷新', async () => {
   const slow = Promise.withResolvers()
   const answer = enabled => json({ revision: enabled ? 1 : 2, rules: [{ id: 'r', enabled, pattern: { fixed: [], optional: [] }, cwd: '/work' }] })
   let count = 0, menu
@@ -97,6 +97,64 @@ test('审批规则页：说明程度、会话内允许（删除、存为审批�
   react.fire(forget, 'onClick')
   await react.settle()
   assert.deepEqual(posts.at(-1).body, { sessionId: 'cur', id: 'e2', revision: 4 })
+})
+
+test('会话许可显示文件完整路径及操作，能区分不同目录的同名文件', () => {
+  const client = loadClient(CLIENT)
+  const { react } = client
+  const target = { kind: 'files', paths: ['/work/first/app.js', '/work/second/app.js'], operations: ['edit', 'add'] }
+  react.mount(react.React.createElement('div', null, client.get('rulesSessionScope')(key => key, { target })))
+  const scope = textOf(react.one(n => n.type === 'div'))
+  for (const field of [...target.paths, 'apcard.op.edit', 'apcard.op.add']) assert.ok(scope.includes(field), scope)
+})
+
+test('改动规则后刷新转存版本，确认框保留打开时的目录、沙箱和修订', async () => {
+  const entries = ['/work/a', '/work/b'].map((cwd, i) => ({
+    id: String(i), sessionId: 'cur', createdAt: i, promotionIssue: null,
+    scope: { toolName: 'bash', cwd, sandboxMode: 'read-only', target: { kind: 'exact', command: '/bin/echo ok' } },
+    proposal: { command: '/bin/echo ok', pattern: { fixed: ['ok'], required: [], offered: [] } },
+  }))
+  let ruleRevision = 3, menu, owner, submitted, lastSessionsRevision
+  const rules = [{ id: 'r', enabled: true, pattern: { fixed: [], optional: [] }, cwd: '/work' }]
+  const client = loadClient(CLIENT, {
+    fetch: async (url, init) => {
+      if (url.includes('.explanation')) return json({ level: 'off' })
+      if (url.includes('.sessions')) {
+        lastSessionsRevision = ruleRevision
+        return json({ entries, ruleRevision, revision: 2 })
+      }
+      if (url.includes('.change')) ruleRevision++
+      if (url.includes('.promote')) {
+        submitted = JSON.parse(init.body)
+        return Response.json({ error: { code: 'state-changed' } }, { status: 409 })
+      }
+      return json({ revision: ruleRevision, rules })
+    },
+  })
+  const { react } = client
+  const app = { t: k => k, clock: k => k, ctx: { contextMenus: {
+    register(entry) { menu = entry; owner = entry.id; return () => {} },
+  } } }
+  react.mount(react.React.createElement(client.get('ApprovalRulesPanel'), { app }))
+  await react.settle()
+  await menu.resolve({ owner, id: 'r' })[0].run()
+  await react.settle()
+  assert.equal(lastSessionsRevision, 4)
+  const button = label => react.all(n => n.type === 'button' && textOf(n) === label)[0]
+  react.fire(button('rules.promote.open'), 'onClick')
+  await react.settle()
+  // 另一处随后更新了规则，不能拿新读到的版本替换确认框中的版本。
+  ruleRevision++
+  react.fire(button('rules.refresh'), 'onClick')
+  await react.settle()
+  react.fire(button('rules.promote.confirm'), 'onClick')
+  await react.settle()
+  assert.equal(submitted.ruleRevision, 4)
+  const dialog = textOf(react.one(n => n.type === 'dialog'))
+  for (const value of ['/work/b', 'rules.mode.read-only', 'rules.state-changed']) assert.ok(dialog.includes(value), dialog)
+  assert.ok(!dialog.includes('/work/a'))
+  assert.deepEqual(react.all(n => n.props?.className?.includes('dwb-rules-allow') && n.type === 'article')
+    .map(n => textOf(n).includes('/work/')), [true, true])
 })
 
 test('审批规则页同时挂两份（插件页的配置页和设置页）：菜单登记不重名，菜单项只作用在打开它的那一份', async () => {

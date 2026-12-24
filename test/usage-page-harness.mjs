@@ -26,7 +26,7 @@ export { USAGE_ZH, USAGE_EN }
 export async function mountUsagePage(data, { store = {}, dictionary = USAGE_ZH, rmbData, before, modelSettings = false, quota, fetchCalls, rate = async () => ({ ok: false, status: 502, json: async () => ({ error: { code: 'rate-unavailable', reason: 'network' } }) }), overview } = {}) {
   const storage = { getItem: key => store[key] ?? null, setItem: (key, value) => { store[key] = String(value) }, removeItem: key => { delete store[key] } }
   const window = { localStorage: storage, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true }
-  const document = { addEventListener() {}, removeEventListener() {}, querySelector: () => null }
+  const document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {}, querySelector: () => null }
   const fetch = async (url, init) => {
     fetchCalls?.push([String(url), init?.method ?? 'GET'])
     if (String(url).includes('usage.rate')) return rate(url, init)
@@ -38,7 +38,7 @@ export async function mountUsagePage(data, { store = {}, dictionary = USAGE_ZH, 
   }
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { window, document, fetch })
   client.set('usageT', usageTranslator(dictionary))
-  client.set('usageStore', { has: feature => (feature === 'model-settings' && modelSettings) || (feature === 'quota' && quota !== undefined) })
+  client.set('usageStore', { subscribe: () => () => {}, has: feature => (feature === 'model-settings' && modelSettings) || (feature === 'quota' && quota !== undefined) })
   client.set('usageCtx', { layout: { panelInfo: { getSnapshot: () => ({ activePanelId: 'dsh-workbench-usage' }) } }, uiWorkspace: { openSession() {} } })
   const { react } = client
   before?.(client)

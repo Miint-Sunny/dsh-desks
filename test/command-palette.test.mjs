@@ -1,19 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { paletteItems, paletteFilter, createPaletteController } from '../src/client/command-palette-model.js'
-import { apply as applyPalette } from '../lib/command-palette.js'
-import { enabledFeatures } from '../lib/features.js'
-
-test('功能行只登记可撤销的界面能力，不接入任何预设的工具或提示词', () => {
-  const disposers = []
-  const context = new Proxy({ effect: fn => { const dispose = fn(); disposers.push(dispose); return dispose } }, {
-    get: (target, key) => { assert(key in target, `unexpected model or preset service: ${String(key)}`); return target[key] },
-  })
-  applyPalette(context)
-  assert(enabledFeatures().some(x => x.id === 'command-palette'))
-  for (const dispose of disposers) dispose()
-  assert(!enabledFeatures().some(x => x.id === 'command-palette'))
-})
 
 const sessions = [
   { id: 'a', displayTitle: '当前项目', cwd: '/work/a', origin: 'user' },
@@ -122,4 +109,22 @@ test('弹窗关闭并恢复输入焦点前不写入，期间的新草稿保留',
 test('名单以外的命令只填草稿，用户确认前不执行', async () => {
   const h=harness(); await h.controller.open(); await h.controller.choose('command:unreviewed-plugin-command');
   assert.deepEqual(h.inserted,['/unreviewed-plugin-command']);assert.equal(h.submissions(),0);
+})
+
+test('侧边对话通过创建命令分支，普通右侧栏项目仍按页面打开', async () => {
+  const target = { id: 'a', binding: {} }, calls = []
+  const controller = createPaletteController({
+    target: () => target, commands: async () => [],
+    entries: () => ({ rightEntries: [
+      { providerId: 'chat', id: 'new', kind: 'sidechat', label: '侧边对话', commandId: 'sidechat.new' },
+      { providerId: 'native', id: 'open', kind: 'files', label: '文件' },
+    ] }),
+    shortcutInvocation: id => ({ run: () => calls.push(['invoke', id]) }),
+    openRight: kind => calls.push(['open', kind]),
+  })
+  await controller.open()
+  await controller.choose('right:chat:new')
+  await controller.open()
+  await controller.choose('right:native:open')
+  assert.deepEqual(calls, [['invoke', 'sidechat.new'], ['open', 'files']])
 })

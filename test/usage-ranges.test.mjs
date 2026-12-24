@@ -5,7 +5,7 @@ import { fixture } from './fixtures/usage/events.mjs'
 import { digestSession } from '../lib/usage-digest.js'
 import { parseUsageConfig } from '../lib/usage-config.js'
 import { buildOverview } from '../lib/usage-overview.js'
-import { usageBarView, usageRangeTotals, usageShiftDay, usageHourStats, usagePickStats, usageHeatDayGrid, usageViewStats, usageBarGeometry } from '../src/client/usage-charts.js'
+import { usageBarView, usageHeatGridOf, usageSumUse, usageShiftDay, usageHourStats, usagePickStats, usageHeatDayGrid, usageViewStats, usageBarGeometry } from '../src/client/usage-charts.js'
 
 const TODAY = '2026-11-10'
 const NOW = Date.parse(`${TODAY}T14:30:00+08:00`)
@@ -57,7 +57,8 @@ test('ranges：和图求和的窗口逐项相等（token、费用、模型请求
     assert.equal(data.ranges[range].req, total.n, `${range} req`)
   }
   for (const range of ['30', '365']) {
-    const total = usageRangeTotals(data, range)
+    const start = usageShiftDay(data.today, 1 - Number(range))
+    const total = usageSumUse(usageHeatGridOf(data, range).cells.filter(cell => cell.day >= start).map(cell => cell.use))
     assert.equal(data.ranges[range].tokens, total.tokens, `${range} tokens`)
     assert.deepEqual(data.ranges[range].money, total.money, `${range} money`)
     assert.equal(data.ranges[range].req, total.n, `${range} req`)

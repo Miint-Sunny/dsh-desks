@@ -10,9 +10,17 @@ Saves confirmed rules (project, directory, executable and arguments) for simple 
 
 ![The Approval rules page listing saved rules](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-3.en.webp)
 
-Commands containing passwords or tokens cannot be saved as rules. If the approval card still offers **Allow in this session**, choosing it saves the entire command in plain text on your computer. The same command can then run again in that session without a prompt. Choose **Allow once** each time for these commands.
+**Choose Allow once each time a command contains a password, token or other sensitive information.** Choosing **Allow in this session** saves the entire command in plain text on your computer. The same command can then run again in that session without a prompt.
 
-Whether you approve or reject a request, the model receives the **Note** as a user message. Keep secrets out of it. **Approval explanations** is a separate setting, off by default. It asks the model to explain the action and why it needs approval. Turning it off still allows notes to reach the model.
+When you save an approval rule, the plugin rejects arguments that start with `Authorization:` and those that start with `-` or `--` and contain `password`, `secret`, `token` or `credential`. These checks ignore case. Sensitive information in other forms may be saved with the rule.
+
+The approval card shows the command or files under review. For DSH’s `run_code`, the card shows the code when the whole program needs approval, or just the individual operation when a tool inside the program needs approval. Scroll within the card to read a long command. With the card body focused, press Enter to allow once or Esc to reject. Use **Allow in this session** to grant a session permission.
+
+The model receives your **Note** as a user message when you reject a request or when the approved tool succeeds. Keep secrets out of notes. A tool error or cancellation can prevent delivery.
+
+**Approval explanations** is off by default. It asks the model to explain the operation and why it needs approval. When automatic review denies an operation and asks you to decide, the card shows the reviewer’s reason separately from the model’s explanation. Turning off explanations does not affect notes.
+
+On the **Approval rules** page, check the working directory, sandbox mode and file operations for each session permission. When you select **Save as approval rule**, review the directory, sandbox mode and arguments in the dialog before saving.
 
 ![An approval card with allow, reject and allow-in-this-session buttons and a note field](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-1.en.webp)
 
@@ -22,6 +30,8 @@ Saving rules requires local bash on macOS or Linux. You cannot save rules for co
 
 Asks for approval when an agent may change `$DSH_HOME/sessions` or `$DSH_HOME/storages` (`~/.dsh` when unset), or move, rename or delete a registered workspace root; approval rules never answer for you. It also asks when a command names a protected folder but its effect cannot be determined. Under Full access and in subagents the action is blocked.
 
+Protection checks and approval cards use the same list of patch files and move destinations. Relative paths in a persistent terminal follow its starting directory and subsequent confirmed directory changes. The plugin checks each known output path in a loop. Deleting matched files with `find … -type f … -exec` or restoring specific files with `git restore --staged` or `git checkout --` does not trigger a warning just because another workspace is nested elsewhere in the project.
+
 ![A command that would delete DSH data is stopped in the conversation, with the reason shown](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-2.en.webp)
 
 This guards against mistakes; **it cannot stop a deliberate bypass**. Abbreviated arguments, escapes, paths built in an interpreter, uncommon tools, external scripts and binaries, commands sent in pieces, existing hard links and background jobs started earlier may be missed. When unpacking archives only the target folder is checked.
@@ -30,15 +40,19 @@ This guards against mistakes; **it cannot stop a deliberate bypass**. Abbreviate
 
 **Workspace settings…** in the sidebar workspace menu renames a workspace and adds subfolders and external folders. A subfolder becomes its own workspace whose sessions cannot write the main folder unless set to writable. Under Workspace Write, external folders are writable like the main folder. The filesystem root, your home directory and its parents, and the DSH data directory cannot be added.
 
-Limits: only writing is restricted, not reading. Background jobs started before a folder was made read-only or removed can still write to it until they exit; an existing hard link in a subfolder to a main folder file can be changed from the shell. Settings are in `$DSH_HOME/dsh-workbench/workspace-folders.json`. Programs able to run commands on this computer can call DSH’s local API directly; the plugin’s token does not stop that.
+Removing a subfolder’s workspace immediately revokes the extra write permissions the plugin granted to its sessions. Reading is unrestricted. Background jobs started before a folder was made read-only or removed can still write to it until they exit. A shell command can modify a file in the main folder through an existing hard link in the subfolder. Settings are in `$DSH_HOME/dsh-workbench/workspace-folders.json`. Programs that can run commands on this computer can call DSH’s local API directly. The plugin’s token does not prevent those calls.
 
 ### Changes to your data: changing the main folder
 
 **Scope.** The workspace is pointed at the new folder, or merged into a workspace already there. Sessions, forks, subagent sessions, project memory, workspace trust and folder settings move with it, which rewrites DSH’s session records and workspace registry. No file in either folder is moved or copied, untracked files included.
 
-**Not moved.** Checkpoints and undo records stay with the original folder. MCP project rules, approval rules, published pages, other plugins’ data and sessions in subfolders also stay in place. If the new folder already has project memory, the old project memory stays where it is. Old paths in conversation text are not updated.
+**Not moved.** Checkpoints and undo records stay with the original folder. The preview shows how many checkpoints will stay there. MCP project rules, approval rules, published pages, other plugins’ data and sessions in subfolders also stay in place. If the new folder already has project memory, the old project memory stays where it is. Old paths in conversation text are not updated.
 
-**Process.** DSH has to quit. The macOS app is asked to quit (macOS may ask for Automation permission; otherwise press Cmd+Q); elsewhere quit and restart it yourself. A move is blocked while sessions or background jobs run, or with SQLite session storage.
+**Preview.** The plugin refreshes the preview if you rename the workspace, remove a subfolder’s workspace or change folder settings that will be merged. A move is blocked if any session being moved has a turn or background job in progress, or if DSH uses SQLite session storage.
+
+**Quitting and reopening.** DSH must quit before a move, undo or recovery. On macOS, when the plugin recognizes the app bundle, it reopens DSH with the same data directory. macOS may ask for Automation permission when the plugin requests that DSH quit. If you decline, press Cmd+Q to quit. On other desktops, follow the prompts to quit and restart DSH manually. Interactive terminals also require a manual restart. If DSH runs as a background command, the plugin runs the original command again.
+
+When the plugin uses the desktop app’s modules to verify sessions, it reads their contents and checks write locks. Verification leaves older logs in their original format. If a move is interrupted, follow the recovery prompt after reopening DSH before continuing those sessions.
 
 **Undo.** The plugin makes a backup first. Use the prompt after restart or workspace settings to undo the move within 30 days by default (`moveUndoDays`). Records are in `$DSH_HOME/dsh-workbench/workspace-moves/`. If you keep chatting, undo preserves complete entries appended to the log. Rewriting the original log, adding other files to the session folder or creating a conflict in the workspace registry can block undo.
 
@@ -48,7 +62,11 @@ Off by default. Works only with a patched dsh-better-sidebar 0.34.0; the patch a
 
 ## MCP tool management
 
-Hide MCP servers and tools per project or session and view calls observed since startup. Server configuration is not changed.
+Hide MCP tools per project or session without changing server configuration. You can hide tools as a group only when the plugin can verify their server from a directly configured MCP client. DSH-managed tools and tools loaded by a shared preset may have an unverified source. Manage them by their full tool names. Tools registered directly in the session are read-only.
+
+Project and session rules apply together. Showing a tool in one scope leaves any restrictions in the other scope in place. Counts start when this feature starts and cover ordinary MCP calls only. They exclude calls made inside `run_code`.
+
+Closing or archiving a session keeps its visibility rules. At startup and when DSH releases a session, the plugin removes that session’s rules only after confirming that the session has been deleted and is no longer in use. Project rules stay in place. After restoring a backup of the rules file, refresh the MCP page to apply the restored settings.
 
 ## Project memory
 
@@ -56,7 +74,7 @@ The model uses `memory_view` and `memory_write` to read and consolidate verified
 
 ## Code mode and Full mode
 
-Adds two presets with the current DSH Standard mode tools: Code mode loads less-used tools on demand, Full mode loads every tool definition from the start. Names follow the interface language.
+Both presets use the current DSH Standard mode tools. Their names follow the interface language. By default, Code mode loads less-used tools on demand and Full mode loads all tool definitions from the start. The **On-demand tool loading** switch and its `presets` setting determine which modes load tools on demand.
 
 Sessions that used either mode cannot be opened after Guard Desk is uninstalled, until you install it again. If either is your default preset, switch to Standard mode first.
 

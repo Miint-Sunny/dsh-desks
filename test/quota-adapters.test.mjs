@@ -9,7 +9,7 @@ const adapterById = id => QUOTA_ADAPTERS.find(adapter => adapter.id === id)
 const deepseekBody = (infos) => ({ is_available: true, balance_infos: infos })
 
 test('quota adapters: 登记了第一批三家和 DSH 自带的两条 MiniMax 路由，id 和名字固定', () => {
-  // 两条 MiniMax 路由只查 M Plan 的订阅 Key（feat#277），细节在 quota-m-plan.test.mjs。
+  // 两条 MiniMax 路由只查 M Plan 的订阅 Key，细节在 quota-m-plan.test.mjs。
   assert.deepEqual(QUOTA_ADAPTERS.map(a => [a.id, a.kind]), [
     ['deepseek-official', 'balance'],
     ['opencode-go', 'plan'],
@@ -93,7 +93,7 @@ test('quota adapters: GLM 套餐名加窗口，TIME_LIMIT 不算窗口', () => {
         { type: 'CREDIT_LIMIT', unit: 6, percentage: 50, currentValue: 3000, usage: 60000, nextResetTime: '2026-11-09T00:00:00Z' },
         { type: 'TIME_LIMIT', unit: 99, percentage: 3, nextResetTime: '2026-11-06T06:00:00Z' },
         { type: 'TOKENS_LIMIT', unit: 77, percentage: 5, nextResetTime: '2026-11-06T06:00:00Z' },
-        // fix#292：用掉 0% 的窗口，接口给的重置时间是占位值，不要。
+        // 用掉 0% 的窗口，接口给的重置时间是占位值，不要。
         { type: 'TOKENS_LIMIT', unit: 5, percentage: 0, nextResetTime: '2026-11-06T12:00:00Z' },
       ],
     },

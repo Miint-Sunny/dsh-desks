@@ -1,3 +1,5 @@
+import { organizeSearchMatch } from './organize.js'
+
 /** Project only the interaction currently selected by the official Session status owner. */
 export function createAttentionStore(read, now = Date.now) {
   let snapshot = { phase: 'loading', rows: [] }, tracked = new Map(), generation, established = false, suspended = false, order = 0
@@ -54,15 +56,16 @@ export function createAttentionStore(read, now = Date.now) {
 }
 
 /** Filter without changing the official interaction order or unread marks. */
-export function attentionFilter(rows, { kind = 'all', query = '' } = {}) {
-  const needle = query.trim().toLocaleLowerCase()
-  return rows.filter(row => (kind === 'all' || kind === row.kind) && `${row.title ?? ''} ${row.cwd}`.toLocaleLowerCase().includes(needle))
+export function attentionFilter(rows, { kind = 'all', query = '', childTitle = 'Subagent request' } = {}) {
+  const needle = query.trim().toLowerCase()
+  return rows.filter(row => (kind === 'all' || kind === row.kind)
+    && organizeSearchMatch(row.title ?? (row.child ? childTitle : ''), row.cwd, needle))
 }
 
 /** Choose the next still-pending visible Session; unknown or disconnected state cannot navigate. */
 export function attentionNext(snapshot, currentId, filter) {
-  if (snapshot.phase !== 'ready') return undefined
-  const rows = attentionFilter(snapshot.rows, filter)
+  if (snapshot.phase !== 'ready' && snapshot.phase !== 'syncing') return undefined
+  const rows = attentionFilter(snapshot.rows, filter).filter(row => !row.unconfirmed)
   return rows[(rows.findIndex(row => row.id === currentId) + 1) % rows.length]?.id
 }
 

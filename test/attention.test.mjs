@@ -1,16 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createAttentionStore, attentionFilter, attentionNext, attentionNextNotice } from '../src/client/attention-model.js'
-import { apply as applyAttention } from '../lib/attention.js'
-import { enabledFeatures } from '../lib/features.js'
-
-test('需要处理行不访问工具、提示词或预设服务，卸载移除功能登记', () => {
-  const disposers=[]
-  const ctx=new Proxy({effect:fn=>{const stop=fn();disposers.push(stop);return stop}}, {get:(target,key)=>{assert(key in target,`unexpected model service ${String(key)}`);return target[key]}})
-  applyAttention(ctx);assert(enabledFeatures().some(x=>x.id==='attention'))
-  for(const stop of disposers)stop()
-  assert(!enabledFeatures().some(x=>x.id==='attention'))
-})
 
 const row = (id, extra = {}) => ({ id, displayTitle: id, cwd: `/projects/${id}`, ...extra })
 const pending = (kind, key) => ({ pendingInteraction: { kind, key } })
@@ -97,4 +87,26 @@ test('下一项找不到时说清原因：没有待处理、被筛选挡住、�
   assert.equal(attentionNextNotice({ phase: 'ready', rows: [row] }), 'attention.noMatch')
   assert.equal(attentionNextNotice({ phase: 'offline', rows: [] }), 'attention.unavailable')
   assert.equal(attentionNextNotice({ phase: 'syncing', rows: [row] }), 'attention.unavailable')
+})
+
+test('重连时跳过未确认旧请求并允许跳转到已确认的新请求', () => {
+  const h = setup()
+  h.set({ statuses: new Map([['a', pending('question', 'old')]]) })
+  h.set({ connected: false, statuses: new Map() })
+  h.set({ connected: true, generation: 2, statuses: new Map([['b', pending('approval', 'new')]]) })
+  const snapshot = h.store.getSnapshot()
+  assert.equal(snapshot.phase, 'syncing')
+  assert.equal(snapshot.rows.find(row => row.id === 'a').unconfirmed, true)
+  assert.equal(attentionNext(snapshot, 'a', {}), 'b')
+  assert.equal(attentionNext(snapshot, 'b', { query: 'a' }), undefined)
+})
+
+test('待处理跳转只匹配显示标题和末级目录，也匹配未命名子项的显示名', () => {
+  const rows = [{ id: 'x', title: 'Alpha', cwd: '/projects/client' },
+    { id: 'c', child: true, title: null, cwd: 'C:\\projects\\tests' }]
+  const next = query => attentionNext({ phase: 'ready', rows }, undefined, { query, childTitle: '子智能体请求' })
+  assert.equal(next('projects'), undefined)
+  assert.equal(next(' tests '), 'c')
+  assert.equal(next('ALPHA'), 'x')
+  assert.equal(next('子智能体'), 'c')
 })

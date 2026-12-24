@@ -66,7 +66,7 @@ test('recentHours：缓存读取和提示 Token 与主请求数使用同一批�
   assert.ok(hours.every(hour => hour.prompt >= hour.rd))
 })
 
-test('feat#273 添加工具后：近 N 天里工具比上一次主请求多了的主请求，命中率中位数和 n，上下文门槛同按间隔各档', () => {
+test('添加工具后：近 N 天里工具比上一次主请求多了的主请求，命中率中位数和 n，上下文门槛同按间隔各档', () => {
   const digest = digestSession(fixture())
   const config = parseUsageConfig({ timeZone: 'Asia/Shanghai' })
   const main = digest.rows.find(row => row.kind === 'main')
@@ -91,12 +91,12 @@ test('feat#273 添加工具后：近 N 天里工具比上一次主请求多了�
   assert.deepEqual(all.gaps.map(gap => Object.keys(gap)), all.gaps.map(() => ['fromSeconds', 'toSeconds', 'n', 'p50']), '按间隔的九档不变')
 })
 
-// ---------- feat#338 实现：「费用和上下文」一节的等价的 API 费用表，金额分币种 ----------
+// ---------- 「费用和上下文」一节的等价的 API 费用表，金额分币种 ----------
 
 const approx = (actual, expected, what = '') => assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual} ≠ ${expected}`)
 const near = (actual, expected, what = '') => assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), `${what} 的币种`) || Object.keys(expected).forEach(cur => approx(actual[cur], expected[cur], `${what} ${cur}`))
 
-test('feat#338 实现 概览带近 30 天的等价 API 费用（按提供商分组、跟着范围走），这一节的金额分币种写，不再折算', () => {
+test('概览带近 30 天的等价 API 费用（按提供商分组、跟着范围走），这一节的金额分币种写，不再折算', () => {
   const config = parseUsageConfig({ timeZone: 'Asia/Shanghai' })
   const now = Date.parse('2026-12-10T22:30:00+08:00')
   const offPeak = Date.parse('2026-12-07T22:00:00+08:00'), onPeak = Date.parse('2026-12-07T10:00:00+08:00')
@@ -146,7 +146,7 @@ test('feat#338 实现 概览带近 30 天的等价 API 费用（按提供商分�
   near(buildOverview(digests, { ...config, usdCny: 7 }, { now }).missXMoney, { CNY: 2.94, USD: 1.8 }, 'usdCny 还在配置里')
 })
 
-test('feat#338 补充 提供方的名字和模型设置页同一个来源（lib/provider-catalog.js 的 routeMeta 加 DSH 的提供商目录）：表里的产品名、自定义提供商的显示名称，查不到的不写', () => {
+test('提供方的名字和模型设置页同一个来源（lib/provider-catalog.js 的 routeMeta 加 DSH 的提供商目录）：表里的产品名、自定义提供商的显示名称，查不到的不写', () => {
   assert.equal(typeof providerNamesOf, 'function')
   const registered = [{ id: 'deepseek-official', name: 'DSH 自己的名字' }, { id: 'gone-provider', name: '已删除' }]
   const directory = [
@@ -177,7 +177,7 @@ function hasKey(value, key, skip = new Set(), depth = 0) {
   return Object.entries(value).some(([name, child]) => name === key || (depth > 0 || !skip.has(name)) && hasKey(child, key, skip, depth + 1))
 }
 
-test('feat#338 补充 整个概览的金额都是分币种的数（没有人民币口径的 c）：累计、各范围、每天每小时、会话、月份、明细、对账、每轮；按人民币的统计只有带当天汇率（rmb）时才算', () => {
+test('整个概览的金额都是分币种的数（没有人民币口径的 c）：累计、各范围、每天每小时、会话、月份、明细、对账、每轮；按人民币的统计只有带当天汇率（rmb）时才算', () => {
   const config = parseUsageConfig({ timeZone: 'Asia/Shanghai' })
   const now = Date.parse('2026-12-10T22:30:00+08:00')
   const at = (back, hour) => Date.parse(`2026-12-${String(10 - back).padStart(2, '0')}T${String(hour).padStart(2, '0')}:00:00+08:00`)
@@ -274,7 +274,7 @@ test('近 30 天工具表按工具事件日期排除同会话早期调用', () =
   assert.equal(data.life.tools, 2)
 })
 
-test('FW4-35 限流归因按同一条重试判断，不用其他错误凑数', async () => {
+test('限流归因按同一条重试判断，不用其他错误凑数', async () => {
   const { usageRateLimitUpstream } = await import('../src/client/usage-model.js')
   const digest = digestSession(fixture()), retry = digest.retryLog[0]
   const check = why => {

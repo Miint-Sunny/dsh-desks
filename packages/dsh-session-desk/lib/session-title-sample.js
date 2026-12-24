@@ -64,14 +64,12 @@ const lengthOf = (text) => Array.from(text).length
  * a character budget. Over budget, the oldest tail items go first, so the
  * opening request and the newest item always survive.
  * @param {readonly { role: string, seq: number, text: string }[]} items - output of {@link conversationOf}.
- * @param {{ seq: number, text: string }} first - the first eligible human message from the title service.
+ * @param {{ seq: number, text: string }} first - the first human message with text.
  * @param {{ tailMessages: number, headMaxChars: number, messageMaxChars: number, maxInputChars: number }} limits - sampling limits.
- * @param {boolean} [withContext=true] - false keeps only the opening message (automatic first-prompt titles).
  * @returns {{ head: { seq: number, text: string }, tail: { role: string, seq: number, text: string }[], omitted: number }} the sample.
  */
-export function selectSample(items, first, limits, withContext = true) {
+export function selectSample(items, first, limits) {
   const head = { seq: first.seq, text: clip(first.text, Math.min(limits.headMaxChars, limits.maxInputChars)) }
-  if (!withContext) return { head, tail: [], omitted: 0 }
   const later = items.filter((item) => item.seq > first.seq)
   const tail = later.slice(-limits.tailMessages).map((item) => ({ role: item.role, seq: item.seq, text: clip(item.text, limits.messageMaxChars) }))
   let omitted = later.length - tail.length
@@ -88,31 +86,20 @@ export function selectSample(items, first, limits, withContext = true) {
   return { head, tail, omitted }
 }
 
-/**
- * Human message seqs represented in a sample, ascending, restricted to the
- * seqs the title service offered for this revision.
- * @param {{ head: { seq: number }, tail: { role: string, seq: number }[] }} sample - output of {@link selectSample}.
- * @param {readonly { seq: number }[]} offered - `request.messages` from the title service.
- * @returns {number[]} source seqs for the provider result and the request log.
- */
-export function humanSeqsOf(sample, offered) {
-  const allowed = new Set(offered.map((message) => message.seq))
-  const seqs = [sample.head.seq, ...sample.tail.filter((item) => item.role === 'user').map((item) => item.seq)]
-  return [...new Set(seqs)].filter((seq) => allowed.has(seq)).sort((left, right) => left - right)
+/** 样本按日志顺序生成，标题事件仅记录实际使用的用户消息。 */
+export function humanSeqsOf(sample) {
+  return [sample.head.seq, ...sample.tail.filter(item => item.role === 'user').map(item => item.seq)]
 }
 
 /**
  * System instruction for the auxiliary title request.
  * @param {{ targetWords: number, targetCjkCharacters: number }} limits - title length targets.
- * @param {boolean} [withContext=true] - whether the request carries recent conversation besides the opening message.
  * @returns {string} the system prompt.
  */
-export function systemPrompt(limits, withContext = true) {
+export function systemPrompt(limits) {
   return [
     'Create a concise title for an AI coding-assistant session.',
-    ...(withContext
-      ? ["Weigh the human's opening request together with what the conversation is about now: if the work has moved to a different main task, name the current one; otherwise keep to the original task."]
-      : []),
+    "Weigh the human's opening request together with what the conversation is about now: if the work has moved to a different main task, name the current one; otherwise keep to the original task.",
     'Return only the title on one line, in plain natural-language text, with no quotes, prefix, explanation, Markdown, XML, code, or terminal control codes.',
     "Use the main language of the human's messages.",
     `Aim for about ${limits.targetWords} words in non-CJK languages or ${limits.targetCjkCharacters} CJK characters.`,

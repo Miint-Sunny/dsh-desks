@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { dshProcessFacts, startWorkspaceMoveHelper } from '../lib/workspace-move-launch.js'
-import { applyWorkspaceMove, planWorkspaceMove, undoWorkspaceMove } from '../lib/workspace-move.js'
+import { applyWorkspaceMove, dshAppRunning, planWorkspaceMove, undoWorkspaceMove } from '../lib/workspace-move.js'
 import { emptyWorkspace } from './helpers/workspace-move-empty.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
@@ -155,6 +155,17 @@ test('独立 MCP 进程和另一 DSH_HOME 的宿主仍在运行时，可预览�
   assert.equal(alive(host), true)
   assert.equal(alive(filter), true)
   assert.equal(workspacePath(), old)
+})
+
+test('自定义数据目录按真实路径判断占用，别名同样受保护，其他目录不受影响', macOS, async () => {
+  const active = realpathSync(await tempDir('dwb-active-'))
+  const other = await tempDir('dwb-other-')
+  const alias = join(other, '数据目录')
+  symlinkSync(active, alias, 'dir')
+  const usesHome = path => path === active
+  assert.equal(await dshAppRunning(active, usesHome), true)
+  assert.equal(await dshAppRunning(alias, usesHome), true)
+  assert.equal(await dshAppRunning(other, usesHome), false)
 })
 
 test('使用默认数据目录的 App 主进程和独立宿主各自会阻止迁移', macOS, async t => {

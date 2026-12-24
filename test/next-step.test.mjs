@@ -1,4 +1,4 @@
-/** ⌘↵ 执行推荐的下一步（feat#166）：什么时候执行、执行哪一个。纯函数，不碰 DOM。 */
+/** ⌘↵ 执行推荐的下一步：什么时候执行、执行哪一个。纯函数，不碰 DOM。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { composerIsEmpty, focusKindOf, isNextStepChord, pickNextStep, shouldRunNextStep } from '../src/client/next-step.js'

@@ -1,14 +1,32 @@
+import { sessionWorkspaceName } from './features.js'
+
+/** 只缓存显示所需的字段。目录快照改变时，未变化的行仍可沿用检索文本和渲染结果。 */
+export function paletteSessionRows(sessions, archivedIds, statusOf = row => row.status, previous = new Map()) {
+  const archived = new Set(archivedIds)
+  const rows = []
+  for (const row of sessions) {
+    if (row.origin === 'subagent' || row.origin === 'side' || row.blank || archived.has(row.id)) continue
+    const cached = previous.get(row.id)
+    const status = statusOf(row), updatedAt = row.updatedAt ?? 0, search = row.cwd ?? ''
+    rows.push(cached && cached.status === status && cached.updatedAt === updatedAt && cached.label === row.displayTitle && cached.search === search
+      ? cached
+      : { id: 'session:' + row.id, kind: 'session', name: row.id, label: row.displayTitle,
+        updatedAt, status, detail: sessionWorkspaceName(search), search })
+  }
+  return rows
+}
+
 /** Build a directory without retaining or opening any session. */
 export function paletteItems({
   commands = [],
   sessions = [],
   archivedIds = [],
+  sessionRows,
   actions = [],
   rightEntries = [],
   panels = [],
   hasSession = true,
 }) {
-  const archived = new Set(archivedIds)
   return [
     ...(hasSession ? commands : []).map((row) => ({
       id: `command:${row.name}`,
@@ -17,21 +35,7 @@ export function paletteItems({
       label: row.label ?? `/${row.name}`,
       detail: row.description ?? '',
     })),
-    ...sessions
-      .filter((row) => row.origin !== 'subagent' && row.origin !== 'side' && !row.blank && !archived.has(row.id))
-      .map((row) => ({
-        id: `session:${row.id}`,
-        kind: 'session',
-        name: row.id,
-        label: row.displayTitle,
-        updatedAt: row.updatedAt ?? 0,
-        status: row.status,
-        detail: (row.cwd ?? '')
-          .replace(/[/\\]+$/, '')
-          .split(/[/\\]/)
-          .at(-1),
-        search: row.cwd ?? '',
-      })),
+    ...(sessionRows ?? paletteSessionRows(sessions, archivedIds)),
     ...actions
       .filter((row) => hasSession || !row.requiresSession)
       .map((row) => ({
@@ -135,20 +139,29 @@ function paletteShortcutNames(shortcut) {
   ]
 }
 
-function paletteSearchNames(row) {
-  return [row.label, ...(row.kind === 'command' ? [row.name] : []), ...paletteShortcutNames(row.shortcut)].map((value) =>
-    value.toLocaleLowerCase(),
-  )
+const paletteSearchIndex = new WeakMap()
+
+function paletteSearchText(row) {
+  let found = paletteSearchIndex.get(row)
+  if (!found) {
+    const names = [row.label, ...(row.kind === 'command' ? [row.name] : []), ...paletteShortcutNames(row.shortcut)]
+      .map(value => value.toLocaleLowerCase())
+    found = {
+      names, words: names.flatMap(name => name.split(/[\s/\\._:+-]+/)),
+      detail: (row.detail + ' ' + (row.search ?? '')).toLocaleLowerCase(),
+    }
+    paletteSearchIndex.set(row, found)
+  }
+  return found
 }
 
 /** Rank names before words, substrings, and explanatory text. */
 function paletteMatchRank(row, needle) {
-  const names = paletteSearchNames(row)
-  if (names.some((name) => name.startsWith(needle))) return 0
-  if (names.some((name) => name.split(/[\s/\\._:+-]+/).some((word) => word.startsWith(needle))))
-    return 1
-  if (names.some((name) => name.includes(needle))) return 2
-  return `${row.detail} ${row.search ?? ''}`.toLocaleLowerCase().includes(needle) ? 3 : Infinity
+  const { names, words, detail } = paletteSearchText(row)
+  if (names.some(name => name.startsWith(needle))) return 0
+  if (words.some(word => word.startsWith(needle))) return 1
+  if (names.some(name => name.includes(needle))) return 2
+  return detail.includes(needle) ? 3 : Infinity
 }
 
 /** Filter and rank the already loaded directory; a slash always narrows to commands. */
@@ -225,8 +238,8 @@ export function paletteGroups(items, query, kind = 'all', expanded = new Set(), 
   if (needle) {
     result.sort((a, b) =>
       paletteMatchRank(a.items[0], needle) - paletteMatchRank(b.items[0], needle)
-      || Number(paletteSearchNames(b.items[0]).includes(needle))
-        - Number(paletteSearchNames(a.items[0]).includes(needle)))
+      || Number(paletteSearchText(b.items[0]).names.includes(needle))
+        - Number(paletteSearchText(a.items[0]).names.includes(needle)))
   }
   fillPaletteGroups(result, result.length === 1 ? Infinity : capacity)
   return result.map(({ rows: _rows, ...group }) => group)
@@ -357,7 +370,7 @@ export function createPaletteController(deps) {
       const result = await deps.commands(target, signal)
       if (stamp !== generation || signal.aborted || !sameTarget()) return
       commands = result
-      publish({ ...entries(), loading: false })
+      publish({ items: [...paletteItems({ commands }), ...state.items], loading: false })
     } catch {
       if (stamp === generation && !signal.aborted) publish({ loading: false, error: true })
     }
@@ -376,15 +389,6 @@ export function createPaletteController(deps) {
       setRecording(false)
       publish({ kind, notice: undefined })
       watchFixedShortcuts(kind === 'shortcut')
-    },
-    /** The ⌘/ entry: open on the shortcut tab, move to it, or close when already there. */
-    showShortcuts: () => {
-      if (state.open && state.kind === 'shortcut') {
-        close()
-        return
-      }
-      if (!state.open) void open()
-      controller.setKind('shortcut')
     },
     setRecording,
     captureBinding,
@@ -416,14 +420,19 @@ export function createPaletteController(deps) {
         publish({ notice: 'unavailable' })
         return
       }
-      if (row.kind === 'shortcut') {
+      const sideChat = row.kind === 'right' && row.name === 'sidechat'
+      if (sideChat && (!sameTarget() || !target)) {
+        publish({ notice: 'target' })
+        return
+      }
+      if (row.kind === 'shortcut' || sideChat) {
         if (row.fixed) {
           publish({ notice: 'shortcutFixed' })
           return
         }
         let stamp = generation
         try {
-          const invocation = deps.shortcutInvocation(row.name)
+          const invocation = deps.shortcutInvocation(sideChat ? 'sidechat.new' : row.name)
           if (!invocation.run) {
             publish({ notice: 'shortcutUnavailable', noticeDetail: invocation.reason })
             return
@@ -432,7 +441,7 @@ export function createPaletteController(deps) {
           stamp = generation
           // Closing hands focus back to where the palette opened from. Wait for that, or a command that focuses its own field loses it.
           await deps.afterClose?.()
-          if (stamp !== generation) return
+          if (stamp !== generation || (sideChat && !sameTarget())) return
           if (await invocation.run() === false) throw new Error('shortcut not invoked')
         } catch {
           if (stamp !== generation) return

@@ -7,6 +7,11 @@ import {createHash} from 'node:crypto'
 const policyGit=promisify(execFile)
 export const policyHash=value=>createHash('sha256').update(value).digest('hex')
 export const whalePreset=preset=>preset==='whale'||typeof preset==='string'&&preset.startsWith('whale-')
+/** 按宿主的优先级读取会话覆盖值和默认策略。缺少审批通道时，ask 由宿主拒绝。 */
+export function effectiveApprovalPolicy(approval, session) {
+  if (!approval || !session) return 'ask'
+  return approval.overrideOf(session) ?? approval.config?.policy ?? 'ask'
+}
 /** Git 工作树分别计项目；非 Git 使用包含当前目录的原工作区。 */
 export async function policyProject(cwd,workspace,timeoutMs=3000,signal){
  const current=await realpath(cwd);let path=current

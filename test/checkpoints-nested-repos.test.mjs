@@ -1,5 +1,5 @@
 /**
- * 第 40 件验收时补的回归测试：
+ * 嵌套仓库和大仓库：
  * - treeComplete 不能把含 gitlink（嵌套仓库、submodule）的树当成不完整；
  * - treeComplete、ignoredByTree 的结果不受运行器输出上限影响（输出和整棵树成正比的做法，
  *   在大树上会漏掉尾部）；

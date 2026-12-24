@@ -1,7 +1,6 @@
 /**
- * 轮次导航（dsh-workbench/turn-nav 的网页部分）。DSH 的对话页自己有轮次导航，但主区域宽过 964 才出；
- * 右侧栏开着时主区域常常只有四百来宽，所以从来不出。这里加一条容器查询样式，让它在主区域 380 以上就出；
- * 刻度、预览（指针移到刻度上、键盘聚焦刻度就出）、加载没加载的轮次、跳转都还是 DSH 的，不另画一条。主区域本来就够宽时不出两条。
+ * 增强 DSH 自带的轮次导航。DSH 根据对话左侧的留白控制轨道是否显示，
+ * 并负责绘制刻度和预览、加载历史轮次以及跳转。
  *
  * 在 DSH 的轮次轨道上增加以下操作：
  * - 指针在刻度上时，指着的那根最长最亮，上下三根依次变短；指针不在刻度上就不放大。样式按 `:hover` 和相邻的刻度算。
@@ -22,8 +21,9 @@
  * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：模块之间共用同一个作用域，
  * 所以本模块的顶层名字都带 turnNav/TurnNav/TURN_NAV 标记。
  */
+import { PACKAGE_NAME, registerRowConfig } from './package.js'
 import { mountModuleStyle } from './style.js'
-import { mainViewSessionId, dismissedPreviewEvents } from './features.js'
+import { mainViewSessionId, dismissedPreviewEvents, defineFeature } from './features.js'
 import { TURN_NAV_SELECTOR, TURN_NAV_DSH_STYLE, TURN_NAV_DSH_STYLE_PATH, TURN_NAV_PREVIEW_CENTER, TURN_NAV_GROW, TURN_NAV_BOOKMARK_KEY, TURN_NAV_BOOKMARK_HOLLOW, turnNavStyleMatches, turnNavPreviewPlaceMatches, turnNavCheck, createTurnNavStatus, turnNavNear, turnNavGeometry, turnNavIndexAt, turnNavCount, turnNavReveal, turnNavKeyTarget, turnNavTurnMatcher, createTurnNavBookmarks, turnNavBookmarkCss } from './turn-nav-model.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）：刻度上的右键菜单用共享菜单。 */
@@ -463,8 +463,7 @@ function turnNavWire(app) {
   const { ctx, t } = app
   const placeholder = '\u0000'
   const label = (key, turn) => String(app.clock(key, { turn: String(turn) }))
-  const loadedTurn = turnNavTurnMatcher(label('chat.turnNavigation.jump', placeholder), placeholder)
-  const unloadedTurn = turnNavTurnMatcher(label('chat.turnNavigation.jumpLoad', placeholder), placeholder)
+  let loadedTurn, unloadedTurn
   const env = {
     loaded: name => loadedTurn(name) !== undefined,
     turnOf: name => loadedTurn(name) ?? unloadedTurn(name),
@@ -496,7 +495,13 @@ function turnNavWire(app) {
   }
   // 这一行关着的时候别的窗口可能改过书签，接上时先读一遍。
   turnNavBookmarks.reload()
-  paintBookmarks()
+  const refreshLabels = () => {
+    loadedTurn = turnNavTurnMatcher(labels.loaded(placeholder), placeholder)
+    unloadedTurn = turnNavTurnMatcher(labels.unloaded(placeholder), placeholder)
+    paintBookmarks()
+  }
+  refreshLabels()
+  const offLocale = ctx.locale.subscribe(refreshLabels)
   const unsubscribe = turnNavBookmarks.subscribe(paintBookmarks)
   const storage = (event) => { if (event.key === null || event.key === TURN_NAV_BOOKMARK_KEY || event.key?.startsWith(TURN_NAV_BOOKMARK_KEY + ':')) turnNavBookmarks.reload() }
   const attached = new Map()
@@ -526,6 +531,7 @@ function turnNavWire(app) {
   window.addEventListener('storage', storage)
   return () => {
     for (const dispose of menus) dispose()
+    offLocale()
     unsubscribe()
     unsheet()
     document.removeEventListener('pointerover', adopt, true)
@@ -577,10 +583,7 @@ export function applyTurnNav(app) {
   const { ctx } = app
   turnNavStatus.reset()
   turnNavWarned.clear()
-  // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
-  const disposers = ['@miint-sunny/dsh-workbench#dsh-workbench-turn-nav', 'dsh-desks#dsh-workbench-turn-nav'].map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-    { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
-    (props) => h(TurnNavConfigEntry, { app, ...props }))))
+  const disposers = registerRowConfig(ctx, 'turn-nav', (props) => h(TurnNavConfigEntry, { app, ...props }))
   const dshStyle = typeof document === 'undefined' ? null : document.querySelector(`style[data-plugin="@deepseek-ai/dsh-client-ui-chat"][data-path="${TURN_NAV_DSH_STYLE_PATH}"]`)
   if (!turnNavStyleMatches(dshStyle?.textContent ?? null)) {
     turnNavReport({ state: 'mismatch', reason: 'style' })
@@ -589,7 +592,7 @@ export function applyTurnNav(app) {
     const css = previewPlacementMatches ? TURN_NAV_CSS + TURN_NAV_PLACE_CSS : TURN_NAV_CSS
     if (!previewPlacementMatches) console.warn(`dsh-workbench/turn-nav: DSH's turn preview no longer positions from ${TURN_NAV_PREVIEW_CENTER}; the preview keeps DSH's placement.`)
     disposers.push(ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
-      { name: 'conversation.input.dock', id: 'dsh-workbench-turn-nav', order: 101, locale: '@miint-sunny/dsh-workbench' },
+      { name: 'conversation.input.dock', id: 'dsh-workbench-turn-nav', order: 101, locale: PACKAGE_NAME },
       props => h(TurnNavDock, { ...props, app }))))
     /** 挂着的样式和控制器的撤销函数；没挂时 null。 */
     let active = null
@@ -616,3 +619,5 @@ export function applyTurnNav(app) {
     for (const dispose of disposers.splice(0).reverse()) dispose()
   }
 }
+
+defineFeature('turn-nav', { inject: TURN_NAV_INJECT, zh: TURN_NAV_ZH, en: TURN_NAV_EN, mount: applyTurnNav })

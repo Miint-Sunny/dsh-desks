@@ -1,6 +1,6 @@
 {
   "name": "@miint-sunny/dsh-workbench",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "DSH 桌面端的工作台插件：改动审阅、任务清单和收尾框、系统通知、模型设置、会话标题等桌面端常用功能。一个组合包，每项功能一行，可单独开关；关闭某一行后，恢复被其替换的 DSH 自带界面。",
   "license": "MIT",
@@ -271,7 +271,6 @@
     "@deepseek-ai/dsh-tool-lsp": "*",
     "@deepseek-ai/dsh-scope": ">=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-app-boot": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-experimental-worktree": ">=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-session-data": ">=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",

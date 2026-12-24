@@ -218,9 +218,8 @@ export function parsePorcelainV2(stdout) {
   }
 }
 
-/** 工作区重新出现的已取消跟踪路径，按基准树比较；临时 index 保留其它暂存项。 */
-export async function runComparisonDiff(git, repo, tree, restoredPaths, args, options) {
-  if (restoredPaths.length === 0) return git.runDiff(repo.root, args, options)
+/** 从同一份索引读取多次差异，不阻塞用户在真实索引上的操作。 */
+export async function withIndexCopy(repo, read) {
   const scratch = await mkdtemp(join(tmpdir(), 'dwb-gr-index-'))
   try {
     const index = join(scratch, 'index')
@@ -229,15 +228,22 @@ export async function runComparisonDiff(git, repo, tree, restoredPaths, args, op
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
     }
-    const env = { GIT_INDEX_FILE: index }
+    return await read({ GIT_INDEX_FILE: index })
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+}
+
+/** 工作区重新出现的已取消跟踪路径按基准树比较，索引副本保留其他暂存项。 */
+export async function runComparisonDiff(git, repo, tree, restoredPaths, args, options) {
+  if (restoredPaths.length === 0) return git.runDiff(repo.root, args, options)
+  return withIndexCopy(repo, async env => {
     const reset = await git.runRead(repo.root, ['reset', '-q', tree, '--pathspec-from-file=-', '--pathspec-file-nul'], {
       env, stdin: restoredPaths.join('\0') + '\0', signal: options.signal,
     })
     if (reset.exitCode !== 0) throw new Error('could not prepare worktree comparison')
-    return await git.runDiff(repo.root, args, { ...options, env })
-  } finally {
-    await rm(scratch, { recursive: true, force: true })
-  }
+    return git.runDiff(repo.root, args, { ...options, env })
+  })
 }
 
 /**
@@ -318,7 +324,7 @@ export async function inspectRepoStatus(git, repo, signal) {
 }
 
 /**
- * 列出本地分支、远程分支（排除 `STAR/HEAD` 符号引用），并按设计说明第 2 节计算默认基准分支。
+ * 列出本地分支、远程分支（排除 `STAR/HEAD` 符号引用），并计算默认基准分支。
  * @param {object} git Git 执行器。
  * @param {{ root: string }} repo 仓库信息。
  * @param {AbortSignal} [signal] 取消信号。

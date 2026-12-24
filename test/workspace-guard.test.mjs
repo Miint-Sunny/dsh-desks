@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, createWorkspaceGuard, inspectToolExecution } from '../lib/workspace-guard.js'
 import { WORKSPACE_GUARD_REASON_PREFIX } from '../lib/workspace-guard-copy.js'
-import { enabledFeatures } from '../lib/features.js'
 import { parseApprovalRulesConfig } from '../lib/approval-rules-state.js'
 import { createApprovalRuleStore } from '../lib/approval-rules-store.js'
 import { createExecutableInspector } from '../lib/approval-rules-executable.js'
@@ -79,13 +78,12 @@ function fakeHost({ cwd, workspaces, approvalPolicy = 'ask', permission, agentPr
     workspaceRegistry: workspaces ? { list: () => workspaces.map((path, i) => ({ id: `w${i}`, path })) } : undefined,
     approval: {
       config: { policy: 'ask' },
-      effectivePolicy: () => approvalPolicy,
       overrideOf: () => approvalPolicy,
     },
     permissionPresets: { current: () => permission },
     agentPresets: { presetForSession: () => agentPreset },
-    dispatchResult(exec, isError) {
-      for (const listener of resultListeners) listener(exec, { isError })
+    dispatchResult(exec, isError, value) {
+      for (const listener of resultListeners) listener(exec, { isError, value })
     },
     async dispatchPreExecute(exec, { failed = false } = {}) {
       let i = 0
@@ -177,6 +175,20 @@ test('按路径判断的工具：write/edit/apply_patch/str_replace_editor/termi
   // 外层 run_code 不拦，内层 bash 要拦
   assert.equal(inspectToolExecution({ name: 'run_code', arguments: { code: 'rm -rf ~/.dsh/sessions' } }, opts), null)
   assert.equal(inspectToolExecution({ name: 'bash', parent: Symbol('ptc'), arguments: { command: 'rm -rf ~/.dsh/sessions/s1' } }, opts)?.kind, 'dsh-data')
+})
+
+test('补丁首项及新增、删除后的文件头允许缩进，更新正文的缩进行属于上下文', t => {
+  const { home, dshHome, work, sessions } = setupWorkspace(t)
+  const options = { home, dshHome, cwd: work }
+  const inspect = (...lines) => inspectToolExecution({
+    name: 'apply_patch', parent: { token: Symbol('ptc') },
+    arguments: { input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\r\n') },
+  }, options)
+  for (const before of [[], ['*** Add File: a', '+a'], ['*** Delete File: a']]) {
+    assert.equal(inspect(...before, '  *** Add File: ' + join(sessions, 'new'), '+line')?.kind, 'dsh-data')
+  }
+  assert.equal(inspect('*** Update File: README.md', '@@', ' *** Delete File: ' + sessions, '+text'), null)
+  assert.equal(inspect('  *** Update File: README.md', '*** Move to: ' + join(sessions, 'new'), '@@', '+line')?.kind, 'dsh-data')
 })
 
 test('解释器仅按明写的受保护路径提示，普通脚本和动态拼接不推测目标', t => {
@@ -276,6 +288,29 @@ test('日常命令 D01–D60 在两种工具、四档权限和主子会话中均
     }
   }
   assert.deepEqual(failures, [])
+})
+
+test('持久终端成功打开后按初始目录检查，失败不登记，关闭后释放', async t => {
+  const { home, dshHome, work, storages } = setupWorkspace(t)
+  const { ctx, agent } = fakeHost({ cwd: work, workspaces: [work] })
+  t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+  const start = (sessionId, cwd, failed = false) => ctx.dispatchResult(
+    { name: 'terminal_open', agent, arguments: { type: 'shell', cwd } }, failed, { sessionId })
+  const write = async (sessionId, owner = agent) => (await ctx.dispatchPreExecute({
+    name: 'terminal_send', agent: owner, arguments: { sessionId, text: 'touch note' },
+  })).kind
+  start('one', storages)
+  start('two', '../../.dsh/sessions')
+  start('failed', storages, true)
+  start('default', undefined)
+  assert.equal(await write('one'), 'ask')
+  assert.equal(await write('two'), 'ask')
+  assert.equal(await write('failed'), 'allow')
+  assert.equal(await write('one', { session: { header: { cwd: work } } }), 'allow')
+  ctx.dispatchResult({ name: 'terminal_close', agent, arguments: { sessionId: 'one' } }, false)
+  assert.equal(await write('one'), 'allow')
+  ctx.workingDirectory.get = () => storages
+  assert.equal(await write('default'), 'allow')
 })
 
 test('持久终端按会话和终端分别记住 cd，离开或目标不明确时不再沿用', async t => {
@@ -446,18 +481,17 @@ test('无法确认时在审批卡和拒绝原因中写明文件夹和下一步',
 test('交互策略要求人工确认，完全权限和子智能体的不询问策略拒绝执行', async (t) => {
   const { home, dshHome, docs, dshWork } = setupWorkspace(t)
 
-  // read-only / workspace-write / auto (ask) -> 必须返回 ask 弹人工审批
-  for (const policy of ['ask']) {
-    const { ctx, agent } = fakeHost({ cwd: docs, workspaces: [dshWork], approvalPolicy: policy })
-    const stop = createWorkspaceGuard(ctx, { dshHome, home, env: { HOME: home, DSH_HOME: dshHome } })
-    const r = await ctx.dispatchPreExecute({
-      agent,
-      name: 'bash',
-      arguments: { command: 'rm -rf ~/.dsh/sessions/s1' },
-    })
-    assert.equal(r.kind, 'ask')
-    stop()
-  }
+  const { ctx, agent } = fakeHost({ cwd: docs, workspaces: [dshWork] })
+  t.after(createWorkspaceGuard(ctx, { dshHome, home }))
+  const check = () => ctx.dispatchPreExecute({ agent, name: 'bash', arguments: { command: 'rm -rf ~/.dsh/sessions/s1' } })
+  ctx.approval.config.policy = 'never'
+  assert.equal((await check()).kind, 'ask', '会话覆盖值优先')
+  ctx.approval.overrideOf = () => undefined
+  assert.equal((await check()).kind, 'deny', '未覆盖时使用默认策略')
+  ctx.approval = undefined
+  assert.equal((await check()).kind, 'ask', '缺少审批服务时由宿主处理询问')
+  agent.session.header.delegationDepth = 1
+  assert.equal((await check()).kind, 'deny', '有委派深度的子会话直接拒绝')
 
   // danger-full-access (approval: 'never') 与子智能体 (approval: 'never') -> 返回 deny 阻止执行并附带原因和正确做法
   for (const [label, origin] of [['danger-full-access', 'user'], ['subagent', 'subagent']]) {
@@ -495,7 +529,7 @@ test('放行规则即使有完全匹配的规则，也不能代答工作台保�
   const hostCtx = {
     agents: { list: () => [agent], get: () => agent },
     agentPresets: { presetForSession: () => null, serviceFor: () => undefined },
-    approval: { effectivePolicy: () => 'ask' },
+    approval: { overrideOf: () => 'ask' },
     workingDirectory: { get: () => docs },
     sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
     shell: new LocalBashExecutor(),
@@ -548,7 +582,7 @@ test('放行规则即使有完全匹配的规则，也不能代答工作台保�
   assert.equal(saved.rules.length, 1)
 })
 
-test('功能开关：apply 开启并登记到 features；关掉（dispose）后不再拦截', async (t) => {
+test('功能开关：apply 后拦截，关掉（dispose）后不再拦截', async (t) => {
   const { home, dshHome, docs, dshWork } = setupWorkspace(t)
   const { ctx, agent } = fakeHost({ cwd: docs, workspaces: [dshWork], approvalPolicy: 'ask' })
   // 让 apply 使用测试里的 tools/dshHome
@@ -556,7 +590,6 @@ test('功能开关：apply 开启并登记到 features；关掉（dispose）后�
   apply(ctx, { dshHome, home, env: { HOME: home, DSH_HOME: dshHome } })
   t.after(() => ctx.disposeAll())
 
-  assert.ok(enabledFeatures().some(f => f.id === 'workspace-guard'))
   const blocked = await ctx.dispatchPreExecute({
     agent,
     name: 'bash',
@@ -566,7 +599,6 @@ test('功能开关：apply 开启并登记到 features；关掉（dispose）后�
 
   // 关掉这一行
   ctx.disposeAll()
-  assert.ok(!enabledFeatures().some(f => f.id === 'workspace-guard'))
   const afterDisable = await ctx.dispatchPreExecute({
     agent,
     name: 'bash',

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { registerHooks } from 'node:module'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -107,6 +107,54 @@ test('cold context measurements prepare Sessions from service-bound readonly dat
   assert.equal(measured.data.service, sessionData)
   assert.equal(prepared.data.constructor.name, 'ArraySessionData')
   assert.deepEqual(prepared.data.events.map(event => event.type), ['user/message', 'session/end-seed'])
+})
+
+test('上下文的压缩历史按摘要时刻的日锁和峰谷算，预估按实际输入选档且不写锁', async t => {
+  const prior = process.env.DSH_HOME
+  const home = mkdtempSync(join(tmpdir(), 'context-cost-'))
+  process.env.DSH_HOME = home
+  t.after(() => {
+    if (prior === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prior
+    rmSync(home, { recursive: true, force: true })
+  })
+  const dir = join(home, 'dsh-workbench')
+  mkdirSync(dir)
+  const locks = join(dir, 'usage-prices.json')
+  const saved = JSON.stringify({ version: 2, prices: {
+    ['2026-12-07\0old-model']: { cur: 'USD', rates: [3, .1, 5], from: 'vendor' },
+  } })
+  writeFileSync(locks, saved)
+  const at = Date.parse('2026-12-07T01:00:00Z')
+  const events = [{ type: 'request/context', time: at - 1, data: { provider: 'p', model: 'claude-haiku-5.5' } }]
+  for (const model of ['old-model', 'deepseek-v4-flash']) {
+    events.push(
+      { type: 'compaction/start', time: at - 1, data: { compactionId: model, turn: null } },
+      { type: 'compaction/summary', time: at, data: { compactionId: model, model, provider: 'p', usage: { inputTokens: 1e6 } } },
+      { type: 'compaction/end', time: at + 1, data: { compactionId: model, turn: null } },
+    )
+  }
+  let route, used = 99400
+  const live = { seq: events.length }
+  const sessionQuery = { async observeSession(id) {
+    return { source: 'live', header: { id }, events, inheritedEventCount: 0, cursor: events.length - 1,
+      projections: { values: { contextPressure: { projectedTokens: used } } }, [Symbol.dispose]() {} }
+  } }
+  await applyContext({
+    sessionQuery, sessions: { get: () => live },
+    tokenMeter: { measure: () => ({ nodes: [], totalTokens: used }) },
+    connection: { fetch: { register(r) { route = r; return () => {} } } },
+    effect: fn => fn(),
+  })
+  const read = async id => (await route.fetch(new Request('http://localhost/context?sessionId=' + id))).json()
+  const first = await read('short')
+  assert.deepEqual(first.records.map(r => [r.at, r.cost, r.cur]), [[at - 1, 3, 'USD'], [at - 1, 2, 'CNY']])
+  assert.equal(first.estimate.cold, .011)
+  used++
+  const next = await read('long')
+  assert.equal(next.estimate.cold, (100001 * .5 + 2000 * 2.5) / 1e6)
+  assert.equal(next.estimate.warm, (99401 * .05 + 600 * .5) / 1e6 + 2000 * 2.5 / 1e6)
+  assert.equal(readFileSync(locks, 'utf8'), saved)
 })
 
 test('unloading context while host API imports are pending does not register its route afterward', async t => {

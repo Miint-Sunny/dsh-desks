@@ -1,8 +1,8 @@
 /**
- * 审批卡（feat#364）：在 conversation.composer 链上以优先级 0 接管官方的工具审批（官方在 1，电脑操控授权在 -1 先走）。
+ * 审批卡：在 conversation.composer 链上以优先级 0 接管官方的工具审批（官方在 1，电脑操控授权在 -1 先走）。
  * 卡片的边框、状态条、标题、按钮照官方 ApprovalCard，另加“当前会话内允许”、补充说明一行、等待数量和审批说明。
  *
- * 每条审批从请求出现起只画一张工作台卡。官方标题和请求对应的命令或文件目标先出现；数据到达后在固定内容区
+ * 每条审批从请求出现起只画一张工作台卡。先按聊天节点显示对应命令或文件目标；数据到达后在固定内容区
  * 补充说明、范围和按钮资格，底部按钮槽的位置保持不变。官方详情 slot 可用时优先显示，读卡失败、超时或 409 时仍可逐次应答。
  * 没有 callId 的请求不接管。
  *
@@ -12,6 +12,7 @@
  *
  * 顶层名字都带 ap 前缀：客户端各模块拼进同一个作用域。
  */
+import { approvalCommandOf, fileChanges } from '../../lib/approval-call.js'
 import { mountModuleStyle } from './style.js'
 import { approvalCardOf, approvalExplainLines, approvalIntentBody, approvalIntentFailure, approvalKeyChoice, approvalNeedsIntent, approvalPermissionLine, approvalScopeLine } from './approval-card-model.js'
 
@@ -43,7 +44,7 @@ const AP_CARD_STYLE = `
 .dwb-ap-files li{display:flex;flex-wrap:wrap;gap:0 8px}
 .dwb-ap-files code{font-family:var(--ds-font-family-code);word-break:break-all;color:var(--dsw-alias-label-secondary)}
 .dwb-ap-files .dwb-ap-count{font-variant-numeric:tabular-nums}
-.dwb-ap-cmd-more{margin:-2px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}
+.dwb-ap-cmd-more{overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}
 .dwb-ap-by{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
 .dwb-ap-note{display:flex;flex:none;align-items:flex-start;gap:8px;margin:8px 8px 0;min-height:40px;padding:8px 12px 8px 8px;border:.5px solid transparent;border-radius:var(--dsw-radius-md)}
 .dwb-ap-note[data-filled=true],.dwb-ap-note:focus-within{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l2)}
@@ -96,8 +97,6 @@ const apCardStates = new WeakMap()
  * 应答以后删除。页面刷新后靠宿主的读卡结果。
  */
 const apIntents = new Map()
-/** 最近一次退回官方卡片的原因代码，排查用。 */
-let apLastFallback = null
 let apBoundaryClass = null
 
 /**
@@ -170,8 +169,7 @@ function apCardState(pending, onChange) {
     apCardStates.set(pending, state)
     state.promise = apReadCard({ sessionId: pending.sessionId, callId: pending.callId }).then(card => {
       apCardStates.set(pending, { status: 'ready', card })
-    }, error => {
-      apLastFallback = error?.message ?? 'card-read'
+    }, () => {
       apCardStates.set(pending, { status: 'fallback' })
     })
   }
@@ -193,59 +191,30 @@ function apPermissionTitle(title) {
   return title.replace(/^([^\r\n]*?(?:权限：|permissions: ))(?:原因：|Reason:)[ \t]*(?=\S)/, '$1')
 }
 
-function apRequestArgs(pending) {
-  const raw = pending.toolArgs ?? pending.arguments ?? pending.rawInput
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw)
-      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed : undefined
-    } catch {
-      return undefined
+// PTC 子调用挂在聊天节点的 subCalls 中。审批只对应一个仍在执行的调用。
+function apChatRequest(snapshot, callId, toolName) {
+  if (typeof callId !== 'string' || !snapshot?.nodes) return null
+  function find(call) {
+    if (!call || call.phase !== 'start') return
+    if (call.callId === callId && call.name === toolName) return call
+    for (const child of call.subCalls ?? []) {
+      const match = find(child)
+      if (match) return match
     }
   }
-  return typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? raw : undefined
-}
-
-function apRequestCommand(pending) {
-  const args = apRequestArgs(pending)
-  for (const value of [pending.commandLine, pending.command, args?.command, args?.cmd, args?.CommandLine, args?.text]) {
-    if (typeof value === 'string' && value.trim() !== '') return value
-  }
-  const argv = args?.argv
-  return Array.isArray(argv) && argv.length > 0 && argv.every(value => typeof value === 'string')
-    ? JSON.stringify(argv) : null
-}
-
-function apRequestFiles(pending) {
-  const args = apRequestArgs(pending)
-  const candidates = [
-    ...(Array.isArray(pending.files) ? pending.files : []),
-    ...(Array.isArray(args?.files) ? args.files : []),
-    args?.file_path, args?.path, args?.target_file, args?.TargetFile, args?.AbsolutePath,
-  ]
-  return [...new Set(candidates.map(value => {
-    if (typeof value === 'string') return value
-    if (typeof value?.path === 'string') return value.path
-    if (typeof value?.file_path === 'string') return value.file_path
-    return null
-  }).filter(value => typeof value === 'string' && value.trim() !== ''))]
-}
-
-/** 自定义 composer 没有官方详情 slot 的子槽权限时，按相同 callId 找原始工具请求。 */
-function apChatRequest(snapshot, callId) {
-  if (typeof callId !== 'string' || typeof snapshot?.nodes?.values !== 'function') return null
   for (const node of snapshot.nodes.values()) {
-    const call = node.kind === 'tool-call' ? node.data?.root : undefined
-    if (call === undefined || call === null || typeof call !== 'object' || call.callId !== callId || 'kind' in call) continue
-    if (typeof call.argsRaw !== 'string') continue
+    if (node.kind !== 'tool-call') continue
+    const call = find(node.data?.root)
+    if (!call) continue
     try {
       const args = JSON.parse(call.argsRaw)
-      if (typeof args !== 'object' || args === null || Array.isArray(args)) continue
-      const command = apRequestCommand({ toolArgs: args })
-      const files = apRequestFiles({ files: args.files, toolArgs: args })
-      if (command !== null || files.length > 0) return { command, files }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) return null
+      const input = { name: call.name, args }
+      const command = approvalCommandOf(input)
+      const files = fileChanges(input).map(item => item.path).filter(path => typeof path === 'string')
+      return { command, files }
     } catch {
-      continue
+      return null
     }
   }
   return null
@@ -257,20 +226,13 @@ function apFileList(t, files) {
     files.map((path, index) => h('li', { key: index }, h('code', null, path))))
 }
 
-function apRequestFileList(t, pending) {
-  return apFileList(t, apRequestFiles(pending))
-}
-
-/** 卡片组件自身渲染失败时的兜底卡；保留官方详情和请求自带的命令或文件信息。 */
+/** 卡片组件自身渲染失败时的兜底卡；保留官方详情和聊天节点的命令或文件信息。 */
 function apBoundaryCard(props, pending, officialT) {
   const reason = pending.displayReason === undefined ? pending.reason : apResolveText(props.app, pending.displayReason)
   const detail = typeof props.renderSlot === 'function' && typeof pending.callId === 'string'
     ? props.renderSlot('conversation.approval.detail', { callId: pending.callId }) : null
-  const command = apRequestCommand(pending) ?? props.chatRequest?.command ?? null
-  const requestFiles = apRequestFiles(pending)
-  const files = requestFiles.length > 0
-    ? apFileList(props.app.t, requestFiles)
-    : apFileList(props.app.t, props.chatRequest?.files ?? [])
+  const command = props.chatRequest?.command ?? null
+  const files = apFileList(props.app.t, props.chatRequest?.files ?? [])
   return h('div', { className: 'dwb-ap-root', 'data-approval-key': pending.key },
     h('div', { className: 'dwb-ap-card' },
       h('div', { className: 'dwb-ap-strip' }, h(ui.StateDot, { state: 'warning' }), officialT('waiting')),
@@ -279,7 +241,7 @@ function apBoundaryCard(props, pending, officialT) {
           apPermissionTitle(reason ?? officialT('escalation', { toolName: pending.toolName })))),
         detail === null && command === null ? files : h('div', { className: 'dwb-ap-cmd' },
           detail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, detail),
-          command === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, command))),
+          command === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, command), files)),
       h('div', { className: 'dwb-ap-row' },
         h(ApprovalActions, null,
           h(ui.Button, { variant: 'outline', className: 'dwb-ap-reject', onClick: () => pending.answer('rejected') }, officialT('reject')),
@@ -361,9 +323,7 @@ function ApprovalCardView({ app, pending, card, officialT, renderSlot, readState
   const t = app.t
   const ready = card !== undefined && card !== null
   const officialTitle = pending.displayReason === undefined ? pending.reason : apResolveText(app, pending.displayReason)
-  const requestCommand = apRequestCommand(pending)
-    ?? chatRequest?.command
-    ?? (ready && typeof card.command === 'string' && card.command.length > 0 ? card.command : null)
+  const requestCommand = card?.command ?? chatRequest?.command ?? null
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -376,19 +336,24 @@ function ApprovalCardView({ app, pending, card, officialT, renderSlot, readState
     return () => { active.current = false }
   }, [])
   const canSession = ready && card.sessionAllow.eligible === true
-  // 命令和文件完整展开；内容过长时由卡片正文整体滚动。
+  // 命令框随内容长高。看它相对正文滚动区的位置，提示本身放在滚动区外。
   const commandBox = useRef(null)
+  const scrollBox = useRef(null)
   const [commandClipped, setCommandClipped] = useState(false)
-  useEffect(() => {
-    const node = commandBox.current
-    if (!node) { setCommandClipped(false); return }
-    const check = () => setCommandClipped(node.scrollHeight > node.clientHeight + 1)
-    check()
-    if (typeof ResizeObserver !== 'function') return
-    const observer = new ResizeObserver(check)
-    observer.observe(node)
-    return () => observer.disconnect()
+  const checkCommand = useCallback(() => {
+    const command = commandBox.current?.getBoundingClientRect()
+    const body = scrollBox.current?.getBoundingClientRect()
+    setCommandClipped(!!(requestCommand && command && body &&
+      (command.top < body.top - 1 || command.bottom > body.bottom + 1)))
   }, [requestCommand])
+  React.useLayoutEffect(() => {
+    checkCommand()
+    if (!requestCommand || !commandBox.current || typeof ResizeObserver !== 'function') return
+    const observer = new ResizeObserver(checkCommand)
+    observer.observe(scrollBox.current)
+    observer.observe(commandBox.current)
+    return () => observer.disconnect()
+  }, [checkCommand, card])
   const choose = async choice => {
     if (lock.current || !pending.answerable || (choice === 'session' && !canSession)) return
     lock.current = true
@@ -458,9 +423,7 @@ function ApprovalCardView({ app, pending, card, officialT, renderSlot, readState
   const requestFiles = ready && card.files.length > 0
     ? h('ul', { className: 'dwb-ap-files', 'aria-label': t('apcard.files') },
       card.files.map((file, index) => apFileRow(t, file, index)))
-    : apRequestFiles(pending).length > 0
-      ? apRequestFileList(t, pending)
-      : apFileList(t, chatRequest?.files ?? [])
+    : apFileList(t, chatRequest?.files ?? [])
   const commandDetail = requestCommand !== null || officialDetail !== null
     ? h(Fragment, null,
       officialDetail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, officialDetail),
@@ -478,10 +441,12 @@ function ApprovalCardView({ app, pending, card, officialT, renderSlot, readState
     h('div', { className: 'dwb-ap-strip' },
       h(ui.StateDot, { state: busy ? 'ongoing' : 'warning' }),
       officialT('waiting'),
+      commandClipped ? h('span', { className: 'dwb-ap-cmd-more' }, t('apcard.cmdMore')) : null,
       otherPending > 0 ? h('span', { className: 'dwb-ap-more' }, t('apcard.more', { n: String(otherPending) })) : null),
-    h('div', { className: 'dwb-ap-body', 'data-approval-scroll': '', tabIndex: 0, role: 'group', 'aria-label': officialT('detail.aria') },
+    h('div', { className: 'dwb-ap-body', ref: scrollBox, onScroll: checkCommand, 'data-approval-scroll': '', tabIndex: 0, role: 'group', 'aria-label': officialT('detail.aria') },
       h('div', { className: 'dwb-ap-explain' },
         h('div', { className: 'dwb-ap-title' }, explain.titleFromModel ? title : apPermissionTitle(title)),
+        explain.description ? h('p', { className: 'dwb-ap-reason' }, t('apcard.modelDescription', { description: explain.description })) : null,
         explain.reason === null ? null : h('p', { className: 'dwb-ap-reason' }, explain.reason),
         explain.facts.length === 0 ? null : h('dl', { className: 'dwb-ap-facts' },
           ...explain.facts.flatMap(([key, value]) => [
@@ -491,7 +456,6 @@ function ApprovalCardView({ app, pending, card, officialT, renderSlot, readState
       permission === null ? null : h('p', { className: 'dwb-ap-perm' },
         t('apcard.perm', { mode: 'key' in permission ? t(permission.key) : permission.raw })),
       commandDetail !== null ? h('div', { className: 'dwb-ap-cmd', ref: commandBox }, commandDetail) : null,
-      commandClipped ? h('p', { className: 'dwb-ap-cmd-more' }, t('apcard.cmdMore')) : null,
       explain.byModel ? h('p', { className: 'dwb-ap-by' }, t('apcard.byModel')) : null,
       ready ? h('label', { className: 'dwb-ap-note', 'data-filled': note.trim() !== '' },
         h('span', { className: 'dwb-ap-note-icon', 'aria-hidden': true }, h(ui.IconEditOutlineRegular, { size: 12 })),
@@ -530,7 +494,7 @@ function ApprovalTakeoverBody(props) {
   })
 }
 
-/** 本模块渲染时抛错就画官方卡片。替身 React 没有类组件，类在挂载时才建。 */
+/** 每次请求独立处理渲染错误，失败时仍能逐次应答。 */
 function apBoundary() {
   apBoundaryClass ??= class ApprovalCardBoundary extends React.Component {
     constructor(props) {
@@ -539,8 +503,7 @@ function apBoundary() {
     }
     static getDerivedStateFromError() { return { failed: true } }
     componentDidCatch(error) {
-      apLastFallback = 'render:' + String(error?.message ?? error)
-      console.warn('[dsh-workbench] 审批卡渲染失败，已改用 DSH 自带的审批卡片：', error)
+      console.warn('[dsh-workbench]', error)
     }
     render() { return this.state.failed ? this.props.fallback() : this.props.children }
   }
@@ -555,7 +518,7 @@ function apBoundary() {
 function ApprovalTakeover(props) {
   const pending = props.matched
   const officialT = props.app.ctx.locale.bind('approval')
-  const chatRequest = props.useChat(snapshot => apChatRequest(snapshot, pending.callId))
+  const chatRequest = props.useChat(snapshot => apChatRequest(snapshot, pending.callId, pending.toolName))
   const cardProps = { ...props, chatRequest }
   const Boundary = apBoundary()
   return h(Boundary, { key: pending.key, fallback: () => apBoundaryCard(cardProps, pending, officialT) },
@@ -582,11 +545,7 @@ function applyApprovalCard(app) {
   const { ctx } = app
   const disposers = [mountModuleStyle(AP_CARD_STYLE_ID, AP_CARD_STYLE)]
   const chain = ctx.slots.spec?.('conversation.composer')
-  if (chain !== undefined && chain?.kind !== 'chain') {
-    apLastFallback = 'slot'
-  } else if (typeof ctx.locale?.bind !== 'function') {
-    apLastFallback = 'locale'
-  } else {
+  if ((chain === undefined || chain?.kind === 'chain') && typeof ctx.locale?.bind === 'function') {
     disposers.push(ctx.slots.inject('conversation.composer', () => ctx.slots.register(
       { name: 'conversation.composer', priority: 0, select: apSelect },
       props => h(ApprovalTakeover, { ...props, app }),

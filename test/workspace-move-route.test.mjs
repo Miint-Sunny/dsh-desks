@@ -1,5 +1,5 @@
 /**
- * 会话迁移（feat#187）的路由：令牌、预览给界面看的部分、开始只认宿主里留着的预览、小进程的参数、结果的列出和已读、
+ * 会话迁移的路由：令牌、预览给界面看的部分、开始只认宿主里留着的预览、小进程的参数、结果的列出和已读、
  * 撤销前检查、在访达里显示。用到真会话的测试用 App 自己的代码造 DSH_HOME（没有 App 时跳过）；起小进程和访达用替身。
  */
 import assert from 'node:assert/strict'
@@ -322,4 +322,17 @@ test('撤销检查把新建的会话数交给界面', async () => {
   writeFileSync(path, JSON.stringify(value))
   const result = await route(home).post({ action: 'undo-check', moveId })
   assert.deepEqual([result.undoable, result.conflict], [false, { code: 'new-sessions', count: 2 }])
+})
+
+test('没有应用包的桌面宿主在状态、预览和启动时均要求手动退出并重开', async () => {
+  const { home, id, work } = await emptyWorkspace()
+  const facts = { ...DESKTOP, argv: ['node', 'C:\\runtime\\dsh-desktop-host\\lib\\index.js'],
+    execPath: 'C:\\runtime\\node.exe', parentExecutable: 'C:\\DSH\\DSH.exe' }
+  const server = route(home, { facts, workspaces: [{ id }] })
+  const status = await server.get()
+  const preview = await server.post({ action: 'plan', workspaceId: id, path: work })
+  const started = await server.post({ action: 'start', planId: preview.planId })
+  assert.deepEqual([status.kind, preview.kind, started.kind], ['manual', 'manual', 'manual'])
+  assert.equal(server.started[0].quit.kind, 'none')
+  assert.equal(server.started[0].relaunch.kind, 'none')
 })

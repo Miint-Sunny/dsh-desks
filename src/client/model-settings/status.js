@@ -34,7 +34,7 @@ export function joinDirectory(registered, directory) {
 
 /**
  * 还有哪些提供商从这个凭据名读 key：配置里点名了凭据的按点名的；没点名的按目录给的环境变量名和内置页派生的名字（页面也按这些名字找它的 key）。
- * 删除提供商、新建自定义提供商前查它：有别人在用，凭据就不删；新建的 ID 派生出这个名字时，要选共用还是单独存一把（feat#174）。
+ * 删除提供商、新建自定义提供商前查它：有别人在用，凭据就不删；新建的 ID 派生出这个名字时，要选共用还是单独存一把。
  * @param {readonly object[]} rows 拼好的行。
  * @param {string} ref 凭据名。
  * @param {string} self 自己的路由标识符，不算在内。
@@ -88,7 +88,7 @@ export function credentialReplaceSharers(rows, ref, selfRow) {
 
 /**
  * 凭据名被别的提供商用着、这一家要单独存一把时的新凭据名：原名去掉 `_API_KEY` 加 `_2_API_KEY`，
- * 已经有哪一行点名、派生或按目录环境变量名读它，或者凭据库/环境里已经存在，就换成 3、4……（feat#174）。
+ * 已经有哪一行点名、派生或按目录环境变量名读它，或者凭据库/环境里已经存在，就换成 3、4……。
  * @param {readonly object[]} rows 拼好的行。
  * @param {string} ref 被占用的凭据名。
  * @param {Iterable<string>} [extraTaken] 额外已知已被占用的凭据名（例如 credentials.describe 查出的现有凭据或环境变量）。
@@ -103,7 +103,7 @@ export function separateKeyRef(rows, ref, extraTaken = []) {
 }
 
 /**
- * 凭据库里这个凭据名的状态，从点名它、派生出它或检查过它的那一行取；选「共用」时据此判断对方存没存密钥（feat#174）。
+ * 凭据库里这个凭据名的状态，从点名它、派生出它或检查过它的那一行取；选「共用」时据此判断对方存没存密钥。
  * @param {readonly object[]} rows 拼好的行。
  * @param {string} ref 凭据名。
  * @returns {{ configured?: boolean, source?: string, masked?: string } | undefined} 状态；没有哪一行带着它时 undefined。
@@ -168,12 +168,13 @@ export function keyRefOf(row) {
 }
 
 /**
- * 卡片和详情页头部的状态。按顺序取第一个成立的：检查失败、已登录、目录出错、密钥。
+ * 卡片和详情页头部的状态。按顺序取第一个成立的：已停用、检查失败、已登录、目录出错、密钥。
  * @param {object} row 拼好的行。
  * @param {{ check?: { ok: boolean, reason?: string, status?: number, message?: string }, catalogFailure?: string, credentialError?: string | null }} [extra] 这次打开设置后的检查结果和模型目录的错误。
  * @returns {{ tone: 'ok' | 'warn' | 'err' | 'idle', key: string, vars?: Record<string, string> }} 颜色和文案键。
  */
 export function rowStatus(row, extra = {}) {
+  if (row.disabled) return { tone: 'idle', key: 'statusDisabled' }
   if (extra.check?.ok === false) return { tone: 'err', key: 'statusCheckFailed' }
   if (row.entry.provider === 'deepseek-account') return { tone: 'ok', key: 'statusSignedIn' }
   // 配置在、DSH 却没有把它注册成路由：有原因写原因，没原因也说清是没在运行，不再落到下面的密钥状态。
@@ -228,7 +229,7 @@ const isOauthRef = name => /oauth/i.test(name)
 /**
  * 详情页密钥框的状态，照官方 rc.2：凭据文件里存着的显示打码预览、能清除；环境变量来的只说明来源；都没有时未配置。
  * @param {object} row 拼好的行。
- * @param {readonly string[]} users 还在用同一个凭据名的别的提供商（credentialUsers 的结果）；有人在用时不能在这里清除（TS-001）。
+ * @param {readonly string[]} users 还在用同一个凭据名的别的提供商（credentialUsers 的结果）；有人在用时不能在这里清除。
  * @returns {{ state: 'saved' | 'env' | 'unset', ref: string, masked?: string, envHint?: string, canClear: boolean }} 状态。
  */
 export function keyViewOf(row, users) {

@@ -19,6 +19,11 @@ export function rowLocale(ctx, explicit) {
   return typeof ctx?.get === 'function' ? presetLocale(ctx) : 'zh'
 }
 
+/** 统一行入口和单独挂载时的校验及报错语言。 */
+export function reviewRowConfig(ctx, config) {
+  return parseGitReviewConfig(config, rowLocale(ctx, config?.locale))
+}
+
 const ERRORS = {
   zh: {
     positiveInt: (name, got) => `dsh-workbench/review 的 ${name} 要是正整数，收到 ${got}`,

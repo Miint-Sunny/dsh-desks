@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { captureFile, previewFiles } from '../lib/checkpoints-files.js'
 import { createCheckpointsService } from '../lib/checkpoints.js'
 import { createCheckpointsStore } from '../lib/checkpoints-store.js'
-import { COMMIT_IDENTITY, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { COMMIT_IDENTITY, createLocalSubprocess, fileToolChange, runGit } from './checkpoints-spawn.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 test('W-004: a directory is skipped even when the OS refuses directory open', async t => {
@@ -51,7 +51,7 @@ async function directoryScene(t, git = false) {
     const service = createCheckpointsService({
       subprocess, fs: { processPath: target => target.path }, dataRoot,
       agents: { get: () => host.agent },
-      workingDirectory: { get: () => host.cwd, host: () => host.remote },
+      workingDirectory: { get: () => host.cwd, host: () => host.remote, ensure: (...args) => host.ensure?.(...args) },
     })
     t.after(() => service.dispose())
     return service
@@ -70,8 +70,7 @@ async function directoryScene(t, git = false) {
   }
   const start = (turn = 1) => { emit('turn/start', { turn }); return tool() }
   const edit = async (dir, text, path = 'note') => {
-    await service.onFsIntent({ path: join(dir, path) }, await tool(), () => ({}))
-    await put(dir, text, path)
+    await fileToolChange(service, await tool(), join(dir, path), text)
   }
   const end = (turn = 1) => emit('turn/end', { turn })
   return { a, b, put, read, store, service, make, change, start, end, edit, host, events, subprocess }
@@ -288,8 +287,7 @@ test('同轮切换到嵌套工作目录后，旧工具迟到的文件意图不�
   await put(child, 'original')
   const exec = await start()
   change(child)
-  await service.onFsIntent({ path: join(child, 'note') }, exec, () => ({}))
-  await put(child, 'edited')
+  await fileToolChange(service, exec, join(child, 'note'), 'edited')
   end()
   change(a)
   assert.equal((await service.restore('s', 1)).status, 200)
@@ -352,7 +350,7 @@ async function cloneOverOriginal(root) {
 const confirm = (service, preview, turn = 1) => service.restore('s', turn, preview.version, preview.cwd, preview.manifest)
 
 for (const late of [false, true]) {
-  test(`返工：保留会话子目录，在${late ? '备份后' : '预览前'}替换外层 Git 仓库不能写入新仓库`, async t => {
+  test(`保留会话子目录，在${late ? '备份后' : '预览前'}替换外层 Git 仓库不能写入新仓库`, async t => {
     const { a, service, put, read, change, start, end, store } = await directoryScene(t, true)
     const sub = join(a, 'source')
     await fs.mkdir(sub)
@@ -390,7 +388,7 @@ async function useLegacyEntry(store, entry) {
 }
 
 for (const legacy of [true, false]) {
-  test(`返工：${legacy ? '历史完整的旧快照' : '缺失目录身份的新版快照'}不能写入同名新仓库`, async t => {
+  test(`${legacy ? '历史完整的旧快照' : '缺失目录身份的新版快照'}不能写入同名新仓库`, async t => {
     const { a, store, make, put, read, start, end } = await directoryScene(t, true)
     await put(a, '原仓库未提交')
     await start()
@@ -422,7 +420,7 @@ for (const legacy of [true, false]) {
   })
 }
 
-test('返工：起轮事件同步返回后链接改向，不得给新目标补记旧轮快照', async t => {
+test('起轮事件同步返回后链接改向，不得给新目标补记旧轮快照', async t => {
   const { a, b, put, read, change, start, end, service, store } = await directoryScene(t, true)
   const { renameSync, symlinkSync } = await import('node:fs')
   const alias = a + '-alias'
@@ -442,7 +440,7 @@ test('返工：起轮事件同步返回后链接改向，不得给新目标补�
 })
 
 for (const git of [false, true]) {
-  test(`返工：备份刚发布便切走，${git ? '仅删除的 Git 计划' : '文件覆盖计划'}不得动文件或丢掉原撤销点`, async t => {
+  test(`备份刚发布便切走，${git ? '仅删除的 Git 计划' : '文件覆盖计划'}不得动文件或丢掉原撤销点`, async t => {
     const { a, b, service, put, read, start, edit, change, end, store } = await directoryScene(t, git)
     await start()
     if (git) await put(a, '私人文件', 'only')
@@ -470,7 +468,7 @@ for (const git of [false, true]) {
 }
 
 for (const files of [false, true]) {
-  test(`返工：同轮两处的${files ? '文件增量' : 'Git 快照'}和撤销点都不落入旧版读取的文件`, async t => {
+  test(`同轮两处的${files ? '文件增量' : 'Git 快照'}和撤销点都不落入旧版读取的文件`, async t => {
     const { a, b, store, put, read, change, start, edit, end, service } = await directoryScene(t, true)
     if (files) for (const dir of [a, b]) await put(dir, '*.test filter=fixture\n', '.gitattributes')
     await put(a, 'A 原文', 'left')
@@ -493,3 +491,54 @@ for (const files of [false, true]) {
     }
   })
 }
+
+for (const git of [false, true]) {
+  test(`工作目录消失后，自动切回原项目的首次写入也能恢复（${git ? 'Git' : '文件'}）`, async t => {
+    const { a, b, host, change, start, edit, end, service } = await directoryScene(t, git)
+    change(b)
+    await start()
+    await fs.rename(b, b + '-gone')
+    const exec = { agent: host.agent, signal: new AbortController().signal }
+    const calls = []
+    host.ensure = async (agent, signal) => {
+      calls.push({ agent, signal })
+      return service.onDirectoryAccess({ agent }, async () => {
+        change(a)
+        return a
+      })
+    }
+    const released = await service.onPreExecute(exec, () => host.cwd)
+    // 文件工具自己也会检查目录。在这里才切回时，第一笔写入已经等不到新目录的检查点。
+    if (host.cwd === b) await host.ensure(exec.agent, exec.signal)
+    await fileToolChange(service, exec, join(host.cwd, 'first'), '1')
+    await edit(a, '2', 'second')
+    end()
+    const preview = await (await service.preview('s', 1)).json()
+    assert.deepEqual(preview.files.map(file => file.path).sort(), ['first', 'second'])
+    assert.equal(released, a)
+    assert.deepEqual(calls, [exec])
+    assert.equal((await (await service.restore('s', 1, preview.version, preview.cwd, preview.manifest)).json()).restored, 2)
+    for (const path of ['first', 'second']) await assert.rejects(fs.stat(join(a, path)), { code: 'ENOENT' })
+  })
+}
+
+test('工作目录被文件替换时只为本地工具尝试切回，失败仍把执行交给工具', async t => {
+  const { b, host, change, start, service } = await directoryScene(t)
+  let attempts = 0
+  host.ensure = async () => { attempts++; throw new Error('original unavailable') }
+  change(b)
+  await start()
+  assert.equal(attempts, 0)
+  await fs.rename(b, b + '-gone')
+  await fs.writeFile(b, 'file')
+  const exec = { agent: host.agent }
+  const next = () => 'released'
+  host.remote = { id: 'remote' }
+  assert.equal(await service.onPreExecute(exec, next), 'released')
+  host.remote = undefined
+  assert.equal(await service.onPreExecute({ ...exec, host: { id: 'remote' } }, next), 'released')
+  assert.equal(attempts, 0)
+  assert.equal(await service.onPreExecute(exec, next), 'released')
+  assert.equal(attempts, 1)
+  assert.equal(host.cwd, b)
+})

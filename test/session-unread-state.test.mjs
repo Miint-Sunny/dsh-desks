@@ -406,3 +406,33 @@ test('an unread storage read failure never overwrites the existing file and retr
   await service.stop()
   await task
 })
+
+for (const delayed of [false, true]) test('冷启动合并一千条未读恢复确认，正常已读和再次标记仍持久化，延迟=' + delayed, async t => {
+  const ids = Array.from({ length: 1000 }, (_, i) => 's-' + String(i).padStart(34, '0'))
+  const f = fixture(t, { present: new Set(ids), deferMarkFrames: delayed })
+  let writes = 0, bytes = 0
+  const service = createSessionUnreadService({
+    dir: f.dir, organize: f.organize, official: f.official,
+    read: () => ({ state: { version: 2, sessions: ids, legacyImported: true } }),
+    write: state => { writes++; bytes += Buffer.byteLength(JSON.stringify(state, null, 2) + '\n') },
+  })
+  service.start()
+  t.after(() => service.stop())
+  f.official.pushBaseline([])
+  await service.ready()
+  await service.idle()
+  f.official.flushMarkFrames()
+  await service.idle()
+  assert.equal(f.official.marks.length, ids.length)
+  assert.deepEqual(service.snapshot().sessions, ids)
+  t.diagnostic('恢复确认写入 ' + writes + ' 次，共 ' + bytes + ' 字节')
+  assert.ok(writes <= 1)
+  const before = writes
+  f.official.complete(record(ids[0]))
+  await service.idle()
+  assert.equal(service.snapshot().sessions.includes(ids[0]), false)
+  f.official.complete(record(ids[0], { manualUnread: true }))
+  await service.idle()
+  assert.equal(service.snapshot().sessions.at(-1), ids[0])
+  assert.equal(writes, before + 2)
+})

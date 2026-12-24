@@ -346,3 +346,20 @@ test('Muse 无 detail 权限请求不接管输入框提交', () => {
   assert.equal(Object.hasOwn(host.shell, 'submit'), false)
   dispose()
 })
+
+test('历史提问已被投影淘汰时不显示等待，只有官方仍可回答的提问才显示继续等待', () => {
+  const client = loadClient(CLIENT)
+  const { react } = client
+  const view = (entries, active) => react.React.createElement(client.get('AskNodeView'), {
+    app: { t: appText }, node: { data: { callId: 'c1' } },
+    useProjection: key => key === 'workbenchAsk' ? { entries } : { active },
+  })
+  const statuses = () => react.all(node => node.props?.className === 'dwb-ask-status').map(textOf)
+  react.mount(view(Array.from({ length: 50 }, (_, i) => ({ ...recordEntry('open'), callId: 'c' + (i + 2) })), []))
+  assert.deepEqual(statuses(), [])
+  react.update(view([recordEntry('continued')], []))
+  assert.deepEqual(statuses(), ['没有收到回答'])
+  react.update(view([recordEntry('continued')], [{ callId: 'c1', state: 'continued' }]))
+  assert.deepEqual(statuses(), ['模型已继续，仍等待回答'])
+  react.unmount()
+})

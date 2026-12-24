@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { cacheLife } from '../lib/cache-life.js'
 import { createLifeReader } from '../lib/compaction.js'
 import { writeDigest } from './fixtures/usage/digest-files.mjs'
+import { digestSession } from '../lib/usage-digest.js'
+import { createUsageStore } from '../lib/usage-store.js'
 
 const MIN = 60_000
 function rows(provider, table, extra = {}) {
@@ -72,6 +74,24 @@ test('命中一半以上才算命中', () => {
 
 test('没有数据时 known 是 false，bins 是空的', () => {
   assert.deepEqual(cacheLife([], 'p'), { n: 0, bins: [], known: false, warmUntil: null, warmAtLeast: null, goneAfter: null })
+})
+
+test('分叉沿用继承段选中的预设，缓存寿命只统计该分叉自己的请求', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cache-life-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const session = { id: 'fork', createdAt: 0, agentPreset: 'external' }
+  const answer = { message: { content: [] }, usage: { cacheReadTokens: 5000 } }
+  const events = [
+    ['agent-preset/selected', { agentPreset: 'standard' }], ['request/context', { provider: 'p', model: 'm' }],
+    ['assistant/message', answer], ['session/end-seed', {}],
+    ['step/start', { turn: 2, step: 1 }], ['assistant/message', { ...answer, turn: 2, step: 1 }],
+    ['step/start', { turn: 3, step: 1 }], ['assistant/message', { ...answer, turn: 3, step: 1 }],
+  ].map(([type, data], seq) => ({ type, data, seq, time: seq * MIN }))
+  const live = { seq: events.length }
+  const sessionQuery = { listSessions: async () => [{ header: session, live: true }], readSession: async () => ({ session, events, inheritedEventCount: 3 }) }
+  await createUsageStore({ dir, sessionQuery, sessions: { get: () => live }, digest: digestSession }).refresh()
+  const life = createLifeReader({ dir, presets: ['standard'], refreshMs: 60_000 })
+  assert.equal((await life('p')).n, 1)
 })
 
 test('只算压缩名单里的预设：未列出的三个预设和会话头没记预设的会话不算', async t => {

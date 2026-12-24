@@ -1,11 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { buildPacks } from '../scripts/build-packs.mjs'
 import { parseUsageConfig, priceRows } from '../lib/usage-config.js'
-import { equivalentApiCost } from '../lib/usage-api-cost.js'
+import { equivalentApiCost } from './helpers/api-cost.mjs'
 
 const approx = (actual, expected, msg) => assert.ok(Math.abs(actual - expected) < 1e-9, `${msg ?? ''}: ${actual} !== ${expected}`)
 
@@ -154,74 +150,13 @@ test('缓存写入无单独标价时回退输入价；免费期模型按正式�
   assert.equal(result.models.find(item => item.model === 'muse-ember-1.1-free').freeUntil, '2026-12-15')
 })
 
-test('时间范围（from/to 闭区间）、提供商筛选（providers）、外部实时能力数据与边界输入', () => {
-  const liveCapabilities = {
-    generated: '2026-12-12T00:00:00.000Z',
-    modelsDev: {
-      source: 'https://models.dev/api.json',
-      models: {
-        'live-model-x': { price: { cur: 'USD', rates: [2, 0.2, 8], from: 'openai' } },
-      },
-    },
-    openRouter: { source: 'https://openrouter.ai/api/v1/models', models: {} },
-  }
-  const rows = [
-    { t: 100, p: 'prov-a', m: 'live-model-x', input: 1_000_000, out: 0 },
-    { t: 200, p: 'prov-a', m: 'live-model-x', input: 1_000_000, out: 1_000_000 },
-    { t: 300, p: 'prov-b', m: 'live-model-x', input: 1_000_000, out: 1_000_000 },
-    { p: 'prov-a', m: 'live-model-x', input: 1_000_000, out: 0 },
-    { t: 250, p: 'prov-a', m: 'live-model-x', input: -500, rd: NaN, wr: undefined, out: 500_000 },
-  ]
-
-  const filtered = equivalentApiCost(rows, { capabilities: liveCapabilities, from: 200, to: 300, providers: ['prov-a'] })
-  assert.equal(filtered.requests, 2)
-  assert.equal(filtered.pricedRequests, 2)
-  approx(filtered.totals.USD, 14)
-
-  const allProvA = equivalentApiCost(rows, { capabilities: liveCapabilities, providers: ['prov-a'] })
-  assert.equal(allProvA.requests, 4)
-  approx(allProvA.totals.USD, 2 + 10 + 2 + 4)
-
-  for (const empty of [[], null, undefined]) {
-    assert.deepEqual(equivalentApiCost(empty), {
-      totals: {},
-      models: [],
-      unpriced: [],
-      unpricedModels: [],
-      freePeriodModels: [],
-      providers: [],
-      requests: 0,
-      mainRequests: 0,
-      pricedRequests: 0,
-      unpricedRequests: 0,
-    })
-  }
-})
-
-test('equivalentApiCost 已打进整包和用量台的 lib/client.js，且旧文件 lib/usage-plan-cost.js 已改名移除', t => {
-  assert.equal(existsSync(new URL('../lib/usage-plan-cost.js', import.meta.url)), false)
-  const fullClient = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  assert.match(fullClient, /function equivalentApiCost\(/)
-  assert.doesNotMatch(fullClient, /function estimateApiCost\(/)
-  const scratch = mkdtempSync(join(tmpdir(), 'dwb-api-cost-'))
-  t.after(() => rmSync(scratch, { recursive: true, force: true }))
-  const packs = buildPacks({ output: join(scratch, 'packs') })
-  const usagePack = packs.find(item => item.name === 'dsh-usage-desk')
-  const usageClient = readFileSync(join(usagePack.dir, 'lib/client.js'), 'utf8')
-  assert.match(usageClient, /function equivalentApiCost\(/)
-  assert.match(usageClient, /function officialPriceFor\(/)
-  assert.match(usageClient, /function holidaySet\(/)
-  const sessionPack = packs.find(item => item.name === 'dsh-session-desk')
-  assert.doesNotMatch(readFileSync(join(sessionPack.dir, 'lib/client.js'), 'utf8'), /function equivalentApiCost\(/)
-})
-
-// ---------- feat#338 实现：用量页「等价的 API 费用」表要的按提供商分组 ----------
+// ---------- 用量页「等价的 API 费用」表要的按提供商分组 ----------
 
 const OFF_PEAK = Date.parse('2026-12-07T14:00:00Z') // 北京时间周一 22:00，闲时
 const ON_PEAK = Date.parse('2026-12-07T02:00:00Z') // 北京时间周一 10:00，高峰
 const mega = (m, p, kind, input, out, t = OFF_PEAK, extra = {}) => ({ t, p, m, kind, input, rd: 0, wr: 0, out, prompt: input, ...extra })
 
-test('feat#356 等价 API 费用识别 gpt-6.3-astra 的基础价格和长上下文缓存写入价格', () => {
+test('等价 API 费用识别 gpt-6.3-astra 的基础价格和长上下文缓存写入价格', () => {
   const result = equivalentApiCost([
     { m: 'gpt-6.3-astra', p: 'openai', input: 100_000, rd: 50_000, wr: 10_000, out: 25_000, prompt: 272_000 },
     { m: 'gpt-6.3-astra', p: 'openai', input: 300_000, rd: 50_000, wr: 20_000, out: 50_000, prompt: 272_001 },
@@ -233,7 +168,7 @@ test('feat#356 等价 API 费用识别 gpt-6.3-astra 的基础价格和长上下
   ])
 })
 
-test('feat#338 实现 按提供商分组：模型请求只数主请求，Token 和费用算全部行（重试、压缩），合计含未计价和没有模型名的行', () => {
+test('按提供商分组：模型请求只数主请求，Token 和费用算全部行（重试、压缩），合计含未计价和没有模型名的行', () => {
   const rows = [
     mega('claude-sonnet-5', 'opencode-go', 'main', 1_000_000, 1_000_000), // 2 + 10 = 12 USD
     mega('claude-sonnet-5', 'opencode-go', 'main', 100_000, 100_000), // 1.2 USD
@@ -283,16 +218,11 @@ test('feat#338 实现 按提供商分组：模型请求只数主请求，Token �
   assert.deepEqual([flash.requests, flash.mainRequests], [3, 1])
 })
 
-test('feat#338 实现 按提供商分组：筛选范围和提供商后只剩范围内的行，免费期摘要在所属的提供商里', () => {
-  const rows = [
-    mega('claude-sonnet-5', 'a', 'main', 1_000_000, 0, 1000),
-    mega('claude-sonnet-5', 'b', 'main', 1_000_000, 0, 2000),
-    mega('claude-sonnet-5', 'b', 'main', 1_000_000, 0, 3000),
-  ]
-  const ranged = equivalentApiCost(rows, { from: 2000 })
-  assert.deepEqual(ranged.providers.map(item => [item.provider, item.mainRequests]), [['b', 2]])
-  const only = equivalentApiCost(rows, { providers: ['a'] })
-  assert.deepEqual(only.providers.map(item => [item.provider, item.mainRequests, item.totals]), [['a', 1, { USD: 2 }]])
+test('免费期摘要在所属的提供商里，没有请求时各项为空', () => {
   const free = equivalentApiCost([mega('muse-ember-1.1-free', 'meta', 'main', 1_000_000, 0)])
   assert.deepEqual(free.providers[0].models.map(item => [item.model, item.freeUntil]), [['muse-ember-1.1-free', '2026-12-15']])
+  assert.deepEqual(equivalentApiCost([]), {
+    totals: {}, models: [], unpriced: [], unpricedModels: [], freePeriodModels: [], providers: [],
+    requests: 0, mainRequests: 0, pricedRequests: 0, unpricedRequests: 0,
+  })
 })

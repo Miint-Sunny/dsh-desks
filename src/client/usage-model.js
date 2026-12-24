@@ -77,7 +77,7 @@ export function usageMoneyList(money, digits) {
 }
 
 /**
- * 一个金额合计怎么写（feat#338 补充）：用量页的金额都是各币种自己的数。没有汇率时分币种写（usageMoneyList）；
+ * 一个金额合计怎么写：用量页的金额都是各币种自己的数。没有汇率时分币种写（usageMoneyList）；
  * 概览有有效汇率时折成人民币，里面有美元的带「≈」（参考汇率是约数），只有人民币的就是人民币的数。
  * @param {Record<string, number> | null | undefined} money 币种 → 金额。
  * @param {number | null | undefined} rate 1 美元换多少人民币；没有时 null。
@@ -148,7 +148,7 @@ export function usageMonitorSeries(key, values, vital, rate) {
 }
 
 /**
- * 监控下面那句「最大来源」（feat#338 补充）：没有汇率时每个有额外费用的币种一句，各按自己币种的占比和最大的原因；
+ * 监控下面那句「最大来源」：没有汇率时每个有额外费用的币种一句，各按自己币种的占比和最大的原因；
  * 有汇率时折成人民币说一句。心跳唤醒是「距上次请求超过 1 小时」里的一部分，所以它和其余原因比，不和包含它的那一项比；
  * 比其余原因都大时说心跳唤醒，否则说这个币种里最大的那个原因。
  * @param {{missXMoney: Record<string, number>, T: {money: Record<string, number>}, missBy: Array<{why: string, money: Record<string, number>}>, wakeInfo: {n: number, extraMoney: Record<string, number>}}} data 接口的总览。
@@ -171,15 +171,13 @@ export function usageMissLevers({ missXMoney, T, missBy, wakeInfo }, rate = null
 }
 
 /**
- * 等价的 API 费用表的行：每家提供商一行，带它下面要说明的两件事——没有官方价格的模型（有多少次模型请求没计入）、
- * 还在免费期的模型（免费期已经过了的不写）。未计价的非主请求保留在分项中。
- * @param {object | undefined} apiCost 接口总览的 `apiCost`（`equivalentApiCost` 的结果）。
+ * 每家提供商一行。未计价的请求单列，免费期只显示尚未过期的模型。
+ * @param {object | undefined} apiCost 接口总览的 `apiCost`。
  * @param {string} today 接口给的今天（YYYY-MM-DD）。
- * @returns {Array<{provider: string | null, requests: number, tokens: number, totals: Record<string, number>, models: object[], unpriced: object[], notes: Array<object>}>} 顺序同接口。
+ * @returns {Array<{provider: string | null, requests: number, tokens: number, totals: Record<string, number>, models: object[], unpriced: object[], free: object[]}>} 顺序同接口。
  */
 export function usageApiCostGroups(apiCost, today) {
   return (apiCost?.providers ?? []).map(group => {
-    const unpriced = group.unpriced.filter(item => item.mainRequests > 0)
     const free = group.models.filter(item => item.freeUntil !== undefined && item.freeUntil >= today)
     return {
       provider: group.provider,
@@ -190,10 +188,7 @@ export function usageApiCostGroups(apiCost, today) {
       unpricedRequests: group.unpriced.reduce((n, item) => n + (item.requests ?? item.mainRequests ?? 0), 0),
       models: group.models,
       unpriced: group.unpriced,
-      notes: [
-        ...(unpriced.length > 0 ? [{ kind: 'unpriced', models: unpriced.map(item => item.model), n: unpriced.reduce((sum, item) => sum + item.mainRequests, 0) }] : []),
-        ...free.map(item => ({ kind: 'free', model: item.model, until: item.freeUntil })),
-      ],
+      free,
     }
   })
 }
@@ -237,20 +232,6 @@ export function usageMonthDay(day) {
 }
 
 /**
- * 「没有当天价格记录」的日子写成一句话要用的字段：一天写那天，多天写起止和天数；起止跨年时两端带年份。
- * @param {string[]} dates `YYYY-MM-DD`，不要求有序。
- * @returns {{key: 'one', day: string} | {key: 'many', from: string, to: string, n: number} | null} 没有缺的日子时是 null。
- */
-export function usagePriceGap(dates) {
-  if (dates.length === 0) return null
-  const sorted = [...dates].sort()
-  const first = sorted[0], last = sorted.at(-1)
-  if (sorted.length === 1) return { key: 'one', day: usageMonthDay(first) }
-  const sameYear = first.slice(0, 4) === last.slice(0, 4)
-  return { key: 'many', from: sameYear ? usageMonthDay(first) : first, to: sameYear ? usageMonthDay(last) : last, n: sorted.length }
-}
-
-/**
  * p 值的显示，照统计惯例省掉小数点前的 0。
  * @param {number | null | undefined} p p 值。
  * @returns {string} 例如 p < .001、p = .053；没有值时是空串。
@@ -272,7 +253,7 @@ export function usageLocalMonthDay(at) {
 }
 
 /**
- * 提供方的显示名：概览的 `providerNames`（宿主按模型设置页同一个来源查好的，feat#338 补充）；查不到的原样写 ID。
+ * 提供方的显示名：概览的 `providerNames`（宿主按模型设置页同一个来源查好的）；查不到的原样写 ID。
  * @param {string} id 接口里的提供方 id。
  * @param {string} [fallback] id 缺失时使用的本地化名称。
  * @param {Record<string, string>} [names] 概览的 `providerNames`。
@@ -497,15 +478,19 @@ export const USAGE_CARD_MIN_GAP_MS = 60_000
 
 /**
  * 侧边栏卡片现在要不要读一次。卡片没有定时器，只在事件发生时问这个函数：挂载、窗口回到前台、有会话结束、展开。
- * 窗口不在前台时不读，事情记下来，等回到前台再读。
- * @param {{readAt: number | null, dirty: boolean, focused: boolean, now: number}} state 上次读到的时间、之后有没有会话结束、窗口在不在前台、现在。
+ * 第一次直接读。之后窗口不在前台时只记下变化，自动重试按上次尝试时间限频，首读失败后主动展开可立即重试。
+ * @param {{readAt: number | null, attemptedAt?: number | null, snapshot?: object, dirty: boolean, focused: boolean, manual?: boolean, now: number}} state 上次读到和尝试的时间、概览、待更新状态、前台状态、是否主动展开和当前时间。
  * @returns {boolean} 要不要读。
  */
-export function usageCardShouldRead({ readAt, dirty, focused, now, snapshot }) {
-  if (readAt === null) return true
+export function usageCardShouldRead({ readAt, attemptedAt = readAt, dirty, focused, manual, now, snapshot }) {
+  if (attemptedAt === null) return true
   if (!focused) return false
-  if (snapshot?.todayStart != null ? !usageSameDay(snapshot, now) : usageLocalDay(readAt) !== usageLocalDay(now)) return true
-  return dirty && now - readAt >= USAGE_CARD_MIN_GAP_MS
+  if (readAt === null) return manual === true || now - attemptedAt >= USAGE_CARD_MIN_GAP_MS
+  if (attemptedAt <= readAt) {
+    if (snapshot?.period?.until != null && now >= snapshot.period.until) return true
+    if (snapshot?.todayStart != null ? !usageSameDay(snapshot, now) : usageLocalDay(readAt) !== usageLocalDay(now)) return true
+  }
+  return dirty && now - Math.max(readAt, attemptedAt) >= USAGE_CARD_MIN_GAP_MS
 }
 
 /** 概览的日界由宿主按统计时区提供，跨夏令时时一天不一定是 24 小时。 */
@@ -551,7 +536,7 @@ export function usageCardToday(overview) {
 }
 
 /**
- * 卡片上的额度：每家一行，写 5 小时和本周两个窗口（feat#289）。
+ * 卡片上的额度：每家一行，写 5 小时和本周两个窗口。
  * 两个窗口都没有（只有本月）的那一家不上卡片，本月只在用量主页显示。
  * @param {Array<{id: string, name: string, windows: Array<{key: string, percent?: number, resetsAt?: string}>}>} plans usageBalanceBlock 的 plans。
  * @returns {Array<{id: string, name: string, h5?: {percent: number, resetsAt?: string}, week?: {percent: number, resetsAt?: string}}>} 每家一行；没有的窗口不给。
@@ -568,17 +553,6 @@ export function usageCardPlans(plans) {
 }
 
 /**
- * 本机时区今天零点。
- * @param {number} now 毫秒时间。
- * @returns {number} 零点的毫秒时间。
- */
-export function usageLocalMidnight(now) {
-  const at = new Date(now)
-  at.setHours(0, 0, 0, 0)
-  return at.getTime()
-}
-
-/**
  * 按 Esc 时卡片做什么。对话框和菜单优先；焦点在输入框里时 Esc 归输入框，除非鼠标正停在卡片上。
  * @param {{open: boolean, pageActive: boolean, hovering: boolean, typing: boolean, blocked: boolean}} state 卡片展开没有、用量主页开着没有、鼠标在不在卡片上、焦点在不在输入框里、有没有对话框或菜单。
  * @returns {'collapse' | 'close-page' | null} 收起卡片、回到会话，或者不管。
@@ -592,7 +566,6 @@ export function usageCardEscapeAction({ open, pageActive, hovering, typing, bloc
 
 const USAGE_RMB_KEY = 'dsh-workbench.usage.rmb'
 let usageRmbRecord = null
-const usageRmbListeners = new Set()
 
 /** 本机日历日 `YYYY-MM-DD`。@param {number} at 毫秒时间。@returns {string} 日期。 */
 export function usageLocalDay(at) {
@@ -627,7 +600,7 @@ function usageRmbLoad() {
 }
 
 /**
- * 记下（或清掉）汇率记录，并通知订阅的组件。
+ * 记下或清掉本机的汇率记录。
  * @param {{rate: number, date: string, day: string, fetchedAt?: string} | null} record 记录；null 是清掉。
  * @returns {void}
  */
@@ -639,13 +612,6 @@ export function usageRmbSet(record) {
   } catch {
     // 存储被禁用时这次会话里照样能用，只是下次不记得。
   }
-  for (const listener of usageRmbListeners) listener()
-}
-
-/** 订阅汇率记录的变化。@param {() => void} listener 回调。@returns {() => void} 退订。 */
-export function usageRmbSubscribe(listener) {
-  usageRmbListeners.add(listener)
-  return () => { usageRmbListeners.delete(listener) }
 }
 
 usageRmbLoad()

@@ -1,4 +1,4 @@
-/** 新会话卡片（feat#160）的纯函数：参数、规矩、默认选项、投影。 */
+/** 新会话卡片的纯函数：参数、规矩、默认选项、投影。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -692,7 +692,8 @@ test('cards store: notices keep the newest child state, persist delivery and rep
   assert.deepEqual(pendingNoticesOf(JSON.parse(JSON.stringify(store)), 'parent').map(notice => [notice.childId, notice.state, notice.last]), [
     ['child-a', 'error', '甲出错'], ['child-b', 'waiting', '乙等待'],
   ])
-  store = deliveredNotices(store, 'parent', ['child-a', 'child-b'])
+  store = withNoticeDelivery(store, 'parent', pendingNoticesOf(store, 'parent'), 'delivery')
+  store = deliveredNotices(store, 'parent', pendingNoticesOf(store, 'parent'))
   assert.deepEqual(pendingNoticesOf(store, 'parent'), [])
   store = withNotice(store, 'parent', 'child-b', { cardId: 'b', title: '乙', state: 'done', last: '乙完成' })
   assert.deepEqual(pendingNoticesOf(store, 'parent').map(notice => [notice.childId, notice.state]), [['child-b', 'done']])
@@ -800,7 +801,7 @@ test('needsFullAccessConfirm: Start asks first when it would use full access and
   assert.equal(needsFullAccessConfirm(undefined, undefined), false)
 })
 
-test('FW1-35 工作区精确标题先于路径末段，重名不按顺序猜', () => {
+test('工作区精确标题先于路径末段，重名不按顺序猜', () => {
   const old = { id: 'old', title: 'Archive', path: '/tmp/old/report' }
   const hit = { id: 'new', title: 'report', path: '/tmp/new/2026' }
   const pick = workspaces => resolveProposedOptions({ workspace: 'report' }, { workspaces }).workspaceId
@@ -828,4 +829,40 @@ test('linksOf 只取存档里形状完整的父子记录，附上同一对父子
     { childId: 'b', parentId: 'p', title: '乙', startedAt: 1 },
     { childId: 'a', parentId: 'p', title: '甲', startedAt: 2, state: 'error', reportedAt: 40 },
   ])
+})
+
+test('PTC 提议用本轮和子调用号恢复已开始的会话，忽略错误，手动决定仍可重放', () => {
+  const sub = (id, meta, isError = false) => ({
+    type: meta ? 'tool/ptc-dispatch' : 'tool/ptc-dispatch-start',
+    data: { name: PROPOSE_TOOL, rootCallId: 'r', parentCallId: 'r', subCallId: 'r:ptc:' + id,
+      arguments: { title: id, brief: '说明' }, ...(meta ? { isError, content: [], meta } : {}) },
+  })
+  const state = [{ type: 'turn/start', data: { turn: 7 } }, sub('1'), sub('2'), sub('3'),
+    sub('1', accepted('甲', { started: { childId: 'child', options: {} } })),
+    sub('2', accepted('乙'), true), sub('3', accepted('丙', { kind: 'ask' })),
+    record({ cardId: 'r:ptc:3', action: 'here' }),
+  ].reduce((s, e) => parseCardsState(JSON.parse(JSON.stringify(cardsFold(s, e)))), cardsInit())
+  assert.deepEqual(state.cards.map(c => [c.id, c.turn, c.state]), [['r:ptc:1', 7, 'started'], ['r:ptc:3', 7, 'here']])
+  assert.equal(state.cards[0].childId, 'child')
+  assert.deepEqual(state.calls, {})
+})
+
+test('模型短名和显示名冲突时列出明确候选，不按目录顺序猜', () => {
+  const same = ['p', 'q'].map(provider => ({ provider, model: 'id', name: 'Plain' }))
+  for (const models of [same, [...same].reverse()]) {
+    for (const model of ['id', 'Plain']) {
+      assert.throws(() => resolveProposedOptions({ model }, { models }), error => error.message.includes('p/id') && error.message.includes('q/id'))
+    }
+    assert.deepEqual(resolveProposedOptions({ model: 'q/id' }, { models }).model, { provider: 'q', model: 'id' })
+  }
+})
+
+test('后置否定和未确认的询问不能作为另开会话的依据', () => {
+  for (const suffix of ['就不必了，留在这里做。', '没必要。', '先不要。', '可以吗', '是否合适', '好不好', '行不行']) {
+    const message = '另开一个会话' + suffix
+    assert.equal(quoteFromUser('另开一个会话', message), false, message)
+  }
+  assert.equal(quoteFromUser('另开一个会话', '能否另开一个会话'), false)
+  assert.equal(quoteFromUser('open a new session', 'Open a new session is not necessary.'), false)
+  assert.equal(quoteFromUser('另开一个会话', '请另开一个会话核对文档，不要改文件。'), true)
 })

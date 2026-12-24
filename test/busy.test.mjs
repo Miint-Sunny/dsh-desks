@@ -1,5 +1,5 @@
 /**
- * feat#270「插件正在忙」：登记、合并、释放、到期、停止后重新登记、记号文件、行的装卸。
+ * 「插件正在忙」：登记、合并、释放、到期、停止后重新登记、记号文件、行的装卸。
  * jobs 服务用一个照 DSH 0.2.2-rc.5 dsh-jobs-local 写的替身：开任务时没有控制器就不收（这里只有无作用域的控制器，
  * 它服务所有 owner）；`list(caller)` 列无主任务和 caller 自己的；`done` 兑现后下一个微任务结算；
  * `kill` 先调生产者的 cancel、记为正在停止，结算原因是 kill；服务卸载时结算原因是 teardown；`remove` 只收已结算的。
@@ -12,7 +12,6 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from '
 import { join } from 'node:path'
 import { BUSY_JOB_KIND, createBusy, markerLive, parseBusyConfig, processIdentity } from '../lib/busy-state.js'
 import { apply, busyDir } from '../lib/busy.js'
-import { FEATURE_META, enabledFeatures } from '../lib/features.js'
 import { tempDirSync } from './helpers/temp-dir.mjs'
 
 const MINUTE = 60_000
@@ -438,7 +437,6 @@ test('行装卸：报到功能清单，有 jobs 服务才提供 workbenchBusy，
   try {
     const ctx = { effect(fn) { effects.push(fn()) }, inject(names, callback) { assert.deepEqual(names, ['jobs']); callback(scope) } }
     apply(ctx, { locale: 'zh' })
-    assert.ok(enabledFeatures().some(feature => feature.id === 'busy' && feature.title === FEATURE_META.busy.title))
     const release = provided.get('workbenchBusy').begin({ ...WHALE, reason: SENDING, ttlMs: MINUTE })
     assert.equal(jobs.list()[0].label, '小鲸鱼')
     assert.ok(readdirSync(busyDir()).some(name => name.startsWith('one-whale.')))
@@ -447,7 +445,6 @@ test('行装卸：报到功能清单，有 jobs 服务才提供 workbenchBusy，
     assert.equal(provided.size, 0)
     assert.deepEqual(jobs.list(), [])
     assert.deepEqual(readdirSync(busyDir()), [])
-    assert.ok(!enabledFeatures().some(feature => feature.id === 'busy'))
     assert.doesNotThrow(release)
     assert.deepEqual(warnings, [])
   } finally {

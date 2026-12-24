@@ -141,6 +141,61 @@ function CompanionAddresses({ app, provider, providerName, apis, catalogMissing,
     }))
 }
 
+/** 开关独立于底栏，确认框保留点开时的默认模型和版本。 */
+function ProviderToggle({ app, row, namespace, meta, dirty, busy, setSwitching, selection, readError }) {
+  const [confirmation, setConfirmation] = useState()
+  const [failure, setFailure] = useState()
+  const writing = useRef(false)
+  const blocked = dirty || busy || readError === true
+  const { provider } = row.entry
+  const write = async request => {
+    if (blocked || writing.current) return
+    writing.current = true
+    setSwitching(true)
+    setConfirmation(undefined)
+    setFailure(undefined)
+    try {
+      const result = await app.ops.changeProvider(request)
+      await app.store.load()
+      if (!result.ok) {
+        const latest = app.store.getSnapshot().rows.find(item => item.entry.provider === provider)
+        const cleanup = request.action === 'enable' && latest?.savedGroup && !latest.disabled
+        setFailure(cleanup ? 'providerCleanupFailed' : result.reason === 'conflict' ? 'providerChanged' : 'providerWriteFailed')
+      } else app.store.setCheck(provider, undefined)
+    } finally {
+      writing.current = false
+      setSwitching(false)
+    }
+  }
+  const request = { provider, revision: namespace.revision, stamp: row.savedGroup?.stamp }
+  const change = next => {
+    if (blocked || writing.current) return
+    const action = next ? 'enable' : 'disable'
+    if (!next && selection) setConfirmation({ ...request, action, confirmedModel: selection.model })
+    else void write({ ...request, action })
+  }
+  const close = () => setConfirmation(undefined)
+  const label = app.t('providerEnabled')
+  const hint = 'dms-enabled-' + provider
+  return h('div', { className: 'dms-enable' },
+    h('label', { className: 'dms-label' }, label, h(ui.Switch, {
+      label, checked: !row.disabled, disabled: blocked, onChange: change, describedBy: hint,
+    })),
+    h('span', { id: hint, className: 'dms-hint' }, app.t(readError ? 'providerReadFailed' : dirty ? 'providerDirty' : 'providerEnabledHint')),
+    readError ? h('div', null, h('button', { type: 'button', className: 'dms-link', onClick: () => { void app.store.load() } }, app.t('retry')))
+      : failure ? h('div', { className: 'dms-row' },
+      h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t(failure)),
+      failure === 'providerCleanupFailed' ? h('button', { type: 'button', className: 'dms-link', disabled: blocked,
+        onClick: () => { void write({ ...request, action: 'enable' }) } }, app.t('retry')) : null) : null,
+    confirmation ? h(ui.Modal, {
+      open: true, title: app.t('providerDisableTitle', { provider: meta.name }), closeLabel: app.t('close'),
+      description: app.t('providerDisableDescription', { model: confirmation.confirmedModel }), onClose: close,
+      footer: h(Fragment, null,
+        h(ui.Button, { variant: 'outline', onClick: close }, app.t('cancel')),
+        h(ui.Button, { variant: 'primary', disabled: blocked, onClick: () => { void write(confirmation) } }, app.t('providerDisable'))),
+    }) : null)
+}
+
 function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const schema = app.schema
   const provider = row.entry.provider
@@ -164,11 +219,11 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   // 密钥的草稿：undefined 没动；字符串是新输入的；清除时记下当时所见的凭据名和修订号。
   const [keyDraft, setKeyDraft] = useState(undefined)
   const keyDirty = keyDraft !== undefined
-  // 换密钥时别的提供商也在用这个凭据名：选 both 两边一起换，only 只给这一家另起凭据名（feat#174）。
+  // 换密钥时别的提供商也在用这个凭据名：选 both 两边一起换，only 只给这一家另起凭据名。
   const [replacement, setReplacement] = useState(undefined)
   // 配置已把这一家改点名到新凭据名、但后面的 storeCredential 失败且快照还没重读时记住它，防止切回旧凭据名或再次递增。
   const [committedKeyRef, setCommittedKeyRef] = useState(undefined)
-  // ---- 目录外的模型（协议混合的提供商的伴随条目，Provider ID 为 <这一家>--<协议简称>）----
+  // ---- 目录外的模型（协议混合的提供商的伴随条目，Provider ID 为 <这一家>--<协议简称>） ----
   // 只认插件自己建的（lib/companion.js 的 ownCompanion）；自定义的提供商不认，手写的同形条目不列出、不改、不跟着删。
   const companionsOf = (view) => {
     if (declared || family !== 'pi-ai') return {}
@@ -214,7 +269,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const catalogBaseRows = catalogRowsWithOverrides(installedCatalogRows, catalogOverrides)
   // 打开详情时读一次安装包目录，只为拿每个模型默认的输入类型和「数据不全」的判断：DSH 本机回答，不发请求（官方页同样这样做）。
   useEffect(() => {
-    if (family !== 'pi-ai' || declared) return undefined
+    if (row.disabled || family !== 'pi-ai' || declared) return undefined
     let live = true
     void app.ops.discoverModels(namespace.ns, { provider }).then(answer => {
       if (!live) return
@@ -222,18 +277,18 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       setInherited(answer.kind === 'found' ? answer.models : [])
     }).catch(() => { if (live) setCatalogFailed(true) })
     return () => { live = false }
-  }, [provider])
+  }, [provider, row.disabled])
   // 协议混合的提供商要知道目录里每个模型的协议、每种协议的地址和兼容开关：宿主端只读安装包目录，不发请求。
   // 读不到也记下来（{ ok: false }）：有伴随条目时要在页面上说，并且不让保存，免得沿用旧地址。
   const [catalogInfo, setCatalogInfo] = useState(undefined)
   useEffect(() => {
-    if (family !== 'pi-ai' || declared || app.ops.catalogProtocols === undefined) return undefined
+    if (row.disabled || family !== 'pi-ai' || declared || app.ops.catalogProtocols === undefined) return undefined
     let live = true
     void app.ops.catalogProtocols(provider)
       .then((answer) => { if (live) setCatalogInfo(answer?.ok === true ? answer : { ok: false }) })
       .catch(() => { if (live) setCatalogInfo({ ok: false }) })
     return () => { live = false }
-  }, [provider])
+  }, [provider, row.disabled])
   const effectiveProfile = effectiveModelProfile(inheritedProfile, draft)
   const ownModels = hasFixedModels(draft) ? modelDrafts(draft.models) : undefined
   const fixedModels = hasFixedModels(effectiveProfile)
@@ -249,14 +304,17 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const protocol = draft.api ?? fallback.api
   const rootSchema = useMemo(() => schema.rehydrate(namespace.schema), [namespace.schema])
   // schema 允许的全部档位。目录里的提供商自己的模型沿用目录的档位，不给控件（照官方）。它的目录外模型按行用 schemaLevels：
-  // 协议混合时在伴随条目上；只走一种协议时（feat#288）写在这一家自己的模型列表里，按目录那一种协议给档位。
+  // 协议混合时在伴随条目上；只走一种协议时写在这一家自己的模型列表里，按目录那一种协议给档位。
   const schemaLevels = useMemo(() => reasoningLevelsOf(schema, namespace), [namespace.schema])
   const allLevels = declared ? schemaLevels : []
   const reasoning = protocolReasoningLevels(protocol, allLevels)
-  const catalogApi = catalogInfo?.ok === true && catalogInfo.mixed !== true ? Object.keys(catalogInfo.protocols ?? {})[0] : undefined
+  // DSH 优先采用线路指定的协议。只有未指定协议且目录混用协议时，目录外模型才需要伴随条目。
+  const mixedCatalog = family === 'pi-ai' && !declared && catalogInfo?.ok === true && catalogInfo.mixed === true
+  const needsCompanion = mixedCatalog && protocol === undefined
+  const catalogApi = catalogInfo?.ok === true && !mixedCatalog ? Object.keys(catalogInfo.protocols ?? {})[0] : undefined
   // 目录外的行按这一家的协议给档位；协议还没读到或读不到时不给控件（Gemini 原生接口只收其中几档，不能先全部放开）。
   const ownProtocol = protocol ?? catalogApi
-  const ownReasoning = model => (catalogIds !== undefined && !mixedCatalog && !catalogIds.has(model.id)
+  const ownReasoning = model => (catalogIds !== undefined && !needsCompanion && !catalogIds.has(model.id)
     ? (ownProtocol === undefined ? { levels: [], levelsOnly: false } : protocolReasoningLevels(ownProtocol, schemaLevels))
     : reasoning)
   const protocols = useMemo(() => declared ? protocolChoicesOf(schema, namespace) : [], [declared, namespace.schema])
@@ -271,7 +329,9 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const keyRef = keyRefOf(row)
   const effectiveKeyRef = committedKeyRef ?? keyRef
   // 自己的伴随条目用同一个凭据名，不算「别的提供商在用」：清除、换密钥对两边同时生效。
-  const ownRoutes = new Set(Object.keys(companionsOf(namespace)))
+  const ownRoutes = new Set(row.disabled
+    ? row.savedGroup.routes.map(item => item.provider).filter(id => id !== provider)
+    : Object.keys(companionsOf(namespace)))
   const notOwnCompanion = route => !ownRoutes.has(route)
   // 伴随条目的路由被别的条目占着（用户手写的、或我们建的被改了显示名）：协议 → 列表上看得到的名字。这种协议不可选，绝不写那个条目。
   const occupied = useMemo(() => {
@@ -292,7 +352,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const keyText = typeof keyDraft === 'string' ? keyDraft : ''
   const keyValue = keyText.trim()
   const keyFailure = apiKeyFailure(keyText)
-  // 存这把新密钥会改到别的提供商也在用的凭据名（点名的，或已配置且按目录环境变量读取的非同源入口）：能改 apiKeyEnv 的命名空间让人选两边一起换或只换这一家，改不了的照旧拦下（TS-001、feat#174）。
+  // 存这把新密钥会改到别的提供商也在用的凭据名（点名的，或已配置且按目录环境变量读取的非同源入口）：能改 apiKeyEnv 的命名空间让人选两边一起换或只换这一家，改不了的照旧拦下。
   const canSetKeyRef = namespace.ns === 'llm-pi-ai' || namespace.ns === 'llm-deepseek' || schema.nodeAtPath(rootSchema, [...path, 'apiKeyEnv']) !== undefined
   const replaceSharers = keyValue.length > 0 ? credentialReplaceSharers(snapshot.rows, effectiveKeyRef, row).filter(notOwnCompanion) : []
   const sharing = JSON.stringify([effectiveKeyRef, ...replaceSharers.slice().sort()])
@@ -364,7 +424,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     effectiveKeyRef, keyDraft, row.checkInput,
   ])
   const discover = family !== 'pi-ai' ? undefined
-    : !declared ? catalogDiscover(app, namespace.ns, provider, meta.name, catalogInfo?.ok === true && catalogInfo.mixed === true ? { ...catalogInfo, occupied } : undefined)
+    : !declared ? catalogDiscover(app, namespace.ns, provider, meta.name, needsCompanion ? { ...catalogInfo, occupied } : undefined)
       : endpointDiscover(app, namespace.ns, { provider, baseURL: urlNow, ...keyValue.length > 0 ? { apiKey: keyValue } : {} },
         probeOrder,
         (api) => { if (protocolMode === 'auto' && api !== protocol) setField('api', api) })
@@ -399,12 +459,13 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const companionApis = [...new Set(companionDraft.map(model => model.__api))].sort()
   // 协议下拉里能选的：目录里能用的协议（地址统一、不要专用请求头）。
   const companionOptions = [...new Set([...Object.keys(catalogProtocols ?? {}), ...companionApis])]
-  /** 保存后每种协议的模型（去掉 __api、__from）。 */
-  const companionWanted = () => {
+  /** 只有同一协议内的顺序会写回配置。检查待保存的修改时也按协议比较。 */
+  const modelsByApi = rows => {
     const wanted = {}
-    for (const model of companionDraft) (wanted[model.__api] ??= []).push(companionModelOf(model))
+    for (const model of rows) (wanted[model.__api] ??= []).push(companionModelOf(model))
     return wanted
   }
+  const companionWanted = modelsByApi(companionDraft)
   /** 写入时每种协议的地址和兼容开关；没有地址的协议不给（这时不让保存）。 */
   const companionEntriesFor = profile => Object.fromEntries(companionApis.flatMap((api) => {
     const url = addressFor(api, profile)
@@ -416,7 +477,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const compatStale = api => catalogProtocols?.[api] !== undefined && companionBase[companionRoute(provider, api)] !== undefined
     && sortedJson(companionBase[companionRoute(provider, api)].compat) !== sortedJson(catalogProtocols[api].compat)
   const compatText = compat => (Object.keys(compat).length === 0 ? app.t('compatNone') : Object.entries(compat).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(', '))
-  const companionDirty = addressChanged || companionApis.some(compatStale) || JSON.stringify(companionDraft) !== JSON.stringify(companionRowsOf(companionBase))
+  const companionDirty = addressChanged || companionApis.some(compatStale) || sortedJson(companionWanted) !== sortedJson(modelsByApi(companionRowsOf(companionBase)))
   const dirty = JSON.stringify(draft) !== JSON.stringify(base.original ?? {}) || keyDirty || companionDirty
   const companionsInvolved = Object.keys(companionBase).length > 0 || companionDraft.length > 0
   // 有伴随条目时，目录读不到（或还在读）就不让保存：凭据名、地址都要按目录核对，不能只改一半。
@@ -425,20 +486,15 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       : catalogInfo.ok !== true ? app.t('companionCatalogMissing')
         : companionApis.filter(api => occupied[api] !== undefined).map(api => app.t('companionOccupied', { protocol: protocolLabel(app, api), name: occupied[api] }))[0]
           ?? companionApis.filter(api => addressFor(api, draft) === undefined).map(api => app.t('companionNoAddress', { protocol: protocolLabel(app, api) }))[0]
-  // 目录外的模型挂在我们手工声明的伴随条目上，和自定义的提供商一样能写推理等级；档位按各行自己的协议给（Gemini API 只收四档）。
+  // 伴随条目可以使用不同协议，推理等级需要逐行校验。
   const companionReasoning = model => protocolReasoningLevels(model.__api, schemaLevels)
   const companionFailure = companionDraft.length === 0 ? undefined
     : validateModels(companionDraft.map(companionModelOf)) ?? validateReasoningByRow(companionDraft, companionReasoning)
-  // ---- 协议混合的提供商手动添加模型（fix#205）----
-  // 目录里的模型分属不同协议时，整家没有共同的协议，DSH 不知道目录外的模型走哪一种，写进这一家自己的模型目录会被拒绝保存。
-  // 所以这时「添加模型」不往这一家自己的目录里加，改加到「目录外的模型」里，每行选协议，保存时写进那种协议的伴随条目。
-  const mixedCatalog = family === 'pi-ai' && !declared && catalogInfo?.ok === true && catalogInfo.mixed === true
   const catalogModelIds = new Set(mixedCatalog ? (catalogInfo.models ?? []).map(model => model.id) : [])
   // 新加的一行先用获取列表时用的协议（LISTING_API），它不能用或被别的条目占着时用第一个能用的；一种都没有时不给加。
   const addableApis = Object.keys(catalogProtocols ?? {}).filter(api => occupied[api] === undefined).sort()
   const newCompanionApi = addableApis.includes(LISTING_API) ? LISTING_API : addableApis[0]
-  // 这一家自己的模型目录里有安装包目录没有的模型 ID（例如改了某一行的 ID）：DSH 会拒绝保存，先在页面上写明怎么改，不让保存。
-  const strayIds = mixedCatalog && Array.isArray(draft.models)
+  const strayIds = needsCompanion && Array.isArray(draft.models)
     ? modelDrafts(draft.models).map(model => model.id).filter(id => typeof id === 'string' && id.length > 0 && !catalogModelIds.has(id)) : []
   const strayFailure = strayIds.length === 0 ? undefined : app.t('modelOutsideCatalog', { ids: strayIds.join(punctuation(app).list), provider: meta.name })
   // 目录外的模型里填了安装包目录本来就有的 ID：能保存，只是重复了，提示改用「获取可用模型」加进这一家的目录。
@@ -466,7 +522,9 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   }
 
   // ---- 设为默认模型 ----
-  const savedIds = useMemo(() => new Set(modelDrafts(fallback.models ?? (inherited ?? [])).map(model => model.id)), [fallback.models, inherited])
+  // 目录线路的 models 为空时仍提供整个安装目录。可设默认的 ID 只从已保存的配置和目录取。
+  const savedModels = family === 'pi-ai' && !declared && !hasFixedModels(fallback) ? inherited : fallback.models
+  const savedIds = useMemo(() => new Set(modelDrafts(savedModels).map(model => model.id)), [savedModels])
   const setDefault = async (model, route = provider) => {
     setNotice(undefined)
     const result = await app.ops.setDefaultModel(route, model)
@@ -483,10 +541,12 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const [saveState, setSaveState] = useState({ busy: false })
   const modelFailure = validateModels(rowsNow) ?? (catalogIds !== undefined ? validateReasoningByRow(rowsNow, ownReasoning)
     : allLevels.length > 0 ? validateReasoningEfforts(rowsNow, reasoning.levelsOnly ? reasoning.levels : undefined) : undefined)
-  /** 保存失败的原因：DSH 说某个模型缺协议时换成中文说明，其余照 DSH 的原话。 */
+  /** 区分混合目录无法推断协议与自定义线路未指定协议，其他错误保留原文。 */
   const saveFailedText = (message) => {
-    const missingApi = /model "([^"]+)" needs an api/.exec(String(message ?? ''))
-    return missingApi === null ? app.t('saveFailed', { message }) : app.t('saveNeedsApi', { model: missingApi[1], provider: meta.name })
+    const mixed = /cannot serve model "([^"]+)"; .*?models use more than one API protocol/.exec(message)
+    if (mixed) return app.t('saveNeedsApi', { model: mixed[1], provider: meta.name })
+    const missingApi = /model "([^"]+)" needs an api/.exec(message)
+    return missingApi ? app.t('saveRouteNeedsApi', { model: missingApi[1], provider: meta.name }) : app.t('saveFailed', { message })
   }
   const canClearKey = (ref, revision) => {
     const latest = app.store.getSnapshot()
@@ -512,7 +572,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     // 清除目录里的提供商存的派生凭据时，一并去掉配置里点名它的 apiKeyEnv，让它回到原生认证（照官方 rc.2 ProviderEditor.tsx:248-249）。
     const clearsDerivedRef = removing && family === 'pi-ai' && !declared && row.entry.nativeAuth !== undefined && draft.apiKeyEnv === deriveKeyRef(provider)
     let next = clearsDerivedRef ? Object.fromEntries(Object.entries(draft).filter(([key]) => key !== 'apiKeyEnv')) : draft
-    // 只换这一家：配置改点名另起的凭据名，新密钥存到它下面；写配置以后快照可能重读或尚未重读，成功后再记住它（feat#174）。
+    // 只换这一家：配置改点名另起的凭据名，新密钥存到它下面；写配置以后快照可能重读或尚未重读，成功后再记住它。
     const keyTarget = separate.replacement ?? (replaceChoice !== undefined && replaceMode === 'only' ? onlyRef : effectiveKeyRef)
     if (keyTarget !== effectiveKeyRef) next = { ...next, apiKeyEnv: keyTarget }
     const modelProblem = family === 'pi-ai' ? modelProfileProblem(next, inheritedProfile) : undefined
@@ -579,7 +639,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       companionRef = refs.find(ref => answer?.value?.[ref]?.configured === true) ?? catalogInfo?.keyRef ?? companionRef
     }
     const companionOps = !companionsInvolved ? [] : companionPlan({
-      origin: provider, current: companionBase, wanted: companionWanted(),
+      origin: provider, current: companionBase, wanted: companionWanted,
       keyRef: companionRef, entries: companionEntriesFor(next), nameFor: companionNameFor,
       taken: Object.keys(occupied).map(api => companionRoute(provider, api)),
     })
@@ -706,16 +766,16 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   }
 
   // ---- 删除 ----
-  // 只有凭据名由本提供商派生、已配置且可写、且没有其他提供商共用时，删配置后才顺手清凭据（TS-001）。
+  // 只有凭据名由本提供商派生、已配置且可写、且没有其他提供商共用时，删配置后才顺手清凭据。
   const removableCredentialRefOf = (rows, targetRow) => {
     if (targetRow?.apiKeyEnv !== deriveKeyRef(provider)) return undefined
     if (targetRow.credential?.configured !== true || targetRow.credential.writable !== true) return undefined
     const sharers = credentialUsers(rows.filter(candidate => candidate.configured === true), targetRow.apiKeyEnv, provider).filter(notOwnCompanion)
     return sharers.length === 0 ? targetRow.apiKeyEnv : undefined
   }
-  const credentialRef = removableCredentialRefOf(snapshot.rows, row)
+  const credentialRef = snapshot.providerReadError ? undefined : removableCredentialRefOf(snapshot.rows, row)
   const deleteTarget = (view, candidate) => JSON.stringify([
-    candidate.entry.settingsNs, candidate.entry.settingsPath, candidate.apiKeyEnv,
+    candidate.entry.settingsNs, candidate.entry.settingsPath, candidate.apiKeyEnv, candidate.disabled, candidate.savedGroup?.stamp,
     userOf(view), schema.getPath(view.value, path), companionsOf(view),
   ])
   const [deletePlan, setDeletePlan] = useState()
@@ -735,18 +795,25 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       const freshRow = freshRows.find(candidate => candidate.entry.provider === provider)
       // 重新读配置后按最新快照复核共享者；确认框打开期间可能已有新提供商共用了同一把凭据。
       if (!freshRow?.removable || confirmed.target !== deleteTarget(fresh, freshRow)) { setDeleteError(app.t('conflict')); return }
-      const companions = Object.keys(companionsOf(fresh))
+      const companions = freshRow.disabled ? [...ownRoutes] : Object.keys(companionsOf(fresh))
       const sameCompanions = companions.length === confirmed.ownRoutes.size && companions.every(route => confirmed.ownRoutes.has(route))
-      const freshCredentialRef = sameCompanions && !latest.credentialError &&
+      const freshCredentialRef = sameCompanions && !latest.credentialError && !latest.providerReadError &&
         confirmed.credentialRef === removableCredentialRefOf(freshRows, freshRow) ? confirmed.credentialRef : undefined
       // 先写配置，成功后才删凭据：写配置冲突或失败时，凭据原样留着。
-      const written = await app.ops.writeSettings(namespace.ns, [{ op: 'unset', path: [...path] }, ...companions.map(route => ({ op: 'unset', path: ['providers', route] }))], fresh.revision)
+      // 两边同时有值时先清理副本，否则删除生效配置后提供商会重新出现在停用列表。
+      if (freshRow.savedGroup) {
+        const result = await app.ops.changeProvider({ provider, action: freshRow.disabled ? 'delete' : 'enable',
+          revision: fresh.revision, stamp: freshRow.savedGroup.stamp })
+        if (!result.ok) { setDeleteError(app.t(result.reason === 'conflict' ? 'providerChanged' : 'providerWriteFailed')); return }
+      }
+      const written = freshRow.disabled ? { kind: 'written', view: fresh }
+        : await app.ops.writeSettings(namespace.ns, [{ op: 'unset', path: [...path] }, ...companions.map(route => ({ op: 'unset', path: ['providers', route] }))], fresh.revision)
       if (written.kind === 'conflict') { setDeleteError(app.t('conflict')); return }
       if (written.kind !== 'written') { setDeleteError(written.message); return }
       if (freshCredentialRef !== undefined) {
         await app.store.load()
         const after = app.store.getSnapshot()
-        const unused = after.status === 'ready' && after.writable && !after.credentialError
+        const unused = after.status === 'ready' && after.writable && !after.credentialError && !after.providerReadError
           && after.namespaces.get(namespace.ns)?.revision === written.view.revision
           && credentialUsers(after.rows.filter(r => r.configured), freshCredentialRef).length === 0
         const removed = unused ? await app.ops.removeCredential(freshCredentialRef) : app.t('conflict')
@@ -766,7 +833,8 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     }
   }
 
-  const busy = saveState.busy === true || deleting
+  const [switching, setSwitching] = useState(false)
+  const busy = saveState.busy === true || deleting || switching
   const blockedSave = busy || readOnly || protocolBlocked || saveState.conflict === true || urlInvalid || keyFailure !== undefined || keyTaken !== undefined || replacePending
     || retryFailure !== undefined || modelFailure !== undefined || strayFailure !== undefined || companionFailure !== undefined || companionBlock !== undefined
   // 输入新密钥时，选项已经说了谁也在用这个凭据名，不再挂「不能在这里清除」。
@@ -774,12 +842,14 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const shownHint = keyError !== undefined ? { text: keyError, tone: keyFailure !== undefined || keyTaken !== undefined ? 'err' : 'hint' }
     : geminiKeyMissing ? { text: app.t('protocolNeedsKey'), tone: 'hint' } : replaceChoice !== undefined ? undefined : keyHint
   // ---- 更新能力数据（入口 B）：只列这一家要改的行；确认后只改本页草稿，由底栏「保存」写入 ----
-  // 目录外的模型（伴随条目）也是这一家的模型，单独一组；推理档位按各行自己的协议收窄。
+  // 伴随模型按各自的协议和地址收窄能力。目录未返回时，已有条目仍按保存的地址比较。
+  const companionEndpoint = api => addressFor(api, draft) ?? storedUrlOf(api)
+  const companionEndpoints = companionDraft.map(model => companionEndpoint(model.__api))
   const capabilityTargets = () => ({
     list: [
       { provider, revision: base.revision, name: meta.name, meta, tags: [meta.tag, declared ? app.t('customTag') : undefined].filter(Boolean), rows: rowsNow, endpoint: urlNow, family, levelsFor: ownReasoning, own: true },
       ...companionDraft.length === 0 ? [] : [{
-        provider: `${provider}--outside`, revision: base.revision, name: app.t('companionModels'), meta, tags: [], rows: companionDraft, endpoint: urlNow, family: 'pi-ai', levelsFor: companionReasoning,
+        provider: `${provider}--outside`, revision: base.revision, name: app.t('companionModels'), meta, tags: [], rows: companionDraft, endpoints: companionEndpoints, family: 'pi-ai', levelsFor: companionReasoning,
       }],
     ],
     unreadable: [],
@@ -787,7 +857,8 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const applyCapabilityPlan = (plan) => {
     for (const { target, changes } of plan.groups) {
       const current = target.own ? rowsNow : companionDraft
-      if (changes.length && (target.revision !== namespace.revision || target.endpoint !== urlNow
+      const endpointChanged = target.own ? target.endpoint !== urlNow : JSON.stringify(target.endpoints) !== JSON.stringify(companionEndpoints)
+      if (changes.length && (target.revision !== namespace.revision || endpointChanged
         || JSON.stringify(target.rows) !== JSON.stringify(current))) return { conflict: true }
     }
     for (const group of plan.groups) {
@@ -906,12 +977,26 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   // 还在读安装包目录时（这一家的模型行还没到）入口先不亮，免得列出空的清单。
   const capabilityAction = readOnly ? null : h(CapabilitiesUpdate, {
     app, targets: capabilityTargets, onApply: applyCapabilityPlan,
-    capabilities: snapshot.capabilities, comparisonKey: JSON.stringify([provider, namespace.revision, protocol, schemaLevels, urlNow, rowsNow, companionDraft]),
+    capabilities: snapshot.capabilities, comparisonKey: JSON.stringify([provider, namespace.revision, protocol, schemaLevels, urlNow, rowsNow, companionDraft, companionEndpoints]),
     onDone: result => setNotice(result.conflict ? { ok: false, text: app.t('conflict') } : { ok: true, text: app.t('capDoneDraft', result) }),
     disabled: busy || (family === 'pi-ai' && !declared && inherited === undefined && !catalogFailed),
   })
+  const selection = snapshot.catalog?.default
+  const toggle = row.removable && !readOnly ? h(ProviderToggle, {
+    app, row, namespace, meta, busy, setSwitching, readError: snapshot.providerReadError,
+    dirty: !row.disabled && (dirty || !!pendingModelEdit || !!saveState.conflict),
+    selection: selection?.provider === provider || ownRoutes.has(selection?.provider) ? selection : undefined,
+  }) : null
+  const deleteButton = row.removable && !readOnly ? h('button', { type: 'button', className: 'dms-danger', style: { marginTop: '8px' }, disabled: busy, onClick: () => { setDeleteError(undefined); setDeletePlan(confirmed) } },
+    app.t('deleteProvider', { provider: meta.name })) : null
+  const deleteModal = h(ProviderDetailDeleteModal, {
+    app, open: deletePlan !== undefined, deleting, onClose: () => setDeletePlan(undefined), meta, ...confirmed, companionNameFor, confirmDelete, deleteError,
+  })
+  if (row.disabled) return h(Fragment, null,
+    h(DetailHeader, { app, snapshot, row, go }), toggle, deleteButton, deleteModal)
   return h(Fragment, null,
     h(DetailHeader, { app, snapshot, row, go, saved: savedHere && !dirty, notice, action: capabilityAction }),
+    toggle,
     row.entry.error === undefined || row.entry.active === false ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, row.entry.error),
     catalogFailed ? h('p', { className: 'dms-note' }, app.t('followCatalogUnavailable')) : null,
     catalogEmpty ? h('p', { className: 'dms-note' }, app.t('followCatalogEmpty')) : null,
@@ -930,7 +1015,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       meta.keyUrl === undefined ? null : h('p', { className: 'dms-hint' }, h(ExternalLink, { href: meta.keyUrl }, app.t('keyGet'))))
       : h('p', { className: 'dms-hint' }, app.t('keyNotNeeded')),
     h('div', { className: 'dms-row' },
-      h(ui.Button, { variant: 'outline', size: 'sm', disabled: checking || checkBlocked !== undefined, onClick: () => { void runCheck() } }, checking ? app.t('checking') : app.t('check')),
+      h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy || checking || checkBlocked !== undefined, onClick: () => { void runCheck() } }, checking ? app.t('checking') : app.t('check')),
       checkBlocked !== undefined ? h('span', { className: 'dms-hint' }, checkBlocked)
         : check === undefined || !check.ok ? null
           : h(State, { status: { tone: 'ok', text: app.t('checkOk', { model: check.model, seconds: (check.ms / 1000).toFixed(1), time: formatClock(app, check.at) }) } })),
@@ -962,20 +1047,19 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       resetAvailable,
       onSetDefault: readOnly ? undefined : (model) => { void setDefault(model) },
       discover, discoverBlocked, discoveryInput,
-      // 协议混合的提供商：手动添加的模型放到下面的「目录外的模型」里，这里只留「获取可用模型」。
-      hideAdd: mixedCatalog,
+      hideAdd: needsCompanion,
       extraRows: companionDraft,
       onAddCompanion: entries => setCompanionDraft(current => [...current, ...entries
         .filter(entry => !current.some(model => model.id === entry.id))
-        .map(entry => ({ ...adoptCandidate(entry.candidate, 'pi-ai', urlNow, snapshot.capabilities), __api: entry.candidate.companionApi }))]),
+        .map(({ candidate }) => ({ ...adoptCandidate(candidate, 'pi-ai', companionEndpoint(candidate.companionApi), snapshot.capabilities), __api: candidate.companionApi }))]),
       onRemoveExtra: id => setCompanionDraft(current => current.filter(model => model.id !== id)),
     }),
     followCatalogPlan === undefined ? null : h(FollowCatalogDialog, { app, plan: followCatalogPlan, onCancel: () => setFollowCatalogPlan(undefined), onConfirm: confirmFollowCatalog }),
     strayFailure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, strayFailure),
-    // 协议混合的提供商：没有目录外的模型时也列出这一块，「添加模型」在这里。
-    companionDraft.length === 0 && !mixedCatalog ? null : h(ModelsEditor, {
+    // 为整条线路指定协议后，仍可编辑之前保存的伴随条目。
+    companionDraft.length === 0 && !needsCompanion ? null : h(ModelsEditor, {
       app, family: 'pi-ai', rows: companionDraft, inherited: false, showSource: false, disabled: readOnly || busy, endpoint: urlNow, capabilities: snapshot.capabilities,
-      hideAdd: !mixedCatalog || newCompanionApi === undefined,
+      hideAdd: !needsCompanion || newCompanionApi === undefined,
       newRow: newCompanionApi === undefined ? undefined : () => ({ id: '', __api: newCompanionApi }),
       heading: app.t('companionModels'),
       headingMeta: companionDraft.length === 0 ? app.t('companionModelsEmpty')
@@ -987,7 +1071,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       onChange: setCompanionDraft,
       onSetDefault: readOnly ? undefined : (id, model) => { if (model?.__from !== undefined) void setDefault(id, model.__from) },
     }),
-    mixedCatalog && newCompanionApi === undefined ? h('p', { className: 'dms-hint' }, app.t('companionAddBlocked')) : null,
+    needsCompanion && newCompanionApi === undefined ? h('p', { className: 'dms-hint' }, app.t('companionAddBlocked')) : null,
     catalogDuplicate === undefined ? null : h('p', { className: 'dms-hint' }, app.t('modelInCatalog', { id: catalogDuplicate.id })),
     danglingDefault === undefined || readOnly ? null : h('div', { className: 'dms-row' },
       h('p', { className: 'dms-note dms-warn' }, app.t('defaultDangling', { model: danglingDefault.id, name: companionNameFor(danglingDefault.__api) })),
@@ -1008,14 +1092,11 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       retryDefaults, retryFailure, showKey, effectiveKeyRef,
     }) : null,
     retryFailure === undefined || customizedOpen ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, retryFailure.message),
-    row.removable && !readOnly ? h('button', { type: 'button', className: 'dms-danger', style: { marginTop: '8px' }, disabled: busy, onClick: () => { setDeleteError(undefined); setDeletePlan(confirmed) } },
-      app.t('deleteProvider', { provider: meta.name })) : null,
+    deleteButton,
     dirty || saveState.conflict ? h(ProviderDetailFooter, {
       app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, cancel, save,
     }) : null,
-    h(ProviderDetailDeleteModal, {
-      app, open: deletePlan !== undefined, deleting, onClose: () => setDeletePlan(undefined), meta, ...confirmed, companionNameFor, confirmDelete, deleteError,
-    }))
+    deleteModal)
 }
 
 /** 提供商详情页的高级配置折叠区（显示名、API 地址、协议、重试策略、只读标识）。 */

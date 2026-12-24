@@ -1,4 +1,4 @@
-/** 模型设置（从 dsh-model-settings 的 test/feat190-logic.test.mjs 搬来，feat#217）。 feat#190：列表页和添加页合成一页两栏。这里测分类、常用的顺序、火山方舟的预设和搜索，页面本身在 feat190-client.test.mjs。 */
+/** 模型设置。 列表页是一页两栏。这里测分类、常用的顺序、火山方舟的预设和搜索，页面本身在 model-settings-list-client.test.mjs。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PRESETS, categoriesOf, entriesIn, pickerEntries, presetFamilyOf, presetMatching, routeMeta, searchEntries } from '../lib/provider-catalog.js'
@@ -102,7 +102,7 @@ test('火山方舟：三种是预先填好地址的自定义提供商，地址�
     ['API', 'https://ark.cn-beijing.volces.com/api/v3', 'ark'],
   ])
   assert.deepEqual(ARK.map(preset => preset.api), ['openai-completions', 'openai-completions', 'openai-completions'])
-  // feat#274 起模型写成模型行（能带容量）；方舟的还是只有 ID。
+  // 模型写成模型行（能带容量）；方舟的还是只有 ID。
   assert.deepEqual(ARK.map(preset => preset.models), [[{ id: 'ark-code-latest' }], [{ id: 'ark-code-latest' }], []])
   assert.equal(ARK[0].keyUrl, 'https://ark.volcengine.com/region:cn-beijing/subscription/agent-plan')
   assert.equal(ARK[1].keyUrl, 'https://ark.volcengine.com/region:cn-beijing/apikey')
@@ -144,7 +144,7 @@ test('火山方舟地址匹配拒绝带查询参数、片段、用户信息、�
   assert.deepEqual(ids(searchEntries(all, '公司豆包')), ['ark'])
 })
 
-test('FW1-30 原型同名的自定义提供商可以按显示名搜索', () => {
+test('原型同名的自定义提供商可以按显示名搜索', () => {
   for (const provider of ['constructor', 'toString']) {
     const entries = pickerEntries([row(provider, { configured: true, declared: true, displayName: 'Sample' })])
     assert.deepEqual(ids(searchEntries(entries, 'Sample')), [provider])

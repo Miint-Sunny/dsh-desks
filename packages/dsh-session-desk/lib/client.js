@@ -7,34 +7,35 @@ window.__ModuleLoader__.load({
   const ReactDOM = require('react-dom')
   const ui = require('@deepseek-ai/dsh-client-ui-primitives')
   const { createElement: h, Fragment, useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore } = React
-  // ---- shared helpers ----
+  // ---- src/client/package.js ----
+  /** 网页端用到的包名。整包用这里的值；四个台打包时，scripts/build-packs.mjs 把 PACKAGE_NAME 换成各自的包名。 */
+
+  /** 本包的包名：词典的命名空间，也是 DSH 登记插槽时记下的模块名。 */
+  const PACKAGE_NAME = 'dsh-session-desk'
+
+  /** 包名的最后一段，用在接口路径和 style 标记里。 */
+  const PACKAGE_ID = PACKAGE_NAME.split('/').at(-1)
+
+  /** 可能装着某一行的包：本包和合集。装合集时四个台是它的依赖，插件页只列合集。 */
+  const ROW_PACKAGES = [PACKAGE_NAME, 'dsh-desks']
+
   /**
-   * 输入框是不是空的：普通状态（不在发送、不在跑命令），没有文字、附件和引用。只有空格也算有字。
-   * @param {{phase: string, draft: string, attachmentIds: unknown[], occurrences: unknown[]} | undefined} snapshot DSH 输入框的状态。
-   * @returns {boolean} 是空的。
+   * 登记一行在插件页上的配置页。插件页按装上的包名加行 id 找，所以每个可能装着它的包名各登记一次。
+   * @param {object} ctx 客户端上下文。
+   * @param {string} row 行 id，不带 dsh-workbench- 前缀。
+   * @param {Function} component 配置页组件。
+   * @returns {(() => void)[]} 每次登记的撤销函数。
    */
-  function composerIsEmpty(snapshot) {
-    if (snapshot === undefined || snapshot === null) return false
-    return snapshot.phase === 'plain' && snapshot.draft === ''
-      && (snapshot.attachmentIds?.length ?? 0) === 0 && (snapshot.occurrences?.length ?? 0) === 0
+  function registerRowConfig(ctx, row, component) {
+    return ROW_PACKAGES.map(name => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+      { name: 'plugins.row.config', key: `${name}#dsh-workbench-${row}`, locale: PACKAGE_NAME }, component)))
   }
 
-  /** 带登录 cookie 读一个 JSON 路由；回答状态码和解析好的内容。 */
-  async function fetchJson(path) {
-    const response = await fetch(path, { credentials: 'same-origin' })
-    let body
-    try {
-      body = await response.json()
-    } catch {
-      body = undefined
-    }
-    return { status: response.status, ok: response.ok, body }
-  }
   // ---- src/client/features.js ----
-  /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-session-desk.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
+  /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-workbench.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
 
   /** 功能清单接口的文档相对路径（和 DSH 网页端同源，带登录 cookie）。 */
-  const FEATURES_PATH = 'api/dsh-session-desk.features'
+  const FEATURES_PATH = `api/${PACKAGE_ID}.features`
 
   /** 用量主页挂载时发布给命令面板的入口。整包和小包共用这个槽位名。 */
   const USAGE_PALETTE_SLOT = 'dsh-workbench.usage.palette'
@@ -321,31 +322,27 @@ window.__ModuleLoader__.load({
     }
   }
 
+  /** 各功能行的挂载函数，按登记顺序挂上：行 id → 挂载函数。 */
+  const FEATURE_UI = {}
+  /** 各功能要的 DSH 服务和中英文词典，登记时并进来，由入口（main.js）一次注入和注册。 */
+  const FEATURE_INJECT = new Set()
+  const FEATURE_COPY = { zh: {}, en: {} }
+
+  /**
+   * 登记一个功能行的网页部分，写在这个功能最后一个模块的末尾。
+   * @param {string} id 行 id，不带 dsh-workbench- 前缀。
+   * @param {{ mount: (app: object) => () => void, inject?: string[], zh?: Record<string, string>, en?: Record<string, string> }} feature
+   *   挂载函数（返回撤销函数）、要的 DSH 服务、词典。
+   */
+  function defineFeature(id, { mount, inject = [], zh = {}, en = {} }) {
+    FEATURE_UI[id] = mount
+    for (const service of inject) FEATURE_INJECT.add(service)
+    Object.assign(FEATURE_COPY.zh, zh)
+    Object.assign(FEATURE_COPY.en, en)
+  }
+
   /** 仅协调工作台内部的 Esc 处理，保留宿主停止快捷键。 */
   const dismissedPreviewEvents = new WeakSet()
-
-  // ---- lib/reply-text.js ----
-  /**
-   * 回复发出去的消息文字：引用的每一行前面加 `> `，空一行，再是回复。和官方输入框提交引用时的写法一样。
-   * @param {string} quote 选中的文字。
-   * @param {string} body 回复。
-   * @returns {string} 消息文字。
-   */
-  function replyMessageText(quote, body) {
-    const quoted = quote.replace(/\r\n?/g, '\n').split('\n').map(line => `> ${line}`).join('\n')
-    return `${quoted}\n\n${body.trim()}`
-  }
-
-  /**
-   * DSH 把 prompt 的 requestId 原样记到 user/message 的 source.rpcId。只在这里区分入口，
-   * 消息正文仍是普通引用。带上轮次和调用，避免同一轮换题时把旧回答记到新卡片上。
-   * @param {{turn: number, callId?: string}} entry 收尾条目。
-   * @param {boolean} other 是不是自己填的答案。
-   * @returns {string} 请求标识前缀，发送时再加随机标识。
-   */
-  function wrapUpReplyPrefix(entry, other) {
-    return `wbwrap:${entry.turn}:${entry.callId ?? ''}:${other ? 'other' : 'pick'}:`
-  }
 
   // ---- src/client/style.js ----
   /** dsh-workbench 网页端的样式。颜色用 DSH 的 --dsw-alias-* 变量（跟随深浅色），任务条的位置和宽度照官方 TodoPanel 的算法。 */
@@ -363,8 +360,6 @@ window.__ModuleLoader__.load({
   .dwb-row-summary{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(24px + var(--dsh-content-font-delta,0px))}
   .dwb-row-summary[data-error]{color:var(--dsw-alias-state-error-primary)}
   .dwb-row-suffix{flex:none;display:inline-flex;align-items:center;margin-left:8px}
-  .dwb-row-link{margin:0;padding:0;border:none;background:none;font:inherit;color:inherit;cursor:pointer;text-decoration:underline dotted;text-decoration-thickness:1px;text-underline-offset:3px}
-  .dwb-row-link:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 
   .dwb-wrapup-close{flex:none;margin:-3px -3px -3px 0}
   .dwb-wrapup-other{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;min-width:0;border-radius:var(--dsw-radius-md);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
@@ -409,7 +404,7 @@ window.__ModuleLoader__.load({
   function mountStyle(ctx) {
     ctx.effect(() => {
       const style = document.createElement('style')
-      style.dataset.plugin = 'dsh-session-desk-shared'
+      style.dataset.plugin = PACKAGE_ID + '-shared'
       style.textContent = CSS + ICON_ROW_CSS
       document.head.appendChild(style)
       return () => { style.remove() }
@@ -432,134 +427,27 @@ window.__ModuleLoader__.load({
   }
 
   // ---- src/client/copy.js ----
-  /** 网页端的全部界面文字。中文先写，英文对照；状态词照 DSH 的词典（已完成、进行中、待处理、等待审批、等待回答、计划待审）。 */
-
-  const zh = {
-    'wrap.summary': '这一轮的总结',
-    'wrap.disconnected': '和 DSH 的连接已断开',
-    'wrap.openFailed': '打开失败：{reason}',
-    'wrap.openFailed.unknown': '未知原因',
-    'wrap.toolRow': '收尾',
-    'wrap.close': '关闭',
-    'wrap.other': '输入其他答案',
-    'wrap.send': '发送消息',
-    'next.shortcut': '执行推荐的下一步（输入框为空时）',
-    'notify.state.completed': '已完成',
-    'notify.state.approval': '等待审批',
-    'notify.state.question': '等待回答',
-    'notify.state.planReview': '计划待审',
-    'notify.stateLine': '{state}：{line}',
-    'notify.page.summary': 'DSH 不在前台时发送 macOS 通知；点击通知打开对应会话。',
-    'notify.page.summaryWindows': 'DSH 不在前台时发送系统通知；点击通知打开对应会话。',
-    'notify.page.events': '会话进入这些状态时通知',
-    'notify.page.event.completed': '已完成',
-    'notify.page.event.approval': '等待审批',
-    'notify.page.event.question': '等待回答',
-    'notify.page.event.planReview': '计划待审',
-    'notify.page.presets': '不通知这些预设的会话',
-    'notify.page.other': '其他',
-    'notify.page.notifyForeground': 'DSH 在前台时也发送通知',
-    'notify.page.showFirstLine': '在通知里显示回复的第一句',
-    'notify.page.showFirstLineHint': 'macOS 通知中心会保留通知里的文字。',
-    'notify.page.showFirstLineHintWindows': 'Windows 通知中心会保留通知里的文字。',
-    'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在「系统设置 → 通知 → DeepSeek Harness」中修改。',
-    'notify.page.permissionInfoWindows': '可在「设置 → 系统 → 通知」中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启「请勿打扰」时，通知只进入通知中心，不弹出。',
+  /** 几个功能共用的界面文字：设置表单和会话状态。状态词照 DSH 的词典；各功能自己的文字写在各自的模块里。 */
+  const SHARED_ZH = {
     'form.save': '保存',
     'form.saving': '正在保存…',
     'form.saveFailed': '保存失败：{message}',
     'form.readOnly': '本部署的设置为只读。',
-    'notify.page.retry': '重试',
-    'notify.form.unavailable': '通知设置暂不可用',
-    'review.running': '会话进行中，结束后才能回退。仍可添加评论，发送的消息排在本轮之后。',
-    'review.loading': '正在读取本轮改动…',
-    'review.missingTitle': '本轮改动已不可用',
-    'review.missingBody': 'DSH 重启或会话卸载后，无法再查看或回退本轮改动。',
-    'review.revertedStrip': '已回退：{what}',
-    'review.commentAt': '评论 · 第 {line} 行',
-    'review.commentPlaceholder': '例如：这里改成只在提交时校验',
-    'review.commentAdd': '添加评论',
-    'review.commentSave': '保存',
-    'review.commentCancel': '取消',
-    'review.commentEdit': '编辑',
-    'review.commentDelete': '删除',
-    'review.selectLine': '选择第 {line} 行',
-    'review.commentAria': '在第 {line} 行添加评论',
-    'review.footerComments': '{n} 条评论',
-    'review.toDraft': '添加到输入框',
-    'review.toDraftFailed': '未能添加到输入框：输入框正在发送消息，请稍后重试。',
-    'review.send': '发送消息',
-    'review.queueSend': '排队发送',
-    'review.sendFailed': '发送失败：{reason}',
-    'review.disconnected': '和 DSH 的连接已断开',
     'session.status.running': '进行中',
     'session.status.approval': '等待审批',
     'session.status.planReview': '计划待审',
     'session.status.question': '等待回答',
-    'sessionTitle.retitle': '重新生成标题',
   }
 
-  const en = {
-    'wrap.summary': 'This turn’s summary',
-    'wrap.disconnected': 'the connection to DSH is down',
-    'wrap.openFailed': 'Open failed: {reason}',
-    'wrap.openFailed.unknown': 'unknown reason',
-    'wrap.toolRow': 'Wrap-up',
-    'wrap.close': 'Close',
-    'wrap.other': 'Enter another answer',
-    'wrap.send': 'Send message',
-    'next.shortcut': 'Run the recommended next step (when the composer is empty)',
-    'notify.state.completed': 'Completed',
-    'notify.state.approval': 'Waiting for approval',
-    'notify.state.question': 'Waiting for an answer',
-    'notify.state.planReview': 'Plan review',
-    'notify.stateLine': '{state}: {line}',
-    'notify.page.summary': 'Sends macOS notifications while DSH is not in the foreground. Clicking a notification opens its session.',
-    'notify.page.summaryWindows': 'Sends system notifications while DSH is not in the foreground. Clicking a notification opens its session.',
-    'notify.page.events': 'Notify when a session enters these states',
-    'notify.page.event.completed': 'Completed',
-    'notify.page.event.approval': 'Waiting for approval',
-    'notify.page.event.question': 'Waiting for an answer',
-    'notify.page.event.planReview': 'Plan review',
-    'notify.page.presets': 'Skip sessions on these agent presets',
-    'notify.page.other': 'Other',
-    'notify.page.notifyForeground': 'Also notify while DSH is in the foreground',
-    'notify.page.showFirstLine': 'Show the first line of the reply in the notification',
-    'notify.page.showFirstLineHint': 'macOS Notification Center keeps the text of notifications.',
-    'notify.page.showFirstLineHintWindows': 'Windows keeps the text of notifications in notification center.',
-    'notify.page.permissionInfo': 'macOS asks for notification permission the first time. Change it in System Settings → Notifications → DeepSeek Harness.',
-    'notify.page.permissionInfoWindows': 'Change notification permission in Settings → System → Notifications. DeepSeek Harness is listed there only after it sends its first notification. With Do not disturb on, notifications go to notification center without popping up.',
+  const SHARED_EN = {
     'form.save': 'Save',
     'form.saving': 'Saving…',
     'form.saveFailed': 'Save failed: {message}',
     'form.readOnly': 'This deployment stores settings read-only.',
-    'notify.page.retry': 'Retry',
-    'notify.form.unavailable': 'Notification settings are unavailable',
-    'review.running': 'The session is running; roll back after it finishes. Comments can still be added; sent messages queue after this turn.',
-    'review.loading': 'Reading this turn’s changes…',
-    'review.missingTitle': "This turn's changes are no longer available",
-    'review.missingBody': "After DSH restarts or the session is unloaded, this turn's changes cannot be viewed or rolled back.",
-    'review.revertedStrip': 'Rolled back {what}',
-    'review.commentAt': 'Comment · line {line}',
-    'review.commentPlaceholder': 'e.g. validate on submit instead',
-    'review.commentAdd': 'Add comment',
-    'review.commentSave': 'Save',
-    'review.commentCancel': 'Cancel',
-    'review.commentEdit': 'Edit',
-    'review.commentDelete': 'Delete',
-    'review.selectLine': 'Select line {line}',
-    'review.commentAria': 'Add comment on line {line}',
-    'review.footerComments': '{n} comments',
-    'review.toDraft': 'Add to input',
-    'review.toDraftFailed': 'Could not add it to the input: a message is being sent. Try again shortly.',
-    'review.send': 'Send message',
-    'review.queueSend': 'Queue send',
-    'review.sendFailed': 'Send failed: {reason}',
-    'review.disconnected': 'the connection to DSH is down',
     'session.status.running': 'Running',
     'session.status.approval': 'Waiting for approval',
     'session.status.planReview': 'Plan awaiting review',
     'session.status.question': 'Waiting for answer',
-    'sessionTitle.retitle': 'Regenerate title',
   }
 
   // 占位符后面的数量词组。动词和代词要跟着数量一起变，长词组优先。
@@ -633,22 +521,1943 @@ window.__ModuleLoader__.load({
     }
   }
 
+  // ---- src/client/controls.js ----
+  /** 设置页同款下拉菜单，选择后恢复触发按钮焦点。触发按钮的读屏名称是设置名加当前选的值。 */
+  function WorkbenchSelect({ label, value, options, onChange, disabled = false }) {
+    const [open, setOpen] = useState(false)
+    const id = React.useId()
+    const valueId = `${id}-value`
+    return h(
+      'div',
+      { className: 'dwb-select-field' },
+      h('span', { id }, label),
+      h(ui.Menu, {
+        open: open && !disabled,
+        onClose: () => setOpen(false),
+        items: options,
+        selectedId: value,
+        onSelect: (next) => {
+          onChange(next)
+          setOpen(false)
+        },
+        portal: true,
+        autoFocus: true,
+        minWidthFromAnchor: true,
+        anchor: h(
+          'button',
+          {
+            type: 'button',
+            className: 'dwb-select-trigger',
+            'aria-labelledby': `${id} ${valueId}`,
+            'aria-haspopup': 'menu',
+            'aria-expanded': open && !disabled,
+            disabled,
+            onClick: () => setOpen((current) => !current),
+          },
+          h('span', { id: valueId }, options.find((option) => option.id === value)?.label ?? value),
+          h(ui.IconChevronDownOutlineRegular, { size: 16 }),
+        ),
+      }),
+    )
+  }
+
+  /** 复用对话日期模板；记录列表保留月日，时间与对话一样使用 24 小时制。 */
+  function workbenchClock(time, t, now = Date.now()) {
+    const date = new Date(time)
+    const params = { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() }
+    const day = t(
+      date.getFullYear() === new Date(now).getFullYear() ? 'clock.md' : 'clock.ymd',
+      params,
+    )
+    const clock = [date.getHours(), date.getMinutes()]
+      .map((value) => String(value).padStart(2, '0'))
+      .join(':')
+    return `${day} ${clock}`
+  }
+
+  /** 使用官方折叠行；Escape 收起当前区块并把焦点放回标题。 */
+  function WorkbenchDisclosure({ title, children, ...props }) {
+    const [open, setOpen] = useState(false)
+    const root = useRef(null)
+    return h(
+      'div',
+      {
+        ref: root,
+        onKeyDown: (event) => {
+          if (event.key !== 'Escape' || !open) return
+          event.stopPropagation()
+          setOpen(false)
+          root.current?.querySelector('[data-disclosure-row]')?.focus()
+        },
+      },
+      h(
+        ui.DisclosureRow,
+        {
+          ...props,
+          title,
+          icon: h(ui.IconChevronRightOutlineRegular, { size: 14 }),
+          open,
+          expandable: true,
+          expandOnRowClick: true,
+          onToggle: () => setOpen((current) => !current),
+        },
+        children,
+      ),
+    )
+  }
+
+  /**
+   * 工具行折叠时标题后面的部分，照 DSH 自己的工具行（rc.3 的 ToolRow、TeamCommandRow）：先一个读屏不念的
+   * 分隔点，再接摘要，摘要过长时省略号截断。摘要为空时整段不出，标题后面也不留分隔点。
+   * @param {unknown} summary 摘要：文字或元素。
+   * @param {{error?: boolean, suffix?: unknown}} [options] error 为真时摘要用出错的颜色；suffix 是摘要后面
+   *   不参与截断的元素（例如「打开」按钮）。
+   * @returns {unknown} 交给 ui.DisclosureRow 的 collapsedContent；摘要为空时是 undefined。
+   */
+  function toolRowSummary(summary, { error = false, suffix } = {}) {
+    if (summary === undefined || summary === null || summary === '') return undefined
+    return h(Fragment, null,
+      h('span', { className: 'dwb-row-sep', 'data-shimmer-decoration': true, 'aria-hidden': true }),
+      h('span', { className: 'dwb-row-summary', 'data-error': error ? '' : undefined }, summary),
+      suffix === undefined ? null : h('span', { className: 'dwb-row-suffix' }, suffix))
+  }
+
+  // ---- src/client/attention-model.js ----
+
+  /** Project only the interaction currently selected by the official Session status owner. */
+  function createAttentionStore(read, now = Date.now) {
+    let snapshot = { phase: 'loading', rows: [] }, tracked = new Map(), generation, established = false, suspended = false, order = 0
+    let unconfirmed = new Map()
+    const listeners = new Set()
+    const publish = (phase, rows) => {
+      const keys = ['id', 'key', 'kind', 'title', 'cwd', 'child', 'parentId', 'receivedAt', 'unconfirmed']
+      if (phase === snapshot.phase && rows.length === snapshot.rows.length
+        && rows.every((row, i) => keys.every(key => row[key] === snapshot.rows[i][key]))) return
+      snapshot = { phase, rows }
+      for (const listener of listeners) listener()
+    }
+    return {
+      getSnapshot: () => snapshot,
+      subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+      update: () => {
+        const value = read()
+        const connected = value.connected && value.generation !== undefined
+        if (!connected || !value.ready) {
+          if (established && !suspended) unconfirmed = new Map(snapshot.rows.map(row => [row.id, row]))
+          suspended = true
+          publish(!connected && established ? 'offline' : 'loading', snapshot.rows)
+          return
+        }
+        const baseline = !established || suspended || generation !== value.generation
+        if (baseline) { if (established && !suspended) unconfirmed = new Map(snapshot.rows.map(row => [row.id, row])); tracked = new Map(); order = 0 }
+        const synchronizing = baseline || unconfirmed.size > 0
+        const archived = new Set(value.archivedIds), next = new Map(), rows = []
+        const ids = new Set([...value.list.ids, ...value.statuses.keys()])
+        for (const id of ids) {
+          const pending = value.statuses.get(id)?.pendingInteraction
+          if (!pending || !['approval', 'question', 'plan-review'].includes(pending.kind) || archived.has(id)) continue
+          const entry = value.list.byId[id]
+          const address = !entry || entry.origin === 'subagent' ? value.addressFor(id) : undefined
+          const parentId = address?.parentSessionId ?? (entry?.origin === 'subagent' ? entry.parentSessionId : undefined)
+          const parent = parentId === undefined ? undefined : value.list.byId[parentId]
+          if (!entry && !parent || parentId !== undefined && archived.has(parentId)) continue
+          const previous = tracked.get(id)
+          const observation = previous?.key === pending.key ? previous : { key: pending.key, order: order++, receivedAt: synchronizing ? null : now() }
+          unconfirmed.delete(id)
+          next.set(id, observation)
+          rows.push({ id, key: pending.key, kind: pending.kind, title: entry?.displayTitle ?? null,
+            cwd: entry?.cwd ?? parent?.cwd ?? '', child: entry?.origin === 'subagent' || address !== undefined,
+            parentId, receivedAt: observation.receivedAt, order: observation.order })
+        }
+        rows.sort((left, right) => left.order - right.order)
+        tracked = next; generation = value.generation; established = true; suspended = false
+        for (const [id, old] of unconfirmed) {
+          if (archived.has(id) || old.parentId && archived.has(old.parentId) || !value.list.byId[id] && !(old.parentId && value.list.byId[old.parentId])) unconfirmed.delete(id)
+        }
+        publish(unconfirmed.size ? 'syncing' : 'ready', [...rows, ...[...unconfirmed.values()].map(row => ({ ...row, unconfirmed: true }))])
+      },
+    }
+  }
+
+  /** Filter without changing the official interaction order or unread marks. */
+  function attentionFilter(rows, { kind = 'all', query = '', childTitle = 'Subagent request' } = {}) {
+    const needle = query.trim().toLowerCase()
+    return rows.filter(row => (kind === 'all' || kind === row.kind)
+      && organizeSearchMatch(row.title ?? (row.child ? childTitle : ''), row.cwd, needle))
+  }
+
+  /** Choose the next still-pending visible Session; unknown or disconnected state cannot navigate. */
+  function attentionNext(snapshot, currentId, filter) {
+    if (snapshot.phase !== 'ready' && snapshot.phase !== 'syncing') return undefined
+    const rows = attentionFilter(snapshot.rows, filter).filter(row => !row.unconfirmed)
+    return rows[(rows.findIndex(row => row.id === currentId) + 1) % rows.length]?.id
+  }
+
+  /** Dictionary key for why attentionNext found nothing; a state that is not ready never claims the list is empty. */
+  function attentionNextNotice(snapshot) {
+    if (snapshot.phase !== 'ready') return 'attention.unavailable'
+    return snapshot.rows.length ? 'attention.noMatch' : 'attention.empty'
+  }
+
+  // ---- src/client/attention.js ----
+
+  const ATTENTION_INJECT = ['connection', 'workspaces', 'shortcuts', 'uiWorkspace', 'conversation']
+  const ATTENTION_ZH = {
+    'attention.syncing': '连接已恢复，部分旧请求的状态尚待确认。可重新加载页面重新读取。', 'attention.unknown': '状态未知', 'attention.unknownCount': '待确认', 'attention.reload': '重新加载页面',
+    'attention.nextShortcut': '下一个待处理的会话',
+    'attention.empty': '当前没有需要处理的会话。', 'attention.noMatch': '无匹配会话',
+    'attention.loading': '正在读取…', 'attention.offline': '连接已中断，显示上次收到的状态。重新连接后才能打开会话。',
+    'attention.child': '子智能体请求', 'attention.timeHint': '收到时间只表示本次连接首次看到请求的时刻；连接前已存在的请求不显示时间。',
+    'attention.unavailable': '请求已解除或连接不可用，请查看最新列表。',
+  }
+  const ATTENTION_EN = {
+    'attention.syncing': 'Connected. Some previous requests are not confirmed yet. Reload the page to read them again.', 'attention.unknown': 'Unknown status', 'attention.unknownCount': 'Unconfirmed', 'attention.reload': 'Reload page',
+    'attention.nextShortcut': 'Next session needing your action',
+    'attention.empty': 'No sessions need your action.', 'attention.noMatch': 'No matching sessions',
+    'attention.loading': 'Reading…', 'attention.offline': 'Disconnected. Showing the last received state. Reconnect to open sessions.',
+    'attention.child': 'Subagent request', 'attention.timeHint': 'Received at is when this connection first observed the request. Requests already pending on connection have no timestamp.',
+    'attention.unavailable': 'The request was resolved or the connection is unavailable. Check the latest list.',
+  }
+
+  /** Subscribe to official stores only; no polling, log reads, new tools or answering capability. */
+  function applyAttention(app) {
+    const { ctx, t } = app
+    let observedGeneration = ctx.connection.generation.getSnapshot(), listGeneration = observedGeneration, active = true
+    const store = createAttentionStore(() => ({
+      connected: ctx.connection.state.getSnapshot() === 'connected', generation: ctx.connection.generation.getSnapshot(),
+      ready: listGeneration === ctx.connection.generation.getSnapshot() && ctx.sessions.list.getSnapshot().phase === 'ready' && ctx.workspaces.list.getSnapshot().phase === 'ready',
+      list: ctx.sessions.list.getSnapshot(), statuses: ctx.uiSession.sessionStatus.getSnapshot(),
+      archivedIds: ctx.workspaces.list.getSnapshot().archivedSessionIds, addressFor: id => ctx.sessions.subagentAddress(id),
+    }))
+    let activeFilter = { kind: 'all', query: '' }
+    const inform = key => {
+      const id = mainViewSessionId(ctx.sessions.list.getSnapshot().byId), binding = id && ctx.sessions.binding(id)
+      if (binding) ctx.conversation.input.for(binding.ctx).notify('info', t(key))
+    }
+    const open = id => {
+      const key = store.getSnapshot().rows.find(row => row.id === id)?.key
+      store.update()
+      const { phase, rows } = store.getSnapshot()
+      if (['ready', 'syncing'].includes(phase) && rows.some(row => row.id === id && row.key === key && !row.unconfirmed)) ctx.uiWorkspace.openSession(id)
+      else inform('attention.unavailable')
+    }
+    const next = () => {
+      store.update()
+      const id = attentionNext(store.getSnapshot(), mainViewSessionId(ctx.sessions.list.getSnapshot().byId), { ...activeFilter, childTitle: t('attention.child') })
+      if (id) open(id); else inform(attentionNextNotice(store.getSnapshot()))
+    }
+    const disposers = [() => { active = false }]
+    const update = () => {
+      const generation = ctx.connection.generation.getSnapshot()
+      if (generation && generation !== observedGeneration) {
+        observedGeneration = generation; listGeneration = undefined
+        // The list baseline is reusable, but it does not certify pending-domain completeness.
+        void ctx.sessions.refresh().then(() => { if (active && ctx.connection.generation.getSnapshot() === generation) { listGeneration = generation; store.update() } }).catch(() => { /* Keep loading when the official baseline read failed. */ })
+      }
+      store.update()
+    }
+    for (const source of [ctx.sessions.list, ctx.workspaces.list, ctx.uiSession.sessionStatus, ctx.connection.state, ctx.connection.generation]) {
+      disposers.push(ctx.effect(() => source.subscribe(update), '@miint-sunny/dsh-workbench/attention: official state'))
+    }
+    store.update()
+    disposers.push(registerOrganizeFilter({
+      id: 'attention',
+      store,
+      get childTitle() { return t('attention.child') },
+      setOrganizerFilter: ({ active, query }) => { activeFilter = { kind: 'all', query: active ? query : '' } },
+    }))
+    disposers.push(ctx.effect(() => ctx.shortcuts.register({ id: 'dsh-workbench.attention.next', label: () => t('attention.nextShortcut'), aliases: [],
+      // 官方注册时把全部平台的默认键都查一遍，查不过就抛错，所以只声明桌面端的这两个。
+      // ⌥⌘A 留给归档，这里用 ⇧⌘J（Windows 上 Ctrl+Shift+J）。
+      defaults: {
+        'desktop:macos': { code: 'KeyJ', modifiers: ['primary', 'shift'] },
+        'desktop:windows': { code: 'KeyJ', modifiers: ['primary', 'shift'] },
+      }, regions: ['page', 'editable'], modals: [],
+      resolve: context => context.modal != null && context.modal !== 'sidebar' ? { status: 'pass' } : { status: 'handled', run: next },
+    }), '@miint-sunny/dsh-workbench/attention: shortcut'))
+    return () => { for (const dispose of disposers.reverse()) dispose() }
+  }
+
+  defineFeature('attention', { inject: ATTENTION_INJECT, zh: ATTENTION_ZH, en: ATTENTION_EN, mount: applyAttention })
+
+  // ---- src/client/command-palette-model.js ----
+
+  /** 只缓存显示所需的字段。目录快照改变时，未变化的行仍可沿用检索文本和渲染结果。 */
+  function paletteSessionRows(sessions, archivedIds, statusOf = row => row.status, previous = new Map()) {
+    const archived = new Set(archivedIds)
+    const rows = []
+    for (const row of sessions) {
+      if (row.origin === 'subagent' || row.origin === 'side' || row.blank || archived.has(row.id)) continue
+      const cached = previous.get(row.id)
+      const status = statusOf(row), updatedAt = row.updatedAt ?? 0, search = row.cwd ?? ''
+      rows.push(cached && cached.status === status && cached.updatedAt === updatedAt && cached.label === row.displayTitle && cached.search === search
+        ? cached
+        : { id: 'session:' + row.id, kind: 'session', name: row.id, label: row.displayTitle,
+          updatedAt, status, detail: sessionWorkspaceName(search), search })
+    }
+    return rows
+  }
+
+  /** Build a directory without retaining or opening any session. */
+  function paletteItems({
+    commands = [],
+    sessions = [],
+    archivedIds = [],
+    sessionRows,
+    actions = [],
+    rightEntries = [],
+    panels = [],
+    hasSession = true,
+  }) {
+    return [
+      ...(hasSession ? commands : []).map((row) => ({
+        id: `command:${row.name}`,
+        kind: 'command',
+        name: row.name,
+        label: row.label ?? `/${row.name}`,
+        detail: row.description ?? '',
+      })),
+      ...(sessionRows ?? paletteSessionRows(sessions, archivedIds)),
+      ...actions
+        .filter((row) => hasSession || !row.requiresSession)
+        .map((row) => ({
+          ...row,
+          id: `action:${row.id}`,
+          name: row.id,
+          kind: 'action',
+          detail: row.detail ?? '',
+        })),
+      ...(hasSession ? rightEntries : []).map((row) => ({
+        ...row,
+        id: `right:${row.providerId}:${row.id}`,
+        kind: 'right',
+        name: row.kind,
+        detail: row.detail ?? '',
+      })),
+      ...panels.map((row) => ({
+        ...row,
+        id: `panel:${row.id}`,
+        kind: 'panel',
+        name: row.id,
+        detail: row.detail ?? '',
+      })),
+    ]
+  }
+
+  const PALETTE_GROUP_ORDER = ['session', 'action', 'right', 'panel', 'command']
+  const PALETTE_FILTERS = ['all', 'session', 'action', 'interface', 'command', 'shortcut']
+
+  /**
+   * The shortcut tab lists every command, then the read-only fixed keys. Held modifiers narrow to the rows
+   * that use them; a pressed combination narrows to its matches.
+   */
+  function paletteShortcutItems(catalog, fixed, captured, held) {
+    const rows = [
+      ...catalog.map((shortcut) => ({ shortcut, fixed: false })),
+      ...fixed.map((shortcut) => ({ shortcut, fixed: true })),
+    ]
+    if (held) return rows.filter(({ shortcut }) => held.every((key) => shortcut.keys?.includes(key))).map(paletteShortcutRow)
+    if (!captured) return rows.map(paletteShortcutRow)
+    const conflicts = new Set(captured.conflicts)
+    return rows.filter(({ shortcut }) => conflicts.has(shortcut.id)).map(paletteShortcutRow)
+  }
+
+  /** Commands a text search in the overview can also run: those not already listed as an action or a sidebar entry. */
+  function paletteSearchableCommands(catalog, items) {
+    const listed = new Set(items.flatMap((row) => (row.shortcut ? [row.shortcut.id] : [])))
+    return catalog.filter((row) => !listed.has(row.id)).map((shortcut) => paletteShortcutRow({ shortcut, fixed: false }))
+  }
+
+  function paletteShortcutRow({ shortcut, fixed }) {
+    return { id: `shortcut:${shortcut.id}`, name: shortcut.id, label: shortcut.label,
+      kind: 'shortcut', detail: '', shortcut, fixed }
+  }
+
+  /**
+   * What a key means while the shortcut tab listens for keys. Tab, Enter and the arrows still move through the
+   * list and Esc stops listening. Every other key is a query, and a modifier on its own reports what is held.
+   */
+  function paletteKeyCapture(event) {
+    const { key, code, ctrlKey, altKey, shiftKey, metaKey } = event
+    if (event.isComposing || event.keyCode === 229 || !code || key === 'AltGraph' || key === 'Process') return { type: 'pass' }
+    const modifiers = [ctrlKey && 'control', altKey && 'alt', shiftKey && 'shift', metaKey && 'meta'].filter(Boolean)
+    if (['Control', 'Alt', 'Shift', 'Meta'].includes(key) || /^(Control|Alt|Shift|Meta)(Left|Right)$/u.test(code)) {
+      return { type: 'modifier', modifiers }
+    }
+    if (!ctrlKey && !altKey && !metaKey) {
+      if (key === 'Escape') return { type: 'exit' }
+      if (key === 'Tab' || !shiftKey && ['Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(key)) {
+        return { type: 'pass' }
+      }
+    }
+    return { type: 'binding', binding: { code, modifiers } }
+  }
+
+  /** DSH 0.2.2-rc.1 exposes native menu invocation on the registry. */
+  function paletteShortcutInvocation(shortcuts, id, context) {
+    const registry = shortcuts.registry
+    const owner = typeof shortcuts.invoke === 'function' ? shortcuts : registry
+    const command = registry?.commands?.get?.(id)
+    if (typeof owner?.invoke !== 'function' || owner === registry && !command) return {}
+    if (command) {
+      if (context.modal !== null && !command.modals.includes(context.modal)) return {}
+      const resolution = command.resolve({ ...context, source: 'menu' })
+      if (resolution.status !== 'handled') {
+        return { reason: /^[a-z-]+$/u.test(resolution.reason ?? '') ? undefined : resolution.reason }
+      }
+    }
+    return { run: () => owner.invoke(id, context) }
+  }
+
+  /** The official shortcut window searches aliases and the key combination; rows here match the same way. */
+  function paletteShortcutNames(shortcut) {
+    if (!shortcut) return []
+    const keys = (shortcut.keys ?? []).filter((key) => key !== '+')
+    const aria = shortcut.aria?.replace('Meta', 'Cmd')
+    return [
+      ...(shortcut.aliases ?? []),
+      ...(keys.length ? [keys.join('+'), keys.join('')] : []),
+      ...(aria ? [aria, aria.replaceAll('+', '')] : []),
+    ]
+  }
+
+  const paletteSearchIndex = new WeakMap()
+
+  function paletteSearchText(row) {
+    let found = paletteSearchIndex.get(row)
+    if (!found) {
+      const names = [row.label, ...(row.kind === 'command' ? [row.name] : []), ...paletteShortcutNames(row.shortcut)]
+        .map(value => value.toLocaleLowerCase())
+      found = {
+        names, words: names.flatMap(name => name.split(/[\s/\\._:+-]+/)),
+        detail: (row.detail + ' ' + (row.search ?? '')).toLocaleLowerCase(),
+      }
+      paletteSearchIndex.set(row, found)
+    }
+    return found
+  }
+
+  /** Rank names before words, substrings, and explanatory text. */
+  function paletteMatchRank(row, needle) {
+    const { names, words, detail } = paletteSearchText(row)
+    if (names.some(name => name.startsWith(needle))) return 0
+    if (words.some(word => word.startsWith(needle))) return 1
+    if (names.some(name => name.includes(needle))) return 2
+    return detail.includes(needle) ? 3 : Infinity
+  }
+
+  /** Filter and rank the already loaded directory; a slash always narrows to commands. */
+  function paletteFilter(items, query, kind = 'all') {
+    const slash = kind !== 'shortcut' && query.trimStart().startsWith('/')
+    const needle = (slash ? query.trimStart().slice(1) : query).trim().toLocaleLowerCase()
+    const accepted = slash ? 'command' : kind
+    return items
+      .filter(
+        (row) =>
+          (accepted === 'all' && (needle !== '' || row.kind !== 'shortcut')) ||
+          row.kind === accepted ||
+          (accepted === 'interface' && ['right', 'panel'].includes(row.kind)),
+      )
+      .map((row, index) => ({ row, index, rank: needle ? paletteMatchRank(row, needle) : 0 }))
+      .filter((match) => Number.isFinite(match.rank))
+      .sort(
+        (a, b) =>
+          (kind === 'shortcut' ? Boolean(b.row.shortcut.keys?.length) - Boolean(a.row.shortcut.keys?.length) : 0) ||
+          a.rank - b.rank ||
+          (a.row.kind === 'session' && b.row.kind === 'session'
+            ? b.row.updatedAt - a.row.updatedAt
+            : 0) ||
+          (!needle
+            ? PALETTE_GROUP_ORDER.indexOf(a.row.kind) - PALETTE_GROUP_ORDER.indexOf(b.row.kind)
+            : 0) ||
+          a.index - b.index,
+      )
+      .map((match) => match.row)
+  }
+
+  const PALETTE_GROUP_LIMIT = 5
+  const PALETTE_ROW_HEIGHT = 34
+  const PALETTE_LIST_PADDING = 12
+  const PALETTE_LIST_MAX_HEIGHT = 430
+  const PALETTE_LIST_VIEWPORT_SHARE = 0.52
+
+  /** Rows that fit the result list at this window height. Matches `.dwb-cmd-results`. */
+  function paletteCapacity(windowHeight) {
+    const height = Math.min(windowHeight * PALETTE_LIST_VIEWPORT_SHARE, PALETTE_LIST_MAX_HEIGHT)
+    return Math.floor((height - PALETTE_LIST_PADDING) / PALETTE_ROW_HEIGHT)
+  }
+
+  /** Give unused rows to the first groups that still hide some. A title or a more button costs one row. */
+  function fillPaletteGroups(groups, capacity) {
+    const cost = (group) => 1 + group.items.length + (group.items.length < group.rows.length ? 1 : 0)
+    let spare = capacity - groups.reduce((sum, group) => sum + cost(group), 0)
+    for (const group of groups) {
+      if (spare <= 0) return
+      const hidden = group.rows.length - group.items.length
+      if (hidden === 0) continue
+      const added = Math.min(spare, hidden)
+      group.items = group.rows.slice(0, group.items.length + added)
+      spare += added === hidden ? 1 - added : -added
+    }
+  }
+
+  /**
+   * Exact leading names break ties between groups; each group retains its own ranking and expansion.
+   * Only the overview limits groups; a filter or a slash query shows one kind, so every match is listed.
+   */
+  function paletteGroups(items, query, kind = 'all', expanded = new Set(), capacity = 0) {
+    const groups = new Map()
+    const overview = kind === 'all' && !query.trimStart().startsWith('/')
+    for (const row of paletteFilter(items, query, kind)) {
+      if (!groups.has(row.kind)) groups.set(row.kind, { id: row.kind, rows: [], items: [], total: 0 })
+      const group = groups.get(row.kind)
+      group.total++
+      group.rows.push(row)
+      if (!overview || expanded.has(row.kind) || group.items.length < PALETTE_GROUP_LIMIT) group.items.push(row)
+    }
+    const result = [...groups.values()]
+    const needle = query.trim().replace(/^\//, '').toLocaleLowerCase()
+    if (needle) {
+      result.sort((a, b) =>
+        paletteMatchRank(a.items[0], needle) - paletteMatchRank(b.items[0], needle)
+        || Number(paletteSearchText(b.items[0]).names.includes(needle))
+          - Number(paletteSearchText(a.items[0]).names.includes(needle)))
+    }
+    fillPaletteGroups(result, result.length === 1 ? Infinity : capacity)
+    return result.map(({ rows: _rows, ...group }) => group)
+  }
+
+  /** Opening an unfiltered palette selects New session without waiting for command discovery. */
+  function paletteDefaultSelection(groups, query, kind) {
+    const rows = groups.flatMap((group) => group.items)
+    if (
+      !query.trim() &&
+      ['all', 'action'].includes(kind) &&
+      rows.some((row) => row.id === 'action:session.new')
+    )
+      return 'action:session.new'
+    return rows[0]?.id
+  }
+
+  /** Own one open directory generation and its optional native recording session. */
+  function createPaletteController(deps) {
+    let state = {
+      open: false,
+      items: [],
+      shortcuts: [],
+      fixed: [],
+      kind: 'all',
+      recording: false,
+      captured: undefined,
+      held: undefined,
+      loading: false,
+      error: false,
+      notice: undefined,
+      noticeDetail: undefined,
+      hasSession: false,
+    }
+    let generation = 0,
+      request,
+      target,
+      commands = [],
+      stopWatching,
+      stopFixed
+    let recordingQueue = Promise.resolve(), recordingRevision = 0
+    const listeners = new Set()
+    const publish = (patch) => {
+      state = { ...state, ...('notice' in patch ? { noticeDetail: undefined } : {}), ...patch }
+      for (const listener of listeners) listener()
+    }
+    const sameTarget = () => {
+      const current = deps.target()
+      return current?.id === target?.id && current?.binding === target?.binding
+    }
+    const entries = () => {
+      const { shortcuts = [], ...source } = deps.entries()
+      return { shortcuts, items: paletteItems({ ...source, commands, hasSession: target !== undefined }) }
+    }
+    const captureBinding = (input) => {
+      if (!state.recording) return
+      try {
+        const { keys, conflicts } = deps.describeBinding(input)
+        publish({ captured: { input, keys, conflicts }, held: undefined, notice: undefined })
+      } catch {
+        publish({ notice: 'shortcutCaptureFailed' })
+      }
+    }
+    /** Keys come from the official formatter: it labels the modifiers of any binding, so the letter is dropped. */
+    const holdModifiers = (modifiers) => {
+      if (!state.recording || !modifiers.length && !state.held) return
+      try {
+        publish({ held: modifiers.length ? deps.describeBinding({ code: 'KeyA', modifiers }).keys.slice(0, -1) : undefined })
+      } catch {
+        publish({ held: undefined })
+      }
+    }
+    const setRecording = (value) => {
+      if (value === state.recording || value && (!state.open || state.kind !== 'shortcut')) return
+      const stamp = ++recordingRevision
+      recordingQueue = recordingQueue.then(() => deps.recording(value)).catch((error) => {
+        deps.recordingError?.(error)
+        if (stamp !== recordingRevision || !state.open) return
+        if (value) setRecording(false)
+        publish({ notice: 'shortcutRecordingFailed' })
+      })
+      publish({ recording: value, captured: undefined, held: undefined, notice: undefined })
+    }
+    const watchFixedShortcuts = (active) => {
+      stopFixed?.()
+      stopFixed = active ? deps.watchFixedShortcuts?.(() => {
+        publish({ fixed: deps.fixedShortcuts?.() ?? [] })
+        if (state.captured) captureBinding(state.captured.input)
+      }) : undefined
+      publish({ fixed: active ? deps.fixedShortcuts?.() ?? [] : [] })
+    }
+    const close = () => {
+      generation++
+      request?.abort()
+      stopWatching?.()
+      stopWatching = undefined
+      commands = []
+      setRecording(false)
+      watchFixedShortcuts(false)
+      publish({ open: false, items: [], shortcuts: [], loading: false, error: false, notice: undefined })
+    }
+    const open = async () => {
+      request?.abort()
+      request = new AbortController()
+      const signal = request.signal,
+        stamp = ++generation
+      target = deps.target()
+      commands = []
+      publish({
+        open: true,
+        ...entries(),
+        kind: state.open ? state.kind : 'all',
+        loading: target !== undefined,
+        error: false,
+        notice: undefined,
+        hasSession: target !== undefined,
+      })
+      if (!stopWatching && deps.watch)
+        stopWatching = deps.watch(
+          () => controller.refresh(),
+          () => {
+            void open()
+          },
+          close,
+        )
+      if (target === undefined) return
+      try {
+        const result = await deps.commands(target, signal)
+        if (stamp !== generation || signal.aborted || !sameTarget()) return
+        commands = result
+        publish({ items: [...paletteItems({ commands }), ...state.items], loading: false })
+      } catch {
+        if (stamp === generation && !signal.aborted) publish({ loading: false, error: true })
+      }
+    }
+    const controller = {
+      getSnapshot: () => state,
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      open,
+      close,
+      toggle: () => (state.open ? close() : open()),
+      setKind: (kind) => {
+        if (kind === state.kind) return
+        setRecording(false)
+        publish({ kind, notice: undefined })
+        watchFixedShortcuts(kind === 'shortcut')
+      },
+      setRecording,
+      captureBinding,
+      holdModifiers,
+      compose: (text) => {
+        if (!state.open || !text.trim()) return
+        close()
+        deps.startSession(text)
+      },
+      refresh: () => {
+        if (!state.open) return
+        if (!sameTarget()) {
+          void open()
+          return
+        }
+        const next = entries()
+        const input = next.shortcuts !== state.shortcuts ? state.captured?.input : undefined
+        publish(next)
+        if (input) captureBinding(input)
+      },
+      choose: async (id) => {
+        if (!state.open) return
+        const index = entries()
+        const rows = state.kind === 'shortcut'
+          ? paletteShortcutItems(index.shortcuts, state.fixed)
+          : [...index.items, ...paletteSearchableCommands(index.shortcuts, index.items)]
+        const row = rows.find((item) => item.id === id)
+        if (row === undefined) {
+          publish({ notice: 'unavailable' })
+          return
+        }
+        const sideChat = row.kind === 'right' && row.name === 'sidechat'
+        if (sideChat && (!sameTarget() || !target)) {
+          publish({ notice: 'target' })
+          return
+        }
+        if (row.kind === 'shortcut' || sideChat) {
+          if (row.fixed) {
+            publish({ notice: 'shortcutFixed' })
+            return
+          }
+          let stamp = generation
+          try {
+            const invocation = deps.shortcutInvocation(sideChat ? 'sidechat.new' : row.name)
+            if (!invocation.run) {
+              publish({ notice: 'shortcutUnavailable', noticeDetail: invocation.reason })
+              return
+            }
+            close()
+            stamp = generation
+            // Closing hands focus back to where the palette opened from. Wait for that, or a command that focuses its own field loses it.
+            await deps.afterClose?.()
+            if (stamp !== generation || (sideChat && !sameTarget())) return
+            if (await invocation.run() === false) throw new Error('shortcut not invoked')
+          } catch {
+            if (stamp !== generation) return
+            if (!state.open) {
+              void open()
+              controller.setKind('shortcut')
+            }
+            publish({ notice: 'shortcutUnavailable' })
+          }
+          return
+        }
+        if (row.kind === 'session') {
+          close()
+          deps.openSession(row.name)
+          return
+        }
+        if (row.kind === 'action') {
+          if (row.requiresSession && (!sameTarget() || target === undefined)) {
+            publish({ notice: 'target' })
+            return
+          }
+          close()
+          deps.openAction(row.name)
+          return
+        }
+        if (row.kind === 'panel') {
+          close()
+          deps.openPanel(row.name)
+          return
+        }
+        if (row.kind === 'right') {
+          if (!sameTarget() || target === undefined) {
+            publish({ notice: 'target' })
+            return
+          }
+          close()
+          deps.openRight(row.name)
+          return
+        }
+        if (!sameTarget() || target === undefined) {
+          publish({ notice: 'target' })
+          return
+        }
+        if (state.loading) return
+        const stamp = generation,
+          selected = target,
+          signal = request.signal
+        publish({ loading: true, notice: undefined })
+        try {
+          const available = await deps.commands(selected, signal)
+          if (stamp !== generation || signal.aborted) return
+          if (!sameTarget()) {
+            publish({ loading: false, notice: 'target' })
+            return
+          }
+          if (deps.target().running) {
+            publish({ loading: false, notice: 'running' })
+            return
+          }
+          if (!available.some((item) => item.name === row.name)) {
+            publish({ loading: false, notice: 'unavailable' })
+            return
+          }
+          const input = deps.input(selected),
+            snapshot = input.state.getSnapshot()
+          if (
+            snapshot.phase !== 'plain' ||
+            snapshot.draft !== '' ||
+            snapshot.attachmentIds.length ||
+            snapshot.occurrences.length
+          ) {
+            publish({ loading: false, notice: 'draft' })
+            return
+          }
+          close()
+          const closedGeneration = generation
+          if (
+            !(await deps.focusInput(selected, input)) ||
+            generation !== closedGeneration ||
+            !sameTarget()
+          )
+            return
+          const fresh = input.state.getSnapshot()
+          if (
+            deps.target().running ||
+            fresh.phase !== 'plain' ||
+            fresh.draft !== '' ||
+            fresh.attachmentIds.length ||
+            fresh.occurrences.length
+          ) {
+            deps.refused(input, 'draft')
+            return
+          }
+          // Focus restoration must finish before setting the draft, or it restores the old caret at zero.
+          input.actions.setDraft(`/${row.name}`)
+        } catch {
+          if (stamp === generation && !signal.aborted) publish({ loading: false, error: true })
+        }
+      },
+    }
+    return controller
+  }
+
+  /** Terminal input and unrelated modals keep their keys even when Desktop dispatch bypasses region filtering. */
+  function paletteShortcutEnabled({ region, modal, ownDialog }, open, recording = false) {
+    return !recording && region !== 'terminal' && (modal == null || modal === 'sidebar' || (open && ownDialog))
+  }
+
+  /** A persisted blank draft is not an opened conversation, even while the composer retains it. */
+  function paletteHasMainSession(entry) {
+    return entry !== undefined && entry.blank !== true && entry.retainedBy?.mainView > 0
+  }
+
+  // ---- src/client/command-palette.js ----
+
+  const PALETTE_INJECT = [
+    'shortcuts',
+    'commandUi',
+    'conversation',
+    'workspaces',
+    'layout',
+    'uiWorkspace',
+    'sidebarRight',
+    'sidebarRightTabs',
+  ]
+  const PALETTE_ZH = {
+    'palette.title': '命令面板',
+    'palette.search': '搜索',
+    'palette.placeholder': '搜索会话、操作和命令',
+    'palette.close': '关闭',
+    'palette.all': '全部',
+    'palette.command': '命令',
+    'palette.session': '会话',
+    'palette.action': '操作',
+    'palette.interface': '界面',
+    'palette.recent': '最近更新',
+    'palette.right': '右侧栏',
+    'palette.panel': '侧栏',
+    'palette.loading': '正在读取…',
+    'palette.error': '命令读取失败，可以重试；其他组仍可使用。',
+    'palette.retry': '重试',
+    'palette.empty': '无匹配结果',
+    'palette.clear': '清除搜索',
+    'palette.draft': '输入框已有内容或正在处理输入，请先处理草稿和附件。',
+    'palette.target': '当前会话已变化，请重新选择。',
+    'palette.unavailable': '此入口已不可用，请重新选择。',
+    'palette.running': '会话正在运行，请结束后再添加命令。',
+    'palette.more': '显示全部 {n} 项',
+    'palette.select': '选择',
+    'palette.open': '打开',
+    'palette.execute': '执行',
+    'palette.compose': '新建会话',
+    'palette.insert': '添加到输入框',
+    'palette.openRight': '在右侧栏打开',
+    'palette.noSession': '打开会话后才能使用右侧栏和命令。',
+    'palette.shortcut': '快捷键',
+    'palette.shortcutSearch': '搜索快捷键',
+    'palette.shortcutPress': '按下快捷键',
+    'palette.shortcutByKeys': '按键搜索',
+    'palette.shortcutExit': '退出按键搜索',
+    'palette.shortcutEdit': '编辑快捷键',
+    'palette.shortcutUnbound': '暂无快捷键',
+    'palette.shortcutEmpty': '没有命令使用此组合',
+    'palette.shortcutUnavailable': '无法执行此快捷键命令。',
+    'palette.shortcutFixed': '请在对应界面按下此快捷键。',
+    'palette.shortcutCaptureFailed': '无法读取此组合，请重新按下。',
+    'palette.shortcutRecordingFailed': '无法按键搜索，请重试。',
+  }
+  const PALETTE_EN = {
+    'palette.title': 'Command palette',
+    'palette.search': 'Search',
+    'palette.placeholder': 'Search sessions, actions, and commands',
+    'palette.close': 'Close',
+    'palette.all': 'All',
+    'palette.command': 'Commands',
+    'palette.session': 'Sessions',
+    'palette.action': 'Actions',
+    'palette.interface': 'Interface',
+    'palette.recent': 'Recently updated',
+    'palette.right': 'Right sidebar',
+    'palette.panel': 'Sidebar',
+    'palette.loading': 'Reading…',
+    'palette.error': 'Commands could not be loaded. Retry, or use the other groups.',
+    'palette.retry': 'Retry',
+    'palette.empty': 'No matching results',
+    'palette.clear': 'Clear search',
+    'palette.draft':
+      'The composer has content or is processing input. Finish the draft and attachments first.',
+    'palette.target': 'The current session changed. Select an item again.',
+    'palette.unavailable': 'This entry is no longer available. Select another item.',
+    'palette.running': 'The session is running. Wait for it to finish before adding a command.',
+    'palette.more': 'Show all {n} items',
+    'palette.select': 'Select',
+    'palette.open': 'Open',
+    'palette.execute': 'Execute',
+    'palette.compose': 'New session',
+    'palette.insert': 'Add to composer',
+    'palette.openRight': 'Open in right sidebar',
+    'palette.noSession': 'Open a session to use its right sidebar and commands.',
+    'palette.shortcut': 'Shortcuts',
+    'palette.shortcutSearch': 'Search shortcuts',
+    'palette.shortcutPress': 'Press a shortcut',
+    'palette.shortcutByKeys': 'Search by keystrokes',
+    'palette.shortcutExit': 'Exit keystroke search',
+    'palette.shortcutEdit': 'Edit shortcuts',
+    'palette.shortcutUnbound': 'No shortcut',
+    'palette.shortcutEmpty': 'No command uses this combination',
+    'palette.shortcutUnavailable': 'This shortcut command could not be run.',
+    'palette.shortcutFixed': 'Press this shortcut in its original view.',
+    'palette.shortcutCaptureFailed': 'Could not read this combination. Press it again.',
+    'palette.shortcutRecordingFailed': 'Could not listen for shortcuts. Try again.',
+  }
+  const PALETTE_RIGHT_ICONS = {
+    files: 'IconFolderOpenOutlineRegular', git: 'IconBranchOutlineRegular', browser: 'IconGlobeOutlineRegular', terminal: 'IconCodeOutlineRegular',
+    subagent: 'IconChecklistOutlineRegular', sidechat: 'IconQueueOutlineRegular',
+    wbcontext: 'IconContextInjectionOutlineRegular', 'session-inspector-log': 'IconDataOutlineRegular',
+    wbmcp: 'IconCordisPluginOutlineRegular', wbrules: 'IconShieldOutlineRegular',
+  }
+  const PALETTE_PANEL_ICONS = {
+    'dsh-one-whale/main': 'FishLogo',
+    plugins: 'IconCordisPluginOutlineRegular',
+    schedules: 'IconClockOutlineRegular',
+    'dsh-workbench-organize': 'IconFlatListOutlineRegular',
+    'dsh-workbench-pages': 'IconGlobeOutlineRegular',
+    'dsh-workbench-usage': 'IconDataOutlineRegular',
+  }
+
+  function paletteIcon(row) {
+    if (row.kind === 'command') return ui.IconChecklistOutlineRegular
+    if (row.kind === 'session') return ui.IconQueueOutlineRegular
+    if (row.kind === 'action')
+      return row.name === 'session.new'
+        ? ui.IconNewChatOutlineRegular
+        : ui.IconPanelLeftOutlineRegular
+    if (row.kind === 'shortcut') return ui.IconPlayOutlineRegular
+    if (row.kind === 'right')
+      return ui[PALETTE_RIGHT_ICONS[row.name]] ?? row.icon ?? ui.IconCordisPluginOutlineRegular
+    return ui[PALETTE_PANEL_ICONS[row.name]] ?? ui.IconCordisPluginOutlineRegular
+  }
+
+  function paletteActionLabel(row, t) {
+    if (row?.kind === 'shortcut') return t('palette.execute')
+    if (row?.kind === 'command') return t('palette.insert')
+    if (row?.kind === 'right') return t('palette.openRight')
+    if (row?.kind === 'action')
+      return t(row.name === 'session.new' ? 'palette.compose' : 'palette.execute')
+    return t('palette.open')
+  }
+
+  // dsh-ui-guard: DSH 没有键盘图标。线条照它的图标：16×16、1 px、currentColor。
+  const PaletteKeyboardIcon = () => h(
+    'svg',
+    { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1, strokeLinecap: 'round', 'aria-hidden': true },
+    h('rect', { x: 1.5, y: 3.5, width: 13, height: 9, rx: 2 }),
+    h('path', { d: 'M4.25 6.25h.01M6.75 6.25h.01M9.25 6.25h.01M11.75 6.25h.01M5.5 9.75h5' }),
+  )
+
+  function PaletteResultRow({ row, index, selected, shortcut, disabled, point, controller, t }) {
+    const metadata = (row) => {
+      if (row.kind === 'session') {
+        if (row.status) return h('span', { className: 'dwb-cmd-meta dwb-cmd-waiting' }, t(row.status))
+        const time = organizeTimeParts(row.updatedAt, Date.now())
+        return h(
+          'span',
+          { className: 'dwb-cmd-meta' },
+          time.kind === 'today'
+            ? `${time.hh}:${time.mm}`
+            : time.kind === 'yesterday'
+              ? t('organize.time.yesterday')
+              : t('organize.time.date', { month: time.month, day: time.day }),
+        )
+      }
+      if (row.kind === 'command') return h('span', { className: 'dwb-cmd-meta' }, `/${row.name}`)
+      if (row.shortcut?.keys?.length) {
+        return h(ui.ShortcutKeys, { keys: row.shortcut.keys, className: 'dwb-cmd-meta' })
+      }
+      return row.kind === 'shortcut'
+        ? h('span', { className: 'dwb-cmd-meta' }, t('palette.shortcutUnbound'))
+        : null
+    }
+    return h(
+      ui.Button,
+      {
+        id: `dwb-cmd-result-${index}`,
+        variant: 'ghost',
+        type: 'button',
+        role: 'option',
+        tabIndex: -1,
+        'aria-selected': selected,
+        'data-dwb-cmd-id': row.id,
+        className: 'dwb-cmd-row',
+        disabled,
+        onMouseMove: () => {
+          if (selected) return
+          point(row.id)
+        },
+        onClick: () => controller.choose(row.id),
+      },
+      shortcut ? null : h(
+        'span',
+        { className: 'dwb-cmd-icon', 'aria-hidden': true },
+        h(paletteIcon(row), { size: 16 }),
+      ),
+      h('span', { className: 'dwb-cmd-name' }, row.label),
+      shortcut ? null : h('span', { className: 'dwb-cmd-detail' }, row.detail),
+      metadata(row),
+    )
+  }
+
+  function PaletteDialog({ controller, app, editShortcuts }) {
+    const t = app.t
+    const snapshot = React.useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+    const { kind, recording, captured, held } = snapshot
+    const pressed = held ?? captured?.keys
+    const shortcut = kind === 'shortcut'
+    const loading = !shortcut && snapshot.loading
+    const [query, setQuery] = useState('')
+    const [selected, setSelected] = useState(undefined),
+      [expanded, setExpanded] = useState(new Set())
+    const input = useRef(null),
+      list = useRef(null),
+      pointerMoved = useRef(false)
+    const locale = app.ctx.locale.getSnapshot().active
+    const ResultRow = useMemo(() => React.memo(PaletteResultRow), [])
+    const point = useCallback(id => { pointerMoved.current = true; setSelected(id) }, [])
+    const includeShortcuts = kind === 'all' && query.trim() !== '' && !query.trimStart().startsWith('/')
+    const searchable = useMemo(() => includeShortcuts
+      ? [...snapshot.items, ...paletteSearchableCommands(snapshot.shortcuts, snapshot.items)]
+      : snapshot.items, [snapshot.items, snapshot.shortcuts, includeShortcuts])
+    const effectiveKind = !shortcut && query.trimStart().startsWith('/') ? 'command' : kind
+    const groups = useMemo(
+      () => paletteGroups(
+        shortcut
+          ? paletteShortcutItems(snapshot.shortcuts, snapshot.fixed, captured, held)
+          : searchable,
+        query, kind, expanded, paletteCapacity(window.innerHeight),
+      ),
+      [searchable, snapshot.shortcuts, snapshot.fixed, shortcut, captured, held, query, kind, expanded],
+    )
+    const { rows, indices, defaultId } = useMemo(() => {
+      const rows = groups.flatMap(group => group.items)
+      return { rows, indices: new Map(rows.map((row, index) => [row.id, index])), defaultId: paletteDefaultSelection(groups, query, kind) }
+    }, [groups, query, kind])
+    const activeId = indices.has(selected) ? selected : defaultId
+    const active = rows[indices.get(activeId)]
+    useEffect(() => {
+      if (snapshot.open) {
+        setQuery('')
+        setSelected(undefined)
+        setExpanded(new Set())
+        input.current?.focus()
+      }
+    }, [snapshot.open])
+    useEffect(() => {
+      if (!recording) return
+      const composition = ui.observeComposition(document)
+      const capture = (event) => {
+        if (!controller.getSnapshot().recording || composition.guards(event) || event.getModifierState('AltGraph')) return
+        const result = paletteKeyCapture(event)
+        if (result.type === 'pass') return
+        event.preventDefault()
+        event.stopPropagation()
+        if (result.type === 'modifier') controller.holdModifiers(result.modifiers)
+        else if (!event.repeat) {
+          if (result.type === 'binding') controller.captureBinding(result.binding)
+          else controller.setRecording(false)
+          setSelected(undefined)
+        }
+      }
+      const release = (event) => {
+        const result = paletteKeyCapture(event)
+        if (result.type === 'modifier') controller.holdModifiers(result.modifiers)
+      }
+      const blur = () => controller.holdModifiers([])
+      window.addEventListener('keydown', capture, true)
+      window.addEventListener('keyup', release, true)
+      window.addEventListener('blur', blur)
+      return () => {
+        window.removeEventListener('keydown', capture, true)
+        window.removeEventListener('keyup', release, true)
+        window.removeEventListener('blur', blur)
+        composition.dispose()
+      }
+    }, [controller, recording])
+    useEffect(() => {
+      // 指针选中的行已经在眼前，只有键盘和搜索换行时才滚动。
+      if (pointerMoved.current) pointerMoved.current = false
+      else list.current?.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' })
+    }, [activeId, groups.length])
+    if (!snapshot.open) return null
+    const changeQuery = (value) => {
+      setQuery(value)
+      setSelected(undefined)
+      setExpanded(new Set())
+    }
+    const changeKind = (value) => {
+      if (value !== kind && (shortcut || value === 'shortcut')) setQuery('')
+      controller.setKind(value)
+      setSelected(undefined)
+      setExpanded(new Set())
+      input.current?.focus()
+    }
+    const choose = (row) => {
+      void controller.choose(row.id)
+    }
+    const key = (event) => {
+      if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        const index = indices.get(activeId) ?? -1
+        if (rows.length)
+          setSelected(
+            rows[(index + (event.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length].id,
+          )
+      } else if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && query === '' && !captured) {
+        event.preventDefault()
+        changeKind(
+          PALETTE_FILTERS[
+            (PALETTE_FILTERS.indexOf(kind) + (event.key === 'ArrowRight' ? 1 : PALETTE_FILTERS.length - 1)) %
+              PALETTE_FILTERS.length
+          ],
+        )
+      } else if (
+        event.key === 'Enter' &&
+        active &&
+        !(active.kind === 'command' && loading)
+      ) {
+        event.preventDefault()
+        choose(active)
+      } else if (!shortcut && event.key === 'Tab' && !event.shiftKey && query.trim()) {
+        event.preventDefault()
+        controller.compose(query)
+      }
+    }
+    const hint = (keys, label, className = '') =>
+      h('span', { className: `dwb-cmd-hint ${className}` }, h(ui.ShortcutKeys, { keys }), label)
+    return h(
+      ui.Modal,
+      {
+        open: true,
+        onClose: controller.close,
+        title: t('palette.title'),
+        closeLabel: t('palette.close'),
+        headless: true,
+        shortcutModal: 'other',
+        className: 'dwb-cmd-modal',
+      },
+      h(
+        'div',
+        { className: shortcut ? 'dwb-cmd dwb-cmd-shortcut-mode' : 'dwb-cmd' },
+        h(
+          'div',
+          { className: 'dwb-cmd-search' },
+          h('div', { className: recording ? 'dwb-cmd-entry dwb-cmd-capturing' : 'dwb-cmd-entry' },
+            h(ui.Input, {
+              ref: input,
+              className: 'dwb-cmd-input',
+              icon: h(ui.IconSearchOutlineRegular, { size: 16 }),
+              'aria-label': t(recording ? 'palette.shortcutPress' : shortcut ? 'palette.shortcutSearch' : 'palette.search'),
+              placeholder: pressed ? '' : t(recording ? 'palette.shortcutPress' : shortcut ? 'palette.shortcutSearch' : 'palette.placeholder'),
+              value: query,
+              readOnly: recording,
+              onChange: (event) => changeQuery(event.target.value),
+              onKeyDown: key,
+              role: 'combobox',
+              'aria-expanded': true,
+              'aria-controls': 'dwb-cmd-results',
+              'aria-autocomplete': 'list',
+              'aria-activedescendant': active ? `dwb-cmd-result-${indices.get(active.id)}` : undefined,
+            }),
+            pressed ? h('span', { className: 'dwb-cmd-captured-keys', role: 'status' },
+              h(ui.ShortcutKeys, { keys: pressed })) : null,
+          ),
+          shortcut ? h(
+            ui.Button,
+            {
+              variant: 'ghost',
+              className: 'dwb-cmd-keys',
+              'aria-label': t('palette.shortcutByKeys'),
+              'aria-pressed': recording,
+              onMouseDown: (event) => event.preventDefault(),
+              onClick: () => {
+                changeQuery('')
+                controller.setRecording(!recording)
+                input.current?.focus()
+              },
+            },
+            h(PaletteKeyboardIcon),
+          ) : null,
+          h(
+            ui.Button,
+            {
+              variant: 'ghost',
+              className: 'dwb-cmd-close',
+              'aria-label': t('palette.close'),
+              onClick: controller.close,
+            },
+            h(ui.IconCloseOutlineRegular, { size: 16 }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dwb-cmd-filters' },
+          h(ui.SegmentedTabs, {
+            size: 'sm',
+            label: t('palette.title'),
+            value: effectiveKind,
+            onChange: changeKind,
+            items: PALETTE_FILTERS.map((value) => ({
+              id: `dwb-cmd-filter-${value}`,
+              panelId: 'dwb-cmd-results',
+              value,
+              label: t(`palette.${value}`),
+            })),
+          }),
+        ),
+        h(
+          'div',
+          { className: 'dwb-cmd-status', role: 'status' },
+          loading ? t('palette.loading') : null,
+        ),
+        !shortcut && snapshot.error
+          ? h(
+              'p',
+              { className: 'dwb-cmd-message', role: 'alert' },
+              t('palette.error'),
+              ' ',
+              h(
+                ui.Button,
+                {
+                  variant: 'ghost',
+                  onClick: () => {
+                    void controller.open()
+                  },
+                },
+                t('palette.retry'),
+              ),
+            )
+          : null,
+        snapshot.notice
+          ? h('p', { className: 'dwb-cmd-message', role: 'alert' }, snapshot.noticeDetail ?? t(`palette.${snapshot.notice}`))
+          : null,
+        h(
+          'div',
+          {
+            ref: list,
+            id: 'dwb-cmd-results',
+            className: 'dwb-cmd-results',
+            role: 'listbox',
+            'aria-label': t('palette.title'),
+          },
+          groups.map((group) =>
+            h(
+              'section',
+              { key: group.id, role: 'group', 'aria-label': shortcut ? t('palette.shortcut') : undefined,
+                'aria-labelledby': shortcut ? undefined : `dwb-cmd-group-${group.id}` },
+              shortcut ? null : h(
+                'h3',
+                { id: `dwb-cmd-group-${group.id}`, className: 'dwb-cmd-group-title' },
+                t(`palette.${group.id === 'session' && !query ? 'recent' : group.id}`),
+                h('span', { className: 'dwb-cmd-count' }, group.total),
+              ),
+              group.items.map((row) =>
+                h(ResultRow, {
+                  key: row.id, row, index: indices.get(row.id), selected: activeId === row.id, shortcut,
+                  disabled: row.kind === 'command' && loading, point, controller, t, locale,
+                }),
+              ),
+              group.total > group.items.length
+                ? h(
+                    ui.Button,
+                    {
+                      variant: 'ghost',
+                      className: 'dwb-cmd-more',
+                      onClick: () => {
+                        setExpanded((old) => new Set([...old, group.id]))
+                        input.current?.focus()
+                      },
+                    },
+                    h(ui.IconChevronDownOutlineRegular, { size: 14 }),
+                    t('palette.more', { n: group.total }),
+                  )
+                : null,
+            ),
+          ),
+          !rows.length && !loading
+            ? h(
+                'div',
+                { className: pressed ? 'dwb-cmd-empty dwb-cmd-key-empty' : 'dwb-cmd-empty', role: pressed ? 'status' : undefined },
+                t('palette.empty'),
+                pressed ? h('small', null, t('palette.shortcutEmpty')) : h(
+                  ui.Button,
+                  {
+                    variant: 'ghost',
+                    onClick: () => {
+                      changeQuery('')
+                      changeKind(shortcut ? 'shortcut' : 'all')
+                    },
+                  },
+                  t('palette.clear'),
+                ),
+              )
+            : null,
+          !shortcut && !snapshot.hasSession
+            ? h('p', { className: 'dwb-cmd-message' }, t('palette.noSession'))
+            : null,
+        ),
+        h(
+          'footer',
+          { className: 'dwb-cmd-footer' },
+          (!shortcut || rows.length > 1) ? h(
+            'span',
+            { className: 'dwb-cmd-hint dwb-cmd-optional' },
+            h(ui.IconChevronUpOutlineRegular, { size: 12 }),
+            h(ui.IconChevronDownOutlineRegular, { size: 12 }),
+            t('palette.select'),
+          ) : null,
+          active ? hint(['Enter'], paletteActionLabel(active, t)) : null,
+          !shortcut && query.trim() ? hint(['Tab'], t('palette.compose')) : null,
+          hint(['Esc'], t(recording ? 'palette.shortcutExit' : 'palette.close')),
+          shortcut && editShortcuts
+            ? h(
+                ui.Button,
+                {
+                  variant: 'ghost',
+                  className: 'dwb-cmd-edit',
+                  onClick: () => editShortcuts(active?.kind === 'shortcut' && !active.fixed ? active.label : undefined),
+                },
+                t('palette.shortcutEdit'),
+              )
+            : null,
+        ),
+      ),
+    )
+  }
+
+  const PALETTE_CSS = `
+  .dwb-cmd-modal[role="dialog"] {
+    padding: 0;
+    display: flex;
+    width: min(640px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow: hidden;
+  }
+  .dwb-cmd {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    max-height: calc(100dvh - 24px);
+    color: var(--dsw-alias-label-primary);
+    font-size: 14px;
+    line-height: 20px;
+  }
+  .dwb-cmd-search {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: none;
+    height: 44px;
+    padding: 0 14px;
+    border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+  }
+  .dwb-cmd-entry {
+    position: relative;
+    display: flex;
+    flex: 1;
+    min-width: 0;
+  }
+  .dwb-cmd-input {
+    flex: 1;
+    min-width: 0;
+    border: 0 !important;
+    border-radius: 0 !important;
+    outline: none !important;
+    box-shadow: none !important;
+    background: transparent !important;
+  }
+  .dwb-cmd-captured-keys kbd {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 18px;
+    height: 19px;
+    padding-inline: 4px;
+    border: 0.5px solid var(--dsw-alias-border-l2);
+    border-radius: var(--dsw-radius-xs);
+    font-size: 12px;
+  }
+  .dwb-cmd-input input {
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--dsw-alias-label-primary);
+    font: inherit;
+    outline: none;
+    box-shadow: none;
+  }
+  .dwb-cmd .dwb-cmd-input input::placeholder {
+    color: var(--dsw-alias-label-secondary);
+    opacity: 1;
+  }
+  .dwb-cmd-captured-keys {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    inset-block: 0;
+    inset-inline-start: 32px;
+    pointer-events: none;
+  }
+  .dwb-cmd-input svg,
+  .dwb-cmd-icon svg,
+  .dwb-cmd-more svg,
+  .dwb-cmd-hint svg {
+    display: block;
+  }
+  .dwb-cmd-edit {
+    margin-inline-start: auto;
+    height: 24px !important;
+    min-height: 0 !important;
+    padding: 0 6px !important;
+    font-size: 12px !important;
+    color: var(--dsw-alias-label-secondary) !important;
+    white-space: nowrap;
+  }
+  .dwb-cmd-keys,
+  .dwb-cmd-close {
+    flex: none;
+    width: 24px;
+    min-width: 24px !important;
+    height: 24px !important;
+    padding: 0 !important;
+  }
+  .dwb-cmd-keys[aria-pressed="true"] {
+    background: var(--dsw-alias-button-ghost-active-fill) !important;
+    box-shadow: inset 0 0 0 1px var(--dsw-alias-button-ghost-active-border);
+  }
+  .dwb-cmd-capturing input {
+    caret-color: transparent;
+  }
+  .dwb-cmd-filters {
+    flex: none;
+    padding: 8px 14px 4px;
+  }
+  .dwb-cmd-status:empty {
+    display: none;
+  }
+  .dwb-cmd-status,
+  .dwb-cmd-message {
+    margin: 0;
+    padding: 6px 14px;
+    color: var(--dsw-alias-label-secondary);
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .dwb-cmd-message button {
+    height: 22px !important;
+    min-height: 22px !important;
+    padding: 0 6px !important;
+    font-size: 12px !important;
+  }
+  .dwb-cmd-results {
+    padding: 4px 6px 8px;
+    overflow: auto;
+    height: min(52dvh, 430px);
+    scroll-padding: 4px;
+  }
+  .dwb-cmd-group-title {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--dsw-alias-label-tertiary);
+    margin: 10px 8px 2px;
+    line-height: 18px;
+  }
+  .dwb-cmd-results > section:first-child > .dwb-cmd-group-title {
+    margin-top: 4px;
+  }
+  .dwb-cmd-count {
+    margin-inline-start: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .dwb-cmd-row {
+    content-visibility: auto;
+    contain-intrinsic-block-size: 34px;
+    display: flex !important;
+    align-items: center;
+    justify-content: flex-start !important;
+    gap: 10px;
+    width: 100%;
+    height: 34px !important;
+    min-height: 34px !important;
+    padding: 0 8px !important;
+    border: 0 !important;
+    border-radius: var(--dsw-radius-md);
+    background: transparent;
+    color: inherit !important;
+    font: inherit !important;
+    text-align: start;
+  }
+  .dwb-cmd-row:hover {
+    background: transparent !important;
+  }
+  .dwb-cmd-row[aria-selected="true"],
+  .dwb-cmd-row[aria-selected="true"]:hover {
+    background: var(--dsw-alias-interactive-bg-hover) !important;
+  }
+  .dwb-cmd-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 0;
+    flex: none;
+    color: var(--dsw-alias-label-secondary);
+  }
+  .dwb-cmd-name {
+    flex: none;
+    max-width: 60%;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 20px;
+  }
+  .dwb-cmd-shortcut-mode .dwb-cmd-name {
+    flex: 1;
+    max-width: none;
+  }
+  .dwb-cmd-detail {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 12px;
+    line-height: 20px;
+    color: var(--dsw-alias-label-tertiary);
+  }
+  .dwb-cmd-meta {
+    flex: none;
+    margin-inline-start: auto;
+    max-width: 40%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 12px;
+    line-height: 20px;
+    color: var(--dsw-alias-label-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+  .dwb-cmd-waiting {
+    color: var(--dsw-alias-state-warn-primary);
+  }
+  .dwb-cmd-more {
+    display: flex !important;
+    justify-content: flex-start !important;
+    align-items: center;
+    gap: 10px;
+    height: 30px !important;
+    min-height: 30px !important;
+    padding: 0 8px !important;
+    color: var(--dsw-alias-label-tertiary) !important;
+    font-size: 12px !important;
+  }
+  .dwb-cmd-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 32px 8px;
+    color: var(--dsw-alias-label-secondary);
+  }
+  .dwb-cmd-key-empty {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .dwb-cmd-key-empty small {
+    font-size: 12px;
+  }
+  .dwb-cmd-footer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+    min-height: 34px;
+    flex: none;
+    padding: 4px 14px;
+    box-sizing: border-box;
+    border-top: 0.5px solid var(--dsw-alias-border-l2);
+    font-size: 12px;
+    color: var(--dsw-alias-label-tertiary);
+  }
+  .dwb-cmd-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  @media (max-width: 480px) {
+    .dwb-cmd-detail,
+    .dwb-cmd-optional {
+      display: none;
+    }
+    .dwb-cmd-name {
+      flex: 1;
+      max-width: none;
+    }
+    .dwb-cmd-filters {
+      padding-inline: 8px;
+    }
+    .dwb-cmd-filters [role="tablist"] {
+      display: flex;
+      overflow-x: auto;
+    }
+    .dwb-cmd-filters [role="tablist"] > [aria-hidden="true"] {
+      display: none;
+    }
+    .dwb-cmd-filters [role="tab"] {
+      flex: 1 0 auto;
+      min-inline-size: 0;
+      padding-inline: 2px !important;
+      font-size: 12px !important;
+      white-space: nowrap;
+    }
+    .dwb-cmd-filters [role="tab"][aria-selected="true"] {
+      background: var(--dsw-alias-bg-layer-1);
+      box-shadow: var(--dsw-elevation-soft);
+    }
+    .dwb-cmd-search {
+      padding-inline: 10px;
+    }
+    .dwb-cmd-input input {
+      font-size: 16px;
+    }
+    .dwb-cmd-footer {
+      gap: 8px;
+      padding-inline: 10px;
+    }
+  }
+  `
+
+  /** Mount the entry point; index feeds are subscribed only during an open palette. */
+  function applyCommandPalette(app) {
+    const { ctx, t } = app
+    const shortcuts = ctx.shortcuts
+    let focusFrame,
+      resolveFocus,
+      navigationFrame,
+      shortcutTarget,
+      preparingShortcut = false,
+      active = true
+    const shortcutContext = () => {
+      const target = shortcutTarget?.isConnected ? shortcutTarget : document.body
+      const modal = [...document.querySelectorAll(ui.modalSelector)].findLast(node => !node.matches('.dwb-cmd-modal'))
+      return {
+        target,
+        region: target?.closest('.xterm') ? 'terminal'
+          : target?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]') ? 'editable' : 'page',
+        modal: modal ? modal.dataset.shortcutModal ?? 'other' : null,
+      }
+    }
+    const currentTarget = () => {
+      if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null) return undefined
+      const id = ctx.uiSession.adapter.current.getSnapshot()?.key
+      const entry = ctx.sessions.list.getSnapshot().byId[id]
+      if (!paletteHasMainSession(entry)) return undefined
+      const binding = id ? ctx.sessions.binding(id) : undefined
+      if (
+        !binding ||
+        binding.session.getSnapshot().openState !== 'open' ||
+        ctx.sessions.subagentAddress(id) !== undefined
+      )
+        return undefined
+      return { id, binding, running: binding.session.getSnapshot().running }
+    }
+    const navigate = (action) => {
+      cancelAnimationFrame(navigationFrame)
+      navigationFrame = requestAnimationFrame(() => {
+        if (active && !controller.getSnapshot().open) action()
+      })
+    }
+    const startSession = (prompt) =>
+      navigate(() =>
+        prompt === undefined
+          ? ctx.uiWorkspace.startSession()
+          : ctx.uiWorkspace.startSession(undefined, { prompt, whenDraftExists: 'append' }),
+      )
+    const directories = new WeakMap()
+    let directory
+    const sessionRows = () => {
+      const byId = ctx.sessions.list.getSnapshot().byId
+      const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds
+      const statuses = ctx.uiSession.sessionStatus.getSnapshot()
+      const cached = directories.get(byId)
+      if (cached && cached.archived === archived && cached.statuses === statuses) directory = cached
+      else {
+        const previous = new Map((cached ?? directory)?.rows.map(row => [row.name, row]))
+        const rows = paletteSessionRows(Object.values(byId), archived, row => sessionStatusKey(row, statuses.get(row.id)), previous)
+        directory = { archived, statuses, rows }
+        directories.set(byId, directory)
+      }
+      return directory.rows
+    }
+    const controller = createPaletteController({
+      target: currentTarget,
+      entries: () => {
+        const catalog = shortcuts.catalog.getSnapshot()
+        const shortcut = (id) => catalog.find((row) => row.id === id)
+        return {
+          shortcuts: catalog,
+          sessionRows: sessionRows(),
+          actions: ['session.new', 'sidebar.left.toggle', 'sidebar.right.toggle'].flatMap((id) => {
+            const entry = shortcut(id)
+            return entry
+              ? [
+                  {
+                    id,
+                    label: entry.label,
+                    shortcut: entry,
+                    requiresSession: id === 'sidebar.right.toggle',
+                  },
+                ]
+              : []
+          }),
+          rightEntries: ctx.sidebarRightTabs
+            .guide()
+            .map((entry) => ({
+              ...entry,
+              label: entry.title(),
+              detail: entry.description?.() ?? '',
+              shortcut: shortcut(
+                entry.commandId ?? (entry.kind === 'terminal' ? 'terminal.new' : undefined),
+              ),
+            })),
+          panels: ['sidebar.panellist', USAGE_PALETTE_SLOT]
+            .flatMap(name => ctx.slots.entriesOfSlot(name))
+            .map(({ options }) => ({
+              id: options.id,
+              label: (typeof options.label === 'function' ? options.label() : options.label) ?? options.id,
+            })),
+        }
+      },
+      watch: (refresh, reload, close) => {
+        const disposers = [
+          ctx.sessions.list.subscribe(refresh),
+          ctx.workspaces.list.subscribe(refresh),
+          ctx.uiSession.adapter.current.subscribe(refresh),
+          ctx.layout.panelInfo.subscribe(refresh),
+          ctx.uiSession.sessionStatus.subscribe(refresh),
+          ctx.sidebarRightTabs.subscribe(refresh),
+          ctx.slots.subscribe('sidebar.panellist', refresh),
+          ctx.slots.subscribe(USAGE_PALETTE_SLOT, refresh),
+          shortcuts.catalog.subscribe(refresh),
+          ctx.remote.$on('commands/change', reload),
+          ctx.on('connection/reset', close),
+        ]
+        return () => {
+          for (const dispose of disposers.reverse()) dispose()
+          directory = undefined
+        }
+      },
+      commands: (target, signal) =>
+        ctx.commandUi.candidates(target.binding.session, { query: '', position: 'leading', signal }),
+      recording: active => shortcuts.recording(active),
+      recordingError: error => ctx.logger.warn(error),
+      describeBinding: binding => shortcuts.describeBinding(binding),
+      fixedShortcuts: () => shortcuts.fixedCatalog?.getSnapshot() ?? [],
+      watchFixedShortcuts: refresh => shortcuts.fixedCatalog?.subscribe(refresh),
+      afterClose: () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      shortcutInvocation: (id) => {
+        // The official shortcuts window has its own command in the catalog.
+        if (id === 'shortcuts.open' && referenceStore()?.actions?.open) return { run: () => editShortcuts() }
+        // The palette's own row can be selected explicitly. Native input remains paused.
+        preparingShortcut = true
+        try {
+          return paletteShortcutInvocation(shortcuts, id, shortcutContext())
+        } finally {
+          preparingShortcut = false
+        }
+      },
+      input: (target) => ctx.conversation.input.for(target.binding.ctx),
+      focusInput: (target, input) =>
+        new Promise((resolve) => {
+          resolveFocus?.(false)
+          cancelAnimationFrame(focusFrame)
+          resolveFocus = resolve
+          focusFrame = requestAnimationFrame(() => {
+            resolveFocus = undefined
+            const current =
+              !controller.getSnapshot().open && currentTarget()?.binding === target.binding
+            if (current) input.focus()
+            resolve(current)
+          })
+        }),
+      refused: (input, reason) => input.notify('info', t(`palette.${reason}`)),
+      openSession: (id) => {
+        ctx.uiWorkspace.openSession(id)
+      },
+      openPanel: (id) => {
+        ctx.layout.selectPanel(id)
+      },
+      openRight: (kind) => {
+        ctx.sidebarRight.openTab(kind)
+      },
+      openAction: (id) => {
+        if (id === 'session.new') startSession()
+        else if (id === 'sidebar.left.toggle') ctx.layout.toggleSidebar()
+        else if (id === 'sidebar.right.toggle') ctx.sidebarRight.toggleExpanded()
+      },
+      startSession,
+    })
+    /** The official window stays the place to change keys. It has no public entry, so reach its store through its overlay. */
+    const referenceStore = () => ctx.slots.entriesOfSlot('shell.overlay')
+      .find(({ options }) => options.id === 'shortcuts')?.store?.create?.()
+    const editShortcuts = (label) => {
+      const store = referenceStore()
+      controller.close()
+      store?.actions?.open?.()
+      if (label) store?.actions?.search?.(label)
+    }
+    const removeStyle = mountModuleStyle('dsh-workbench-command-palette', PALETTE_CSS)
+    const disposers = [
+      () => {
+        active = false
+        cancelAnimationFrame(focusFrame)
+        cancelAnimationFrame(navigationFrame)
+        resolveFocus?.(false)
+        controller.close()
+        removeStyle()
+      },
+    ]
+    const keep = (dispose) => disposers.push(dispose)
+    keep(
+      ctx.effect(
+        () =>
+          ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register({ name: 'shell.overlay', id: 'dsh-workbench-command-palette' }, () =>
+              h(PaletteDialog, { controller, app, editShortcuts: referenceStore()?.actions?.open ? editShortcuts : undefined }),
+            ),
+          ),
+        '@miint-sunny/dsh-workbench/command-palette: dialog',
+      ),
+    )
+    keep(
+      ctx.effect(
+        () =>
+          ctx.slots.inject('sidebar.panellist.actions', () =>
+            ctx.slots.register(
+              { name: 'sidebar.panellist.actions', id: 'dsh-workbench-command-palette', order: 40 },
+              ({ onDismiss }) =>
+                h(
+                  ui.MenuItemButton,
+                  {
+                    icon: h(ui.IconSearchOutlineRegular, { size: 16 }),
+                    onSelect: () => {
+                      onDismiss()
+                      queueMicrotask(() => {
+                        if (active) {
+                          shortcutTarget = document.activeElement
+                          void controller.open()
+                        }
+                      })
+                    },
+                  },
+                  t('palette.title'),
+                ),
+            ),
+          ),
+        '@miint-sunny/dsh-workbench/command-palette: menu',
+      ),
+    )
+    keep(
+      ctx.effect(
+        () =>
+          shortcuts.register({
+            id: 'dsh-workbench.command-palette',
+            label: () => t('palette.title'),
+            aliases: [],
+            // Desktop session.search owns Cmd+K. Use a distinct default without modifying the official command table.
+            defaults: {
+              'desktop:macos': { code: 'KeyP', modifiers: ['primary', 'shift'] },
+              'desktop:windows': { code: 'KeyP', modifiers: ['primary', 'shift'] },
+            },
+            regions: ['page', 'editable'],
+            modals: ['sidebar', 'other'],
+            resolve: (context) => {
+              const { open, recording } = controller.getSnapshot()
+              return paletteShortcutEnabled(
+                {
+                  region: context.region,
+                  modal: context.modal,
+                  ownDialog: !!context.target?.closest?.('.dwb-cmd-modal'),
+                },
+                open,
+                recording && !preparingShortcut,
+              )
+                ? {
+                    status: 'handled',
+                    run: () => {
+                      if (!controller.getSnapshot().open) shortcutTarget = context.target
+                      void controller.toggle()
+                    },
+                  }
+                : { status: 'pass' }
+            },
+          }),
+        '@miint-sunny/dsh-workbench/command-palette: shortcut',
+      ),
+    )
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+
+  defineFeature('command-palette', { inject: PALETTE_INJECT, zh: PALETTE_ZH, en: PALETTE_EN, mount: applyCommandPalette })
+
   // ---- src/client/todo-list.js ----
   /**
-   * 对话末尾任务清单（feat#334，独立模块；以后可按 chore#344 直接拆成单独的包）。
+   * 对话末尾任务清单。
    *
    * 状态来源：对齐 DSH 原生 `todos` 投影，直接由已提交的 `todo/write` 事件驱动（顶层调用、
    * PTC `run_code` 子调用、分叉切在 `todo/write` 与错误 `tool/result` 之间都不会丢清单）；
    * 分页截断窗口若在 `todo/write` 之后才开始，运行中与最新已结束轮回退读 `useProjection('todos')`，
    * 向前补页 `prepend` 载入历史后自动切回事件快照。
    *
-   * 运行中（样稿图 11）：通过 `ctx.uiConversation.events.register` 登记会话级节点
+   * 运行中：通过 `ctx.uiConversation.events.register` 登记会话级节点
    * （`dsh-workbench-todo:session`，`target: 'chat'`，`groupTree: 'turn'`，`anchorSeq = 1e15 + turn`），
    * 只列任务，不加标题和计数。圆形图标区分三态：做完是灰色实心圆加勾（`done`），
    * 正在做是转圈的圆（`now`），没做是空心圆（`todo`）。超过 8 项在容器内滚动（216px = 8×20 + 7×8），
    * 正在做的一项自动滚入视野。
    *
-   * 轮次结束（样稿图 12、图 13）：把会话节点切为 `visibility: 'hidden'`（保留同一 key 避免撤回报错，
+   * 轮次结束：把会话节点切为 `visibility: 'hidden'`（保留同一 key 避免撤回报错，
    * 并释放 turn 末尾位置，不干扰官方 `TurnTailNodeView.lastContent` 的分支按钮和常驻操作排），
    * 同时把各轮已提交清单留在 `data.byTurn`；`conversation.chat.turnTail`（`id: 'dsh-workbench-todo-tail'`，
    * `order: -10`，紧跟在回答下面、排在官方文件卡和别的卡片之前）通过 `useChat` 读取对应轮次收成一行，点开展开完整清单。
@@ -727,10 +2536,7 @@ window.__ModuleLoader__.load({
     'turn/end',
     'step/start',
     'tool/call',
-    'tool/ptc-dispatch',
     'assistant/message',
-    'user/message',
-    'user/steering',
   ])
 
   /**
@@ -1018,10 +2824,7 @@ window.__ModuleLoader__.load({
       'step/start': matchTodoEvent,
       'tool/call': matchTodoEvent,
       'tool/result': matchTodoEvent,
-      'tool/ptc-dispatch': matchTodoEvent,
       'assistant/message': matchTodoEvent,
-      'user/message': matchTodoEvent,
-      'user/steering': matchTodoEvent,
     },
     start: (_context, match) => todoFoldMatch(todoInitialState(), match),
     update: (context, match) => todoFoldMatch(context.state, match),
@@ -1219,7 +3022,7 @@ window.__ModuleLoader__.load({
     let disposeShadow
     const reconcile = () => {
       const next = ctx.slots.entries(name).find(entry =>
-        entry.options.id === 'todo' && entry.module !== 'dsh-session-desk')
+        entry.options.id === 'todo' && entry.module !== PACKAGE_NAME)
       if (next === original) return
       const releasePrevious = disposeShadow
       disposeShadow = undefined
@@ -1308,7 +3111,7 @@ window.__ModuleLoader__.load({
       disposers.push(mountModuleStyle('dsh-workbench-todo-list', TODO_LIST_CSS))
       disposers.push(ctx.uiConversation.events.register(todoListDefinition))
       disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
-        { name: 'conversation.chat.node', key: TODO_NODE_KIND, locale: 'dsh-session-desk' },
+        { name: 'conversation.chat.node', key: TODO_NODE_KIND, locale: PACKAGE_NAME },
         (props) => h(TodoLiveNodeView, { ...props, app }))))
       disposers.push(ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
         { name: 'conversation.chat.turnTail', id: TODO_TAIL_SLOT_ID, order: -10 },
@@ -1325,7 +3128,7 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/next-step.js ----
   /**
-   * 推荐的下一步和 ⌘↵（feat#166 收尾框、feat#160 新会话卡片共用）。收尾框和新会话卡片把推荐项
+   * 推荐的下一步和 ⌘↵（收尾框、新会话卡片共用）。收尾框和新会话卡片把推荐项
    * （选项行、按钮）登记成所在会话「推荐的下一步」（选择卡片模块 choice.js 用这里的 useOfferNextStep）；
    * ⌘↵（Ctrl+↵）执行其中一个，只有会被执行的那一项标出键位。
    *
@@ -1399,6 +3202,16 @@ window.__ModuleLoader__.load({
     return 'editable'
   }
 
+  /**
+   * 输入框是不是空的：普通状态（不在发送、不在跑命令），没有文字、附件和引用。只有空格也算有字。
+   * @param {{phase: string, draft: string, attachmentIds: unknown[], occurrences: unknown[]} | undefined} snapshot DSH 输入框的状态。
+   * @returns {boolean} 是空的。
+   */
+  function composerIsEmpty(snapshot) {
+    if (snapshot === undefined || snapshot === null) return false
+    return snapshot.phase === 'plain' && snapshot.draft === ''
+      && (snapshot.attachmentIds?.length ?? 0) === 0 && (snapshot.occurrences?.length ?? 0) === 0
+  }
 
   /**
    * 一个会话里登记的推荐项里挑一个：收尾框优先，其次 order 最小的新会话卡片。纯函数。
@@ -1625,18 +3438,7 @@ window.__ModuleLoader__.load({
   }
 
   // ---- src/client/choice-model.js ----
-  /**
-   * 选择卡片的纯函数（feat#335）：选项规范化、卡片现在是什么状态、每一行的样子、「其余 N 项」开关。
-   * 不碰 DOM、不 import 别的模块，`node --test` 直接可跑；界面在 choice.js。
-   *
-   * 卡片的状态（choicePhaseOf）：
-   * - pending 待回答：还没有人回答，这张卡片现在还能回答。
-   * - sending 发送中：刚点的那一项（或几项）正在发出去，样子仍是重点。
-   * - answered 已选：会话记录里，卡片后面那条用户消息等于某个选项。
-   * - none 没选：回答了但说的不是任何一个选项、点了关闭、或者卡片已经不活动了。
-   *
-   * 还没提交的勾选（picked）：多选是方框打勾；先选后交的单选是 picked（选中的那行），没选时第一项才是推荐项。
-   */
+  /** 收尾和新会话提议的单选状态。提问记录只复用选项文字的规范化。 */
 
   /**
    * 规范化选项：文字、`{label, detail}`，以及 DSH 提问的 `{label, description}` 都成 `{label, detail?}`。
@@ -1662,52 +3464,21 @@ window.__ModuleLoader__.load({
     return list
   }
 
-  /**
-   * 这张卡片现在是什么状态。
-   * @param {{answer?: number | number[] | null, sending?: number | number[], live?: boolean}} [input]
-   *   answer：undefined 还没回答；null 回答了但没选；数字（或数组）是选中的下标。sending：正在发出去的那一项（或几项）的下标。
-   *   live：这张卡片现在还能不能回答（宿主说了算：是不是最新一轮、是不是还等着、有没有被关掉）。
-   * @returns {'pending' | 'sending' | 'answered' | 'none'} 状态。
-   */
+  /** 发送中优先显示本次选择，旧卡片没有答案时按未选处理。 */
   function choicePhaseOf({ answer, sending, live = true } = {}) {
-    const inFlight = sending !== undefined && sending !== null && sending !== false && !(Array.isArray(sending) && sending.length === 0)
-    if (inFlight) return 'sending'
+    if (Number.isInteger(sending)) return 'sending'
     if (answer === undefined) return live ? 'pending' : 'none'
-    if (answer === null) return 'none'
-    if (Array.isArray(answer) && answer.length === 0) return 'none'
-    return 'answered'
+    return answer === null ? 'none' : 'answered'
   }
 
-  /** 下标列表：数字成一个元素的数组，数组里只留整数。 */
-  function indexesOf(value) {
-    if (Number.isInteger(value)) return [value]
-    return Array.isArray(value) ? value.filter(Number.isInteger) : []
-  }
-
-  /**
-   * 每一行现在长什么样。
-   * @param {Array<string | {label: string, detail?: string}>} options 选项。
-   * @param {{answer?: number | number[] | null, sending?: number | number[], live?: boolean, multi?: boolean, picked?: number[], disabled?: boolean}} [state]
-   *   同 choicePhaseOf；multi 是多选（方框）；picked 是还没提交、已经选上的下标（多选打勾，单选是 picked）；
-   *   disabled 是宿主不让点（选项还没读出来、正在忙别的）：待回答的行照样是待回答的样子，只是点不了。
-   * @returns {Array<{index: number, label: string, detail: string | undefined, state: 'idle' | 'emph' | 'picked' | 'sending' | 'chosen' | 'muted', rest: boolean, disabled: boolean, checked: boolean}>}
-   *   state：idle 普通、emph 推荐项、picked 选了还没交、sending 正在发出去、chosen 选中的、muted 变灰的；
-   *   rest：收在「其余 N 项」后面；checked：多选的方框打没打勾。
-   */
-  function choiceRowsOf(options, { answer, sending, live = true, multi = false, picked = [], disabled = false } = {}) {
+  /** 首项是推荐项。回答后收起其余选项，未选择时全部收起。 */
+  function choiceRowsOf(options, { answer, sending, live = true, disabled = false } = {}) {
     const phase = choicePhaseOf({ answer, sending, live })
-    const chosen = new Set(phase === 'pending' ? [] : indexesOf(phase === 'sending' ? sending : answer))
-    const marks = new Set(Array.isArray(picked) ? picked : [])
     return choiceOptionsOf(options).map((option, index) => {
-      const hit = chosen.has(index)
-      let state = 'idle'
-      if (phase === 'pending') {
-        // 单选：选了还没交就是 picked（第一项不再是推荐项）；没选时第一项是推荐项。
-        if (!multi) state = marks.size > 0 ? (marks.has(index) ? 'picked' : 'idle') : index === 0 ? 'emph' : 'idle'
-      }
-      else if (phase === 'sending') state = multi ? 'idle' : hit ? 'sending' : 'muted'
-      else if (phase === 'answered') state = hit ? 'chosen' : 'muted'
-      else state = 'muted'
+      const hit = index === (phase === 'sending' ? sending : answer)
+      let state = 'muted'
+      if (phase === 'pending') state = index === 0 ? 'emph' : 'idle'
+      else if (hit) state = phase === 'sending' ? 'sending' : 'chosen'
       return {
         index,
         label: option.label,
@@ -1715,7 +3486,6 @@ window.__ModuleLoader__.load({
         state,
         rest: phase === 'none' || (phase === 'answered' && !hit),
         disabled: phase !== 'pending' || disabled,
-        checked: multi && (phase === 'pending' ? picked.includes(index) : hit),
       }
     })
   }
@@ -1731,41 +3501,15 @@ window.__ModuleLoader__.load({
     return { key: rows.some(row => row.state === 'chosen') ? 'choice.more' : 'choice.none', count }
   }
 
-  /**
-   * 这次交上去的是哪些选项的文字，按点选的先后。
-   * @param {Array<string | {label: string}>} options 选项。
-   * @param {number[]} indexes 点选的下标。
-   * @returns {string[]} 选项文字；越界的下标丢掉。
-   */
-  function choiceLabelsOf(options, indexes) {
-    const list = choiceOptionsOf(options)
-    return indexes.filter(index => index >= 0 && index < list.length).map(index => list[index].label)
-  }
-
   // ---- src/client/choice.js ----
   /**
-   * 选择卡片（feat#335）：选项行、待回答和回答后的几种状态、「其余 N 项」收起、多选方框、⌘↵ 推荐项的登记。
-   * 纯函数在 choice-model.js。收尾框（wrapup.js）、新会话卡片（session-cards.js、session-ask.js）和中途提问
-   * 只用这里导出的组件和函数，不引它的内部；它不依赖收尾框，单独也能用。
-   *
-   * 分工：宿主自己管「发出去」这件事（发消息或调宿主接口、失败的原因、会话记录里的回答），把
-   * answer、sending、live 交给 ChoiceQuestion；用户点了选项，ChoiceQuestion 通过 onAnswer 交回
-   * { indexes, labels }（单选是一项，多选是勾上的几项），发送失败时宿主再把 failure 交给 ChoiceFailure。
-   *
-   * 一张卡里只有一个问题时（收尾框、新会话卡片）：ChoiceQuestion 自己记勾选，点了就交回。
-   * 一张卡里有几个问题、最后共用一个「提交」时（中途提问）：宿主自己记勾选（picked + onPick），每个问题
-   * 传 submit: false 不画自己的「提交」，最后放一个 ChoiceSubmit。
-   *
-   * 外壳照 DSH 的文件卡（docs/ui-radius.zh.md「代码块、diff 与预览卡片」：改动文件、交付文件、计划、自动化
-   * 任务共用一套）：圆角 --dsw-radius-lg、0.5 像素描边、底色 --dsw-alias-card-fill，左边 40 像素图标底框，
-   * 标题 13 像素。每轮末尾的卡片因此和官方的是同一个样子（feat#365）。等用户决定的
-   * 卡片只把描边加深一档，不换底色。样式类名前缀 dwb-ch-。
+   * 收尾和新会话提议共用单选行，点击或按推荐快捷键后把下标交给宿主发送。
+   * 中途提问由 DSH 面板回答，历史记录复用卡片外壳。
    */
 
   const CHOICE_ZH = {
     'choice.more': '其余 {n} 项',
     'choice.none': '{n} 个选项，没有选',
-    'choice.submit': '提交',
     'choice.sendFailed': '发送失败：{reason}',
     'choice.retry': '重试',
     'choice.expand': '展开',
@@ -1775,7 +3519,6 @@ window.__ModuleLoader__.load({
   const CHOICE_EN = {
     'choice.more': '{n} more',
     'choice.none': '{n} options, none chosen',
-    'choice.submit': 'Submit',
     'choice.sendFailed': 'Send failed: {reason}',
     'choice.retry': 'Retry',
     'choice.expand': 'Show more',
@@ -1820,7 +3563,7 @@ window.__ModuleLoader__.load({
   .dwb-ch-opt-detail{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
   .dwb-ch-opt-end{display:flex;flex:none;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary);font-size:12px}
   .dwb-ch-opts .dwb-ch-opt:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}
-  .dwb-ch-opts .dwb-ch-opt[data-emph],.dwb-ch-opts .dwb-ch-opt[data-emph]:not(:disabled):hover,.dwb-ch-opts .dwb-ch-opt[data-state=picked],.dwb-ch-opts .dwb-ch-opt[data-state=picked]:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}
+  .dwb-ch-opts .dwb-ch-opt[data-emph],.dwb-ch-opts .dwb-ch-opt[data-emph]:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}
   .dwb-ch-opt:disabled{cursor:default}
   .dwb-ch-q[data-done] .dwb-ch-opt[data-state=chosen]{color:var(--dsw-alias-label-secondary)}
   .dwb-ch-opt[data-state=muted]{color:var(--dsw-alias-label-caption)}
@@ -1828,11 +3571,6 @@ window.__ModuleLoader__.load({
   .dwb-ch-more{display:inline-flex;align-items:center;gap:4px;justify-self:start;height:28px;padding:0 10px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;line-height:18px;cursor:pointer}
   .dwb-ch-more:hover{color:var(--dsw-alias-label-secondary)}
   .dwb-ch-keys{font-size:12px;color:inherit;font-variant-numeric:tabular-nums}
-  .dwb-ch-box{display:grid;flex:none;place-items:center;width:16px;height:16px;border-radius:var(--dsw-radius-xs);box-shadow:inset 0 0 0 1.5px var(--dsw-alias-border-l4);color:var(--dsw-alias-label-primary-foreground)}
-  .dwb-ch-opt[data-checked] .dwb-ch-box{background:var(--dsw-alias-label-primary);box-shadow:none}
-  .dwb-ch-opt[data-state=muted][data-checked] .dwb-ch-box{background:var(--dsw-alias-label-caption);box-shadow:none}
-  .dwb-ch-actions{display:flex;align-items:center;gap:8px}
-  .dwb-ch-submit>span{display:inline-flex;align-items:center;gap:6px}
   .dwb-ch-note{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
   .dwb-ch-line{margin:0;display:flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
   .dwb-ch-line[data-tone=error]{color:var(--dsw-alias-state-error-primary)}
@@ -1916,29 +3654,27 @@ window.__ModuleLoader__.load({
   }
 
   /** 行尾放什么：发送中的转圈、选中的勾、⌘↵ 键位，或者宿主给的键位提示。 */
-  function optionEnd(app, row, { multi, phase, isNext, hint }) {
+  function optionEnd(app, row, { phase, isNext, hint }) {
     if (phase === 'sending' && row.state === 'sending') return h('span', { className: 'dwb-ch-spin' }, h(ui.IconLoadingOutlineRegular, { size: 16 }))
-    if (phase === 'answered' && row.state === 'chosen' && !multi) return h(ui.IconCheckOutlineRegular, { size: 16 })
+    if (phase === 'answered' && row.state === 'chosen') return h(ui.IconCheckOutlineRegular, { size: 16 })
     if (phase === 'pending' && row.state === 'emph' && isNext) return h(NextStepKeys, { app, className: 'dwb-ch-keys' })
     if (phase === 'pending' && hint !== undefined) return h(ui.ShortcutKeys, { keys: hint, className: 'dwb-ch-keys' })
     return undefined
   }
 
   /** 一行选项。 */
-  function ChoiceOption({ app, row, multi, phase, isNext, hint, button = false, onChoose }) {
-    const end = optionEnd(app, row, { multi, phase, isNext, hint })
+  function ChoiceOption({ app, row, phase, isNext, hint, button = false, onChoose }) {
+    const end = optionEnd(app, row, { phase, isNext, hint })
     return h('button', {
       type: 'button',
       className: 'dwb-ch-opt',
-      'data-state': row.state === 'chosen' || row.state === 'muted' || row.state === 'picked' ? row.state : undefined,
+      'data-state': row.state === 'chosen' || row.state === 'muted' ? row.state : undefined,
       'data-emph': row.state === 'emph' || row.state === 'sending' ? '' : undefined,
-      'data-checked': row.checked ? '' : undefined,
-      role: button ? undefined : multi ? 'checkbox' : 'radio',
-      'aria-checked': button ? undefined : multi ? row.checked : row.state === 'chosen' || row.state === 'picked',
+      role: button ? undefined : 'radio',
+      'aria-checked': button ? undefined : row.state === 'chosen',
       disabled: row.disabled,
       onClick: () => { onChoose(row.index) },
     },
-    multi ? h('span', { className: 'dwb-ch-box', 'aria-hidden': 'true' }, row.checked ? h(ui.IconCheckOutlineRegular, { size: 12 }) : null) : null,
     h('span', { className: 'dwb-ch-opt-body' },
       h('span', { className: 'dwb-ch-opt-label' }, row.label),
       row.detail === undefined ? null : h('span', { className: 'dwb-ch-opt-detail' }, row.detail)),
@@ -1953,17 +3689,16 @@ window.__ModuleLoader__.load({
    * @param {string} props.stepKey 推荐项的 key，同一会话里唯一（⌘↵ 靠它认出要执行的那一个）。
    * @param {'wrapup' | 'card'} [props.stepKind] 推荐项的种类（收尾框优先于卡片）。
    * @param {number} [props.stepOrder] 同类里谁优先，数字小的先。
-   * @param {string} [props.tag] 题目的短标题（中途提问用）。
+   * @param {string} [props.tag] 题目的短标题。
    * @param {string} [props.ask] 问题；不给就不画题目标题行（已处理的卡片只列选项）。
    * @param {string} [props.label] 没有题目时，选项组读屏念的名字。
    * @param {Array<string | {label: string, detail?: string}>} props.options 选项，第一个是推荐项。
-   * @param {boolean} [props.multi] 多选（方框，最后「提交」）。
-   * @param {number | number[] | null} [props.answer] 会话记录里的回答：undefined 还没回答，null 没选，数字（或数组）是选中的下标。
-   * @param {number | number[]} [props.sending] 正在发出去的那一项（或几项）的下标。
+   * @param {number | null} [props.answer] 已选项的下标，null 表示未选，省略表示待回答。
+   * @param {number} [props.sending] 发送中选项的下标。
+   * @param {(index: number) => void} props.onAnswer 提交选择。
    * @param {boolean} [props.live] 这张卡片现在还能不能回答；不能时按没选显示。
    * @param {boolean} [props.disabled] 宿主不让点（比如正在忙别的）。
    * @param {boolean} [props.offer] 要不要登记成 ⌘↵ 的推荐项（默认登记；旧一轮的卡片不登记，行照样能点）。
-   * @param {boolean} [props.submit] 要不要自己画「提交」并登记 ⌘↵（默认要；一组问题共用一个「提交」时传 false）。
    * @param {Array<string[] | undefined>} [props.hints] 每一行行尾的键位提示（如新会话卡片的 Esc）。
    * @param {boolean} [props.keepOptions] 已选后仍列出所有选项，没选时照常收起。
    * @param {'rows' | 'buttons'} [props.layout] 待回答时选项怎么排：一行一项（默认），或者一排按钮（新会话提议）；
@@ -1971,58 +3706,31 @@ window.__ModuleLoader__.load({
    * @param {unknown} [props.afterFirst] 一排按钮时，紧跟在第一个按钮后面的控件（「选项」）。
    * @param {unknown} [props.children] 选项组下方的附加控件。
    * @param {unknown} [props.note] 题目下面附加的一行（宿主自己给的内容，比如另写的回答）。
-   * @param {number[]} [props.picked] 还没提交、已经选上的下标（和 onPick 一起给：勾选由宿主管）。
-   * @param {(index: number) => void} [props.onPick] 给了它，点了行就只把下标交给宿主，不自己记也不交答案。
-   * @param {(choice: {indexes: number[], labels: string[]}) => void} [props.onAnswer] 用户点了选项（多选是提交）；勾选由宿主管时不需要。
    */
   function ChoiceQuestion(props) {
-    const { app, sessionId, stepKey, stepKind = 'card', stepOrder = 0, tag, ask, label, options, multi = false, answer, sending, live = true, disabled = false, offer = true, submit: ownSubmit = true, hints, note, picked: pickedProp, onPick, onAnswer } = props
-    const [ownPicked, setOwnPicked] = useState([])
-    // 勾选由宿主管（picked + onPick）时以宿主给的为准，否则自己记（多选）。
-    const controlled = typeof onPick === 'function'
-    const picked = controlled ? (Array.isArray(pickedProp) ? pickedProp : []) : ownPicked
+    const { app, sessionId, stepKey, stepKind = 'card', stepOrder = 0, tag, ask, label, options, answer, sending, live = true, disabled = false, offer = true, hints, note, onAnswer } = props
     const [expanded, setExpanded] = useState(false)
-    const list = choiceOptionsOf(options)
     const phase = choicePhaseOf({ answer, sending, live })
-    const rows = choiceRowsOf(list, { answer, sending, live, multi, picked, disabled })
+    const rows = choiceRowsOf(options, { answer, sending, live, disabled })
       .map(row => props.disabledOptions?.includes(row.index) ? { ...row, disabled: true } : row)
     const keep = props.keepOptions && phase === 'answered'
     const more = keep ? undefined : choiceMoreOf(rows)
     const shown = keep ? rows : rows.filter(row => !row.rest)
     const rest = keep ? [] : rows.filter(row => row.rest)
-    // 换了一张卡片、或者它又回到待回答：收起自己记的勾和「其余 N 项」。
-    useEffect(() => {
-      setOwnPicked(current => (current.length === 0 ? current : []))
-      setExpanded(false)
-    }, [stepKey, phase])
-    const open = phase === 'pending' && !disabled
-    const choose = (index) => {
-      if (!open || index < 0 || index >= list.length || props.disabledOptions?.includes(index)) return
-      if (controlled) {
-        onPick(index)
-        return
-      }
-      if (!multi) {
-        onAnswer({ indexes: [index], labels: choiceLabelsOf(list, [index]) })
-        return
-      }
-      setOwnPicked(current => (current.includes(index) ? current.filter(item => item !== index) : [...current, index]))
+    useEffect(() => { setExpanded(false) }, [stepKey, phase])
+    const choose = index => {
+      if (rows[index]?.disabled === false) onAnswer(index)
     }
-    const submit = () => {
-      if (!open || picked.length === 0) return
-      onAnswer({ indexes: [...picked], labels: choiceLabelsOf(list, picked) })
-    }
-    // ⌘↵：单选执行推荐项（第一个），多选提交已勾的几项；共用一个「提交」时不登记。
-    const offered = open && offer && ownSubmit && (multi ? picked.length > 0 : list.length > 0 && !props.disabledOptions?.includes(0))
-    useOfferNextStep(sessionId, stepKey, offered ? { kind: stepKind, order: stepOrder, run: multi ? submit : () => { choose(0) } } : undefined)
+    const offered = offer && rows[0]?.disabled === false
+    useOfferNextStep(sessionId, stepKey, offered ? { kind: stepKind, order: stepOrder, run: () => choose(0) } : undefined)
     const isNext = useIsNextStep(sessionId, stepKey)
     const buttons = props.layout === 'buttons' && (phase === 'pending' || phase === 'sending')
-    const option = row => h(ChoiceOption, { key: `${row.index}`, app, row, multi, phase, isNext, hint: hints?.[row.index], button: buttons, onChoose: choose })
+    const option = row => h(ChoiceOption, { key: `${row.index}`, app, row, phase, isNext, hint: hints?.[row.index], button: buttons, onChoose: choose })
     return h('div', { className: 'dwb-ch-q', 'data-testid': 'dwb-ch-question', 'data-done': phase === 'answered' || phase === 'none' ? '' : undefined },
       ask === undefined && tag === undefined ? null : h('div', { className: 'dwb-ch-q-head' },
         tag === undefined ? null : h('span', { className: 'dwb-ch-tag' }, tag),
         ask === undefined ? null : h('p', { className: 'dwb-ch-ask' }, ask)),
-      h('div', { className: 'dwb-ch-opts', 'data-layout': buttons ? 'buttons' : undefined, role: multi || buttons ? 'group' : 'radiogroup', 'aria-label': ask === undefined || ask === '' ? label : ask },
+      h('div', { className: 'dwb-ch-opts', 'data-layout': buttons ? 'buttons' : undefined, role: buttons ? 'group' : 'radiogroup', 'aria-label': ask === undefined || ask === '' ? label : ask },
         buttons ? [option(shown[0]), props.afterFirst, ...shown.slice(1).map(option)] : shown.map(option)),
       props.children,
       more === undefined ? null : h('button', {
@@ -2034,24 +3742,7 @@ window.__ModuleLoader__.load({
       h('span', null, app.t(more.key, { n: more.count })),
       h(expanded ? ui.IconChevronDownOutlineRegular : ui.IconChevronRightOutlineRegular, { size: 14 })),
       rest.length === 0 ? null : h('div', { className: 'dwb-ch-rest', hidden: !expanded }, rest.map(option)),
-      note === undefined ? null : h('p', { className: 'dwb-ch-note' }, note),
-      ownSubmit && multi && (phase === 'pending' || phase === 'sending')
-        ? h(ChoiceSubmit, { app, disabled: !open || picked.length === 0, sending: phase === 'sending', keys: isNext, onSubmit: submit })
-        : null)
-  }
-
-  /**
-   * 「提交」：一组问题最后的那一个，或者多选问题自己的那一个。
-   * @param {{app: object, disabled?: boolean, sending?: boolean, keys?: boolean, onSubmit: () => void}} props
-   *   app.t 给出文字；disabled：现在不能交（没选、宿主不让点）；sending：正在发出去（转圈）；
-   *   keys：⌘↵ 现在会不会执行它（会才标出键位）。
-   */
-  function ChoiceSubmit({ app, disabled = false, sending = false, keys = false, onSubmit }) {
-    return h('div', { className: 'dwb-ch-actions' },
-      h(ui.Button, { variant: 'primary', className: 'dwb-ch-submit', disabled, onClick: onSubmit },
-        h('span', null, app.t('choice.submit')),
-        sending ? h('span', { className: 'dwb-ch-spin' }, h(ui.IconLoadingOutlineRegular, { size: 14 }))
-          : keys ? h(NextStepKeys, { app, className: 'dwb-ch-keys' }) : null))
+      note === undefined ? null : h('p', { className: 'dwb-ch-note' }, note))
   }
 
   /**
@@ -2071,7 +3762,7 @@ window.__ModuleLoader__.load({
    * 收尾框（dsh-workbench/tasks 的网页部分）：画在轮次末尾（conversation.chat.turnTail）其他卡片的最后，
    * 离输入框最近。投影 workbenchWrapUp 给出每一轮的总结、问题和「最新一次还没被回答」。
    *
-   * 样子和每轮末尾的其他卡片一样（feat#365）：有问题时标题是问题、说明是总结，下面是选项。
+   * 样子和每轮末尾的其他卡片一样：有问题时标题是问题、说明是总结，下面是选项。
    * 提示词只让模型在有事要用户决定时才收尾；没有问题的多半是旧会话的记录，照旧显示总结和当时列的成果：
    * - 成果里文件、文件夹用 DSH 打开工作区路径的方式（ctx.remote.desktopFiles.open），网页是外部链接
    *   （浏览器打开），其余种类（分支、通过、说明）不能点。
@@ -2080,6 +3771,29 @@ window.__ModuleLoader__.load({
    *   回答状态按会话记录判断（lib/choice-answer.js），刷新、往上翻旧轮次都一样。点了关闭不在会话记录里，
    *   由这个浏览器自己记（localStorage），记成没选。
    */
+
+  const WRAPUP_ZH = {
+    'wrap.summary': '这一轮的总结',
+    'wrap.disconnected': '和 DSH 的连接已断开',
+    'wrap.openFailed': '打开失败：{reason}',
+    'wrap.openFailed.unknown': '未知原因',
+    'wrap.toolRow': '收尾',
+    'wrap.close': '关闭',
+    'wrap.other': '输入其他答案',
+    'wrap.send': '发送消息',
+    'next.shortcut': '执行推荐的下一步（输入框为空时）',
+  }
+  const WRAPUP_EN = {
+    'wrap.summary': 'This turn’s summary',
+    'wrap.disconnected': 'the connection to DSH is down',
+    'wrap.openFailed': 'Open failed: {reason}',
+    'wrap.openFailed.unknown': 'unknown reason',
+    'wrap.toolRow': 'Wrap-up',
+    'wrap.close': 'Close',
+    'wrap.other': 'Enter another answer',
+    'wrap.send': 'Send message',
+    'next.shortcut': 'Run the recommended next step (when the composer is empty)',
+  }
 
   /** 浏览器本地记下各会话关掉了哪几轮的收尾框（只是这台浏览器的偏好，存不了也不影响使用）。 */
   const WRAPUP_CLOSED_STORAGE = 'dsh-workbench.wrapup.closed'
@@ -2319,7 +4033,7 @@ window.__ModuleLoader__.load({
       keepOptions: true,
       sending,
       live: view.live,
-      onAnswer: choice => { void choose(choice.indexes[0]) },
+      onAnswer: index => { void choose(index) },
     }, phase === 'pending' || phase === 'sending'
       ? h(WrapUpOther, { app, busy: phase === 'sending', sending: sending === otherIndex, onAnswer: choose })
       : null),
@@ -2367,2936 +4081,11 @@ window.__ModuleLoader__.load({
     return () => { for (const dispose of disposers.reverse()) dispose() }
   }
 
-  // ---- lib/session-cards-state.js ----
-  /**
-   * 新会话卡片（feat#160，dsh-workbench/session-cards 行）的纯函数：propose_session 的参数
-   * 校验、一轮三张和不重复的规矩、用户原话的核对、开始时的默认选项、workbenchSessionCards
-   * 投影的折叠。不 import 任何 @deepseek-ai 包，`node --test` 直接可跑；网页端也拼进同一份，
-   * 默认选项的算法两边一致。
-   *
-   * 投影只读会话日志里已有的东西：propose_session 的 tool/call 和 tool/result（结果的 meta
-   * 带着宿主核对、解析过的卡片）、工作台的插件记录 plugin:dsh-workbench/session-card（开始、
-   * 在当前会话处理、关闭）、来源是 workbench-session-report 的回报消息和本会话最近一轮的起止事件。
-   */
-
-  /** 模型提议新会话的工具。 */
-  const PROPOSE_TOOL = 'propose_session'
-  /** 卡片决定（开始、在当前会话处理、关闭）的插件记录类型。 */
-  const CARD_RECORD = 'plugin:dsh-workbench/session-card'
-  /** 新会话回报父会话时消息的来源种类。 */
-  const REPORT_SOURCE = 'workbench-session-report'
-  /** 题目的长度上限（字符）。 */
-  const MAX_TITLE_CHARS = 80
-  /** 说明的长度上限（字符）：说明就是新会话的第一条消息。 */
-  const MAX_BRIEF_CHARS = 4000
-  /** 每个选项文字的长度上限。 */
-  const MAX_OPTION_CHARS = 200
-  /** 用户原话摘录的长度上限。 */
-  const MAX_QUOTE_CHARS = 200
-  /** 一轮最多几张卡。 */
-  const MAX_CARDS_PER_TURN = 3
-  /** 投影里最多留几张卡。 */
-  const MAX_CARDS = 50
-  /** 这一轮用户的话最多留多少字（核对原话用）。 */
-  const MAX_TURN_TEXT = 4000
-  /** 回报里「最后一句」最多多少字。 */
-  const MAX_REPORT_LAST = 300
-
-  /** 模型可以在提议时定的选项。 */
-  const OPTION_KEYS = ['workspace', 'worktree', 'agentPreset', 'model', 'reasoningEffort', 'permission']
-  /** 卡片的几种状态。 */
-  const CARD_STATES = ['pending', 'started', 'here', 'dismissed', 'withdrawn', 'expired']
-  /** 插件记录里的动作。 */
-  const RECORD_ACTIONS = { start: 'started', here: 'here', dismiss: 'dismissed', withdraw: 'withdrawn', expire: 'expired' }
-  /** 结束结果能由子会话日志确认，等待类回报只表示当时的交互。 */
-  const CARD_TURN_OUTCOMES = ['done', 'error', 'stopped', 'interrupted']
-  const REPORT_STATES = [...CARD_TURN_OUTCOMES, 'waiting', 'approval', 'plan']
-
-  /** 只有正常结束算完成。用户主动停止单列，宿主退出、异常中断和其他未完成的结束原因都算中断。 */
-  function cardTurnOutcome(reason) {
-    if (reason?.kind === 'completed') return 'done'
-    if (reason?.kind === 'error') return 'error'
-    if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') return 'stopped'
-    return 'interrupted'
-  }
-
-  /** 一个字符串参数的规范化：去空白、不许空、不许超长。 */
-  function textOf(value, name, max) {
-    if (value === undefined || value === null) throw new Error(`propose_session ${name} is required`)
-    if (typeof value !== 'string') throw new Error(`propose_session ${name} must be a string`)
-    const text = value.trim()
-    if (text === '') throw new Error(`propose_session ${name} must not be blank`)
-    if (text.length > max) throw new Error(`propose_session ${name} must be at most ${max} characters`)
-    return text
-  }
-
-  /** 选项的规范化：只认 OPTION_KEYS；null 当没给。 */
-  function optionsOf(raw) {
-    if (raw === undefined || raw === null) return {}
-    if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('propose_session options must be an object')
-    const options = {}
-    for (const [key, value] of Object.entries(raw)) {
-      if (!OPTION_KEYS.includes(key)) throw new Error(`propose_session options.${key} is not an option; use ${OPTION_KEYS.join(', ')}`)
-      if (value === undefined || value === null) continue
-      if (key === 'worktree') {
-        if (typeof value !== 'boolean') throw new Error('propose_session options.worktree must be true or false')
-        options.worktree = value
-      } else {
-        options[key] = textOf(value, `options.${key}`, MAX_OPTION_CHARS)
-      }
-    }
-    return options
-  }
-
-  /**
-   * 校验并规范化 propose_session 的参数（JSON Schema 之外的约束）。
-   * @param {unknown} raw 模型给的参数。
-   * @returns {{title: string, brief: string, options: object, userQuote?: string, ask?: true}} 规范化后的参数。
-   * @throws {Error} 参数不合法时，消息给模型看。
-   */
-  function proposalArgsOf(raw) {
-    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('propose_session requires an object')
-    if (raw.ask !== undefined && raw.ask !== null && typeof raw.ask !== 'boolean') {
-      throw new Error('propose_session ask must be true or false')
-    }
-    const title = textOf(raw.title, 'title', MAX_TITLE_CHARS)
-    const brief = textOf(raw.brief, 'brief', MAX_BRIEF_CHARS)
-    if (raw.ask === true) {
-      if ((raw.options !== undefined && raw.options !== null) || (raw.userQuote !== undefined && raw.userQuote !== null)) {
-        const error = new Error('With ask, leave out options and userQuote: the new session uses this session\'s settings. When the user asked for a separate session in their own words, do not ask; start it with userQuote.')
-        error.code = 'ask-args'
-        throw error
-      }
-      return { title, brief, options: {}, ask: true }
-    }
-    const options = optionsOf(raw.options)
-    if (raw.userQuote === undefined || raw.userQuote === null) return { title, brief, options }
-    return { title, brief, options, userQuote: textOf(raw.userQuote, 'userQuote', MAX_QUOTE_CHARS) }
-  }
-
-  /** propose_session 的撤回动作只接收卡片题目，按题目键定位当前会话提出的卡片。 */
-  function withdrawArgsOf(raw) {
-    if (!isRecord(raw)) throw new Error('propose_session withdraw requires an object')
-    return { title: textOf(raw.title, 'title', MAX_TITLE_CHARS) }
-  }
-
-  /**
-   * 判断「同一件事」用的题目键：全半角、大小写、空白和句末标点不算差别。
-   * @param {string} title 题目。
-   * @returns {string} 键。
-   */
-  function titleKey(title) {
-    return String(title).normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ')
-      .replace(/[\s。.!！?？…]+$/u, '').trim()
-  }
-
-  /**
-   * 宿主在出卡前查的规矩：新会话不能提卡；卡片 A 一轮最多问一次；一轮最多三张；同一件事不管上一张怎样了都不再提。
-   * @param {{cards: Array<{turn: number, title: string, state: string, kind?: string}>, turn: number, title: string, isChild: boolean, ask?: boolean, accepted?: Array<{turn: number, key: string, ask?: boolean}>}} input
-   *   投影里的卡、这一轮的轮次、新卡的题目、调用的会话是不是从卡片开出来的、是不是卡片 A，以及已经放行、日志里还没有的卡。
-   * @returns {{ok: true} | {ok: false, code: 'child'|'ask-limit'|'limit'|'duplicate', state?: string}} 结论。
-   */
-  function checkProposal({ cards, turn, title, isChild, ask = false, accepted = [] }) {
-    if (isChild) return { ok: false, code: 'child' }
-    if (ask && (cards.some(card => card.turn === turn && card.kind === 'ask') || accepted.some(item => item.turn === turn && item.ask === true))) {
-      return { ok: false, code: 'ask-limit' }
-    }
-    const inTurn = cards.filter(card => card.turn === turn).length + accepted.filter(item => item.turn === turn).length
-    if (inTurn >= MAX_CARDS_PER_TURN) return { ok: false, code: 'limit' }
-    const key = titleKey(title)
-    const same = cards.find(card => titleKey(card.title) === key)
-    if (same !== undefined) return { ok: false, code: 'duplicate', state: same.state }
-    if (accepted.some(item => item.key === key)) return { ok: false, code: 'duplicate', state: 'pending' }
-    return { ok: true }
-  }
-
-  /** 中日文字和全角标点（它们旁边的空白不算差别）。 */
-  const CJK = '\\u2e80-\\u9fff\\u3000-\\u303f\\uff00-\\uffef'
-
-  /** 比较原话用：全半角、大小写统一，空白折成一个空格，中文旁边的空白去掉。 */
-  function squash(text) {
-    return String(text ?? '').normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim()
-      .replace(new RegExp(` (?=[${CJK}])|(?<=[${CJK}]) `, 'gu'), '')
-  }
-
-  /**
-   * 要求另开会话的说法：要有动作，也要有会话。中文是「另开／新开／新建／单独开／再开……（一个）
-   * 会话」「开（一）个新的／单独的会话」；英文是 open/start/create… 加 new/separate… session。
-   * 只提到「会话」或 session 这个词的不算。
-   */
-  const ASK_FOR_SESSION = [
-    /(?:另|新|单独|再|重新)(?:开|建|起)(?:一个|一|个)?(?:新的?|单独的?|独立的?)?会话/gu,
-    /开(?:一个|一|个)?(?:新的?|单独的?|独立的?|另一个|另外一个)会话/gu,
-    /\b(?:open|start|create|launch|begin|spin up|kick off)\s+(?:up\s+)?(?:(?:a|an|one)\s+)?(?:brand\s+)?(?:new|separate|fresh|different|dedicated|another)\s+session\b/gu,
-  ]
-  /** 同一小句里写在要求前面、表示不要的词（「不如」这类不算）。 */
-  const REFUSAL = /不要|不用|不必|不需要|无需|没必要|别|勿|不想|不准|不许|不该|不应该|先不|暂时不|暂不|而不是|不(?:再|能|会|愿意|打算|考虑|允许)?\s*$|禁止|\b(?:don['’]?t|doesn['’]?t|won['’]?t|can['’]?t|shouldn['’]?t|wouldn['’]?t|mustn['’]?t|cannot|no need|not|never|without|instead of|rather than)\b/u
-  /** 介绍按钮、说明或假设时，命令的字样只是被提及。 */
-  const MENTION = /文案|字样|示例|假如|假设|如果|说过|写着|说明(?:里|上|中)?(?:写|说)|\b(?:if|unless|how to|for example|the phrase|instructions? (?:say|says|said)|button (?:labeled|labelled))\b/u
-  const LABEL_AFTER_ASK = /^\s*(?:这(?:几个字|句话)|(?:是|指的是|作为).{0,32}(?:文案|标签|字样|名称)|(?:is|was)\s+(?:(?:the|a|an)\s+)?(?:label|phrase|text|wording)\b)/u
-  /** 引号或代码里的文字可能是界面名称、文档或他人原话，改由用户在卡片上确认。 */
-  const QUOTED_TEXT = /「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|«[^»]*»|"[^"]*"|\x60[^\x60]*\x60|(?<![\p{L}\p{N}])'[^']*'(?![\p{L}\p{N}])/gu
-
-  /** text[at] 是不是小句的分隔：句号、逗号、分号、问号、叹号（全角的经 NFKC 已是半角），英文句点要后面是空白或结尾。 */
-  function breaksAt(text, at) {
-    const char = text[at]
-    if ('。!?;,'.includes(char)) return true
-    return char === '.' && (at + 1 >= text.length || text[at + 1] === ' ')
-  }
-
-  /**
-   * 这一处要求在它的小句里是不是真的要求：前面没有「不要」之类，小句也不是问句（问号结束或以「吗」「么」「呢」结尾）。
-   * @param {string} text 规范化以后的整段话。
-   * @param {number} start 要求的起点。
-   * @param {number} end 要求的终点。
-   * @returns {boolean} 是。
-   */
-  function plainAsk(text, start, end) {
-    let from = start
-    while (from > 0 && !breaksAt(text, from - 1)) from -= 1
-    const prefix = text.slice(from, start)
-    if (REFUSAL.test(prefix) || MENTION.test(prefix)) return false
-    for (const segment of text.matchAll(QUOTED_TEXT)) {
-      if (segment.index < start && end <= segment.index + segment[0].length) return false
-    }
-    let to = end
-    while (to < text.length && !breaksAt(text, to)) to += 1
-    const suffix = text.slice(end, to).trim()
-    return text[to] !== '?' && !/[吗么呢]$/u.test(suffix) && !LABEL_AFTER_ASK.test(suffix)
-  }
-
-  /**
-   * 模型说「用户这一轮亲口要求另开会话」时，核对它摘录的原话：逐字出现在这一轮用户自己发的
-   * 话里（不计大小写、全半角和空白的差别），并且摘录里有一处真的是要求另开会话（有动作也有会话，
-   * 前面没有「不要」之类，也不是在问要不要开）。核对不过就只能出卡。
-   * @param {string} quote 模型摘录的原话。
-   * @param {string} turnText 这一轮用户发的话（投影里记的）。
-   * @returns {boolean} 核对通过。
-   */
-  function quoteFromUser(quote, turnText) {
-    const words = squash(quote)
-    const text = squash(turnText)
-    if (words.length < 2) return false
-    const spans = []
-    for (let at = text.indexOf(words); at >= 0; at = text.indexOf(words, at + 1)) spans.push([at, at + words.length])
-    if (spans.length === 0) return false
-    for (const pattern of ASK_FOR_SESSION) {
-      for (const match of text.matchAll(pattern)) {
-        const start = match.index
-        const end = start + match[0].length
-        if (spans.some(([from, to]) => start >= from && end <= to) && plainAsk(text, start, end)) return true
-      }
-    }
-    return false
-  }
-
-  /** 三种权限从低到高。 */
-  const PERMISSION_ORDER = ['read-only', 'workspace-write', 'danger-full-access']
-
-  /**
-   * 权限的高低：仅可查看 < 工作区内修改 < 完全权限；custom、取不到的按仅可查看算。
-   * @param {string | undefined} permission 权限的取值。
-   * @returns {number} 越大越高。
-   */
-  function permissionRank(permission) {
-    return Math.max(0, PERMISSION_ORDER.indexOf(permission))
-  }
-
-  /**
-   * 不出卡、直接开会话还要满足的：工作区和当前会话相同，权限不高于当前会话（按当前会话实际的
-   * 权限比，custom 或取不到的按仅可查看算）。模型、Agent 预设、推理等级、工作树不限。
-   * @param {{workspaceId?: string, permission?: string}} chosen 要用的选项（cardDefaults 加核对以后）。
-   * @param {{workspaceId?: string, permission?: string}} current 当前会话的选项（currentOf，不带回退）。
-   * @param {(permission: string) => {sandbox: string, approval: string}} [resolvePermission] 宿主目录中的实际沙箱和审批规则。
-   * @returns {'workspace' | 'permission' | undefined} 不能直接开的原因；能开是 undefined。
-   */
-  function directStartBlock(chosen, current, resolvePermission) {
-    if (current.workspaceId === undefined || chosen.workspaceId !== current.workspaceId) return 'workspace'
-    // 未知的父权限按只读比较；未知的目标（包括没有可设置的权限）必须留给用户确认。
-    if (!PERMISSION_ORDER.includes(chosen.permission)) return 'permission'
-    if (permissionRank(chosen.permission) > permissionRank(current.permission)) return 'permission'
-    if (resolvePermission !== undefined) {
-      try {
-        const target = resolvePermission(chosen.permission)
-        const source = PERMISSION_ORDER.includes(current.permission) ? resolvePermission(current.permission) : undefined
-        if (!PERMISSION_ORDER.includes(target?.sandbox) || !['ask', 'never'].includes(target.approval)) return 'permission'
-        const targetRank = permissionRank(target.sandbox)
-        const sourceRank = permissionRank(source?.sandbox)
-        if (targetRank > sourceRank) return 'permission'
-        // rc.3 的 never 自动拒绝每个审批请求。改成 ask 以后原先被拒的请求可能获批。
-        // 从官方完全权限降到真正的受限模式是约定的降级，其余交叉变化留给用户确认。
-        if (target.approval === 'ask' && source?.approval !== 'ask') {
-          const fromFullAccess = current.permission === 'danger-full-access' && source?.sandbox === 'danger-full-access' && source.approval === 'never'
-          if (!fromFullAccess || chosen.permission !== target.sandbox || targetRank >= sourceRank) return 'permission'
-        }
-      } catch {
-        return 'permission'
-      }
-    }
-    return undefined
-  }
-
-  /**
-   * 模型给的推理等级在这个模型上不能用时换成模型的默认等级；模型没有推理等级就不带。
-   * @param {string | undefined} effort 想用的推理等级。
-   * @param {{efforts?: Array<{id: string}>, defaultEffort?: string} | undefined} info 模型目录里的这一项；不知道是哪个模型时 undefined。
-   * @returns {string | undefined} 能用的推理等级。
-   */
-  function fitEffort(effort, info) {
-    if (info === undefined) return effort
-    const efforts = (info.efforts ?? []).map(item => item.id)
-    if (efforts.length === 0) return undefined
-    return effort !== undefined && efforts.includes(effort) ? effort : info.defaultEffort ?? efforts[0]
-  }
-
-  /** 当前会话的权限是 custom、取不到或不在可选里时，依次换成这几种（绝不换成完全权限）。 */
-  const FALLBACK_PERMISSIONS = ['workspace-write', 'read-only']
-  /** 当前会话的 Agent 预设不在可选里时先换成它（标准模式），没有就换成第一项。 */
-  const FALLBACK_PRESET = 'standard'
-
-  /**
-   * 开始时用的选项（11-17 定的规则）：模型在提议时定了的照它的（用户在对话里说过的，模型照用户说的定）；
-   * 模型没定模型时，第一次用当前会话的模型，以后用上一次选的模型（它已不在模型目录里时用当前会话的）；
-   * 其余没定的和当前会话一样。
-   * 工作树默认不用。给了 choices 时，当前会话的权限（custom、取不到）、Agent 预设、工作区不在可选
-   * 里的，换成可选的一项，默认选项总能直接开始：权限换成工作区内修改，没有就仅可查看，绝不换成
-   * 完全权限；预设换成标准模式，没有就第一项；工作区换成当前会话所在的那个，没有就第一项。
-   * @param {{proposed?: object, current?: object, lastModel?: {provider: string, model: string}, models?: Array<object>, choices?: object}} input
-   *   模型定的选项（已解析成标准值）、当前会话的选项、上一次选的模型、模型目录（默认取 choices.models）、宿主现在能选的。
-   * @returns {{workspaceId?: string, worktree: boolean, agentPreset?: string, model?: {provider: string, model: string}, reasoningEffort?: string, permission?: string}} 选项。
-   */
-  function cardDefaults({ proposed = {}, current = {}, lastModel, models = undefined, choices = undefined }) {
-    const catalog = models ?? choices?.models ?? []
-    /** 模型目录里的这一项；不在目录里（比如已被移除）是 undefined。 */
-    const infoOf = model => model === undefined ? undefined : catalog.find(item => item.provider === model.provider && item.model === model.model)
-    const model = proposed.model ?? (infoOf(lastModel) !== undefined ? lastModel : current.model)
-    const info = infoOf(model)
-    let workspaceId = proposed.workspaceId ?? current.workspaceId
-    let agentPreset = proposed.agentPreset ?? current.agentPreset
-    let permission = proposed.permission ?? current.permission
-    if (choices !== undefined) {
-      /** 依次取第一个可选的。 */
-      const pick = (allowed, ...candidates) => candidates.find(value => value !== undefined && allowed.includes(value))
-      const workspaces = choices.workspaces.map(item => item.id)
-      workspaceId = pick(workspaces, proposed.workspaceId, current.workspaceId) ?? workspaces[0]
-      const presets = choices.presets.map(item => item.id)
-      agentPreset = pick(presets, proposed.agentPreset, current.agentPreset, FALLBACK_PRESET) ?? presets[0]
-      const permissions = choices.permissions.map(item => item.value)
-      permission = permissions.length === 0 ? undefined : pick(permissions, proposed.permission, current.permission, ...FALLBACK_PERMISSIONS)
-    }
-    return {
-      workspaceId,
-      worktree: proposed.worktree ?? false,
-      agentPreset,
-      model,
-      reasoningEffort: fitEffort(proposed.reasoningEffort ?? current.reasoningEffort, info),
-      permission,
-    }
-  }
-
-  /** 比较名字用：全半角、大小写、首尾空白不算差别。 */
-  function foldName(text) {
-    return String(text ?? '').normalize('NFKC').trim().toLowerCase()
-  }
-
-  /** 路径比较用：再去掉末尾的斜杠。 */
-  function foldPath(text) {
-    return foldName(text).replace(/[\\/]+$/u, '')
-  }
-
-  /** 路径的最后一段。 */
-  function lastSegment(path) {
-    return foldPath(path).split(/[\\/]/u).at(-1) ?? ''
-  }
-
-  /** 三种权限的官方叫法（DSH 权限选择器的中英文），模型照界面上的叫法说也认得。 */
-  const PERMISSION_LABELS = {
-    'read-only': ['仅可查看', 'read only'],
-    'workspace-write': ['工作区内修改', 'workspace write'],
-    'danger-full-access': ['完全权限', 'full access'],
-  }
-
-  /** 认不出时给模型的话：哪个选项、给了什么、能选什么。 */
-  function unknownOption(name, value, allowed) {
-    return new Error(`propose_session options.${name} "${value}" is not available; choose one of: ${allowed.join(', ')}`)
-  }
-
-  /**
-   * 把模型在提议时给的选项解析成 DSH 用的标准值：工作区认 id、名字、路径和路径末段，预设认
-   * id 和名字，模型认「提供方/模型」、模型 id 和显示名，推理等级认 id 和名字，权限认取值、名字
-   * 和界面上的叫法。认不出就报错并列出能选的，模型据此改。
-   * @param {object} options proposalArgsOf 规范化后的 options。
-   * @param {{workspaces: Array<{id: string, title?: string, path?: string}>, presets: Array<{id: string, name?: string}>, models: Array<object>, permissions: Array<{value: string, name?: string}>, worktree: boolean}} choices 宿主现在能选的。
-   * @returns {{workspaceId?: string, worktree?: boolean, agentPreset?: string, model?: {provider: string, model: string}, reasoningEffort?: string, permission?: string}} 标准值。
-   * @throws {Error} 有认不出的选项时。
-   */
-  function resolveProposedOptions(options, choices) {
-    const resolved = {}
-    if (options.workspace !== undefined) {
-      const want = foldPath(options.workspace)
-      let hits = []
-      for (const matches of [
-        item => foldName(item.id) === want,
-        item => item.path !== undefined && foldPath(item.path) === want,
-        item => foldName(item.title) === want,
-        item => item.path !== undefined && lastSegment(item.path) === want,
-      ]) {
-        hits = choices.workspaces.filter(matches)
-        if (hits.length) break
-      }
-      if (hits.length !== 1) throw unknownOption('workspace', options.workspace, choices.workspaces.map(item => hits.length ? item.id : item.title || item.path || item.id))
-      const [hit] = hits
-      resolved.workspaceId = hit.id
-    }
-    if (options.worktree !== undefined) {
-      if (options.worktree && !choices.worktree) throw new Error('propose_session options.worktree is not available: this DSH has no worktree support (the official change requests and worktrees bundle)')
-      resolved.worktree = options.worktree
-    }
-    if (options.agentPreset !== undefined) {
-      const want = foldName(options.agentPreset)
-      const hit = choices.presets.find(item => foldName(item.id) === want || foldName(item.name) === want)
-      if (hit === undefined) throw unknownOption('agentPreset', options.agentPreset, choices.presets.map(item => item.id))
-      resolved.agentPreset = hit.id
-    }
-    let modelInfo
-    if (options.model !== undefined) {
-      const want = foldName(options.model)
-      modelInfo = choices.models.find(item => foldName(`${item.provider}/${item.model}`) === want)
-        ?? choices.models.find(item => foldName(item.model) === want)
-        ?? choices.models.find(item => foldName(item.name) === want)
-      if (modelInfo === undefined) throw unknownOption('model', options.model, choices.models.map(item => `${item.provider}/${item.model}`))
-      resolved.model = { provider: modelInfo.provider, model: modelInfo.model }
-    }
-    if (options.reasoningEffort !== undefined) {
-      const efforts = modelInfo !== undefined ? modelInfo.efforts ?? []
-        : [...new Map(choices.models.flatMap(item => item.efforts ?? []).map(item => [item.id, item])).values()]
-      const want = foldName(options.reasoningEffort)
-      const hit = efforts.find(item => foldName(item.id) === want || foldName(item.name) === want)
-      if (hit === undefined) throw unknownOption('reasoningEffort', options.reasoningEffort, efforts.map(item => item.id))
-      resolved.reasoningEffort = hit.id
-    }
-    if (options.permission !== undefined) {
-      const want = foldName(options.permission)
-      const hit = choices.permissions.find(item => foldName(item.value) === want || foldName(item.name) === want
-        || (PERMISSION_LABELS[item.value] ?? []).some(label => foldName(label) === want))
-      if (hit === undefined) throw unknownOption('permission', options.permission, choices.permissions.map(item => item.value))
-      resolved.permission = hit.value
-    }
-    return resolved
-  }
-
-  /** 开始时选项不对：带着是哪一项，网页按它报错。 */
-  function invalidStart(field) {
-    const error = new Error(`invalid ${field}`)
-    error.code = 'invalid-options'
-    error.field = field
-    return error
-  }
-
-  /**
-   * 开始时核对网页送来的选项：都还在、互相配得上（推理等级是这个模型有的；没有推理等级的模型不带）。
-   * @param {unknown} options 网页送来的选项。
-   * @param {object} choices 宿主现在能选的（同 resolveProposedOptions）。
-   * @returns {{workspaceId: string, worktree: boolean, agentPreset: string, model: {provider: string, model: string}, reasoningEffort?: string, permission?: string}} 核对过的选项。
-   * @throws {Error} 有一项不对时，error.field 说是哪一项。
-   */
-  function validateStartOptions(options, choices) {
-    if (!isRecord(options)) throw invalidStart('options')
-    const { workspaceId, worktree, agentPreset, model, reasoningEffort, permission } = options
-    if (!choices.workspaces.some(item => item.id === workspaceId)) throw invalidStart('workspace')
-    if (typeof worktree !== 'boolean' || (worktree && !choices.worktree)) throw invalidStart('worktree')
-    if (!choices.presets.some(item => item.id === agentPreset)) throw invalidStart('preset')
-    const info = isRecord(model) ? choices.models.find(item => item.provider === model.provider && item.model === model.model) : undefined
-    if (info === undefined) throw invalidStart('model')
-    const efforts = (info.efforts ?? []).map(item => item.id)
-    if (efforts.length === 0 ? reasoningEffort !== undefined && reasoningEffort !== null : !efforts.includes(reasoningEffort)) throw invalidStart('effort')
-    if (choices.permissions.length > 0 ? !choices.permissions.some(item => item.value === permission) : permission !== undefined && permission !== null) throw invalidStart('permission')
-    return {
-      workspaceId, worktree, agentPreset, model: { provider: info.provider, model: info.model },
-      reasoningEffort: efforts.length === 0 ? undefined : reasoningEffort,
-      permission: choices.permissions.length === 0 ? undefined : permission,
-    }
-  }
-
-  /** 投影的空状态。turnText 是这一轮用户发的话（核对原话用，不发给网页）。 */
-  function cardsInit() {
-    return { lastTurn: 0, turnOutcome: null, turnText: '', turnSource: null, calls: {}, cards: [] }
-  }
-
-  /** 先排除引用和缩进代码再截长，避免丢掉行首标记后把它们当成用户原话。 */
-  function unquotedUserText(content) {
-    if (!Array.isArray(content)) return ''
-    const text = content.filter(block => block?.type === 'text').map(block => block.text).join('\n')
-    return text.split(/\r\n?|\n/u).filter(line => {
-      // 只用归一化后的行判断，保留正文原样。全角 ＞ 会转成 >，其他相似符号（如 ›）不处理。
-      const normalized = line.normalize('NFKC')
-      return !/^(?: {4}| *\t)/u.test(normalized) && !normalized.trimStart().startsWith('>')
-    }).join('\n')
-  }
-
-  /** 普通对象（不是数组、不是 null）。 */
-  function isRecord(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
-  }
-
-  /** 卡片 A 在 meta 和投影里带的 ask 记录校验。 */
-  function isAskRecord(value) {
-    if (!isRecord(value) || (value.choice !== 'new' && value.choice !== 'here')) return false
-    // 按设置自动处理、记住这次的选择、使用自填文字是三种互斥的出处。
-    const { choice, auto, remember, custom } = value
-    if (auto !== undefined) {
-      return remember === undefined && custom === undefined && (auto === 'setting' || (auto === 'no-answer' && choice === 'here'))
-    }
-    if (remember !== undefined) return custom === undefined && remember === (choice === 'new' ? 'always-new' : 'always-here')
-    return custom === undefined || (choice === 'here' && typeof custom === 'string')
-  }
-
-  /** 卡片 A 选择另开时，日志和检查点都要记下实际子会话和启动选项。 */
-  function hasAskStart(childId, options) {
-    return typeof childId === 'string' && childId.trim() !== '' && isRecord(options)
-  }
-
-  /** 从 meta.card.ask 复制干净的字段；形状不对返回 undefined。 */
-  function askMetaOf(value) {
-    if (!isAskRecord(value)) return undefined
-    return {
-      choice: value.choice,
-      ...(value.auto === undefined ? {} : { auto: value.auto }),
-      ...(value.remember === undefined ? {} : { remember: value.remember }),
-      ...(value.custom === undefined ? {} : { custom: value.custom }),
-    }
-  }
-
-  /** 结果 meta 里的卡片；形状不对就当没有。 */
-  function cardOfMeta(meta) {
-    const card = isRecord(meta) && meta.ok === true ? meta.card : undefined
-    if (!isRecord(card) || typeof card.title !== 'string' || typeof card.brief !== 'string') return undefined
-    const options = isRecord(card.options) ? card.options : {}
-    const started = isRecord(card.started) && typeof card.started.childId === 'string' ? card.started : undefined
-    const createdAt = Number.isFinite(card.createdAt) ? card.createdAt : undefined
-    if (card.kind === undefined) return card.ask === undefined ? { title: card.title, brief: card.brief, options, started, ...(createdAt === undefined ? {} : { createdAt }) } : undefined
-    if (card.kind !== 'ask') return undefined
-    if (card.ask === undefined) return card.started === undefined ? { title: card.title, brief: card.brief, options, kind: 'ask', ...(createdAt === undefined ? {} : { createdAt }) } : undefined
-    const ask = askMetaOf(card.ask)
-    if (ask === undefined) return undefined
-    if (ask.choice === 'new' ? !hasAskStart(started?.childId, started?.options) : card.started !== undefined) return undefined
-    return { title: card.title, brief: card.brief, options, kind: 'ask', ask, started, ...(createdAt === undefined ? {} : { createdAt }) }
-  }
-
-  /**
-   * workbenchSessionCards 投影的折叠。认不出的事件、形状不对的记录都跳过（抛错会让这个
-   * 会话以后每次读都失败）。
-   * @param {object} state 当前状态。
-   * @param {{type: string, data: any, ignorable?: boolean}} event 会话事件。
-   * @returns {object} 新状态。
-   */
-  function cardsFold(state, event) {
-    const data = event.data
-    switch (event.type) {
-      case 'turn/start':
-        return typeof data?.turn === 'number' ? { ...state, lastTurn: data.turn, turnOutcome: 'open', turnText: '', turnSource: null } : state
-      case 'turn/end':
-        return data?.turn === state.lastTurn ? { ...state, turnOutcome: cardTurnOutcome(data.reason) } : state
-      case 'user/message': {
-        const source = data?.source
-        const turnSource = state.turnSource === null
-          ? (source?.kind === 'user' ? 'user' : 'automatic')
-          : state.turnSource
-        if (source?.kind === 'user') {
-          const text = unquotedUserText(data.content)
-          if (text === '') return { ...state, turnSource }
-          return { ...state, turnSource, turnText: `${state.turnText}\n${text}`.slice(-MAX_TURN_TEXT) }
-        }
-        if (source?.kind !== REPORT_SOURCE) return { ...state, turnSource }
-        const reports = Array.isArray(source.reports) ? source.reports : [source]
-        const cards = state.cards.slice()
-        for (const report of reports) {
-          if (!isRecord(report) || !REPORT_STATES.includes(report.state) || typeof report.cardId !== 'string') continue
-          const at = cards.findIndex(card => card.id === report.cardId)
-          if (at < 0) continue
-          const last = typeof report.last === 'string' ? report.last.slice(0, MAX_REPORT_LAST) : ''
-          cards[at] = { ...cards[at], report: { state: report.state, last } }
-        }
-        return { ...state, turnSource, cards }
-      }
-      case 'tool/call':
-        if (data?.name !== PROPOSE_TOOL || typeof data.callId !== 'string') return state
-        return { ...state, calls: { ...state.calls, [data.callId]: { turn: data.turn } } }
-      case 'tool/result': {
-        const callId = data?.message?.toolCallId ?? data?.message?.source?.callId
-        if (typeof callId !== 'string' || !Object.hasOwn(state.calls, callId)) return state
-        const { turn } = state.calls[callId]
-        const calls = { ...state.calls }
-        delete calls[callId]
-        const meta = data.message?.isError === true ? undefined : cardOfMeta(data.meta)
-        if (meta === undefined) return { ...state, calls }
-        const order = state.cards.filter(card => card.turn === turn).length
-        const isAsk = meta.kind === 'ask'
-        const card = {
-          id: callId, turn, order, title: meta.title, brief: meta.brief, options: meta.options,
-          ...(Number.isFinite(meta.createdAt) ? { createdAt: meta.createdAt } : Number.isFinite(event.time) ? { createdAt: event.time } : {}),
-          ...(isAsk ? { kind: 'ask' } : {}),
-          ...(meta.ask === undefined ? {} : { ask: meta.ask }),
-          state: meta.started !== undefined ? 'started' : meta.ask !== undefined ? 'here' : 'pending',
-          ...(meta.started === undefined ? {} : { childId: meta.started.childId, started: isRecord(meta.started.options) ? meta.started.options : {} }),
-        }
-        const cards = [...state.cards, card]
-        if (cards.length > MAX_CARDS) cards.splice(0, cards.length - MAX_CARDS)
-        return { ...state, calls, cards }
-      }
-      default: {
-        if (event.type !== CARD_RECORD || event.ignorable !== true || !isRecord(data)) return state
-        const at = state.cards.findIndex(card => card.id === data.cardId)
-        if (at < 0) return state
-        const target = state.cards[at]
-        if (target.kind === 'ask') {
-          if (data.action === 'withdraw' || data.action === 'expire') {
-            if (target.state !== 'pending') return state
-            const cards = state.cards.slice()
-            cards[at] = { ...target, state: data.action === 'withdraw' ? 'withdrawn' : 'expired' }
-            return { ...state, cards }
-          }
-          if (target.state !== 'pending') return state
-          if (data.action === 'start') {
-            if (!hasAskStart(data.childId, data.options)) return state
-            if (data.remember !== undefined && data.remember !== 'always-new') return state
-            const ask = data.remember === 'always-new' ? { choice: 'new', remember: 'always-new' } : { choice: 'new' }
-            const cards = state.cards.slice()
-            cards[at] = { ...target, state: 'started', childId: data.childId, started: data.options, ask }
-            return { ...state, cards }
-          }
-          if (data.action !== 'here' || (data.remember !== undefined && data.remember !== 'always-here')) return state
-          const ask = data.remember === 'always-here' ? { choice: 'here', remember: 'always-here' } : { choice: 'here' }
-          const cards = state.cards.slice()
-          cards[at] = { ...target, state: 'here', ask }
-          return { ...state, cards }
-        }
-        // 只认 RECORD_ACTIONS 自己的键：toString 这类原型上的名字、['dismiss'] 这类数组都不算。
-        const next = typeof data.action === 'string' && Object.hasOwn(RECORD_ACTIONS, data.action) ? RECORD_ACTIONS[data.action] : undefined
-        if (next === undefined || (next === 'started' && typeof data.childId !== 'string')
-          || (next !== 'started' && target.state !== 'pending')) return state
-        const cards = state.cards.slice()
-        cards[at] = next === 'started'
-          ? { ...target, state: next, childId: data.childId, started: isRecord(data.options) ? data.options : {} }
-          : { ...target, state: next }
-        return { ...state, cards }
-      }
-    }
-  }
-
-  const DAY_MS = 24 * 60 * 60 * 1000
-
-  /** 取出已经超过保留天数的待处理卡；没有创建时间的旧卡不猜过期。 */
-  function expiredCardIds(state, { now = Date.now(), expiryDays } = {}) {
-    if (!Number.isFinite(now) || !Number.isFinite(expiryDays) || expiryDays <= 0) return []
-    const cutoff = now - expiryDays * DAY_MS
-    return state.cards.filter(card => card.state === 'pending' && Number.isFinite(card.createdAt) && card.createdAt <= cutoff).map(card => card.id)
-  }
-
-  /** 网页只收轮次、结束结果和卡片。本轮用户的话和故障详情留在宿主。 */
-  function cardsViewOf(state, options = {}) {
-    const expired = new Set(expiredCardIds(state, options))
-    const cards = expired.size === 0 ? state.cards : state.cards.map(card => expired.has(card.id) ? { ...card, state: 'expired' } : card)
-    return { lastTurn: state.lastTurn, turnOutcome: state.turnOutcome ?? null, cards }
-  }
-
-  /** 旧记录里没有本轮结果时保留未知状态。 */
-  function parseTurnOutcome(value) {
-    if (value == null) return null
-    if (value === 'open' || CARD_TURN_OUTCOMES.includes(value)) return value
-    throw new Error('workbenchSessionCards turn outcome is malformed')
-  }
-
-  /** 校验一张卡的形状。 */
-  function parseCard(card) {
-    if (!isRecord(card) || typeof card.id !== 'string' || !Number.isInteger(card.turn) || !Number.isInteger(card.order)
-      || typeof card.title !== 'string' || typeof card.brief !== 'string' || !isRecord(card.options) || !CARD_STATES.includes(card.state)) {
-      throw new Error('workbenchSessionCards card is malformed')
-    }
-    if (card.createdAt !== undefined && !Number.isFinite(card.createdAt)) throw new Error('workbenchSessionCards card is malformed')
-    if (card.kind === undefined && card.ask === undefined) return card
-    if (card.kind === 'ask') {
-      if (card.state === 'pending' && card.ask === undefined && card.childId === undefined && card.started === undefined) return card
-      if (['withdrawn', 'expired'].includes(card.state) && card.ask === undefined && card.childId === undefined && card.started === undefined) return card
-      if (isAskRecord(card.ask)) {
-        if (card.ask.choice === 'new' && card.state === 'started' && hasAskStart(card.childId, card.started)) return card
-        if (card.ask.choice === 'here' && card.state === 'here' && card.childId === undefined && card.started === undefined) return card
-      }
-    }
-    throw new Error('workbenchSessionCards card is malformed')
-  }
-
-  /**
-   * 校验持久化的投影状态（检查点文件里的 JSON 是文件边界）。
-   * @param {unknown} value 存档里的值。
-   * @returns {object} 状态。
-   * @throws {Error} 形状不对时（检查点作废，从空状态重放）。
-   */
-  function parseCardsState(value) {
-    if (!isRecord(value) || !Number.isInteger(value.lastTurn) || typeof value.turnText !== 'string'
-      || (value.turnSource !== undefined && value.turnSource !== null && value.turnSource !== 'user' && value.turnSource !== 'automatic')
-      || !isRecord(value.calls) || !Array.isArray(value.cards)) {
-      throw new Error('workbenchSessionCards state is malformed')
-    }
-    return {
-      lastTurn: value.lastTurn, turnOutcome: parseTurnOutcome(value.turnOutcome), turnText: value.turnText, turnSource: value.turnSource ?? null,
-      calls: value.calls, cards: value.cards.map(parseCard),
-    }
-  }
-
-  /**
-   * 校验发给网页的视图。
-   * @param {unknown} value 视图。
-   * @returns {{lastTurn: number, turnOutcome: string | null, cards: Array<object>}} 视图。
-   */
-  function parseCardsView(value) {
-    if (!isRecord(value) || !Number.isInteger(value.lastTurn) || !Array.isArray(value.cards)) throw new Error('workbenchSessionCards view is malformed')
-    return { lastTurn: value.lastTurn, turnOutcome: parseTurnOutcome(value.turnOutcome), cards: value.cards.map(parseCard) }
-  }
-
-  /** 「模型提议另开会话时」这项设置的三个值：询问（默认）、总是新建会话、总是在当前会话处理。 */
-  const OWN_SESSION_MODES = ['ask', 'always-new', 'always-here']
-
-  /** 默认设置：每次询问。 */
-  function defaultOwnSessionPrefs() {
-    return { ownSession: 'ask' }
-  }
-
-  /**
-   * 校验这项设置：存档文件和网页送来的值都要过这一道。
-   * @param {unknown} value 读到的值。
-   * @returns {{ownSession: 'ask' | 'always-new' | 'always-here'}} 设置。
-   * @throws {Error} ownSession 不是这三个值之一时。
-   */
-  function ownSessionPrefsOf(value) {
-    if (!isRecord(value) || !OWN_SESSION_MODES.includes(value.ownSession)) {
-      throw new Error(`ownSession must be one of ${OWN_SESSION_MODES.join(', ')}`)
-    }
-    return { ownSession: value.ownSession }
-  }
-
-  // ---- src/client/session-cards.js ----
-  /**
-   * 新会话卡片（dsh-workbench/session-cards 的网页部分，feat#160；feat#365 改成和 DSH 文件卡同一个样子）：
-   * 模型调 propose_session 后，这一轮末尾（conversation.chat.turnTail，收尾卡之前）出一张卡片。卡片 B 是提议；
-   * 卡片 A（ask: true）问要不要另开会话。两种用同一个组件，只有这几处不同：
-   * - 卡片 A 右上角是「不再询问」菜单，卡片 B 是「关闭」；卡片 A 还认 Esc（session-ask.js）。
-   * - 卡片 A 没改过选项时，新会话原样沿用当前会话的设置，由宿主核对；改过就和卡片 B 一样按选的开。
-   *
-   * 待回答时顶上是题目和说明（超过三行收起），下面一排按钮：「新建会话」（推荐，标 ⌘↵，规则见
-   * next-step.js）、「选项」、「在当前会话处理」；再下面是选项摘要，点「选项」展开工作区、工作树、Agent 预设、
-   * 模型、推理等级、权限。选项默认值和宿主用同一个函数算（lib/session-cards-state.js 的 cardDefaults）：
-   * 卡片 B 里模型定的照它的，没定模型时第一次用当前会话的、以后用上一次选的（它已不在模型目录里时用当前
-   * 会话的），其余和当前会话一样（当前会话的权限、预设、工作区不在可选里时换成可选的一项）；卡片 A 都用
-   * 当前会话的。要用完全权限而当前会话不是时，点「新建会话」或按 ⌘↵ 先照官方弹出确认，同一张卡确认过一次
-   * 就不再问。
-   *
-   * 一轮有几项提议时只露出一项，其余收在「另有 N 项新会话提议」后面。
-   *
-   * 处理以后只留选中的那一行和勾，其余收在「其余 N 项」后面，关闭的写「N 个选项，没有选」。开始以后说明换成
-   * 状态（进行中、等待回答……，取 DSH 的会话状态和子会话最近一轮的结果）和用到的选项，下面有最后一句，右上角
-   * 换成「查看会话」。卡片和决定都在投影 workbenchSessionCards 里，动作走宿主的
-   * /api/dsh-workbench.session-cards.act。
-   */
-
-  const SESSION_CARDS_INJECT = ['uiWorkspace', 'uiSession', 'remote.agentPresets']
-
-  const SESSION_CARDS_ZH = {
-    'scard.head': '新会话',
-    'scard.close': '关闭',
-    'scard.open': '查看会话',
-    'scard.rest': '另有 {n} 项新会话提议',
-    'scard.here': '在当前会话处理',
-    'scard.options': '选项',
-    'scard.workspace': '工作区',
-    'scard.worktree': '工作树',
-    'scard.worktree.none': '不使用工作树',
-    'scard.worktree.new': '新建工作树',
-    'scard.preset': 'Agent 预设',
-    'scard.model': '模型',
-    'scard.effort': '推理等级',
-    'scard.effort.clear': '不指定推理等级',
-    'scard.permission.clear': '不指定权限',
-    'scard.permission': '权限',
-    'scard.permission.read-only': '仅可查看',
-    'scard.permission.workspace-write': '工作区内修改',
-    'scard.permission.danger-full-access': '完全权限',
-    'scard.loading': '正在加载选项…',
-    'scard.loadFailed': '未能加载选项：{reason}',
-    'scard.state.running': '进行中',
-    'scard.state.waiting': '等待回答',
-    'scard.state.approval': '等待审批',
-    'scard.state.plan': '计划待审',
-    'scard.state.done': '已完成',
-    'scard.state.error': '错误',
-    'scard.state.stopped': '已停止',
-    'scard.state.interrupted': '已中断',
-    'scard.state.inactive': '未运行',
-    'scard.lastLine': '最后一句：{text}',
-    'scard.hereMessage': '在当前会话处理：{title}',
-    'scard.defaultWorkspace': '默认工作区',
-    'scard.presetName.standard': '标准模式',
-    'scard.presetName.ptc': 'PTC 模式',
-    'scard.presetName.minimal': '极简模式',
-    'scard.presetName.cordis': '创造模式',
-    'scard.dismissedNote': '已关闭，未开新会话。',
-    'scard.withdrawnNote': '已撤回，未开新会话。',
-    'scard.expiredNote': '已过期，未开新会话。',
-    'scard.failed': '操作未完成：{reason}',
-    'scard.error.invalid-options': '选项「{field}」已不可用，请重新选择。',
-    'scard.error.card-decided': '此卡片已处理。',
-    'scard.error.busy': '这张卡片正在处理中。',
-    'scard.error.card-not-found': '找不到这张卡片，请刷新后重试。',
-    'scard.error.session-unavailable': '当前会话不可用。',
-    'scard.error.send-failed': '消息没有发出。',
-    'scard.error.start-failed': '新建会话失败。',
-    'scard.error.record-pending': '已处理，未能写入会话记录。再次选择同一操作可补写记录，不会重复处理。',
-    'scard.error.worktreeLeft': '新建会话失败；新建的工作树未能删除，仍在 {path}。',
-    'scard.error.unknown': '和 DSH 的连接出错',
-    'scard.error.other': '请刷新后重试。',
-    'scard.field.workspace': '工作区',
-    'scard.field.worktree': '工作树',
-    'scard.field.preset': 'Agent 预设',
-    'scard.field.model': '模型',
-    'scard.field.effort': '推理等级',
-    'scard.field.permission': '权限',
-    'scard.confirm.title': '确认启用完全权限？',
-    'scard.confirm.description': '启用完全权限后，新会话将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任后续任务时使用。',
-    'scard.confirm.acknowledge': '我已了解风险，并愿意继续',
-    'scard.confirm.cancel': '取消',
-    'scard.confirm.enable': '启用完全权限',
-    'scard.toolRow': '提议新会话',
-    'ask.question': '要另开一个会话吗？',
-    'ask.new': '新建会话',
-    'ask.dontAsk': '不再询问',
-    'ask.alwaysNew': '总是新建会话',
-    'ask.alwaysHere': '总是在当前会话处理',
-    'ask.settings': '设置',
-    'ask.notSaved': '「总是……」没有保存，以后仍按原来的设置处理。',
-    'ask.error.notInheritable': '没有新建：新会话不能原样沿用当前会话的设置（{reason}）。可以在「选项」里更改。',
-    'ask.reason.options': '有选项已不可用',
-    'ask.reason.workspace': '工作区不一致',
-    'ask.reason.permission': '权限不能原样沿用',
-    'ask.settingsUnavailable': '无法打开插件页。请在「插件」页的「已安装插件」中打开本插件，修改「新会话提议」这一行。',
-    'ask.row.asking': '询问是否另开会话',
-    'ask.row.new': '已新建会话',
-    'ask.row.here': '已选择在当前会话处理',
-    'ask.row.hereSetting': '按设置在当前会话处理',
-    'ask.row.hereOther': '在当前会话处理',
-    'ask.setting.label': '模型提议另开会话时',
-    'ask.setting.ask': '询问',
-    'ask.setting.always-new': '总是新建会话',
-    'ask.setting.always-here': '总是在当前会话处理',
-    'ask.setting.summary': '模型提议另开会话时怎么办：询问、总是新建会话或总是在当前会话处理。',
-    'ask.setting.loadFailed': '未能读取设置。',
-    'ask.setting.saveFailed': '设置未保存，请重试',
-  }
-
-  const SESSION_CARDS_EN = {
-    'scard.head': 'New session',
-    'scard.close': 'Close',
-    'scard.open': 'Open session',
-    'scard.rest': 'More proposed sessions: {n}',
-    'scard.here': 'Handle in this session',
-    'scard.options': 'Options',
-    'scard.workspace': 'Workspace',
-    'scard.worktree': 'Worktree',
-    'scard.worktree.none': 'No worktree',
-    'scard.worktree.new': 'New worktree',
-    'scard.preset': 'Agent preset',
-    'scard.model': 'Model',
-    'scard.effort': 'Effort',
-    'scard.effort.clear': 'Clear effort selection',
-    'scard.permission.clear': 'Clear permission selection',
-    'scard.permission': 'Permission',
-    'scard.permission.read-only': 'Read Only',
-    'scard.permission.workspace-write': 'Workspace Write',
-    'scard.permission.danger-full-access': 'Full access',
-    'scard.loading': 'Loading options…',
-    'scard.loadFailed': 'Could not load options: {reason}',
-    'scard.state.running': 'In progress',
-    'scard.state.waiting': 'Waiting for answer',
-    'scard.state.approval': 'Waiting for approval',
-    'scard.state.plan': 'Plan review',
-    'scard.state.done': 'Completed',
-    'scard.state.error': 'Error',
-    'scard.state.stopped': 'Stopped',
-    'scard.state.interrupted': 'Interrupted',
-    'scard.state.inactive': 'Inactive',
-    'scard.lastLine': 'Last sentence: {text}',
-    'scard.hereMessage': 'Handle it in this session: {title}',
-    'scard.defaultWorkspace': 'Default workspace',
-    'scard.presetName.standard': 'Standard mode',
-    'scard.presetName.ptc': 'PTC mode',
-    'scard.presetName.minimal': 'Minimal mode',
-    'scard.presetName.cordis': 'Creator mode',
-    'scard.dismissedNote': 'Closed; no session was started.',
-    'scard.withdrawnNote': 'Withdrawn; no session was started.',
-    'scard.expiredNote': 'Expired; no session was started.',
-    'scard.failed': 'Not done: {reason}',
-    'scard.error.invalid-options': 'The option "{field}" is no longer available. Choose again.',
-    'scard.error.card-decided': 'This card has already been handled.',
-    'scard.error.busy': 'This card is being handled.',
-    'scard.error.card-not-found': 'This card was not found. Refresh and try again.',
-    'scard.error.session-unavailable': 'This session is unavailable.',
-    'scard.error.send-failed': 'The message was not sent.',
-    'scard.error.start-failed': 'New session failed.',
-    'scard.error.record-pending': 'It was handled, but the session record was not updated. Choose the same action again to record it; it will not run twice.',
-    'scard.error.worktreeLeft': 'New session failed; the new worktree could not be removed and is still at {path}.',
-    'scard.error.unknown': 'the connection to DSH failed',
-    'scard.error.other': 'Refresh and try again.',
-    'scard.field.workspace': 'Workspace',
-    'scard.field.worktree': 'Worktree',
-    'scard.field.preset': 'Agent preset',
-    'scard.field.model': 'Model',
-    'scard.field.effort': 'Effort',
-    'scard.field.permission': 'Permission',
-    'scard.confirm.title': 'Enable Full access?',
-    'scard.confirm.description': 'Full access lets new sessions reduce confirmation steps and perform more actions directly, including sensitive operations, file changes, or external commands. Only use it when you trust subsequent tasks.',
-    'scard.confirm.acknowledge': 'I understand the risks and want to continue',
-    'scard.confirm.cancel': 'Cancel',
-    'scard.confirm.enable': 'Enable Full access',
-    'scard.toolRow': 'Propose a new session',
-    'ask.question': 'Start this in its own session?',
-    'ask.new': 'New session',
-    'ask.dontAsk': "Don't ask again",
-    'ask.alwaysNew': 'Always create a new session',
-    'ask.alwaysHere': 'Always handle in this session',
-    'ask.settings': 'Settings',
-    'ask.notSaved': 'The "always" choice was not saved; later proposals follow your previous setting.',
-    'ask.error.notInheritable': 'Not started: the new session cannot reuse this session\'s settings as they are ({reason}). Change them in Options.',
-    'ask.reason.options': 'an option is no longer available',
-    'ask.reason.workspace': 'the workspace does not match',
-    'ask.reason.permission': 'the permission cannot be reused as it is',
-    'ask.settingsUnavailable': 'Could not open the plugin page. In Plugins, open this plugin under Installed plugins and change the New session proposals row.',
-    'ask.row.asking': 'Asking about a new session',
-    'ask.row.new': 'Started a new session',
-    'ask.row.here': 'Chose to handle it in this session',
-    'ask.row.hereSetting': 'Handled in this session by your setting',
-    'ask.row.hereOther': 'Handled in this session',
-    'ask.setting.label': 'When the model offers a new session',
-    'ask.setting.ask': 'Ask',
-    'ask.setting.always-new': 'Always create a new session',
-    'ask.setting.always-here': 'Always handle in this session',
-    'ask.setting.summary': 'When the model offers a new session: ask, always create one, or always handle it in this session.',
-    'ask.setting.loadFailed': 'Could not load the setting.',
-    'ask.setting.saveFailed': 'The setting was not saved. Try again.',
-  }
-
-  /** DSH 内置的几个 Agent 预设（界面按 id 取名字）。 */
-  const BUILTIN_PRESETS = ['standard', 'ptc', 'minimal', 'cordis']
-
-  /** 完全权限的取值（官方选它时要确认）。 */
-  const FULL_ACCESS = 'danger-full-access'
-
-  /**
-   * 点「新建会话」（或按 ⌘↵）前要不要先确认完全权限：要用的是完全权限，而当前会话不是。纯函数。
-   * @param {string | undefined} permission 卡片要用的权限。
-   * @param {string | undefined} currentPermission 当前会话的权限（custom、取不到时是 undefined）。
-   * @returns {boolean} 要先确认。
-   */
-  function needsFullAccessConfirm(permission, currentPermission) {
-    return permission === FULL_ACCESS && currentPermission !== FULL_ACCESS
-  }
-
-  /**
-   * 卡片的回报来自父会话日志。子会话自己的结果可用时，按清单同一规则显示。
-   * @param {{running?: boolean, pendingInteraction?: {kind?: string}} | undefined} status 新会话在 DSH 里的状态。
-   * @param {{state: string} | undefined} report 宿主最近一次回报。
-   * @param {object | undefined} entry 子会话的列表条目。
-   * @returns {string} 状态。
-   */
-  function startedStateOf(status, report, entry) {
-    return linksChildState(status, entry, report?.state)
-  }
-
-  /** 状态对应的 DSH 状态点。 */
-  function dotOf(state) {
-    if (state === 'running') return 'ongoing'
-    if (state === 'done') return 'done'
-    if (state === 'error') return 'error'
-    if (state === 'stopped' || state === 'inactive') return 'idle'
-    return 'warning'
-  }
-
-  /**
-   * 卡片上一行的选项摘要：工作区 · 预设 · 模型 · 推理等级 X · 权限。纯函数。
-   * @param {object} options 选项（cardDefaults 的形状）。
-   * @param {object} names 各项的显示名查找函数。
-   * @returns {string} 摘要。
-   */
-  function cardSummaryOf(options, names) {
-    if (options === undefined) return ''
-    return [
-      names.workspace(options.workspaceId),
-      options.worktree ? names.worktree() : undefined,
-      names.preset(options.agentPreset),
-      options.model === undefined ? undefined : names.model(options.model),
-      options.reasoningEffort === undefined ? undefined : names.effort(options.model, options.reasoningEffort),
-      options.permission === undefined ? undefined : names.permission(options.permission),
-    ].filter(part => typeof part === 'string' && part !== '').join(' · ')
-  }
-
-  /** 各会话的选项资料（宿主的 context 路由）和预设名：sessionId → { at, promise }。 */
-  const cardContexts = new Map()
-  /** 资料多久重读一次。 */
-  const CARD_CONTEXT_TTL = 15_000
-
-  /** 读这个会话的选项资料（当前会话的选项、上一次选的模型、能选的）。宿主答错误时抛出的错误带宿主的 error.code。 */
-  function loadCardContext(app, sessionId, fresh = false) {
-    const cached = cardContexts.get(sessionId)
-    if (!fresh && cached !== undefined && Date.now() - cached.at < CARD_CONTEXT_TTL) return cached.promise
-    const promise = (async () => {
-      const response = await fetch(`api/dsh-workbench.session-cards.context?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
-      const body = await response.json()
-      if (!body?.ok) throw Object.assign(new Error(`session-cards context: HTTP ${response.status}`), { code: body?.error?.code ?? `http-${response.status}` })
-      let presetNames = {}
-      try {
-        const roster = await app.ctx.remote.agentPresets?.list?.()
-        if (roster?.ok) presetNames = Object.fromEntries(roster.value.presets.map(preset => [preset.id, preset.name ?? preset.id]))
-      } catch {
-        // 拿不到 DSH 的预设名就用宿主给的名字或 id。
-      }
-      return { ...body.value, presetNames }
-    })()
-    cardContexts.set(sessionId, { at: Date.now(), promise })
-    promise.catch(() => { if (cardContexts.get(sessionId)?.promise === promise) cardContexts.delete(sessionId) })
-    return promise
-  }
-
-  /** 显示名查找：工作区、预设、模型、推理等级、权限。 */
-  function cardNamesOf(app, context) {
-    const t = app.t
-    const choices = context?.choices
-    return {
-      workspace: id => {
-        const workspace = choices?.workspaces.find(item => item.id === id)
-        // DSH 的默认工作区存的名字是 default-workspace，界面上叫「默认工作区」（照 workspaceDisplayTitle）。
-        if (workspace?.title === 'default-workspace') return t('scard.defaultWorkspace')
-        return workspace?.title || (workspace?.path ?? '').split(/[\\/]/u).filter(Boolean).at(-1) || id
-      },
-      worktree: () => t('scard.worktree.new'),
-      // 内置预设的名字由 DSH 界面按 id 查词典（照 presetDisplayText），这里一样；自定义预设用它自己的名字。
-      preset: id => (BUILTIN_PRESETS.includes(id) ? t(`scard.presetName.${id}`) : context?.presetNames?.[id] ?? choices?.presets.find(item => item.id === id)?.name ?? id),
-      model: model => choices?.models.find(item => item.provider === model.provider && item.model === model.model)?.name ?? model.model,
-      effort: (model, effort) => {
-        const name = choices?.models.find(item => item.provider === model?.provider && item.model === model?.model)?.efforts?.find(item => item.id === effort)?.name ?? effort
-        return `${t('scard.effort')} ${name}`
-      },
-      permission: value => {
-        const known = ['read-only', 'workspace-write', FULL_ACCESS].includes(value)
-        return known ? t(`scard.permission.${value}`) : choices?.permissions.find(item => item.value === value)?.name ?? value
-      },
-    }
-  }
-
-  /** 卡片有自己一句话的宿主错误码（scard.error.<码>）。 */
-  const CARD_ERROR_CODES = ['card-decided', 'busy', 'card-not-found', 'session-unavailable', 'send-failed', 'start-failed', 'record-pending']
-
-  /**
-   * 宿主回答的错误码换成给人看的一句话，错误码本身不显示：认得的码用 scard.error.<码>，
-   * 不认得的用通用的 scard.error.other，没有码（没连上 DSH、回答不是 JSON）用 scard.error.unknown。
-   * 读选项失败和卡片动作失败共用。
-   * @param {(key: string) => string} t 词典。
-   * @param {unknown} code 宿主回答里的 error.code。
-   * @returns {string} 原因。
-   */
-  function cardErrorText(t, code) {
-    if (typeof code !== 'string') return t('scard.error.unknown')
-    return CARD_ERROR_CODES.includes(code) ? t(`scard.error.${code}`) : t('scard.error.other')
-  }
-
-  /**
-   * 卡片的动作（宿主的 /act）。
-   * @param {object} app 入口准备的上下文。
-   * @param {{sessionId: string, cardId: string, verb: 'start' | 'here' | 'dismiss', options?: object, text?: string, remember?: 'always-new' | 'always-here'}} body 请求体。
-   * @returns {Promise<{reason?: string, notSaved?: boolean}>} reason 是没做成时给人看的原因；notSaved 是「总是……」的设置没存上。
-   */
-  async function sessionCardAct(app, body) {
-    const t = app.t
-    try {
-      const response = await fetch('api/dsh-workbench.session-cards.act', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-      const result = await response.json()
-      if (result?.ok) return { notSaved: result.notSaved === true }
-      const code = result?.error?.code
-      if (code === 'invalid-options') return { reason: t('scard.error.invalid-options', { field: t(`scard.field.${result.error.field ?? 'workspace'}`) }) }
-      if (code === 'ask-not-inheritable') {
-        const reason = ASK_REASONS.includes(result.error.reason) ? result.error.reason : 'options'
-        return { reason: t('ask.error.notInheritable', { reason: t(`ask.reason.${reason}`) }) }
-      }
-      if (code === 'start-failed' && typeof result.error.worktree === 'string') return { reason: t('scard.error.worktreeLeft', { path: result.error.worktree }) }
-      return { reason: cardErrorText(t, code) }
-    } catch {
-      return { reason: t('scard.error.unknown') }
-    }
-  }
-
-  /** 选「完全权限」时的确认（照官方权限选择器的确认框）。 */
-  function FullAccessConfirm({ app, onCancel, onConfirm }) {
-    const t = app.t
-    const [acknowledged, setAcknowledged] = useState(false)
-    return h(ui.Modal, { open: true, onClose: onCancel, title: t('scard.confirm.title'), closeLabel: t('scard.confirm.cancel'), className: 'dwb-scard-confirm' },
-      h('div', { className: 'dwb-scard-confirm-body' },
-        h('p', null, t('scard.confirm.description')),
-        h(ui.Checkbox, { checked: acknowledged, label: t('scard.confirm.acknowledge'), onChange: () => setAcknowledged(current => !current) }),
-        h('div', { className: 'dwb-scard-confirm-btns' },
-          h(ui.Button, { variant: 'ghost', className: 'dwb-scard-btn', 'data-tone': 'secondary', onClick: onCancel }, t('scard.confirm.cancel')),
-          h(ui.Button, { variant: 'primary', className: 'dwb-scard-btn', disabled: !acknowledged, onClick: onConfirm }, t('scard.confirm.enable')))))
-  }
-
-  /** 展开后的选项。改成完全权限要先确认：交给卡片弹确认框（onFullAccess），确认过的直接改。 */
-  function SessionCardOptions({ app, context, options, onChange, onFullAccess, acknowledged, disabled }) {
-    const t = app.t
-    const choices = context.choices
-    const names = cardNamesOf(app, context)
-    const model = choices.models.find(item => item.provider === options.model?.provider && item.model === options.model?.model)
-    const modelId = item => `${item.provider}/${item.model}`
-    const clearOption = (value, label, patch) => h('div', { className: 'dwb-select-field' },
-      h('span', null, value),
-      h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => onChange(patch) }, t(label)))
-    return h('div', { className: 'dwb-scard-opts' },
-      h(WorkbenchSelect, {
-        label: t('scard.workspace'), value: options.workspaceId, disabled,
-        options: choices.workspaces.map(item => ({ id: item.id, label: names.workspace(item.id) })),
-        onChange: id => onChange({ workspaceId: id }),
-      }),
-      choices.worktree ? h('div', { className: 'dwb-select-field' },
-        h('span', null, t('scard.worktree')),
-        h(ui.SegmentedControl, {
-          label: t('scard.worktree'), value: options.worktree ? 'new' : 'none', disabled,
-          options: [{ value: 'none', label: t('scard.worktree.none') }, { value: 'new', label: t('scard.worktree.new') }],
-          onChange: next => onChange({ worktree: next === 'new' }),
-        })) : options.worktree ? clearOption(t('scard.worktree.new'), 'scard.worktree.none', { worktree: false }) : null,
-      h(WorkbenchSelect, {
-        label: t('scard.preset'), value: options.agentPreset, disabled,
-        options: choices.presets.map(item => ({ id: item.id, label: names.preset(item.id) })),
-        onChange: id => onChange({ agentPreset: id }),
-      }),
-      h(WorkbenchSelect, {
-        label: t('scard.model'), value: options.model === undefined ? undefined : modelId(options.model), disabled,
-        options: choices.models.map(item => ({ id: modelId(item), label: item.name ?? item.model })),
-        onChange: (id) => {
-          const next = choices.models.find(item => modelId(item) === id)
-          if (next !== undefined) onChange({ model: { provider: next.provider, model: next.model }, reasoningEffort: fitEffort(options.reasoningEffort, next) })
-        },
-      }),
-      (model?.efforts?.length ?? 0) > 0 ? h(WorkbenchSelect, {
-        label: t('scard.effort'), value: options.reasoningEffort, disabled,
-        options: model.efforts.map(item => ({ id: item.id, label: item.name ?? item.id })),
-        onChange: id => onChange({ reasoningEffort: id }),
-      }) : model && options.reasoningEffort != null
-        ? clearOption(names.effort(options.model, options.reasoningEffort), 'scard.effort.clear', { reasoningEffort: undefined }) : null,
-      choices.permissions.length > 0 ? h(WorkbenchSelect, {
-        label: t('scard.permission'), value: options.permission, disabled,
-        options: choices.permissions.map(item => ({ id: item.value, label: names.permission(item.value) })),
-        onChange: (value) => {
-          if (value === FULL_ACCESS && options.permission !== FULL_ACCESS && !acknowledged) onFullAccess()
-          else onChange({ permission: value })
-        },
-      }) : options.permission != null
-        ? clearOption(names.permission(options.permission), 'scard.permission.clear', { permission: undefined }) : null)
-  }
-
-  /** 一张卡（卡片 A 和卡片 B 都是它，差别见文件开头）。 */
-  function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSessions }) {
-    const t = app.t
-    const ask = card.kind === 'ask'
-    const pending = card.state === 'pending'
-    // 键只给最新一轮的待处理卡。
-    const offered = pending && card.turn === latestTurn
-    const [context, setContext] = useState(undefined)
-    const [loadError, setLoadError] = useState(undefined)
-    const [readAttempt, setReadAttempt] = useState(0)
-    const [edits, setEdits] = useState({})
-    const [optionsOpen, setOptionsOpen] = useState(false)
-    // 正在做的动作：'start'、'here' 或 'dismiss'；没在做是 undefined。对应的那个按钮转圈。
-    const [busy, setBusy] = useState(undefined)
-    const idle = busy === undefined
-    const [failure, setFailure] = useState(undefined)
-    const [note, setNote] = useState(undefined)
-    // 上一次点的动作（按钮、Esc、⌘↵ 或菜单里的一项）；失败后「重试」重做它。
-    const [last, setLast] = useState(undefined)
-    // 完全权限的确认框开着：why 是 'select'（在选项里改成完全权限）或 'start'（点「新建会话」、按 ⌘↵）。
-    const [confirming, setConfirming] = useState(undefined)
-    // 这张卡已经确认过完全权限（改回别的权限就作废）。
-    const [acknowledged, setAcknowledged] = useState(false)
-    const live = useRef(true)
-    useEffect(() => () => { live.current = false }, [])
-    const childStatus = useSessionStatus(map => (card.childId === undefined ? undefined : map.get(card.childId)))
-    const child = useSessions?.(list => card.childId === undefined ? undefined : list.byId?.[card.childId])
-    useEffect(() => {
-      if (card.childId !== undefined) return linksWatchOutcomes(app.ctx.sessions, () => [card])
-    }, [app.ctx.sessions, card.childId])
-    // 待处理的卡要算默认选项，开始以后的卡要把用到的选项写成名字；其余两种不用读。
-    const needsContext = pending || card.state === 'started'
-    useEffect(() => {
-      if (!needsContext) return undefined
-      let reading = true
-      loadCardContext(app, sessionId).then((value) => { if (reading) { setContext(value); setLoadError(undefined) } }, (error) => { if (reading) setLoadError(cardErrorText(app.t, error?.code)) })
-      return () => { reading = false }
-    }, [sessionId, needsContext, readAttempt])
-    const defaults = context === undefined ? undefined
-      : cardDefaults({ proposed: card.options, current: context.current, lastModel: ask ? undefined : context.lastModel ?? undefined, choices: context.choices })
-    const options = defaults === undefined ? undefined : { ...defaults, ...edits }
-    // 卡片 A 没改过选项就不带选项，宿主原样沿用当前会话的设置；选项读不出来也不影响它。
-    const inherits = ask && Object.keys(edits).length === 0
-    const act = async (verb, remember) => {
-      setLast({ verb, remember })
-      setBusy(verb)
-      setFailure(undefined)
-      setNote(undefined)
-      const result = await sessionCardAct(app, {
-        sessionId, cardId: card.id, verb,
-        ...(verb === 'start' && !inherits ? { options } : {}),
-        ...(verb === 'here' ? { text: t('scard.hereMessage', { title: card.title }) } : {}),
-        ...(remember === undefined ? {} : { remember }),
-      })
-      if (verb === 'start' && result.reason === undefined) {
-        cardContexts.delete(sessionId)
-        // 新开的会话进了父子记录：关联会话分栏和侧边栏马上更新。
-        linksRequestReload()
-      }
-      if (!live.current) return
-      setBusy(undefined)
-      if (result.reason !== undefined) setFailure(result.reason)
-      else if (result.notSaved) setNote(t('ask.notSaved'))
-    }
-    /**
-     * 点「新建会话」或按 ⌘↵：要用完全权限而当前会话不是、这张卡又没确认过时，先弹确认。卡片等待时当前会话的
-     * 权限可能在官方的权限菜单里改过，所以按重读到的权限判断；读不到就不开始，写明原因。
-     */
-    const requestStart = async (remember) => {
-      if (!idle) return
-      if (inherits) { void act('start', remember); return }
-      if (options === undefined) return
-      setLast({ verb: 'start', remember })
-      setBusy('start')
-      setFailure(undefined)
-      let permission
-      try {
-        const fresh = await loadCardContext(app, sessionId, true)
-        setContext(fresh)
-        setLoadError(undefined)
-        // 保留卡片展示过的选择，目录变动不能替用户改选。
-        setEdits(options)
-        validateStartOptions(options, fresh.choices)
-        permission = fresh.current?.permission
-      } catch (error) {
-        if (error?.code === 'invalid-options') {
-          setOptionsOpen(true)
-          setFailure(t('scard.error.invalid-options', { field: t(`scard.field.${error.field}`) }))
-        } else setFailure(cardErrorText(t, error?.code))
-        return
-      } finally {
-        setBusy(undefined)
-      }
-      if (!acknowledged && needsFullAccessConfirm(options.permission, permission)) setConfirming({ why: 'start', remember })
-      else void act('start', remember)
-    }
-    const confirmFullAccess = () => {
-      const { why, remember } = confirming
-      setConfirming(undefined)
-      setAcknowledged(true)
-      if (why === 'select') setEdits(current => ({ ...current, permission: FULL_ACCESS }))
-      else void act('start', remember)
-    }
-    const editOptions = (patch) => {
-      if (Object.hasOwn(patch, 'permission') && patch.permission !== FULL_ACCESS) setAcknowledged(false)
-      setEdits(current => ({ ...current, ...patch }))
-    }
-    /** 「不再询问」菜单（卡片 A）。 */
-    const pickMenu = (id) => {
-      if (id === 'always-new') { void requestStart(id); return }
-      if (id === 'always-here') { void act('here', id); return }
-      setLast({ verb: 'settings' })
-      setFailure(undefined)
-      void openWorkbenchSettings(app).then(opened => { if (!opened) setFailure(t('ask.settingsUnavailable')) })
-    }
-    const retryLast = () => {
-      if (last?.verb === 'start') void requestStart(last.remember)
-      else if (last?.verb === 'settings') pickMenu('settings')
-      else if (last !== undefined) void act(last.verb, last.remember)
-    }
-    useAskEsc(sessionId, ask && offered, () => { if (idle) void act('here') })
-    const escShown = usePageFocus(ask && offered)
-    const names = cardNamesOf(app, context)
-    // 卡片 B 要等默认选项算出来才能开始；读不出来时只停用「新建会话」。
-    const waiting = pending && !ask && options === undefined
-    const question = h(ChoiceQuestion, {
-      app,
-      sessionId,
-      stepKey: `card:${card.id}`,
-      stepKind: 'card',
-      stepOrder: card.order,
-      label: card.title,
-      layout: 'buttons',
-      options: [{ label: t('ask.new') }, { label: t('scard.here') }],
-      answer: card.state === 'started' ? 0 : card.state === 'here' ? 1 : ['dismissed', 'withdrawn', 'expired'].includes(card.state) ? null : undefined,
-      sending: busy === 'start' ? 0 : busy === 'here' ? 1 : undefined,
-      live: pending,
-      offer: card.turn === latestTurn,
-      disabled: !idle || (waiting && loadError === undefined),
-      disabledOptions: waiting ? [0] : [],
-      hints: [undefined, escShown && idle ? escKeys(app.ctx.shortcuts) : undefined],
-      afterFirst: h('button', {
-        key: 'options', type: 'button', className: 'dwb-ch-btn dwb-scard-toggle', 'aria-expanded': optionsOpen,
-        disabled: options === undefined || !idle, onClick: () => setOptionsOpen(!optionsOpen),
-      },
-      h('span', null, t('scard.options')),
-      h(optionsOpen ? ui.IconChevronUpOutlineRegular : ui.IconChevronDownOutlineRegular, { size: 14 })),
-      onAnswer: ({ indexes }) => { void (indexes[0] === 0 ? requestStart() : act('here')) },
-    })
-    const noteLine = note === undefined ? null : h('p', { className: 'dwb-wrapup-note', role: 'status' }, note)
-    if (!pending) {
-      const started = card.state === 'started'
-      const state = started ? startedStateOf(childStatus, card.report, child) : undefined
-      const summary = started && context !== undefined && card.started !== undefined ? cardSummaryOf(card.started, names) : ''
-      return h(ChoiceCard, {
-        label: t('scard.head'), className: 'dwb-scard', testId: 'dwb-session-card', 'data-state': card.state,
-        icon: 'IconNewChatOutlineRegular', title: card.title,
-        desc: started
-          ? h('p', { className: 'dwb-ch-desc' },
-            h('span', { className: 'dwb-scard-state', 'data-state': state },
-              h('span', { className: 'dwb-scard-dot', 'aria-hidden': true }, h(ui.StateDot, { state: dotOf(state) })),
-              t(`scard.state.${state}`)),
-            summary === '' ? null : h('span', { className: 'dwb-scard-summary' }, summary))
-          : ['dismissed', 'withdrawn', 'expired'].includes(card.state)
-            ? h('p', { className: 'dwb-ch-desc dwb-scard-note' }, t(`scard.${card.state}Note`))
-            : null,
-        trailing: started && card.childId !== undefined
-          ? h(ui.Button, { variant: 'ghost', className: 'dwb-wrapup-close', 'aria-label': t('scard.open'), title: t('scard.open'), onClick: () => app.ctx.uiWorkspace.openSession(card.childId) },
-            h(ui.IconRightUpOutlineRegular, { size: 16 }))
-          : null,
-      },
-      h('div', { className: 'dwb-ch-body' },
-        started && card.report?.last ? h('p', { className: 'dwb-scard-report' }, t('scard.lastLine', { text: card.report.last })) : null,
-        question,
-        noteLine))
-    }
-    return h(ChoiceCard, {
-      focus: true, label: t(ask ? 'ask.question' : 'scard.head'), testId: ask ? 'dwb-ask-card' : 'dwb-session-card', 'data-state': 'pending',
-      icon: 'IconNewChatOutlineRegular', title: card.title, desc: h(ChoiceDesc, { app, text: card.brief }),
-      trailing: ask
-        ? h(AskMenu, { app, disabled: !idle, onPick: pickMenu })
-        : h(ui.Button, { variant: 'ghost', className: 'dwb-wrapup-close', 'aria-label': t('scard.close'), disabled: !idle, onClick: () => { void act('dismiss') } },
-          h(ui.IconCloseOutlineRegular, { size: 16 })),
-    },
-    h('div', { className: 'dwb-ch-inset' },
-      question,
-      options !== undefined
-        ? optionsOpen
-          ? h(SessionCardOptions, { app, context, options, acknowledged, disabled: !idle, onChange: editOptions, onFullAccess: () => setConfirming({ why: 'select' }) })
-          : h('p', { className: 'dwb-scard-summary' }, cardSummaryOf(options, names))
-        : ask ? null : h('p', { className: 'dwb-scard-summary' }, loadError === undefined ? t('scard.loading') : t('scard.loadFailed', { reason: loadError })),
-      loadError !== undefined && options === undefined && !ask ? h('button', {
-        type: 'button', className: 'dwb-ch-link', disabled: !idle,
-        onClick: () => { setLoadError(undefined); setReadAttempt(n => n + 1) },
-      }, t('choice.retry')) : null,
-      failure === undefined ? null : h(ChoiceFailure, { app, text: ask ? failure : t('scard.failed', { reason: failure }), onRetry: retryLast }),
-      noteLine),
-    confirming !== undefined ? h(FullAccessConfirm, { app, onCancel: () => setConfirming(undefined), onConfirm: confirmFullAccess }) : null)
-  }
-
-  /**
-   * 几项提议里先露出哪一项：第一张还没处理或已经开了会话的；都处理完了是第一张。纯函数。
-   * @param {Array<{state: string}>} cards 这一轮的卡，按提议的先后。
-   * @returns {object | undefined} 露出的那一张。
-   */
-  function leadCardOf(cards) {
-    return cards.find(card => card.state === 'pending' || card.state === 'started') ?? cards[0]
-  }
-
-  /** 这一轮末尾的卡片：只露出一张，其余收在「另有 N 项新会话提议」后面。 */
-  function SessionCards(props) {
-    const { app, turn, useProjection, sessionId, useSessionStatus, useSessions } = props
-    const [open, setOpen] = useState(false)
-    const view = useProjection('workbenchSessionCards')
-    const number = typeof turn?.turn === 'number' ? turn.turn : undefined
-    // 卡片 A 按设置在当前会话处理的不出卡（askCardShown，session-ask.js）。
-    const cards = view === undefined || view === null || number === undefined ? [] : view.cards.filter(card => card.turn === number && askCardShown(card))
-    if (cards.length === 0) return null
-    const rest = cards.length - 1
-    const shown = open ? cards : [leadCardOf(cards)]
-    return h('div', { className: 'dwb-scards', 'data-stack': rest > 0 ? '' : undefined },
-      shown.map(card => h(SessionCard, { key: card.id, app, card, sessionId, latestTurn: view.lastTurn, useSessionStatus, useSessions })),
-      rest > 0
-        ? h('button', { key: 'rest', type: 'button', className: 'dwb-scards-rest', 'aria-expanded': open, onClick: () => { setOpen(!open) } },
-          h('span', null, open ? app.t('choice.collapse') : app.t('scard.rest', { n: rest })),
-          h(open ? ui.IconChevronUpOutlineRegular : ui.IconChevronDownOutlineRegular, { size: 14 }))
-        : null)
-  }
-
-  /**
-   * 工具行标题的键。DSH 给工具行三个阶段（rc.3 dsh-client-ui-tool 的 ToolCallViewProps）：preparing 参数
-   * 还没写完；start 已经发出、在等结果，参数里 ask 为 true 就是卡片 A 正在问；result 只看结果里的卡是不是
-   * 卡片 A。被拒、出错，或者选了新建会话却退回出卡（结果是卡片 B 的卡）的，写卡片 B 的「提议新会话」。结果标成
-   * 出错的先算出错：包在工具外面的插件可以把成功改成错误、meta 留着成功的样子（rc.3 dsh-tools 的 pipeline.ts）。
-   * @param {string} phase 工具行的阶段。
-   * @param {{argsRaw?: string, meta?: unknown} | undefined} block 这一阶段的节点。
-   * @returns {string} 文字的键。
-   */
-  function sessionCardRowKey(phase, block) {
-    if (phase === 'result') return block?.isError !== true && block?.meta?.ok === true && block.meta.card?.kind === 'ask' ? `ask.row.${askRowStateOf(block.meta)}` : 'scard.toolRow'
-    if (phase !== 'start') return 'scard.toolRow'
-    try {
-      return JSON.parse(block?.argsRaw ?? '')?.ask === true ? 'ask.row.asking' : 'scard.toolRow'
-    } catch {
-      return 'scard.toolRow'
-    }
-  }
-
-  /**
-   * propose_session 的工具调用行：收成一行，摘要是题目。标题：卡片 B 是「提议新会话」；卡片 A 写
-   * 「询问是否另开会话」「已新建会话」「已选择在当前会话处理」。
-   */
-  function SessionCardToolRow(props) {
-    const { app, phase, block } = props
-    const title = phase === 'preparing' ? undefined : block?.args?.text('title')
-    return h(ui.DisclosureRow, {
-      icon: h(ui.IconNewChatOutlineRegular, { size: 14 }),
-      title: app.t(sessionCardRowKey(phase, block)),
-      open: false,
-      expandable: false,
-      onToggle: () => {},
-      collapsedContent: toolRowSummary(title),
-    })
-  }
-
-  /**
-   * 卡片的样式。外壳、按钮和选项行在 choice.js，「关闭」和「查看会话」沿用收尾卡的 .dwb-wrapup-close（style.js）；
-   * 这里管几项提议叠在一起时的外框、状态和摘要，以及展开的选项。
-   */
-  const SESSION_CARDS_CSS = `
-  .dwb-scards{min-width:0}
-  .dwb-scards[data-stack]{overflow:hidden;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill)}
-  .dwb-scards[data-stack]:has(>.dwb-ch-card[data-focus]){border-color:var(--dsw-alias-border-l4)}
-  .dwb-scards[data-stack]>.dwb-ch-card{border:0;border-radius:0;background:none}
-  .dwb-scards[data-stack]>.dwb-ch-card+.dwb-ch-card{border-top:.5px solid var(--dsw-alias-border-l2)}
-  .dwb-scards-rest{display:flex;align-items:center;gap:4px;width:100%;margin:0;padding:10px 14px;border:0;border-top:.5px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;line-height:18px;text-align:left;cursor:pointer}
-  .dwb-scards-rest:hover{background:var(--dsw-alias-interactive-bg-hover)}
-  .dwb-scards-rest:focus-visible{outline:none;box-shadow:inset 0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
-  .dwb-scard-state{display:inline-flex;align-items:center;gap:6px;margin-inline-end:8px}
-  .dwb-scard-dot{display:inline-grid;place-items:center;width:12px;height:12px}
-  .dwb-scard-dot>*{width:12px;height:12px}
-  .dwb-scard-summary{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
-  .dwb-scard-report{margin:0;padding:4px 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
-  .dwb-scard-opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px 12px;min-width:0}
-  .dwb-scard-opts .dwb-select-field{grid-template-columns:minmax(0,1fr);align-content:start;gap:4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
-  .dwb-scard-opts .dwb-select-trigger{min-height:30px;padding:0 10px;font-size:12px}
-  .dwb-scard-btn{max-width:100%}
-  .dwb-scard-btn[data-tone=secondary]{background:transparent;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l3)}
-  .dwb-scard-btn[data-tone=secondary]:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
-  .dwb-scard-confirm-body{display:grid;gap:14px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-secondary)}
-  .dwb-scard-confirm-body>p{margin:0}
-  .dwb-scard-confirm-btns{display:flex;gap:8px;justify-content:flex-end}
-  `
-
-  /**
-   * 挂卡片、工具行和 ⌘↵；返回撤销函数（这一行在插件页里关掉时，入口用它撤掉这些界面）。
-   * @param {object} app 入口准备的上下文。
-   * @returns {() => void} 撤销函数。
-   */
-  function applySessionCards(app) {
-    const { ctx } = app
-    const disposers = [
-      mountModuleStyle('dsh-workbench-session-cards', SESSION_CARDS_CSS),
-      mountNextStepKeys(app),
-      mountChoiceStyle(),
-      ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
-        { name: 'conversation.chat.turnTail', id: 'dsh-workbench-session-cards', order: 30 },
-        (props) => h(SessionCards, { app, ...props }))),
-      ctx.slots.inject('tool.call.toolview', () => ctx.slots.register(
-        { name: 'tool.call.toolview', key: 'propose_session' },
-        (props) => h(SessionCardToolRow, { app, ...props }))),
-      applySessionAsk(app),
-      // 关联会话（feat#367.3）：会话面板分栏、「来自」行、侧边栏标记和缩进，用这一行的父子记录。
-      applySessionLinks(app),
-    ]
-    return () => {
-      cardContexts.clear()
-      for (const dispose of disposers.reverse()) dispose()
-    }
-  }
-
-  // ---- src/client/session-links-model.js ----
-  /**
-   * 关联会话（feat#367.3）的纯函数：宿主父子记录的解析和索引、会话面板「关联会话」清单每一行的状态和时间列、
-   * 子会话「环境」分栏里的「来自」行、侧边栏缩进的相邻判断和样式、什么时候重读宿主的父子记录。
-   * 不碰 DOM，node --test 直接可跑；界面在 session-links.js，父子记录在宿主的 session-cards.json。
-   * 顶层名字都带 links 前缀：客户端各模块拼进同一个作用域，不能和别的模块重名。
-   */
-
-  /** 会话编号的样子（和宿主 session-cards.js 的 SESSION_ID 一致）；也保证能直接写进样式的属性选择器。 */
-  const LINKS_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/u
-
-  /** 侧边栏子会话的缩进（样稿 B 版）。 */
-  const LINKS_INDENT_PX = 16
-
-  /** 普通对象。 */
-  function linksIsRecord(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
-  }
-
-  /**
-   * 读宿主 /api/dsh-workbench.session-cards.links 的回答（网络边界）：形状不对的单条记录丢掉。
-   * @param {unknown} body 回答的 JSON。
-   * @returns {Array<{childId: string, parentId: string, title: string, startedAt: number, state?: string, reportedAt?: number}> | undefined}
-   *   父子记录；整份回答不对时 undefined（调用方保留上一次读到的）。
-   */
-  function linksParse(body) {
-    if (!linksIsRecord(body) || body.ok !== true || !linksIsRecord(body.value) || !Array.isArray(body.value.links)) return undefined
-    const links = []
-    for (const item of body.value.links) {
-      if (!linksIsRecord(item) || typeof item.childId !== 'string' || typeof item.parentId !== 'string'
-        || !LINKS_SESSION_ID.test(item.childId) || !LINKS_SESSION_ID.test(item.parentId)
-        || typeof item.title !== 'string' || !Number.isFinite(item.startedAt)) continue
-      links.push({
-        childId: item.childId, parentId: item.parentId, title: item.title, startedAt: item.startedAt,
-        ...(typeof item.state === 'string' ? { state: item.state } : {}),
-        ...(Number.isFinite(item.reportedAt) ? { reportedAt: item.reportedAt } : {}),
-      })
-    }
-    return links
-  }
-
-  /**
-   * 父子记录的两个索引。
-   * @param {ReturnType<typeof linksParse>} links 父子记录。
-   * @returns {{parentOf: Map<string, object>, childrenOf: Map<string, object[]>}} 子会话 → 记录；来源会话 → 它开出的记录（按开出时间）。
-   */
-  function linksIndex(links) {
-    const parentOf = new Map()
-    const childrenOf = new Map()
-    for (const item of links ?? []) {
-      parentOf.set(item.childId, item)
-      const list = childrenOf.get(item.parentId)
-      if (list === undefined) childrenOf.set(item.parentId, [item])
-      else list.push(item)
-    }
-    return { parentOf, childrenOf }
-  }
-
-  /** 等待类交互对应的时间列简写（和官方侧边栏行尾同一个词）。 */
-  const LINKS_PENDING_KEYS = { waiting: 'links.compact.answer', approval: 'links.compact.approval', plan: 'links.compact.plan' }
-
-  /**
-   * 卡片和关联清单共用。实时交互和运行状态优先。停下后用子会话自己的投影，父会话的回报可能
-   * 还停在上一轮或上一次提问。只有已知空闲、但日志还有未闭合的一轮时，才把这一轮视为中断。
-   */
-  function linksChildState(status, entry, reported) {
-    const kind = status?.pendingInteraction?.kind
-    if (kind === 'question') return 'waiting'
-    if (kind === 'approval') return 'approval'
-    if (kind === 'plan-review') return 'plan'
-    const running = status?.running ?? entry?.running
-    if (running === true) return 'running'
-    const outcome = entry?.projectionValues?.workbenchSessionCards?.turnOutcome
-    if (outcome === 'open') return running === false ? 'interrupted' : 'running'
-    if (CARD_TURN_OUTCOMES.includes(outcome)) return outcome
-    if (CARD_TURN_OUTCOMES.includes(reported)) return reported
-    if (running === false) return 'inactive'
-    return ['waiting', 'approval', 'plan'].includes(reported) ? reported : 'running'
-  }
-
-  /** 会话现在的名字；没有时用卡片题目。 */
-  function linksTitleOf(entry, fallback) {
-    return typeof entry?.displayTitle === 'string' && entry.displayTitle.trim() !== '' ? entry.displayTitle : fallback
-  }
-
-  /**
-   * 「关联会话」清单的行，状态词用官方活动条目的七种状态。等待回答、审批、计划审阅是「需要处理」，时间列写简写；
-   * 进行中交给官方计时；中断用官方取消图标，行尾写明中断。已归档和找不到的会话
-   * 留一行，不跳转，时间列写原因（排序由官方面板做：文字时间排在已结束的最后）。
-   * @param {{children: object[], byId: Record<string, object>, statuses: Map<string, object> | undefined, archivedIds: string[] | Set<string>}} input
-   *   这个会话开出的记录、会话列表、官方的会话状态、已归档的会话。
-   * @returns {Array<{id: string, text: string, status: string, time?: number | null, timeKey?: string, kind: 'live' | 'archived' | 'missing'}>} 行。
-   */
-  function linksItemsOf({ children, byId, statuses, archivedIds }) {
-    const archived = archivedIds instanceof Set ? archivedIds : new Set(archivedIds ?? [])
-    return (children ?? []).map((item) => {
-      const entry = byId?.[item.childId]
-      const base = { id: item.childId, text: linksTitleOf(entry, item.title) }
-      if (archived.has(item.childId)) return { ...base, kind: 'archived', status: 'inactive', timeKey: 'links.archived' }
-      if (entry === undefined) return { ...base, kind: 'missing', status: 'inactive', timeKey: 'links.missing' }
-      const state = linksChildState(statuses?.get(item.childId), entry, item.state)
-      const pending = LINKS_PENDING_KEYS[state]
-      if (pending !== undefined) return { ...base, kind: 'live', status: 'attention', timeKey: pending }
-      if (state === 'running') return { ...base, kind: 'live', status: 'running', time: undefined }
-      if (state === 'interrupted') return { ...base, kind: 'live', status: 'canceled', timeKey: 'scard.state.interrupted' }
-      const stopped = state === 'error' ? 'failed' : state === 'stopped' ? 'canceled' : state
-      const time = Number.isFinite(entry.updatedAt) ? entry.updatedAt : Number.isFinite(item.reportedAt) ? item.reportedAt : null
-      return { ...base, kind: 'live', status: stopped, time }
-    })
-  }
-
-  /**
-   * 子会话「环境」分栏里的「来自」行。
-   * @param {{sessionId: string, parentOf: Map<string, object>, byId: Record<string, object>, archivedIds: string[] | Set<string>}} input
-   * @returns {{parentId: string, title: string | undefined, kind: 'live' | 'archived' | 'missing'} | undefined} 来源会话；不是子会话时 undefined。
-   */
-  function linksFromOf({ sessionId, parentOf, byId, archivedIds }) {
-    const item = parentOf?.get(sessionId)
-    if (item === undefined) return undefined
-    const archived = archivedIds instanceof Set ? archivedIds : new Set(archivedIds ?? [])
-    const entry = byId?.[item.parentId]
-    const title = entry === undefined ? undefined : linksTitleOf(entry, item.parentId)
-    const kind = archived.has(item.parentId) ? 'archived' : entry === undefined ? 'missing' : 'live'
-    return { parentId: item.parentId, title, kind }
-  }
-
-  /**
-   * 侧边栏里要缩进的子会话：一行是子会话，往上数紧挨着的会话行，跳过同一来源的子会话，碰到的第一行是它的来源会话。
-   * 中间隔着分组标题、「更多」行或别的会话就不缩进（按「最近更新」排序时子会话离开来源会话，只留行尾标记）。
-   * @param {string[]} rowKeys 官方侧边栏各行的 data-row-key，按页面顺序。
-   * @param {Map<string, {parentId: string}>} parentOf 子会话 → 记录。
-   * @returns {Set<string>} 要缩进的子会话编号。
-   */
-  function linksIndented(rowKeys, parentOf) {
-    const indented = new Set()
-    const sessionAt = index => (typeof rowKeys[index] === 'string' && rowKeys[index].startsWith('session:') ? rowKeys[index].slice('session:'.length) : undefined)
-    for (let index = 0; index < rowKeys.length; index += 1) {
-      const id = sessionAt(index)
-      const parentId = id === undefined ? undefined : parentOf.get(id)?.parentId
-      if (parentId === undefined) continue
-      for (let back = index - 1; back >= 0; back -= 1) {
-        const above = sessionAt(back)
-        if (above === parentId) { indented.add(id); break }
-        if (above === undefined || parentOf.get(above)?.parentId !== parentId) break
-      }
-    }
-    return indented
-  }
-
-  /**
-   * 缩进的样式：给官方会话行（data-row-key="session:<编号>"）的第一个子元素加起始外边距，行的底色仍占满整行。
-   * 官方改了行属性时选择器不再命中，侧边栏退回不缩进。
-   * @param {Set<string>} ids 要缩进的子会话。
-   * @returns {string} 样式文本；没有要缩进的时是空串。
-   */
-  function linksIndentCss(ids) {
-    return [...ids].filter(id => LINKS_SESSION_ID.test(id))
-      .map(id => `[data-row-key="session:${id}"]>:first-child{margin-inline-start:${LINKS_INDENT_PX}px}`)
-      .join('\n')
-  }
-
-  /**
-   * 会话列表里有没有没见过的会话（可能是刚开出的子会话，要重读父子记录）。
-   * @param {Set<string>} seen 上次读父子记录时已有的会话。
-   * @param {Record<string, unknown>} byId 现在的会话列表。
-   * @returns {boolean} 有没见过的。
-   */
-  function linksUnseen(seen, byId) {
-    for (const id of Object.keys(byId ?? {})) if (!seen.has(id)) return true
-    return false
-  }
-
-  /**
-   * 有没有子会话从进行中停下（宿主的回报状态会变，要重读父子记录）。
-   * @param {Map<string, {running?: boolean}> | undefined} previous 上一次的官方会话状态。
-   * @param {Map<string, {running?: boolean}> | undefined} next 这一次的。
-   * @param {Set<string>} childIds 子会话。
-   * @returns {boolean} 有子会话停下。
-   */
-  function linksStopped(previous, next, childIds) {
-    if (previous === undefined || next === undefined) return false
-    for (const id of childIds) {
-      if (previous.get(id)?.running === true && next.get(id)?.running !== true) return true
-    }
-    return false
-  }
-
-  // ---- src/client/session-links.js ----
-  /**
-   * 关联会话（feat#367.3，dsh-workbench/session-cards 行的网页部分）：从新会话卡片开出的会话叫子会话，
-   * 开它的叫来源会话。官方 0.3.0 的会话面板、会话岛、会话菜单、归档和右侧栏都直接用，这里只补三处：
-   * 1. 会话面板的活动分栏「关联会话」（官方 sessionPanelActivities）：列这个会话开出的会话和状态，单击行在主视图
-   *    打开，行尾在右侧栏打开（官方 subagentchat 标签），右键是官方会话菜单。面板负责排序、折叠和会话岛。
-   * 2. 子会话「环境」分栏里的「来自」行（官方 conversation.session.panel.environment.row），单击回到来源会话。
-   * 3. 侧边栏：子会话行尾一个「关联」图标（官方 sidebar.session.row.trailing）；子会话紧跟来源会话时缩进 16。
-   *    缩进越过官方接口：只靠官方会话行的 data-row-key，写法全在 linksIndentCss 和 linksMountIndent 里；
-   *    找不到这个属性时不缩进，只留行尾标记。子会话的右键菜单加「打开来源会话」；「在右侧栏打开」由会话快捷键行给所有会话加。
-   * 父子记录来自宿主 /api/dsh-workbench.session-cards.links（只读）。不轮询：页面打开、连接重置、会话列表里
-   * 出现没见过的会话、子会话从进行中停下时重读；状态和名字取官方的会话列表、会话状态和工作区快照。
-   * 宿主读不到或官方服务不在时，分栏和「来自」行不出现，侧边栏照官方原样。
-   * 顶层名字都带 links / LINKS 前缀：客户端各模块拼进同一个作用域，不能和别的模块重名。
-   */
-
-  /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。会话面板的服务另用 ctx.inject 等，不在这里。 */
-  const SESSION_LINKS_INJECT = ['workspaces', 'contextMenus', 'uiWorkspace', 'sidebarRight']
-
-  /** 本功能的中文界面文字；键以 `links.` 开头。 */
-  const SESSION_LINKS_ZH = {
-    'links.title': '关联会话',
-    'links.from': '来自：{title}',
-    'links.fromUnknown': '来自：找不到会话',
-    'links.fromAria': '回到来源会话「{name}」',
-    'links.openSource': '打开来源会话',
-    'links.openInSidebarAria': '在右侧栏打开「{name}」',
-    'links.childMark': '由其他会话开出',
-    'links.compact.answer': '待回答',
-    'links.compact.approval': '待审批',
-    'links.compact.plan': '计划待审',
-    'links.archived': '已归档',
-    'links.missing': '找不到会话',
-    'links.archivedHint': '已归档的会话取消归档后才能打开。',
-    'links.missingHint': '会话记录已不存在。',
-  }
-
-  /** 本功能的英文界面文字，键和 SESSION_LINKS_ZH 一一对应。 */
-  const SESSION_LINKS_EN = {
-    'links.title': 'Linked sessions',
-    'links.from': 'From: {title}',
-    'links.fromUnknown': 'From: session not found',
-    'links.fromAria': 'Back to the source session “{name}”',
-    'links.openSource': 'Open source session',
-    'links.openInSidebarAria': 'Open “{name}” in the right sidebar',
-    'links.childMark': 'Started from another session',
-    'links.compact.answer': 'Answer',
-    'links.compact.approval': 'Approval',
-    'links.compact.plan': 'Plan review',
-    'links.archived': 'Archived',
-    'links.missing': 'Session not found',
-    'links.archivedHint': 'Unarchive the session to open it.',
-    'links.missingHint': 'The session record no longer exists.',
-  }
-
-  /** 会话面板里的活动 id，也是活动图标和行尾控件插槽的 key。 */
-  const LINKS_ACTIVITY_ID = 'dsh-workbench.linked-sessions'
-
-  /** 活动在面板里的排序：官方变更请求 100、子智能体 200、共享任务 250，排在子智能体后面。 */
-  const LINKS_ACTIVITY_ORDER = 205
-
-  /** 官方右侧栏会话标签的地址前缀（dsh-client-ui-subagent 的 sessionChatAddress）。 */
-  const LINKS_CHAT_ADDRESS = 'dsh-resource://subagentchat/session/'
-
-  /** 子会话菜单项排在官方「复制 Session ID」（450）前面。 */
-  const LINKS_MENU_ORDER = 320
-
-  /** 宿主的父子记录接口。 */
-  const LINKS_PATH = 'api/dsh-workbench.session-cards.links'
-
-  /** 列表里出现没见过的会话后，再读一次父子记录前等多久（宿主在建好会话后才写记录）。 */
-  const LINKS_UNSEEN_RETRY_MS = 1500
-
-  /** 子会话停下后等宿主写回报的时间（宿主判断停下要 400 毫秒）。 */
-  const LINKS_SETTLE_MS = 600
-
-
-  /**
-   * 父子记录的读取器：getSnapshot 是 { links, parentOf, childrenOf }，宿主读失败时留着上一次的；
-   * 同一时间只发一个请求，期间又要求重读的，结束后再读一次。
-   * @returns {{getSnapshot: Function, subscribe: Function, onReload: Function, load: () => void, dispose: () => void}} 读取器。
-   */
-  function linksCreateStore() {
-    let snapshot = { links: [], ...linksIndex([]) }
-    const listeners = new Set()
-    const reloadListeners = new Set()
-    let inFlight = false
-    let again = false
-    let alive = true
-    const load = () => {
-      if (!alive) return
-      if (inFlight) { again = true; return }
-      inFlight = true
-      void (async () => {
-        try {
-          const response = await fetch(LINKS_PATH, { cache: 'no-store' })
-          const links = linksParse(await response.json())
-          if (!alive || links === undefined) return
-          if (JSON.stringify(links) !== JSON.stringify(snapshot.links)) {
-            snapshot = { links, ...linksIndex(links) }
-            for (const listener of [...listeners]) listener()
-          }
-          // 父子关系没变时，先前没读到的投影仍有机会在本次重读时补齐。
-          for (const listener of [...reloadListeners]) listener()
-        } catch {
-          // 宿主没开这一行、连接断开或回答不是 JSON：留着上一次的记录，分栏和缩进照旧（第一次就失败时都不出现）。
-        } finally {
-          inFlight = false
-          if (again) { again = false; load() }
-        }
-      })()
-    }
-    return {
-      getSnapshot: () => snapshot,
-      subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
-      onReload: (listener) => { reloadListeners.add(listener); return () => { reloadListeners.delete(listener) } },
-      load,
-      dispose: () => { alive = false; listeners.clear(); reloadListeners.clear() },
-    }
-  }
-
-  /**
-   * 请父子记录重读一次（新会话卡片「新建会话」成功后调用）；这一行没挂时什么都不做。
-   * @returns {void}
-   */
-  function linksRequestReload() {
-    linksStore?.load()
-  }
-
-  /**
-   * 旧版缓存缺少结束原因，宿主退出时的缓存也可能还停在轮次中。按需向官方控制器读一次
-   * 确切投影，不打开会话、不恢复 Agent。卡片和面板共用控制器的加载状态和在途请求。
-   */
-  function linksReadOutcome(sessions, entry, allowRetry = true) {
-    if (!entry || entry.running || entry.blank || entry.formatStatus === 'migration-required') return
-    if (typeof sessions?.refreshProjections !== 'function') return
-    const outcome = entry.projectionValues?.workbenchSessionCards?.turnOutcome
-    if (outcome != null && outcome !== 'open') return
-    const read = sessions.list.getSnapshot().projectionsBySession?.[entry.id]
-    if (read && read.state !== 'idle' && !(allowRetry && read.state === 'error')) return
-    void sessions.refreshProjections(entry.id).catch(() => {
-      // 读取失败时保留能确定的回报或空闲状态。
-    })
-  }
-
-  /** 投影失败也会发布列表快照，不能据此立刻再试。只在挂载或重读父子关系时重试。 */
-  function linksWatchOutcomes(sessions, children) {
-    if (typeof sessions?.refreshProjections !== 'function') return () => {}
-    const read = allowRetry => {
-      const { byId } = sessions.list.getSnapshot()
-      for (const { childId } of children() ?? []) linksReadOutcome(sessions, byId?.[childId], allowRetry)
-    }
-    const offList = sessions.list.subscribe(() => read(false))
-    const offReload = linksStore?.onReload(() => read(true))
-    read(true)
-    return () => { offList(); offReload?.() }
-  }
-
-  /** 入口上下文和父子记录读取器，applySessionLinks 时记下（插槽组件用）。 */
-  let linksApp
-  let linksStore
-
-  /** 订阅一个快照。官方的快照对象靠 this 取值，方法要带着对象调用，不能拆下来单传。 */
-  function linksUse(source) {
-    const bound = useMemo(() => ({
-      subscribe: listener => source.subscribe(listener),
-      getSnapshot: () => source.getSnapshot(),
-    }), [source])
-    return useSyncExternalStore(bound.subscribe, bound.getSnapshot)
-  }
-
-  /**
-   * 在右侧栏打开一个会话（官方 subagentchat 标签；已开着时官方聚焦那个标签）。作为当前窗格里的一个标签打开，
-   * 不另分窗格：右侧栏常在 300 宽，再分一格两边都放不下对话。
-   */
-  function linksOpenAside(sessionId) {
-    linksApp.ctx.sidebarRight.openResource(LINKS_CHAT_ADDRESS + encodeURIComponent(sessionId), { kind: 'subagentchat' })
-  }
-
-  /**
-   * 「关联会话」行尾：在右侧栏打开。已归档、找不到的行不放。
-   * @param {{itemId: string, dismissOverlay: () => void}} props 官方给的行 id 和关浮层。
-   * @returns {unknown} React 节点。
-   */
-  function LinksRowActions({ itemId, dismissOverlay }) {
-    const { ctx, t } = linksApp
-    const entry = linksUse(ctx.sessions.list).byId?.[itemId]
-    const archived = (linksUse(ctx.workspaces.list).archivedSessionIds ?? []).includes(itemId)
-    if (entry === undefined || archived) return null
-    return h('button', {
-      type: 'button',
-      'aria-label': t('links.openInSidebarAria', { name: entry.displayTitle || itemId }),
-      onClick: () => { linksOpenAside(itemId); dismissOverlay() },
-    }, h(ui.IconChevronRightOutlineRegular, { size: 14 }))
-  }
-
-  /**
-   * 子会话「环境」分栏里的「来自」行：照官方行的结构（data-session-panel-row、data-row-part），单击回到来源会话。
-   * 来源会话已归档或找不到时整行置灰、不能点，行尾写原因。不是子会话时不画。
-   * @param {{sessionId: string, dismissOverlay: () => void}} props 官方给的会话和关浮层。
-   * @returns {unknown} React 节点。
-   */
-  function LinksFromRow({ sessionId, dismissOverlay }) {
-    const { ctx, t } = linksApp
-    const { parentOf } = linksUse(linksStore)
-    const byId = linksUse(ctx.sessions.list).byId
-    const archivedIds = linksUse(ctx.workspaces.list).archivedSessionIds
-    const from = linksFromOf({ sessionId, parentOf, byId, archivedIds })
-    if (from === undefined) return null
-    const live = from.kind === 'live'
-    const label = from.title === undefined ? t('links.fromUnknown') : t('links.from', { title: from.title })
-    const parts = [
-      h('span', { key: 'icon', 'data-row-part': 'icon' }, h(ui.IconLinkOutlineRegular, { size: 16 })),
-      h('span', { key: 'content', 'data-row-part': 'content' }, label),
-    ]
-    return h('div', { 'data-session-panel-row': '', 'data-dwb-links-from': from.kind },
-      live
-        ? h('button', {
-          type: 'button', 'data-row-part': 'body', 'aria-label': t('links.fromAria', { name: from.title }),
-          onClick: () => { ctx.uiWorkspace.openSession(from.parentId); dismissOverlay() },
-        }, parts)
-        : h('span', { 'data-row-part': 'body' }, parts),
-      h('span', { 'data-row-part': 'trailing' }, live
-        ? h('span', { className: 'dwb-links-goto', 'aria-hidden': true }, h(ui.IconRightUpOutlineRegular, { size: 14 }))
-        : t(from.kind === 'archived' ? 'links.archived' : 'links.missing')))
-  }
-
-  /**
-   * 侧边栏子会话的行尾标记。每次画完都请缩进重算一次（行挪了位置时官方会重画这一行）。
-   * @param {{sessionId: string}} props 官方给的会话。
-   * @returns {unknown} React 节点。
-   */
-  function LinksRowMark({ sessionId }) {
-    const { t } = linksApp
-    const { parentOf } = linksUse(linksStore)
-    const child = parentOf.has(sessionId)
-    useEffect(() => { linksScheduleIndent?.() })
-    useEffect(() => () => { linksScheduleIndent?.() }, [])
-    if (!child) return null
-    return h('span', { className: 'dwb-links-mark', role: 'img', 'aria-label': t('links.childMark') },
-      h(ui.IconLinkOutlineRegular, { size: 12 }))
-  }
-
-  /** 请缩进在下一帧重算；applySessionLinks 时设好。 */
-  let linksScheduleIndent
-
-  /**
-   * 侧边栏缩进（越过官方接口的唯一一处）：读官方会话行的 data-row-key 顺序，算出紧跟来源会话的子会话，
-   * 写进一个样式元素。在父子记录、会话列表、工作区快照变化和行尾标记画完时重算，一帧最多一次。
-   * @param {object} ctx 客户端上下文。
-   * @returns {() => void} 撤销函数：移走样式元素，侧边栏回到官方原样。
-   */
-  function linksMountIndent(ctx) {
-    if (typeof document === 'undefined') return () => {}
-    const style = document.createElement('style')
-    style.dataset.plugin = 'dsh-workbench-session-links-indent'
-    document.head.appendChild(style)
-    let frame
-    const recompute = () => {
-      frame = undefined
-      const keys = [...document.querySelectorAll('[data-row-key]')].map(element => element.getAttribute('data-row-key'))
-      const css = linksIndentCss(linksIndented(keys, linksStore.getSnapshot().parentOf))
-      if (style.textContent !== css) style.textContent = css
-    }
-    const schedule = () => { if (frame === undefined) frame = requestAnimationFrame(recompute) }
-    linksScheduleIndent = schedule
-    const offs = [linksStore.subscribe(schedule), ctx.sessions.list.subscribe(schedule), ctx.workspaces.list.subscribe(schedule)]
-    schedule()
-    return () => {
-      for (const off of offs) off()
-      if (frame !== undefined) cancelAnimationFrame(frame)
-      linksScheduleIndent = undefined
-      style.remove()
-    }
-  }
-
-  /**
-   * 「关联会话」活动：某个会话开出的会话，按官方活动条目给出。快照只在父子记录、会话列表、会话状态、
-   * 工作区或语言变了时重算。
-   * @param {object} ctx 客户端上下文。
-   * @param {Function} t 词典。
-   * @returns {object} 官方 SessionPanelActivity。
-   */
-  function linksActivity(ctx, t) {
-    return {
-      id: LINKS_ACTIVITY_ID,
-      order: LINKS_ACTIVITY_ORDER,
-      title: () => t('links.title'),
-      observe: (sessionId) => {
-        const sources = [linksStore, ctx.sessions.list, ctx.uiSession.sessionStatus, ctx.workspaces.list, ctx.locale]
-        let inputs = []
-        let cached = []
-        // 行的跳转函数按会话固定，官方面板比较条目时按函数身份比。
-        const openers = new Map()
-        const openerOf = (id) => {
-          if (!openers.has(id)) openers.set(id, () => { ctx.uiWorkspace.openSession(id) })
-          return openers.get(id)
-        }
-        return {
-          getSnapshot: () => {
-            const next = sources.map(source => source.getSnapshot())
-            if (next.every((value, index) => value === inputs[index])) return cached
-            inputs = next
-            const [links, list, statuses, workspaces] = next
-            const rows = linksItemsOf({ children: links.childrenOf.get(sessionId), byId: list.byId, statuses, archivedIds: workspaces.archivedSessionIds })
-            cached = rows.map(row => ({
-              id: row.id,
-              status: row.status,
-              text: row.text,
-              time: row.timeKey === undefined ? row.time : t(row.timeKey),
-              ...(row.status === 'canceled' ? { details: { statusText: t(row.timeKey ?? 'scard.state.stopped') } } : {}),
-              ...(row.status === 'failed' ? { details: { statusText: t('scard.state.error') } } : {}),
-              ...(row.kind === 'live' ? { action: { kind: 'goto', onClick: openerOf(row.id) } } : {}),
-              ...(row.kind === 'missing' ? {} : { contextMenu: { kind: 'session', value: { sessionId: row.id, displayTitle: row.text } } }),
-              ...(row.kind === 'archived' ? { details: { description: [t('links.archivedHint')] } } : {}),
-              ...(row.kind === 'missing' ? { details: { description: [t('links.missingHint')] } } : {}),
-            }))
-            return cached
-          },
-          subscribe: (listener) => {
-            const offs = sources.map(source => source.subscribe(listener))
-            // 即便卡片在尚未加载的历史轮次里，面板也要能显示子会话的实际结果。
-            offs.push(linksWatchOutcomes(ctx.sessions, () => linksStore.getSnapshot().childrenOf.get(sessionId)))
-            return () => { for (const off of offs) off() }
-          },
-        }
-      },
-    }
-  }
-
-  /**
-   * 重读父子记录的时机（不轮询）：会话列表里出现没见过的会话；子会话从进行中停下（等宿主写完回报再读）。
-   * @param {object} ctx 客户端上下文。
-   * @returns {() => void} 撤销函数。
-   */
-  function linksMountReload(ctx) {
-    let seen = new Set(Object.keys(ctx.sessions.list.getSnapshot().byId ?? {}))
-    let statuses = ctx.uiSession.sessionStatus.getSnapshot()
-    let timer
-    let unseenTimer
-    const offList = ctx.sessions.list.subscribe(() => {
-      const byId = ctx.sessions.list.getSnapshot().byId ?? {}
-      if (!linksUnseen(seen, byId)) return
-      seen = new Set(Object.keys(byId))
-      linksStore.load()
-      // 会话控制器建好会话后宿主才写父子记录：列表先看到新会话时，过一会儿再读一次。
-      clearTimeout(unseenTimer)
-      unseenTimer = setTimeout(() => { linksStore?.load() }, LINKS_UNSEEN_RETRY_MS)
-    })
-    const offStatus = ctx.uiSession.sessionStatus.subscribe(() => {
-      const next = ctx.uiSession.sessionStatus.getSnapshot()
-      const stopped = linksStopped(statuses, next, new Set(linksStore.getSnapshot().parentOf.keys()))
-      statuses = next
-      if (!stopped) return
-      clearTimeout(timer)
-      timer = setTimeout(() => { linksStore.load() }, LINKS_SETTLE_MS)
-    })
-    const offReset = ctx.on('connection/reset', () => { linksStore.load() })
-    return () => {
-      offList()
-      offStatus()
-      offReset?.()
-      clearTimeout(timer)
-      clearTimeout(unseenTimer)
-    }
-  }
-
-  /** 本模块的样式：侧边栏行尾标记、「来自」行。 */
-  const SESSION_LINKS_CSS = `
-  .dwb-links-mark{display:inline-flex;align-items:center;flex:none;margin-inline-start:6px;color:var(--dsw-alias-label-tertiary)}
-  [data-dwb-links-from] [data-row-part=content]{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  [data-dwb-links-from] [data-row-part=icon]{color:var(--dsw-alias-label-tertiary)}
-  [data-dwb-links-from=archived],[data-dwb-links-from=missing]{color:var(--dsw-alias-label-tertiary)}
-  [data-dwb-links-from] [data-row-part=trailing]{flex:none;font-size:12px;color:var(--dsw-alias-label-tertiary)}
-  .dwb-links-goto{display:inline-flex;color:var(--dsw-alias-label-tertiary)}
-  `
-
-  /**
-   * 挂关联会话的三处界面（新会话卡片这一行开着时调用）。
-   * @param {{ctx: object, t: Function, store: {has: (id: string) => boolean}}} app 入口上下文。
-   * @returns {() => void} 撤销函数。
-   */
-  function applySessionLinks(app) {
-    const { ctx, t } = app
-    linksApp = app
-    linksStore = linksCreateStore()
-    const disposers = [mountModuleStyle('dsh-workbench-session-links', SESSION_LINKS_CSS)]
-    const keep = (dispose) => { disposers.push(dispose) }
-    // 会话面板的服务可能不在（官方改版或关掉了会话面板）：那时不注册，分栏不出现，其余照常。
-    const fiber = ctx.inject(['sessionPanelActivities'], (inner) => {
-      inner.effect(() => inner.sessionPanelActivities.register(linksActivity(ctx, t)), '@miint-sunny/dsh-workbench/session-links: activity')
-    })
-    keep(() => { fiber.dispose() })
-    keep(ctx.slots.inject('conversation.session.panel.activity.icon', () => ctx.slots.register(
-      { name: 'conversation.session.panel.activity.icon', key: LINKS_ACTIVITY_ID },
-      () => h(ui.IconNewChatOutlineRegular, { size: 16 }))))
-    keep(ctx.slots.inject('conversation.session.panel.activity.item.actions', () => ctx.slots.register(
-      { name: 'conversation.session.panel.activity.item.actions', key: LINKS_ACTIVITY_ID },
-      LinksRowActions)))
-    keep(ctx.slots.inject('conversation.session.panel.environment.row', () => ctx.slots.register(
-      { name: 'conversation.session.panel.environment.row', id: 'dsh-workbench-session-from', order: 10 },
-      LinksFromRow)))
-    keep(ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register(
-      { name: 'sidebar.session.row.trailing', id: 'dsh-workbench-session-links', order: 50 },
-      LinksRowMark)))
-    keep(ctx.slots.inject('contextMenu.icon', function* () {
-      yield ctx.slots.register({ name: 'contextMenu.icon', key: 'dsh-workbench.links.source' }, (props) => h(ui.IconRightUpOutlineRegular, props))
-    }))
-    keep(ctx.effect(() => ctx.contextMenus.register({
-      id: 'dsh-workbench.session-links',
-      target: 'session',
-      order: LINKS_MENU_ORDER,
-      observe: () => [linksStore, ctx.sessions.list, ctx.workspaces.list, ctx.locale],
-      resolve: ({ sessionId }) => {
-        const link = linksStore.getSnapshot().parentOf.get(sessionId)
-        if (link === undefined) return []
-        const byId = ctx.sessions.list.getSnapshot().byId ?? {}
-        const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds ?? []
-        const current = mainViewSessionId(byId)
-        const items = []
-        // 已经在来源会话里时不列「打开来源会话」（会话面板「关联会话」行的右键就是这种情况）。
-        if (current !== link.parentId) {
-          items.push({
-            id: 'open-source', label: t('links.openSource'), icon: { key: 'dsh-workbench.links.source' },
-            ...(byId[link.parentId] === undefined || archived.includes(link.parentId) ? { disabled: true } : {}),
-            run: () => { ctx.uiWorkspace.openSession(link.parentId) },
-          })
-        }
-        return items
-      },
-    }), '@miint-sunny/dsh-workbench/session-links: menu'))
-    keep(linksMountIndent(ctx))
-    keep(linksMountReload(ctx))
-    linksStore.load()
-    return () => {
-      for (const dispose of disposers.splice(0).reverse()) dispose()
-      linksStore.dispose()
-      linksStore = undefined
-      linksApp = undefined
-    }
-  }
-
-  // ---- src/client/session-ask.js ----
-  /**
-   * 卡片 A（feat#160 的另一半，dsh-workbench/session-cards 行的网页部分）：模型调 propose_session 并填
-   * ask: true 时，宿主在这一轮末尾出一张待处理的卡片 A（投影 workbenchSessionCards 里 kind 是 ask），
-   * 这一轮照常结束，输入框一直能用。卡片本身和卡片 B 是同一个组件（session-cards.js 的 SessionCard）；这里是
-   * 只有卡片 A 才有的：「不再询问」菜单、Esc、工具行的状态，以及插件页那一行的设置。
-   *
-   * 菜单里是「总是新建会话」「总是在当前会话处理」和「设置」（打开插件页里装着本功能的包）；「总是……」带上 remember。
-   *
-   * Esc 只认最新一轮的待处理卡片 A：焦点在页面上（不在输入框和别的可编辑区域里）、没有弹窗菜单弹层、会话没在
-   * 运行、没有待处理的交互。DSH 在会话运行时连按两下 Esc 停止这一轮（rc.3 dsh-client-ui-conversation 的
-   * stop-shortcut.ts），焦点多半在输入框里；输入框里的 Esc 不算，这一轮刚好停下时，停止的那一下就不会替用户选
-   * 「在当前会话处理」。按钮上的 Esc 也只在焦点在页面上时标出。Esc 挂在冒泡阶段，轮次预览、查找条这些上层收起了
-   * 东西（defaultPrevented）的那一下不算。
-   *
-   * 处理以后：开了会话的、用户在卡片上选了在当前会话处理的，显示已处理卡；按设置处理的不出卡。
-   * 插件页那一行的设置（plugins.row.config）读写宿主的 /api/dsh-workbench.session-cards.prefs。
-   */
-
-  /**
-   * 这一行在插件页里的键（包名#行 id）：单独装时是本包名，装合集时是 dsh-desks。要写成一整个字面量：拆包构建
-   * （scripts/build-packs.mjs 的 clientBundle）只替换引号里的「整包名#」，拼出来的键换不到。
-   */
-  const SESSION_CARDS_ROWS = ['dsh-session-desk#dsh-workbench-session-cards', 'dsh-desks#dsh-workbench-session-cards']
-  /** 本包名和合集名（「设置」打开其中装着的那个）：取自上面的键。 */
-  const ASK_PACKAGES = SESSION_CARDS_ROWS.map(key => key.slice(0, key.indexOf('#')))
-  /** 设置的路由。 */
-  const ASK_PREFS_PATH = 'api/dsh-workbench.session-cards.prefs'
-  /** 新建会话带不过去时宿主给的原因（scard 的 notStartedReasons 同名）。 */
-  const ASK_REASONS = ['options', 'workspace', 'permission']
-
-  /**
-   * 这张卡要不要挂在这一轮末尾：卡片 B 都挂；卡片 A 里，按设置处理的，以及上一版在通用界面里回答的
-   * （没有人在卡片上选），在当前会话处理以后不出卡。纯函数。
-   * @param {{kind?: string, state: string, ask?: {auto?: string, custom?: string}}} card 投影里的卡。
-   * @returns {boolean} 挂不挂。
-   */
-  function askCardShown(card) {
-    if (card.kind !== 'ask' || card.state !== 'here') return true
-    return card.ask?.auto === undefined && card.ask?.custom === undefined
-  }
-
-  /**
-   * 这次按键是不是卡片 A 的 Esc：带修饰键、按住不放的重复、输入法组字都不算。纯函数。
-   * @param {{key?: string, metaKey?: boolean, ctrlKey?: boolean, altKey?: boolean, shiftKey?: boolean, repeat?: boolean, isComposing?: boolean} | undefined} event 键盘事件。
-   * @returns {boolean} 是不是。
-   */
-  function askEscOf(event) {
-    if (event?.key !== 'Escape' || dismissedPreviewEvents.has(event)) return false
-    return !(event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.repeat || event.isComposing)
-  }
-
-  /**
-   * Esc 这一下要不要回答卡片 A（在当前会话处理）。规矩同 next-step.js 的 shouldRunNextStep，只是焦点只认页面：
-   * 空的输入框也不算（见文件开头）。纯函数。
-   * @param {{focus: string, modal: string | null | undefined, overlay?: boolean, running?: boolean, pending?: boolean}} input
-   *   焦点（focusKindOf 的结果）、最上面一层弹窗、有没有开着的菜单／候选列表／弹层、会话在不在运行、有没有待处理的交互。
-   * @returns {boolean} 要不要。
-   */
-  function askEscAnswers({ focus, modal, overlay = false, running = false, pending = false }) {
-    if (overlay || running || pending) return false
-    // DSH 把焦点在侧边栏也记成 modal 'sidebar'，那不是弹窗。
-    if (modal !== null && modal !== undefined && modal !== 'sidebar') return false
-    return focus === 'page'
-  }
-
-  /**
-   * 焦点在不在页面上（focusKindOf 是 page）：按钮上的 Esc 只在这时标出。随 focusin、focusout 更新。
-   * @param {boolean} enabled 这张卡接不接 Esc；不接时不装监听，返回 false。
-   * @returns {boolean} 在页面上。
-   */
-  function usePageFocus(enabled) {
-    // 网页测试的环境里可能没有 document，按焦点在页面上算。
-    const read = () => focusKindOf(typeof document === 'undefined' ? null : document.activeElement, () => false) === 'page'
-    const [page, setPage] = useState(() => enabled && read())
-    useEffect(() => {
-      if (!enabled) return undefined
-      const update = () => { setPage(read()) }
-      update()
-      window.addEventListener('focusin', update)
-      window.addEventListener('focusout', update)
-      return () => {
-        window.removeEventListener('focusin', update)
-        window.removeEventListener('focusout', update)
-      }
-    }, [enabled])
-    return enabled && page
-  }
-
-  /**
-   * 工具行上写什么：还在问（运行中，或者卡片待处理）；开了会话；用户在卡片上选了在当前会话处理；按设置
-   * 在当前会话处理；上一版里没有人选（没有界面能回答，或者用户在通用界面里自己打字回复）。纯函数。
-   * @param {unknown} meta 工具结果的 meta（{ ok, card }）；还没有结果时 undefined。
-   * @returns {'asking' | 'new' | 'here' | 'hereSetting' | 'hereOther'} 工具行的状态。
-   */
-  function askRowStateOf(meta) {
-    const ask = meta?.ok === true ? meta.card?.ask : undefined
-    if (ask?.choice === 'new' && typeof meta.card.started?.childId === 'string') return 'new'
-    if (ask?.choice !== 'here') return 'asking'
-    if (ask.auto === 'setting') return 'hereSetting'
-    return ask.auto === undefined && ask.custom === undefined ? 'here' : 'hereOther'
-  }
-
-  /**
-   * 各会话最新一轮的待处理卡片 A：sessionId → 选择函数，按挂上的先后排。同一会话可能同时开着几张（复制
-   * 出来的侧栏标签），是同一张卡；Esc 交给最后挂上、还在的那张，关掉其中一张不影响别的。
-   */
-  const askCards = new Map()
-
-  /** Esc 在这台设备上的写法（DSH 的 describeBinding）；拿不到就写 Esc。 */
-  function escKeys(shortcuts) {
-    try {
-      const keys = shortcuts?.describeBinding?.({ code: 'Escape', modifiers: [] })?.keys
-      if (Array.isArray(keys) && keys.length > 0) return keys
-    } catch {
-      // 拿不到就用下面的默认写法。
-    }
-    return ['Esc']
-  }
-
-  /**
-   * 插件页只列 profile 直接装的包：装合集时四个台是它的依赖，不单独列出。先取启用着的，本包在前；
-   * 读不到列表时按单装处理。
-   */
-  async function settingsPackage(app) {
-    const [own] = ASK_PACKAGES
-    try {
-      const result = await app.ctx.get?.('remote.pluginManager')?.listBundles({ names: ASK_PACKAGES })
-      if (!result?.ok) return own
-      const installed = ASK_PACKAGES.map(name => result.value.find(bundle => bundle.name === name && bundle.installed)).filter(Boolean)
-      return (installed.find(bundle => bundle.enabled) ?? installed[0])?.name ?? own
-    } catch {
-      // 插件管理的接口不可用（例如没有权限）时，和读到空列表一样处理。
-      return own
-    }
-  }
-
-  /** 打开插件页里装着本功能的包（「设置」）。打不开返回 false。 */
-  async function openWorkbenchSettings(app) {
-    const navigation = app.ctx.get?.('pluginNavigation')
-    if (typeof navigation?.openBundle !== 'function') return false
-    navigation.openBundle(await settingsPackage(app))
-    return true
-  }
-
-  /**
-   * 最新一轮的待处理卡片 A 接 Esc（installAskKeys）。
-   * @param {string | undefined} sessionId 会话。
-   * @param {boolean} offered 这张卡接不接。
-   * @param {() => void} run 选「在当前会话处理」；每次都用最新的一份。
-   */
-  function useAskEsc(sessionId, offered, run) {
-    const latest = useRef(run)
-    latest.current = run
-    useEffect(() => {
-      if (!offered || sessionId === undefined) return undefined
-      const answer = () => { latest.current() }
-      askCards.set(sessionId, [...askCards.get(sessionId) ?? [], answer])
-      return () => {
-        const rest = (askCards.get(sessionId) ?? []).filter(item => item !== answer)
-        if (rest.length === 0) askCards.delete(sessionId)
-        else askCards.set(sessionId, rest)
-      }
-    }, [sessionId, offered])
-  }
-
-  /** 卡片 A 右上角的「不再询问」菜单；选了哪一项交给 onPick。 */
-  function AskMenu({ app, disabled, onPick }) {
-    const t = app.t
-    const [menuOpen, setMenuOpen] = useState(false)
-    const open = menuOpen && !disabled
-    return h(ui.Menu, {
-      open,
-      onClose: () => setMenuOpen(false),
-      items: [
-        { id: 'always-new', label: t('ask.alwaysNew') },
-        { id: 'always-here', label: t('ask.alwaysHere') },
-        { id: 'settings', label: t('ask.settings'), separatorBefore: true },
-      ],
-      onSelect: (id) => { setMenuOpen(false); onPick(id) },
-      align: 'start',
-      portal: true,
-      autoFocus: true,
-      anchor: h('button', {
-        type: 'button',
-        className: 'dwb-ask-select',
-        'aria-haspopup': 'menu',
-        'aria-expanded': open,
-        disabled,
-        onClick: () => setMenuOpen(current => !current),
-      },
-      h('span', null, t('ask.dontAsk')),
-      open ? h(ui.IconChevronUpOutlineRegular, { size: 14 }) : h(ui.IconChevronDownOutlineRegular, { size: 14 })),
-    })
-  }
-
-  /** 装上 Esc 的监听（冒泡阶段，见文件开头）；返回撤销函数。 */
-  function installAskKeys(app) {
-    const { ctx } = app
-    const onKeyDown = (event) => {
-      if (!askEscOf(event) || event.defaultPrevented) return
-      const element = keyTargetOf(event)
-      const sessionId = element?.closest?.('[data-conversation-session]')?.getAttribute('data-conversation-session') ?? mainViewSession(ctx)
-      const run = sessionId === undefined ? undefined : askCards.get(sessionId)?.at(-1)
-      if (run === undefined) return
-      const binding = ctx.sessions?.binding?.(sessionId)
-      const focus = focusKindOf(element, () => {
-        try {
-          return composerIsEmpty(ctx.conversation?.input?.for(binding.ctx)?.state?.getSnapshot())
-        } catch {
-          return false
-        }
-      })
-      const running = binding?.session?.getSnapshot?.()?.running === true
-      if (!askEscAnswers({ focus, modal: topModal(), overlay: overlayOpen(), running, pending: pendingInteractionOf(ctx, sessionId) })) return
-      event.preventDefault()
-      event.stopPropagation()
-      run()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => { window.removeEventListener('keydown', onKeyDown) }
-  }
-
-  /** 读设置；读不到时抛错。 */
-  async function loadAskPrefs() {
-    const response = await fetch(ASK_PREFS_PATH, { credentials: 'same-origin', cache: 'no-store' })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    return ownSessionPrefsOf(await response.json())
-  }
-
-  /** 存设置；存不进时抛错。 */
-  async function saveAskPrefs(ownSession) {
-    const response = await fetch(ASK_PREFS_PATH, {
-      method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ownSession }),
-    })
-    const body = await response.json().catch(() => undefined)
-    if (!response.ok || body?.ok !== true) throw new Error(body?.message ?? `HTTP ${response.status}`)
-    return ownSessionPrefsOf(body.config)
-  }
-
-  /** 插件页里这一行的设置：「模型提议另开会话时」，选了就存。 */
-  function AskPrefsPage({ app }) {
-    const t = app.t
-    const [prefs, setPrefs] = useState(undefined)
-    const [failure, setFailure] = useState(undefined)
-    const [saving, setSaving] = useState(false)
-    useEffect(() => {
-      let live = true
-      loadAskPrefs().then((value) => { if (live) setPrefs(value) }, () => { if (live) setFailure(t('ask.setting.loadFailed')) })
-      return () => { live = false }
-    }, [])
-    if (prefs === undefined) return failure === undefined ? null : h('p', { className: 'dwb-wrapup-note', 'data-tone': 'error', role: 'alert' }, failure)
-    const change = async (next) => {
-      if (next === prefs.ownSession) return
-      setSaving(true)
-      setFailure(undefined)
-      try {
-        setPrefs(await saveAskPrefs(next))
-      } catch {
-        setFailure(t('ask.setting.saveFailed'))
-      } finally {
-        setSaving(false)
-      }
-    }
-    return h('div', { className: 'dwb-ask-prefs' },
-      h(WorkbenchSelect, {
-        label: t('ask.setting.label'),
-        value: prefs.ownSession,
-        disabled: saving,
-        options: OWN_SESSION_MODES.map(mode => ({ id: mode, label: t(`ask.setting.${mode}`) })),
-        onChange: (next) => { void change(next) },
-      }),
-      failure === undefined ? null : h('p', { className: 'dwb-wrapup-note', 'data-tone': 'error', role: 'alert' }, failure))
-  }
-
-  /** 插件页这一行：收起时一句说明，展开时是设置。 */
-  function AskPrefsEntry(props) {
-    const { app, view } = props
-    return view === 'summary' ? app.t('ask.setting.summary') : h(AskPrefsPage, { app })
-  }
-
-  /**
-   * 卡片 A 的样式：卡片的外壳和按钮都在 choice.js 和 session-cards.js；这里只有「不再询问」的下拉
-   * 按钮和插件页那一行的设置。
-   */
-  const SESSION_ASK_CSS = `
-  .dwb-ask-select{display:inline-flex;flex:none;align-items:center;gap:6px;height:28px;padding:0 8px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
-  .dwb-ask-select>svg{display:block;flex:none}
-  .dwb-ask-select:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
-  .dwb-ask-select:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
-  .dwb-ask-prefs{display:grid;gap:8px;min-width:0}
-  `
-
-  /**
-   * 挂卡片 A：样式、Esc、插件页那一行的设置；返回撤销函数（session-cards 行关掉时调）。卡片本身由
-   * SessionCards 挂在这一轮末尾。
-   * @param {object} app 入口准备的上下文。
-   * @returns {() => void} 撤销函数。
-   */
-  function applySessionAsk(app) {
-    const { ctx } = app
-    const disposers = [
-      mountModuleStyle('dsh-workbench-session-ask', SESSION_ASK_CSS),
-      mountChoiceStyle(),
-      installAskKeys(app),
-      ...SESSION_CARDS_ROWS.map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-        { name: 'plugins.row.config', key, locale: 'dsh-session-desk' },
-        (props) => h(AskPrefsEntry, { app, ...props })))),
-    ]
-    return () => {
-      askCards.clear()
-      for (const dispose of disposers.reverse()) dispose()
-    }
-  }
-
-  // ---- lib/ask-state.js ----
-  /**
-   * ask_user_question 的参数解析和 workbenchAsk 投影的折叠——纯函数，不 import 任何
-   * @deepseek-ai 包，`node --test` 直接可跑（注册路径在 lib/ask.js）。客户端的节点定义
-   * （src/client/ask.js）也用它判断哪一次调用出卡片，所以它同时登记在 scripts/build-client.mjs
-   * 的 ORDER 里：顶层名字都带 ask 前缀，和别的模块不重名。
-   *
-   * DSH 自己的 userQuestions 投影只跟带倒计时的调用（dsh-user-questions/src/projection.ts），
-   * 这里两种都跟：旧的阻塞式调用和带倒计时的调用。回答状态按会话记录判断，刷新、往上翻旧轮次都一样。
-   */
-
-  /** 工具名。 */
-  const ASK_TOOL = 'ask_user_question'
-  /** 投影里保留最近多少次提问（往上翻旧轮次还能看到）。 */
-  const ASK_MAX_ENTRIES = 50
-  /** 条目的几种状态：还在问；已继续（超时，或恢复时补的结果）；已回答；失败（出错、取消、读不出答案）。 */
-  const ASK_STATES = ['open', 'continued', 'answered', 'failed']
-  /** 会话恢复时补的合成工具结果（dsh-session 的 TOOL_OUTCOME_UNKNOWN）：这次调用没跑完。 */
-  const ASK_OUTCOME_UNKNOWN = 'TOOL_OUTCOME_UNKNOWN'
-
-  /** 是不是一个普通对象（不是数组、不是 null）。 */
-  function askRecord(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
-  }
-
-  /** 内容里第一段文字；没有文字返回 undefined。 */
-  function askTextOf(content) {
-    if (!Array.isArray(content)) return undefined
-    const block = content.find(item => askRecord(item) && item.type === 'text')
-    return askRecord(block) && typeof block.text === 'string' ? block.text : undefined
-  }
-
-  /**
-   * 一个问题规范化成 {id, question, header?, options?: [{label, description?}], multiSelect?}；
-   * 类型不对、带计划审阅意图（intent.kind === 'plan-review'）的返回 null。
-   * 工具参数里多选字段叫 multi_select，投影里存成 multiSelect。
-   * @param {unknown} item 模型给的问题，或投影里存的问题。
-   * @returns {object | null} 规范化后的问题。
-   */
-  function askQuestionOf(item) {
-    if (!askRecord(item) || typeof item.id !== 'string' || typeof item.question !== 'string') return null
-    if (askRecord(item.intent) && item.intent.kind === 'plan-review') return null
-    if (item.header !== undefined && typeof item.header !== 'string') return null
-    const multi = item.multi_select !== undefined ? item.multi_select : item.multiSelect
-    if (multi !== undefined && typeof multi !== 'boolean') return null
-    let options
-    if (item.options !== undefined) {
-      if (!Array.isArray(item.options)) return null
-      options = []
-      for (const option of item.options) {
-        if (!askRecord(option) || typeof option.label !== 'string') return null
-        if (option.description !== undefined && typeof option.description !== 'string') return null
-        options.push(option.description === undefined ? { label: option.label } : { label: option.label, description: option.description })
-      }
-    }
-    return {
-      id: item.id,
-      question: item.question,
-      ...(item.header === undefined ? {} : { header: item.header }),
-      ...(options === undefined ? {} : { options }),
-      ...(multi === true ? { multiSelect: true } : {}),
-    }
-  }
-
-  /**
-   * 一批问题；空数组、id 重复、任何一个读不出的都返回 null。
-   * @param {unknown} list 问题列表。
-   * @returns {Array<object> | null} 规范化后的问题。
-   */
-  function askQuestionListOf(list) {
-    if (!Array.isArray(list) || list.length === 0) return null
-    const ids = new Set()
-    const questions = []
-    for (const item of list) {
-      const question = askQuestionOf(item)
-      if (question === null || ids.has(question.id)) return null
-      ids.add(question.id)
-      questions.push(question)
-    }
-    return questions
-  }
-
-  /**
-   * 读出一次调用里的问题。参数可以是 tool/call 记下的 JSON 文本，也可以是 PTC 记下的对象。
-   * 读不出问题、问题 id 重复、带计划审阅意图的调用不出卡片。
-   * @param {unknown} raw 工具参数。
-   * @returns {Array<object> | null} 规范化后的问题。
-   */
-  function askQuestionsOf(raw) {
-    let parsed = raw
-    if (typeof raw === 'string') {
-      try {
-        parsed = JSON.parse(raw)
-      } catch {
-        // 模型给的参数不是 JSON：这次调用会被工具拒绝，没有卡片。
-        return null
-      }
-    }
-    if (!askRecord(parsed)) return null
-    return askQuestionListOf(parsed.questions)
-  }
-
-  /**
-   * 这次事件是不是一次会出卡片的 ask_user_question 调用（tool/call 或 PTC 的子调用开始）。
-   * 宿主折叠和客户端的节点定义共用它，两边对「哪些调用出卡片」的判断一致。
-   * @param {{type?: unknown, data?: unknown} | null | undefined} event 会话事件。
-   * @returns {{callId: string, questions: Array<object>} | null} 调用和它的问题。
-   */
-  function askCardCallOf(event) {
-    if (!askRecord(event) || (event.type !== 'tool/call' && event.type !== 'tool/ptc-dispatch-start')) return null
-    const data = event.data
-    if (!askRecord(data) || data.name !== ASK_TOOL) return null
-    const id = event.type === 'tool/call' ? data.callId : data.subCallId
-    if (typeof id !== 'string' && typeof id !== 'number') return null
-    const questions = askQuestionsOf(data.arguments)
-    return questions === null ? null : { callId: String(id), questions }
-  }
-
-  /**
-   * 一批答案 {id, selected: string[], custom?}；任何一项类型不对返回 null。
-   * @param {unknown} list 答案列表。
-   * @returns {Array<{id: string, selected: string[], custom?: string}> | null} 规范化后的答案。
-   */
-  function askAnswerListOf(list) {
-    if (!Array.isArray(list)) return null
-    const answers = []
-    for (const item of list) {
-      if (!askRecord(item) || typeof item.id !== 'string' || !Array.isArray(item.selected)) return null
-      if (!item.selected.every(label => typeof label === 'string')) return null
-      if (item.custom !== undefined && typeof item.custom !== 'string') return null
-      answers.push({ id: item.id, selected: [...item.selected], ...(item.custom === undefined ? {} : { custom: item.custom }) })
-    }
-    return answers
-  }
-
-  /**
-   * 读出记下来的答案批次（工具结果和迟到回复用的是同一种写法：{answers: [...]}）。
-   * @param {unknown} content 消息的内容块。
-   * @returns {Array<{id: string, selected: string[], custom?: string}> | null} 答案批次；读不出是 null。
-   */
-  function askAnswersOf(content) {
-    const text = askTextOf(content)
-    if (text === undefined) return null
-    let parsed
-    try {
-      parsed = JSON.parse(text)
-    } catch {
-      // 出错、取消这类结果文字不是 JSON，没有批次。
-      return null
-    }
-    if (!askRecord(parsed)) return null
-    return askAnswerListOf(parsed.answers)
-  }
-
-  /** 结果是不是「到点没等到回答」的待回答结果（{pending: true}）。 */
-  function askPendingResult(content) {
-    const text = askTextOf(content)
-    if (text === undefined) return false
-    try {
-      const parsed = JSON.parse(text)
-      return askRecord(parsed) && parsed.pending === true
-    } catch {
-      return false
-    }
-  }
-
-  /** 投影的空状态。 */
-  function askInit() {
-    return { entries: [] }
-  }
-
-  /** 加一条（或把同一个 callId 的旧条目换到末尾），只留最近 ASK_MAX_ENTRIES 条。 */
-  function askAppend(state, entry) {
-    const entries = [...state.entries.filter(item => item.callId !== entry.callId), entry]
-    if (entries.length > ASK_MAX_ENTRIES) entries.splice(0, entries.length - ASK_MAX_ENTRIES)
-    return { entries }
-  }
-
-  /** 结算一条已经在投影里的调用；它不在投影里时原样交回状态。位置不变。 */
-  function askSettle(state, callId, next, answers) {
-    const at = state.entries.findIndex(entry => entry.callId === callId)
-    if (at < 0) return state
-    const entries = [...state.entries]
-    entries[at] = { callId, questions: entries[at].questions, state: next, ...(next === 'answered' ? { answers } : {}) }
-    return { entries }
-  }
-
-  /**
-   * workbenchAsk 投影的折叠：ask_user_question 的调用记成一条还在问的条目；工具结果、PTC 子调用的结果
-   * 和迟到的回复决定它变成已回答、已继续还是失败。工具结果和用户消息只认追加的那一份（surfaceOp 是
-   * 'append'；替换件是给模型看的副本，原追加件仍在日志里）。
-   * @param {{entries: Array<{callId: string, questions: Array<object>, state: string, answers?: Array<object>}>}} state 当前状态。
-   * @param {{type?: unknown, data?: unknown, surfaceOp?: unknown}} event 会话事件。
-   * @returns {{entries: Array<object>}} 新状态；事件无关时原样交回 state。
-   */
-  function askFold(state, event) {
-    if (!askRecord(event) || typeof event.type !== 'string') return state
-    const data = event.data
-    switch (event.type) {
-      case 'tool/call':
-      case 'tool/ptc-dispatch-start': {
-        const call = askCardCallOf(event)
-        return call === null ? state : askAppend(state, { callId: call.callId, questions: call.questions, state: 'open' })
-      }
-      case 'tool/ptc-dispatch': {
-        if (!askRecord(data) || data.name !== ASK_TOOL) return state
-        if (typeof data.subCallId !== 'string' && typeof data.subCallId !== 'number') return state
-        const callId = String(data.subCallId)
-        if (data.isError === true) return askSettle(state, callId, 'failed')
-        if (askPendingResult(data.content)) {
-          if (state.entries.some(entry => entry.callId === callId)) return askSettle(state, callId, 'continued')
-          // 没有开始事件的 PTC 子调用（DSH 的投影也是这样认的）：按待回答补一条。
-          const questions = askQuestionsOf(data.arguments)
-          return questions === null ? state : askAppend(state, { callId, questions, state: 'continued' })
-        }
-        const answers = askAnswersOf(data.content)
-        return askSettle(state, callId, answers === null ? 'failed' : 'answered', answers ?? undefined)
-      }
-      case 'tool/result': {
-        if (event.surfaceOp !== 'append' || !askRecord(data) || !askRecord(data.message)) return state
-        const message = data.message
-        const source = askRecord(message.source) ? message.source : undefined
-        const callId = typeof message.toolCallId === 'string' ? message.toolCallId
-          : typeof source?.callId === 'string' ? source.callId : undefined
-        if (callId === undefined) return state
-        const error = askRecord(data.error) ? data.error : undefined
-        if (error?.code === ASK_OUTCOME_UNKNOWN || askPendingResult(message.content)) return askSettle(state, callId, 'continued')
-        const answers = error === undefined && message.isError !== true ? askAnswersOf(message.content) : null
-        return askSettle(state, callId, answers === null ? 'failed' : 'answered', answers ?? undefined)
-      }
-      case 'user/message': {
-        if (event.surfaceOp !== 'append' || !askRecord(data)) return state
-        const source = data.source
-        if (!askRecord(source) || source.kind !== 'user-question-reply' || typeof source.callId !== 'string') return state
-        // 回复里读不出批次时按空批次记（DSH 的投影也是这样）。
-        return askSettle(state, source.callId, 'answered', askAnswersOf(data.content) ?? [])
-      }
-      default:
-        return state
-    }
-  }
-
-  /**
-   * 校验持久化的投影状态（检查点文件里的 JSON 是文件边界，要校验）。
-   * @param {unknown} value 存档里的值。
-   * @returns {{entries: Array<object>}} 规范化后的状态。
-   * @throws {Error} 形状不对时（这一轮的检查点作废，从空状态重放）。
-   */
-  function parseAskState(value) {
-    if (!askRecord(value)) throw new Error('workbenchAsk state must be an object')
-    if (!Array.isArray(value.entries)) throw new Error('workbenchAsk state.entries must be an array')
-    const entries = value.entries.map((entry) => {
-      if (!askRecord(entry) || typeof entry.callId !== 'string' || entry.callId === '') {
-        throw new Error('workbenchAsk entry.callId must be a non-empty string')
-      }
-      const questions = askQuestionListOf(entry.questions)
-      if (questions === null) throw new Error('workbenchAsk entry.questions must be a readable question list')
-      if (!ASK_STATES.includes(entry.state)) throw new Error('workbenchAsk entry.state must be open, continued, answered or failed')
-      if (entry.state !== 'answered') {
-        if (entry.answers !== undefined) throw new Error('workbenchAsk entry.answers belong to an answered entry only')
-        return { callId: entry.callId, questions, state: entry.state }
-      }
-      const answers = askAnswerListOf(entry.answers)
-      if (answers === null) throw new Error('workbenchAsk entry.answers must be an answer batch')
-      return { callId: entry.callId, questions, state: entry.state, answers }
-    })
-    return { entries }
-  }
-
-  // ---- src/client/ask-model.js ----
-  /** 中途提问记录卡的纯函数：读取会话投影里的问答状态，并把已选答案映射到可见选项。 */
-
-  function askIsRecord(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
-  }
-
-  /**
-   * 对话里的提问记录：等待态和非答案终态都不带选项，回答后按投影里的答案显示。
-   * @param {{callId: string, questions: Array<object>, state: string, answers?: Array<object>} | null | undefined} entry
-   *   workbenchAsk 投影里的条目。
-   * @returns {{callId: string, phase: 'pending' | 'none' | 'answered', continued: boolean, questions: Array<object>} | undefined}
-   */
-  function askCardViewOf(entry) {
-    if (!askIsRecord(entry) || typeof entry.callId !== 'string' || !Array.isArray(entry.questions)) return undefined
-    const answered = entry.state === 'answered'
-    const recorded = answered && Array.isArray(entry.answers) ? entry.answers : []
-    const phase = answered ? 'answered' : entry.state === 'open' ? 'pending' : 'none'
-    return {
-      callId: entry.callId,
-      phase,
-      continued: entry.state === 'continued',
-      questions: entry.questions.filter(askIsRecord).map(question => ({
-        ...question,
-        answer: answered
-          ? askQuestionAnswerOf(question, recorded.find(item => askIsRecord(item) && item.id === question.id))
-          : undefined,
-      })),
-    }
-  }
-
-  /** 官方提问面板提交时去掉的推荐后缀（dsh-client-ui-user-questions 的 QuestionComposer，parseRecommendedLabel）。 */
-  const ASK_RECOMMENDED = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
-
-  /**
-   * 记录里的答案是哪个选项：先按全文找；找不到时去掉选项的推荐后缀再找（官方提交的是去掉后缀的文字）。
-   * @param {Array<{label: string}>} options 问题的选项。
-   * @param {string} label 记录里的文字。
-   * @returns {number} 下标，没有对得上的是 -1。
-   */
-  function askOptionIndexOf(options, label) {
-    const exact = options.findIndex(option => option.label === label)
-    return exact >= 0 ? exact : options.findIndex(option => option.label.replace(ASK_RECOMMENDED, '') === label)
-  }
-
-  /**
-   * 把投影里记录的答案换成显示用的选项下标；自定义答案和跳过题目也会保留。
-   * @param {{options?: Array<{label: string}>}} question 投影中的问题。
-   * @param {{selected: string[], custom?: string} | undefined} answer 投影中的答案。
-   * @returns {{selected: number[], custom?: string} | undefined} 显示用答案。
-   */
-  function askQuestionAnswerOf(question, answer) {
-    if (!askIsRecord(answer) || !Array.isArray(answer.selected)) return undefined
-    const options = choiceOptionsOf(question?.options)
-    const selected = []
-    for (const label of answer.selected) {
-      if (typeof label !== 'string') continue
-      const index = askOptionIndexOf(options, label)
-      if (index >= 0 && !selected.includes(index)) selected.push(index)
-    }
-    const custom = typeof answer.custom === 'string' ? answer.custom.trim() : ''
-    return custom === '' ? { selected } : { selected, custom }
-  }
-
-  /**
-   * DSH 的官方提问面板会生成 question-reply 节点。它已经是完整记录时隐藏重复的工作台卡片。
-   * @param {object} snapshot DSH ChatSnapshot。
-   * @param {object} node 当前提问调用节点。
-   * @param {object} view askCardViewOf 的回答视图。
-   * @param {(key: string) => string} translate question 命名空间的翻译函数。
-   * @returns {boolean} 同一轮后续的 question-reply 节点已包含全部问答时为 true。
-   */
-  function askQuestionReplyPresentOf(snapshot, node, view) {
-    if (!askIsRecord(snapshot) || !askIsRecord(node) || view?.phase !== 'answered') return false
-    const location = node.location
-    let turnNumber = location?.kind === 'turn' || location?.kind === 'step'
-      ? location.turn?.turn : undefined
-    const sourceSeq = Number.isSafeInteger(node.seq) ? node.seq : node.anchorSeq
-    if (!Number.isFinite(sourceSeq)) return false
-    if (!Number.isSafeInteger(turnNumber) && snapshot.timeline?.turns instanceof Map) {
-      const candidates = [...snapshot.timeline.turns.values()].filter(turn =>
-        Number.isSafeInteger(turn?.turn) && Number.isFinite(turn.start?.seq) && turn.start.seq <= sourceSeq &&
-        (!Number.isFinite(turn.end?.seq) || sourceSeq <= turn.end.seq))
-      if (candidates.length === 1) turnNumber = candidates[0].turn
-    }
-    if (!Number.isSafeInteger(turnNumber)) return false
-    const keys = snapshot.locations?.getTurn?.(turnNumber)
-    if (!Array.isArray(keys)) return false
-    const sourceIndex = keys.findIndex(key => {
-      const item = snapshot.nodes?.get?.(key)
-      return item?.kind === 'dsh-workbench-ask' && item.data?.callId === view.callId
-    })
-    const replies = keys.flatMap((key, index) => {
-      const item = snapshot.nodes?.get?.(key)
-      const afterSource = sourceIndex >= 0 ? index > sourceIndex : item?.seq > sourceSeq
-      return afterSource && askIsRecord(item) && item.kind === 'question-reply' &&
-        item.data?.callId === view.callId && item.data?.outcome === 'answered' &&
-        Array.isArray(item.data?.questions) && Array.isArray(item.data?.answers)
-        ? [item] : []
-    })
-    return replies.some(reply => {
-      const replyData = reply.data
-      if (replyData.questions.length !== view.questions.length || replyData.answers.length !== view.questions.length) return false
-      return view.questions.every(question => {
-        const pairedQuestion = replyData.questions.find(item => item?.id === question.id)
-        const answer = replyData.answers.find(item => item?.id === question.id)
-        if (pairedQuestion?.question !== question.question || !Array.isArray(answer?.selected)) return false
-        const options = choiceOptionsOf(question.options)
-        const chosen = question.answer?.selected ?? []
-        const custom = typeof question.answer?.custom === 'string' ? question.answer.custom : undefined
-        const recordedCustom = typeof answer.custom === 'string' && answer.custom !== '' ? answer.custom : undefined
-        return chosen.length === answer.selected.length && chosen.every((index, at) => index === askOptionIndexOf(options, answer.selected[at])) &&
-          custom === recordedCustom
-      })
-    })
-  }
-
-  // ---- src/client/ask.js ----
-  /** 中途提问记录：问题由 DSH 官方提问面板回答，工作台只在对话里保留问题和答案。 */
-
-  /**
-   * 这一行在插件页里的键（包名#行 id）。单装包构建会替换引号里的整包名前缀。
-   */
-  /** 这一行在插件页里的键（包名#行 id）：单独装时是本包名，装合集时是 dsh-desks。 */
-  const ASK_ROWS = ['dsh-session-desk#dsh-workbench-ask', 'dsh-desks#dsh-workbench-ask']
-
-  /** 本功能的中文界面文字。 */
-  const ASK_ZH = {
-    'ask.row.summary': '提问由 DSH 官方面板回答，对话中保留问题和答案。',
-    'ask.status.on': '提问由 DSH 官方面板回答，对话中保留问题和答案。',
-    'ask.status.waitingAnswer': '等待回答',
-    'ask.status.continued': '模型已继续，仍等待回答',
-    'ask.status.failed': '没有收到回答',
-    'ask.answer.skipped': '没有选择',
-    'ask.answer.separator': '、',
-    'ask.card.label': '提问记录',
-  }
-
-  /** 本功能的英文界面文字，键和 ASK_ZH 一一对应。 */
-  const ASK_EN = {
-    'ask.row.summary': 'Questions are answered in DSH’s panel; the conversation keeps the questions and answers.',
-    'ask.status.on': 'Questions are answered in DSH’s panel; the conversation keeps the questions and answers.',
-    'ask.status.waitingAnswer': 'Waiting for an answer',
-    'ask.status.continued': 'The model continued and is still waiting for an answer',
-    'ask.status.failed': 'No answer was received',
-    'ask.answer.skipped': 'No option selected',
-    'ask.answer.separator': ', ',
-    'ask.card.label': 'Question history',
-  }
-
-  const ASK_CSS = `
-  .dwb-ask-card{margin:8px 0}
-  .dwb-ask-question{margin:6px 0 0;font-size:13px;font-weight:500;line-height:20px;overflow-wrap:anywhere;white-space:pre-wrap}
-  .dwb-ask-status{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
-  .dwb-ask-row{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
-  `
-
-  /**
-   * 提问工具调用在对话中留下一个记录节点，问题和答案从 workbenchAsk 投影读取。
-   * 同一个 callId 只对应这一个节点。
-   */
-  const askDefinition = {
-    kind: 'dsh-workbench-ask',
-    target: 'chat',
-    match: event => {
-      const call = askCardCallOf(event)
-      return call === null ? null : { id: call.callId, role: 'start' }
-    },
-    start: (context, match) => ({ seq: match.event.seq, callId: context.id, data: { callId: context.id } }),
-    update: context => context.state,
-    buildViewNode: context => {
-      const start = context.start
-      if (start === undefined) return null
-      return {
-        key: context.key,
-        kind: 'dsh-workbench-ask',
-        id: context.id,
-        target: 'chat',
-        anchorSeq: start.event.seq + 0.1,
-        location: start.location ?? { kind: 'unresolved' },
-        groupTree: 'turn',
-        visibility: 'visible',
-        data: context.state.data,
-      }
-    },
-  }
-
-  function askStatusLine(app, key) {
-    return h('p', { className: 'dwb-ask-status', role: 'status' }, app.t(key))
-  }
-
-  function askAnswerText(question, app) {
-    const options = choiceOptionsOf(question.options)
-    const selected = (question.answer?.selected ?? [])
-      .map(index => options[index]?.label)
-      .filter(label => typeof label === 'string' && label !== '')
-    const custom = question.answer?.custom?.trim()
-    if (custom) selected.push(custom)
-    return selected.length > 0 ? selected.join(app.t('ask.answer.separator')) : app.t('ask.answer.skipped')
-  }
-
-  function AskRecord({ app, view }) {
-    if (view.phase === 'pending') return askStatusLine(app, 'ask.status.waitingAnswer')
-    if (view.phase === 'none') {
-      return askStatusLine(app, view.continued ? 'ask.status.continued' : 'ask.status.failed')
-    }
-    // 第一题是卡片的标题，答案是说明；还有别的题时接着往下写。
-    return h(ChoiceCard, {
-      className: 'dwb-ask-card',
-      label: app.t('ask.card.label'),
-      'data-call-id': view.callId,
-      'data-phase': 'answered',
-      icon: 'IconQuestionOutlineRegular',
-      title: view.questions[0]?.question,
-      desc: view.questions.map((question, at) => h(Fragment, { key: question.id },
-        at === 0 ? null : h('p', { className: 'dwb-ask-question' }, question.question),
-        h('p', { className: 'dwb-ch-desc dwb-ask-answer' }, askAnswerText(question, app)))),
-    })
-  }
-
-  /** 对话节点按调用号读取投影；投影尚未到达时只显示等待状态。 */
-  function AskNodeView({ app, node, useProjection, useChat }) {
-    const callId = node?.data?.callId
-    if (typeof callId !== 'string' || callId === '') return null
-    const projection = typeof useProjection === 'function' ? useProjection('workbenchAsk') : undefined
-    const entries = Array.isArray(projection?.entries) ? projection.entries : []
-    const entry = entries.find(item => item?.callId === callId)
-    const view = askCardViewOf(entry)
-    const duplicate = typeof useChat === 'function'
-      ? useChat(snapshot => askQuestionReplyPresentOf(snapshot, node, view))
-      : false
-    if (view === undefined) return askStatusLine(app, 'ask.status.waitingAnswer')
-    if (duplicate) return null
-    return h(AskRecord, { app, view })
-  }
-
-  function AskRow({ app, view }) {
-    const key = view === 'summary' ? 'ask.row.summary' : 'ask.status.on'
-    return h('p', { className: 'dwb-ask-row' }, app.t(key))
-  }
-
-  /**
-   * 挂提问记录功能：登记插件页说明、对话记录渲染器和事件定义。
-   * 交互面板与输入框仍由 DSH 自己处理。
-   */
-  function applyAsk(app) {
-    const { ctx } = app
-    const uiConversation = ctx.uiConversation ?? ctx.get?.('uiConversation')
-    const disposers = [mountModuleStyle('dsh-workbench-ask', ASK_CSS), mountChoiceStyle()]
-    try {
-      disposers.push(...ASK_ROWS.map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-        { name: 'plugins.row.config', key, locale: 'dsh-session-desk' },
-        props => h(AskRow, { app, ...props })))))
-      disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
-        { name: 'conversation.chat.node', key: 'dsh-workbench-ask', locale: 'dsh-session-desk' },
-        props => h(AskNodeView, { app, ...props }))))
-      disposers.push(uiConversation.events.register(askDefinition))
-    } catch (error) {
-      for (const dispose of disposers.reverse()) dispose?.()
-      throw error
-    }
-    return () => {
-      for (const dispose of disposers.reverse()) dispose?.()
-    }
-  }
+  defineFeature('tasks', {
+    inject: TODO_LIST_INJECT,
+    zh: { ...TODO_LIST_ZH, ...CHOICE_ZH, ...WRAPUP_ZH }, en: { ...TODO_LIST_EN, ...CHOICE_EN, ...WRAPUP_EN },
+    mount: app => mountSequence(app, applyTodoList, applyWrapUp),
+  })
 
   // ---- lib/notify-defaults.js ----
   /**
@@ -5322,14 +4111,14 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/notify.js ----
   /**
-   * 系统通知（dsh-workbench/notify 的网页部分，计划第 3 项，样稿「系统通知」A、B）。
+   * 系统通知（dsh-workbench/notify 的网页部分）。
    *
-   * 订阅 ctx.uiSession.sessionStatus（running、pendingInteraction、completionUnread）：
+   * 订阅 ctx.uiSession.sessionStatus 的 running 和 pendingInteraction：
    * 会话完成、等待审批、等待回答、计划待审，而 DSH 不在前台时，发系统通知（网页的
-   * Notification）；标题是会话名，正文只写状态（DSH 侧栏的词）。同一会话连续变化只留
+   * Notification）。标题是会话名，正文默认只写状态。同一会话连续变化只留
    * 最新一条（新的通知出来前先关掉旧的）。点通知回到 DSH 并打开那个会话。
    *
-   * 预设的排除：会话列表快照里只有这台客户端建过投影缓存的会话才带 agentPreset，所以
+   * 会话列表快照里可能还没有 agentPreset，所以
    * 要发通知又不知道预设时，先 refreshProjections 补齐再决定；还读不到就照常发，同时记
    * 一条日志（notificationsBetween 保持纯函数，补齐在 admitUnknownPresets）。
    *
@@ -5337,6 +4126,55 @@ window.__ModuleLoader__.load({
    * 通知哪几种事件、不通知哪些预设的会话（默认排除指定预设）、DSH 在前台时也通知、
    * 通知里显示回复的第一句。配置页挂在插件页这一行的「配置」上（plugins.row.config）。
    */
+
+  const NOTIFY_ZH = {
+    'notify.state.completed': '已完成',
+    'notify.state.approval': '等待审批',
+    'notify.state.question': '等待回答',
+    'notify.state.planReview': '计划待审',
+    'notify.stateLine': '{state}：{line}',
+    'notify.page.summary': 'DSH 不在前台时发送 macOS 通知；点击通知打开对应会话。',
+    'notify.page.summaryWindows': 'DSH 不在前台时发送系统通知；点击通知打开对应会话。',
+    'notify.page.events': '会话进入这些状态时通知',
+    'notify.page.event.completed': '已完成',
+    'notify.page.event.approval': '等待审批',
+    'notify.page.event.question': '等待回答',
+    'notify.page.event.planReview': '计划待审',
+    'notify.page.presets': '不通知这些预设的会话',
+    'notify.page.other': '其他',
+    'notify.page.notifyForeground': 'DSH 在前台时也发送通知',
+    'notify.page.showFirstLine': '在通知里显示回复的第一句',
+    'notify.page.showFirstLineHint': 'macOS 通知中心会保留通知里的文字。',
+    'notify.page.showFirstLineHintWindows': 'Windows 通知中心会保留通知里的文字。',
+    'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在「系统设置 → 通知 → DeepSeek Harness」中修改。',
+    'notify.page.permissionInfoWindows': '可在「设置 → 系统 → 通知」中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启「请勿打扰」时，通知只进入通知中心，不弹出。',
+    'notify.page.retry': '重试',
+    'notify.form.unavailable': '通知设置暂不可用',
+  }
+  const NOTIFY_EN = {
+    'notify.state.completed': 'Completed',
+    'notify.state.approval': 'Waiting for approval',
+    'notify.state.question': 'Waiting for an answer',
+    'notify.state.planReview': 'Plan review',
+    'notify.stateLine': '{state}: {line}',
+    'notify.page.summary': 'Sends macOS notifications while DSH is not in the foreground. Clicking a notification opens its session.',
+    'notify.page.summaryWindows': 'Sends system notifications while DSH is not in the foreground. Clicking a notification opens its session.',
+    'notify.page.events': 'Notify when a session enters these states',
+    'notify.page.event.completed': 'Completed',
+    'notify.page.event.approval': 'Waiting for approval',
+    'notify.page.event.question': 'Waiting for an answer',
+    'notify.page.event.planReview': 'Plan review',
+    'notify.page.presets': 'Skip sessions on these agent presets',
+    'notify.page.other': 'Other',
+    'notify.page.notifyForeground': 'Also notify while DSH is in the foreground',
+    'notify.page.showFirstLine': 'Show the first line of the reply in the notification',
+    'notify.page.showFirstLineHint': 'macOS Notification Center keeps the text of notifications.',
+    'notify.page.showFirstLineHintWindows': 'Windows keeps the text of notifications in notification center.',
+    'notify.page.permissionInfo': 'macOS asks for notification permission the first time. Change it in System Settings → Notifications → DeepSeek Harness.',
+    'notify.page.permissionInfoWindows': 'Change notification permission in Settings → System → Notifications. DeepSeek Harness is listed there only after it sends its first notification. With Do not disturb on, notifications go to notification center without popping up.',
+    'notify.page.retry': 'Retry',
+    'notify.form.unavailable': 'Notification settings are unavailable',
+  }
 
   /** 事件键 → 词条键（完成、等待审批、等待回答、计划待审）。 */
   const EVENT_KIND = { approval: 'approval', question: 'question', 'plan-review': 'planReview' }
@@ -5385,8 +4223,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 候选里预设未知的（列表快照还没带 agentPreset）：先补齐再决定去留。已知预设的候选
-   * notificationsBetween 已按排除表过滤过，直接保留。
+   * 候选里预设未知的先补齐再决定去留。等待期间其他候选也可能刚好读到预设。
    * @param {{sessionId: string, event: string}[]} candidates 候选通知。
    * @param {object} config 当前配置。
    * @param {{presetOf: (sessionId: string) => string | undefined, refreshPresetOf: (sessionId: string) => Promise<string | undefined>, onUnknownPreset: (sessionId: string) => void}} deps 查表、补齐和日志。
@@ -5395,11 +4232,7 @@ window.__ModuleLoader__.load({
   async function admitUnknownPresets(candidates, config, deps) {
     const admitted = []
     for (const item of candidates) {
-      if (deps.presetOf(item.sessionId) !== undefined) {
-        admitted.push(item)
-        continue
-      }
-      const refreshed = await deps.refreshPresetOf(item.sessionId)
+      const refreshed = deps.presetOf(item.sessionId) ?? await deps.refreshPresetOf(item.sessionId)
       if (refreshed !== undefined && config.excludedPresets.includes(refreshed)) continue
       if (refreshed === undefined) deps.onUnknownPreset(item.sessionId)
       admitted.push(item)
@@ -5409,7 +4242,7 @@ window.__ModuleLoader__.load({
 
   /** 通知配置的读取器：宿主是真身，这里只是缓存；配置页保存成功后用宿主回答里的配置调 set，正在跑的监听下一次就用新的。 */
   function createNotifyConfig(app) {
-    let config = defaultConfig()
+    let config
     let revision = 0
     const load = async () => {
       const mine = ++revision
@@ -5419,9 +4252,9 @@ window.__ModuleLoader__.load({
         const body = await response.json()
         if (!Array.isArray(body?.excludedPresets) || !body.excludedPresets.every(id => typeof id === 'string' && id.trim())
           || typeof body.notifyForeground !== 'boolean' || typeof body.showFirstLine !== 'boolean'
-          || Object.keys(config.events).some(key => typeof body.events?.[key] !== 'boolean')) return
+          || NOTIFY_EVENT_KEYS.some(key => typeof body.events?.[key] !== 'boolean')) return
         if (mine !== revision) return
-        config = adoptConfig(body, config)
+        config = adoptConfig(body, config ?? defaultConfig())
         return config
       } catch {
         // 监听器保留已有快照，编辑页必须重新取得有效配置。
@@ -5486,11 +4319,12 @@ window.__ModuleLoader__.load({
     try {
       const entries = reference.binding.eventSource.getSnapshot().entries
       for (let at = entries.length - 1; at >= 0; at--) {
-        const entry = entries[at]
+        const entry = entries[at].event
+        if (entry?.type === 'turn/start') break
         if (entry?.type !== 'assistant/message') continue
         const text = blocksText(entry.data?.message?.content)
         const line = text.trim().split('\n')[0] ?? ''
-        return line === '' ? undefined : (line.length > 60 ? `${line.slice(0, 60)}…` : line)
+        if (line) return line.length > 60 ? `${line.slice(0, 60)}…` : line
       }
       return undefined
     } catch {
@@ -5535,11 +4369,12 @@ window.__ModuleLoader__.load({
     const presets = presetReader(app)
     // 客户端守卫的 ctx 不暴露 logger，日志直接进网页控制台。
     const log = console
-    let prev = null
+    let prev = app.ctx.uiSession.sessionStatus.getSnapshot()
     const pending = new Map()
     const onStatus = () => {
       const next = app.ctx.uiSession.sessionStatus.getSnapshot()
-      const candidates = notificationsBetween(prev, next, configStore.get(), isFrontmost(), presets.read)
+      const config = configStore.get()
+      const candidates = config ? notificationsBetween(prev, next, config, isFrontmost(), presets.read) : []
       for (const id of pending.keys()) {
         const status = next.get(id)
         if (!status || status.running !== prev?.get(id)?.running || status.pendingInteraction?.key !== prev?.get(id)?.pendingInteraction?.key
@@ -5547,7 +4382,8 @@ window.__ModuleLoader__.load({
       }
       for (const item of candidates) pending.set(item.sessionId, item)
       prev = next
-      void admitUnknownPresets(candidates, configStore.get(), {
+      if (!candidates.length) return
+      void admitUnknownPresets(candidates, config, {
         presetOf: presets.read,
         refreshPresetOf: presets.refresh,
         onUnknownPreset: (sessionId) => { log.warn(`dsh-workbench/notify: 会话 ${sessionId} 的预设没读到，照常通知`) },
@@ -5555,20 +4391,20 @@ window.__ModuleLoader__.load({
         for (const item of batch) {
           const { sessionId, event } = item
           if (pending.get(sessionId) !== item) continue
-          const show = text => {
+          const show = line => {
             if (pending.get(sessionId) !== item) return
             pending.delete(sessionId)
-            notifier.show(sessionId, title, text)
+            const current = configStore.get()
+            if (!current?.events[event] || (isFrontmost() && !current.notifyForeground)
+              || current.excludedPresets.includes(presets.read(sessionId))) return
+            const title = app.ctx.sessions?.list.getSnapshot().byId[sessionId]?.displayTitle ?? sessionId
+            const state = app.t(`notify.state.${event}`)
+            notifier.show(sessionId, title, current.showFirstLine && line ? app.t('notify.stateLine', { state, line }) : state)
           }
-          const summary = app.ctx.sessions?.list.getSnapshot().byId[sessionId]
-          const title = summary?.displayTitle ?? sessionId
-          const state = app.t(`notify.state.${event}`)
           if (event === 'completed' && configStore.get().showFirstLine) {
-            void replyFirstLine(app, sessionId).then(line => {
-              show(line === undefined ? state : app.t('notify.stateLine', { state, line }))
-            })
+            void replyFirstLine(app, sessionId).then(show)
           } else {
-            show(state)
+            show()
           }
         }
       }).catch(error => { log.warn(`dsh-workbench/notify: 决定通知时出错：${error instanceof Error ? error.message : String(error)}`) })
@@ -5692,18 +4528,19 @@ window.__ModuleLoader__.load({
   function applyNotify(app) {
     const { ctx } = app
     app.notifyConfig = createNotifyConfig(app)
-    const stopWatcher = app.notifyConfig.load().then(() => startWatcher(app, app.notifyConfig)).catch(() => () => {})
-    const disposers = [
-      // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
-      ...['dsh-session-desk#dsh-workbench-notify', 'dsh-desks#dsh-workbench-notify'].map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-        { name: 'plugins.row.config', key, locale: 'dsh-session-desk' },
-        (props) => h(NotifyConfigEntry, { app, ...props })))),
-    ]
+    const stopWatcher = startWatcher(app, app.notifyConfig)
+    const reload = () => { void app.notifyConfig.load() }
+    const offReset = ctx.on('connection/reset', reload)
+    reload()
+    const disposers = registerRowConfig(ctx, 'notify', (props) => h(NotifyConfigEntry, { app, ...props }))
     return () => {
       for (const dispose of disposers) dispose()
-      void stopWatcher.then(stop => stop())
+      offReset()
+      stopWatcher()
     }
   }
+
+  defineFeature('notify', { zh: NOTIFY_ZH, en: NOTIFY_EN, mount: applyNotify })
 
   // ---- lib/rerun-defaults.js ----
   /**
@@ -5718,8 +4555,7 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/rerun.js ----
   /**
-   * 重新生成和编辑重发（dsh-workbench/rerun 的网页部分，计划第 6 项，样稿「重新生成和
-   * 编辑重发」A–F）。往 conversation.chat.assistant-actions 注册一个条目（order 20，官方
+   * 重新生成和编辑重发（dsh-workbench/rerun 的网页部分）。往 conversation.chat.assistant-actions 注册一个条目（order 20，官方
    * 点赞点踩是 10，「在新对话中分支」是内置按钮在插槽条目后面）：回答下方的图标排多
    * 「重新生成」「编辑消息」两个按钮，都是从这一轮提问之前分叉出新会话再发，主对话区
    * 切过去，原会话保持原样。
@@ -5727,24 +4563,24 @@ window.__ModuleLoader__.load({
    * 分叉点取 turn.start.seq - 1：始终是一个真实事件（第一轮开始之前也有权限、沙箱等
    * 事件，所以第一轮也能重新生成；已装的第三方「编辑并重发」取提问事件的 seq - 1，
    * 子会话末尾会多一个空轮次头，不照搬）。日志里提问先以 agent/inbox/spliced 入队，紧接着
-   * 才是 turn/start，所以这个分叉点正好是那条入队事件，子会话带着这条还没被领走的原提问
-   * （2026-11-06 在真实模型上测出：同一问跑了两遍）。重发前先把继承来的排队消息删掉
+   * 才是 turn/start，所以这个分叉点正好是那条入队事件，子会话带着这条还没被领走的原提问，
+   * 不处理会把同一问跑两遍。重发前先把继承来的排队消息删掉
    * （clearInheritedQueue）。
    *
    * 中途插过话的轮次（聊天节点里 kind 是 'steering'，见 ui-chat 的 conversation-nodes/
    * message.ts：提问是 'user'，插话是 'steering'，注入的上下文是 'context'）重发会悄悄
    * 丢掉插话，置灰并写原因。提问带图片、文件、@ 引用或技能的，重发文字带不上它们：「重新生成」改为分叉后
-   * 由宿主端把分叉出的会话继承的那条排队消息原样再投递一次（forkAndReplay，宿主路由在 lib/rerun-state.js，
-   * feat#299），图片、文件、引用和技能都在那条消息里；「编辑消息」仍置灰（改了文字就不是原样）。
+   * 由宿主端把分叉出的会话继承的那条排队消息原样再投递一次（forkAndReplay，宿主路由在 lib/rerun-state.js），
+   * 图片、文件、引用和技能都在那条消息里；「编辑消息」仍置灰（改了文字就不是原样）。
    *
    * prompt 一被接受就返回 ok；模型那边出错不会让 prompt 返回不 ok，而是子会话里出现一
-   * 个失败的轮次，那不算发送失败（调研 02 第 4 节）。
+   * 个失败的轮次，那不算发送失败。
    */
 
   /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。 */
   const RERUN_INJECT = ['uiWorkspace']
 
-  /** 本功能的中文界面文字；键以 `rerun.` 开头，原话照第二批样稿。 */
+  /** 本功能的中文界面文字；键以 `rerun.` 开头。 */
   const RERUN_ZH = {
     'rerun.action.regenerate': '重新生成',
     'rerun.action.edit': '编辑消息',
@@ -5767,6 +4603,8 @@ window.__ModuleLoader__.load({
     'rerun.replay.notLoaded': '分叉出的会话没有载入',
     'rerun.replay.notIdle': '分叉出的会话正在运行',
     'rerun.replay.notQueued': '排队消息里没有原消息',
+    'rerun.replay.queueChanged': '无法确认原消息，请检查新会话中的排队消息',
+    'rerun.childCreated': '已创建新会话，未发送消息。重试时将使用该会话。',
     'rerun.notice.forked': '已从「{title}」第 {turn} 轮之前分叉，原会话保留。',
     'rerun.notice.forkedNoTitle': '已从第 {turn} 轮之前分叉，原会话保留。',
     'rerun.disconnected': '和 DSH 的连接已断开',
@@ -5804,6 +4642,8 @@ window.__ModuleLoader__.load({
     'rerun.replay.notLoaded': 'the forked session is not loaded',
     'rerun.replay.notIdle': 'the forked session is running',
     'rerun.replay.notQueued': 'the original message is not among the queued messages',
+    'rerun.replay.queueChanged': 'Check the queue in the new session. The original message could not be verified.',
+    'rerun.childCreated': 'The new session was created. The message was not sent. Retrying will use that session.',
     'rerun.notice.forked': 'Forked from before turn {turn} of "{title}". The original session is kept.',
     'rerun.notice.forkedNoTitle': 'Forked from before turn {turn}. The original session is kept.',
     'rerun.disconnected': 'the connection to DSH is down',
@@ -5898,7 +4738,7 @@ window.__ModuleLoader__.load({
     const question = questions[0].data
     const text = rerunTextOf(question.content)
     if (text === undefined || (question.referenceLabels?.length ?? 0) > 0 || (question.skillNames?.length ?? 0) > 0) {
-      return { ok: true, turn, forkAtSeq, text: undefined, replay: true }
+      return { ok: true, turn, forkAtSeq, text: undefined, replay: true, messageId: question.messageId }
     }
     if (text.trim() === '') return miss('notFound')
     return { ok: true, turn, forkAtSeq, text, replay: false }
@@ -5914,7 +4754,7 @@ window.__ModuleLoader__.load({
     if (a === b) return true
     if (a?.ok !== b?.ok) return false
     if (a.ok === false) return a.reason === b.reason
-    return (a.forkAtSeq === b.forkAtSeq && a.text === b.text && a.replay === b.replay)
+    return (a.forkAtSeq === b.forkAtSeq && a.text === b.text && a.replay === b.replay && a.messageId === b.messageId)
       && (a.turn === b.turn
         || (a.turn?.turn === b.turn?.turn && a.turn?.start?.seq === b.turn?.start?.seq))
   }
@@ -5997,6 +4837,14 @@ window.__ModuleLoader__.load({
     }
   }
 
+  // 即使工作区关联或改名失败，DSH 也能报告已创建的副本。重试时沿用这个 ID。
+  function rerunChild(deps, request) {
+    return request.childId ?? deps.fork({
+      sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true,
+      ...(request.onCreated ? { onCreated: request.onCreated } : {}),
+    })
+  }
+
   /**
    * 分叉出新会话、切过去、把提问发出去。依赖全部注入，测试用假的。分叉失败抛出（调用方
    * 写在图标排下面）；发送失败不抛：子会话已经建好并切过去了，不回头删，原文放回子会话
@@ -6009,7 +4857,7 @@ window.__ModuleLoader__.load({
   async function forkAndResend(deps, request) {
     const text = String(request.text ?? '')
     if (text.trim() === '') throw new Error('rerun text must not be empty')
-    const childId = await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
+    const childId = await rerunChild(deps, request)
     return deps.using(childId, { source: 'workbenchRerun' }, async reference => {
       await reference.ready
       deps.openSession(childId)
@@ -6072,10 +4920,10 @@ window.__ModuleLoader__.load({
   }
 
   /** 宿主重放能报的原因（lib/rerun-state.js 的 replayQueuedMessage），各有界面文字 rerun.replay.*。 */
-  const REPLAY_REASONS = new Set(['notLoaded', 'notIdle', 'notQueued'])
+  const REPLAY_REASONS = new Set(['notLoaded', 'notIdle', 'notQueued', 'queueChanged'])
 
   /**
-   * 分叉出新会话、切过去，请宿主把它继承的那条排队消息原样再投递一次（提问带图片、文件、@ 引用或技能的轮次用，feat#299）。
+   * 分叉出新会话、切过去，请宿主把它继承的那条排队消息原样再投递一次（提问带图片、文件、@ 引用或技能的轮次用）。
    * 分叉点和 forkAndResend 一样，子会话带着还没被领走的原提问；这里不删它也不重发文字，图片、文件、引用和技能都在那条消息里。
    * 依赖全部注入，测试用假的。分叉失败抛出；重放失败不抛：子会话已经建好并切过去了，在它的输入框上写原因。
    * @param {object} deps forkAndResend 的依赖，另加 replay（POST /api/dsh-workbench.rerun.replay，回答 {ok} 或 {ok: false, reason}）。
@@ -6084,7 +4932,7 @@ window.__ModuleLoader__.load({
    * @throws {Error} 分叉失败（fork 或持有子会话失败）时。
    */
   async function forkAndReplay(deps, request) {
-    const childId = request.retry?.sessionId ?? await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
+    const childId = request.retry?.sessionId ?? await rerunChild(deps, request)
     return deps.using(childId, { source: 'workbenchRerun' }, async reference => {
       await reference.ready
       deps.openSession(childId)
@@ -6092,7 +4940,8 @@ window.__ModuleLoader__.load({
       try {
         if (!replay) {
           const rows = await readNextTurnQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS, deps.t)
-          const original = rows.find(row => row.source?.kind === 'user')
+          const users = rows.filter(row => row.source?.kind === 'user')
+          const original = users.find(row => request.messageId === undefined ? users.length === 1 : row.id === request.messageId)
           if (original) replay = { sessionId: childId, messageId: original.id }
         }
         result = replay ? await deps.replay(replay) : { ok: false, reason: 'notQueued' }
@@ -6149,15 +4998,14 @@ window.__ModuleLoader__.load({
   /** 行配置的读取器：宿主是真身，这里只是缓存；每次重发前 load 一次。 */
   function createRerunConfig() {
     let config = defaultRerunConfig(), revision = 0, confirmed = 0
-    const load = async () => {
+    const read = async () => {
       const mine = ++revision
-      const off = { archiveOriginal: false }
       try {
         const response = await fetch('api/dsh-workbench.rerun.config', { credentials: 'same-origin' })
         if (response.ok) {
           const body = await response.json()
           // 只有后来的保存或有效读取才确认了新值。后读仍在途或已失败时不能沿用旧的开启缓存。
-          if (mine !== revision) return confirmed === revision ? config : off
+          if (mine !== revision) return confirmed === revision ? config : undefined
           if (typeof body?.archiveOriginal === 'boolean') {
             config = { archiveOriginal: body.archiveOriginal }
             confirmed = mine
@@ -6167,10 +5015,11 @@ window.__ModuleLoader__.load({
       } catch {
         // 读不到就按默认值重发（开关只管归档，不该拦着重发）。
       }
-      if (mine === revision) config = off
-      return off
+      if (mine === revision) config = defaultRerunConfig()
+      return undefined
     }
-    return { load, get: () => config, set: next => { confirmed = ++revision; config = next } }
+    const load = async () => await read() ?? defaultRerunConfig()
+    return { load, read, get: () => config, set: next => { confirmed = ++revision; config = next } }
   }
 
   // ---------- 界面 ----------
@@ -6228,6 +5077,7 @@ window.__ModuleLoader__.load({
     const [busy, setBusy] = useState(false)
     const [failure, setFailure] = useState(undefined)
     const [lastText, setLastText] = useState(undefined)
+    const child = useRef()
     const [place, setPlace] = useState(undefined)
     const anchorRef = useRef(null)
     const popRef = useRef(null)
@@ -6280,10 +5130,14 @@ window.__ModuleLoader__.load({
       setLastText(text)
       try {
         const config = await app.rerunConfig.load()
-        const request = { sessionId, atSeq: view.forkAtSeq, turn: view.turn.turn, archiveOriginal: config.archiveOriginal === true }
+        const request = {
+          sessionId, atSeq: view.forkAtSeq, turn: view.turn.turn, archiveOriginal: config.archiveOriginal === true,
+          messageId: view.messageId, childId: child.current, onCreated: id => { child.current = id },
+        }
         // 提问带附件的轮次没有可重发的文字（view.text 是 undefined），原样重放继承的排队消息。
         if (text === undefined) await forkAndReplay(rerunDepsOf(app), request)
         else await forkAndResend(rerunDepsOf(app), { ...request, text })
+        child.current = undefined
       } catch (error) {
         setFailure(error instanceof Error ? error.message : String(error))
       } finally {
@@ -6350,7 +5204,7 @@ window.__ModuleLoader__.load({
             }, busy ? t('rerun.working') : t('rerun.editor.send')))) : null,
         failure !== undefined ? h('div', { className: 'dwb-rr-error', role: 'alert' },
           h(ui.IconWarningOutlineRegular, { size: 14 }),
-          h('span', null, t('rerun.forkFailed', { reason: failure })),
+          h('span', null, child.current ? t('rerun.childCreated') : t('rerun.forkFailed', { reason: failure })),
           h(ui.Button, {
             variant: 'outline', size: 'sm', disabled: busy,
             onClick: () => { void run(editing ? draft : lastText) },
@@ -6359,21 +5213,27 @@ window.__ModuleLoader__.load({
 
   // ---------- 行配置页（插件页 → 工作台 → 重新生成和编辑重发 → 配置） ----------
 
-  /** 行配置页：一个「分叉后归档原会话」开关（样稿 F）。 */
+  /** 行配置页：一个「分叉后归档原会话」开关。 */
   function RerunConfigPage(props) {
     const { app } = props
     const [loaded, setLoaded] = useState(undefined)
     const [draft, setDraft] = useState(undefined)
     const [saving, setSaving] = useState(false)
     const [failed, setFailed] = useState(undefined)
+    const [attempt, retry] = useState(0)
     useEffect(() => {
-      void app.rerunConfig.load().then(config => {
-        setLoaded(config)
+      let live = true
+      void app.rerunConfig.read().then(config => {
+        if (!live) return
+        setLoaded(config ?? null)
         setDraft(config)
       })
-    }, [])
-    if (draft === undefined) return null
+      return () => { live = false }
+    }, [attempt])
     const t = app.t
+    if (loaded === null) return h('div', { role: 'alert' }, t('rerun.form.unavailable'),
+      h(ui.Button, { size: 'sm', onClick: () => { setLoaded(undefined); retry(n => n + 1) } }, t('rerun.retry')))
+    if (draft === undefined) return null
     const dirty = JSON.stringify(draft) !== JSON.stringify(loaded)
     const toggle = () => { setDraft(current => ({ archiveOriginal: !current.archiveOriginal })); setFailed(undefined) }
     const save = async () => {
@@ -6500,12 +5360,9 @@ window.__ModuleLoader__.load({
       ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
         { name: 'conversation.input.dock', id: 'dsh-workbench-rerun-unsent', order: 102 }, Recovery)),
       ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register(
-        { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-rerun', order: 20, locale: 'dsh-session-desk' },
+        { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-rerun', order: 20, locale: PACKAGE_NAME },
         (props) => h(RerunActions, { app, ...props }))),
-      // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
-      ...['dsh-session-desk#dsh-workbench-rerun', 'dsh-desks#dsh-workbench-rerun'].map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-        { name: 'plugins.row.config', key, locale: 'dsh-session-desk' },
-        (props) => h(RerunConfigEntry, { app, ...props })))),
+      ...registerRowConfig(ctx, 'rerun', (props) => h(RerunConfigEntry, { app, ...props })),
     ]
     return () => {
       for (const dispose of disposers) dispose()
@@ -6515,6 +5372,31 @@ window.__ModuleLoader__.load({
       unsent.clear()
       disposeStyle()
     }
+  }
+
+  defineFeature('rerun', { inject: RERUN_INJECT, zh: RERUN_ZH, en: RERUN_EN, mount: applyRerun })
+
+  // ---- lib/reply-text.js ----
+  /**
+   * 回复发出去的消息文字：引用的每一行前面加 `> `，空一行，再是回复。和官方输入框提交引用时的写法一样。
+   * @param {string} quote 选中的文字。
+   * @param {string} body 回复。
+   * @returns {string} 消息文字。
+   */
+  function replyMessageText(quote, body) {
+    const quoted = quote.replace(/\r\n?/g, '\n').split('\n').map(line => `> ${line}`).join('\n')
+    return `${quoted}\n\n${body.trim()}`
+  }
+
+  /**
+   * DSH 把 prompt 的 requestId 原样记到 user/message 的 source.rpcId。只在这里区分入口，
+   * 消息正文仍是普通引用。带上轮次和调用，避免同一轮换题时把旧回答记到新卡片上。
+   * @param {{turn: number, callId?: string}} entry 收尾条目。
+   * @param {boolean} other 是不是自己填的答案。
+   * @returns {string} 请求标识前缀，发送时再加随机标识。
+   */
+  function wrapUpReplyPrefix(entry, other) {
+    return `wbwrap:${entry.turn}:${entry.callId ?? ''}:${other ? 'other' : 'pick'}:`
   }
 
   // ---- src/client/reply.js ----
@@ -6639,7 +5521,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 发送回复。不是待审：只排队，和以前一样。待审：先把回复排队（不打扰等待中的 exit_plan_mode），再调官方「要求修改」按钮调的同一个 dismiss——取消时排队的消息和取消说明合成同一条 user 消息送达（docs/spikes/2026-11-07-计划待审时的排队和取消.md）；反过来模型会先收到光秃秃的取消说明。排队后没取消成功时消息看着已发出、模型其实没收到，所以单独报 queued，再发只重试取消。
+   * 发送回复。不是待审：只排队，和以前一样。待审：先把回复排队（不打扰等待中的 exit_plan_mode），再调官方「要求修改」按钮调的同一个 dismiss——取消时排队的消息和取消说明合成同一条 user 消息送达；反过来模型会先收到光秃秃的取消说明。排队后没取消成功时消息看着已发出、模型其实没收到，所以单独报 queued，再发只重试取消。
    * @param {object} request 发送参数。
    * @param {{dismissal: string, dismiss: () => Promise<void>} | undefined} request.review 等待中的计划审阅，见 pendingPlanReview。
    * @param {boolean} request.alreadyQueued 这条回复上一次已经排上队了。
@@ -6749,10 +5631,11 @@ window.__ModuleLoader__.load({
    * @param {object} props 选区插槽的回调、inputActions、useSession、useSessionStatus 与 sessionId。
    * @returns {object | null} 浮层内容。
    */
-  function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSession, useSessionStatus, sessionId, renderSlot }) {
+  function ReplySelection({ dismiss, readText, clearSelection, inputActions, useSession, useSessionStatus, useInput, sessionId }) {
     const app = replyApp
     const { t } = app
     const enabled = useSession(replyEnabled)
+    const plain = useInput(input => input.phase === 'plain')
     // 待审时回复等于要求修改，输入框被审阅面板占着：添加项不显示、回车不做添加，只留「发送回复」。
     const reviewing = useSessionStatus(map => map.get(sessionId)?.pendingInteraction?.kind === 'plan-review')
     const menu = replyMenuOf(reviewing)
@@ -6817,6 +5700,8 @@ window.__ModuleLoader__.load({
     }
     const add = () => {
       if (busy || queued || reviewing || !draft.trim()) return
+      // 移动焦点会让 DSH 收起选区。先确认输入框能接受引用，保留尚未添加的回复。
+      if (!plain) { setError(t('reply.addFailed')); return }
       if (!inserted.current) {
         const editor = range.current?.startContainer.parentElement?.closest('[data-conversation-scroll]')?.querySelector('[data-composer-seat] [contenteditable="true"]')
         if (!editor) { setError(t('reply.addFailed')); return }
@@ -6908,7 +5793,7 @@ window.__ModuleLoader__.load({
       name: 'conversation.chat.selection-actions',
       id: 'dsh-workbench-reply',
       order: -100,
-      locale: 'dsh-session-desk',
+      locale: PACKAGE_NAME,
     }, ReplySelection)), '@miint-sunny/dsh-workbench/reply: selection action')
     const disposeQuote = ctx.effect(() => ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({ name: 'conversation.user.text.node', key: 'quote', priority: -1 }, ({ node }) => h('span', { className: 'dwb-reply-sent-quote' }, node.data.text))), '@miint-sunny/dsh-workbench/reply: sent quote')
     return () => {
@@ -6921,9 +5806,11 @@ window.__ModuleLoader__.load({
     }
   }
 
+  defineFeature('reply', { zh: REPLY_ZH, en: REPLY_EN, mount: applyReply })
+
   // ---- src/client/find.js ----
   /**
-   * 会话里查找（dsh-workbench/find 的网页部分，计划第 7 项，样稿「会话里查找」A–C）。
+   * 会话里查找（dsh-workbench/find 的网页部分）。
    * ⌘F（Windows 上 Ctrl+F）给焦点所在的会话打开查找条：搜当前会话对话区里已经显示的文字，
    * 全部匹配淡黄高亮、当前处深黄，回车下一处、⇧回车上一处、Esc 关掉。主对话区和右侧栏嵌入
    * 的会话各挂一份查找条，焦点在哪个会话里就查哪个。
@@ -6936,16 +5823,16 @@ window.__ModuleLoader__.load({
    * 搜索只遍历 DOM 文字节点（collectSegments），用 CSS Custom Highlight API 高亮
    * （::highlight，不改对话的 DOM）；匹配落在折叠行（hidden="until-found"）里时先派发合成
    * 的 beforematch 事件展开（DSH 的 searchable-hidden 监听它，展开不卸载子树），下一帧重搜
-   * 保持位置再滚动。折叠的思考和工具正文没挂载，搜不到（样稿 C 的限制，README 写明）。
+   * 保持位置再滚动。折叠的思考和工具正文没挂载，搜不到。
    *
    * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：模块之间共用
    * 同一个作用域，所以本模块的顶层名字都带 Find/find/FIND 标记，不能和别的模块重名。
    */
 
   /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）；shortcuts 在 0.2.2-rc.1 上验证过存在。 */
-  const FIND_INJECT = ['shortcuts']
+  const FIND_INJECT = ['shortcuts', 'layout']
 
-  /** 本功能的中文界面文字；键以 `find.` 开头，原话照第三批样稿；无结果、关闭、正在加载…照 DSH 的词典。 */
+  /** 本功能的中文界面文字；键以 `find.` 开头；无结果、关闭、正在加载…照 DSH 的词典。 */
   const FIND_ZH = {
     'find.shortcut': '会话内查找',
     'find.label': '会话内查找',
@@ -6992,7 +5879,7 @@ window.__ModuleLoader__.load({
   /** 对话区内容变化后重搜的防抖毫秒数。 */
   const FIND_MUTATION_DEBOUNCE_MS = 150
 
-  /** 查找条贴着对话容器右上角的边距（照样稿 A）。 */
+  /** 查找条贴着对话容器右上角的边距。 */
   const FIND_BAR_RIGHT = 18
   const FIND_BAR_TOP = 10
 
@@ -7177,6 +6064,7 @@ window.__ModuleLoader__.load({
     const listeners = new Set()
     const set = patch => {
       state = { ...state, ...patch }
+      if (!state.sessionId || state.owner === undefined) delete state.owner
       for (const listener of listeners) listener()
     }
     return {
@@ -7185,10 +6073,10 @@ window.__ModuleLoader__.load({
         listeners.add(listener)
         return () => { listeners.delete(listener) }
       },
-      open(sessionId) {
+      open(sessionId, owner) {
         if (typeof sessionId !== 'string' || sessionId === '') return
-        if (state.sessionId === sessionId) set({ focus: state.focus + 1 })
-        else set({ sessionId, query: '', focus: state.focus + 1 })
+        if (state.sessionId === sessionId && state.owner === owner) set({ focus: state.focus + 1 })
+        else set({ sessionId, owner, query: '', focus: state.focus + 1 })
       },
       close() {
         if (state.sessionId === undefined) return
@@ -7282,8 +6170,10 @@ window.__ModuleLoader__.load({
     const { app, sessionId, useSession } = props
     const t = app.t
     const state = React.useSyncExternalStore(findBar.subscribe, findBar.getSnapshot)
-    const open = state.sessionId === sessionId
+    const owner = React.useId()
+    const open = state.sessionId === sessionId && (state.owner === undefined || state.owner === owner)
     const hasMore = useSession(value => value.hasMore === true)
+    const loadingOlder = useSession(value => value.loadingOlder === true)
     const anchorRef = useRef(null)
     const inputRef = useRef(null)
     const [view, setView] = useState({ total: 0, capped: false })
@@ -7295,7 +6185,13 @@ window.__ModuleLoader__.load({
     useEffect(() => {
       setLoadingAll(false)
       setLoadFailed(false)
-      return () => { lifetime.current++ }
+      return () => {
+        lifetime.current++
+        segmentsRef.current = []
+        matchesRef.current = []
+        searched.current = null
+        if (open && findBar.getSnapshot().owner === owner) findBar.close()
+      }
     }, [sessionId, open])
     const searched = useRef(null)
     const segmentsRef = useRef([])
@@ -7376,14 +6272,18 @@ window.__ModuleLoader__.load({
     const closeBar = () => { findBar.close() }
     const changeQuery = value => { findBar.setQuery(value) }
     const loadAll = async () => {
-      if (loadingAll) return
+      if (loadingAll || loadingOlder) return
       const current = lifetime.current
       setLoadFailed(false)
       setLoadingAll(true)
       try {
         const session = app.ctx.sessions?.binding?.(sessionId)?.session
-        await session?.loadThrough?.(0)
-        if (current === lifetime.current) requestAnimationFrame(() => {
+        await session.loadThrough(0)
+        if (current !== lifetime.current) return
+        const latest = session.getSnapshot()
+        // DSH 将分页异常写入快照，之前成功的分页仍然可搜。
+        if (latest.historyLoadStatus === 'error' || latest.hasMore) setLoadFailed(true)
+        requestAnimationFrame(() => {
           if (current === lifetime.current) recomputeRef.current({ keepCurrent: true, scroll: true })
         })
       } catch {
@@ -7454,9 +6354,9 @@ window.__ModuleLoader__.load({
         : t(view.capped ? 'find.countCapped' : 'find.count', { current: String(index + 1), total: String(view.total) })
     return h(Fragment, null,
       // 停靠条里的锚点：不占版面，只为从这里找到这个会话的对话容器和对话区。
-      h('span', { ref: anchorRef, 'aria-hidden': true, style: { display: 'none' }, 'data-dwb-find-anchor': '' }),
+      h('span', { ref: anchorRef, 'aria-hidden': true, style: { display: 'none' }, 'data-dwb-find-anchor': '', 'data-dwb-find-owner': owner }),
       open && typeof document !== 'undefined' ? ReactDOM.createPortal(h('div', {
-        className: 'dwb-find', 'data-dwb-find-bar': '', role: 'search', 'aria-label': t('find.label'),
+        className: 'dwb-find', 'data-dwb-find-bar': '', 'data-dwb-find-owner': owner, role: 'search', 'aria-label': t('find.label'),
         style: {
           right: place === undefined ? undefined : place.right,
           top: place === undefined ? undefined : place.top,
@@ -7499,7 +6399,7 @@ window.__ModuleLoader__.load({
         }, h(ui.IconCloseOutlineRegular, { size: 14 }))),
       hasMore ? h('div', { className: 'dwb-find-note' },
         h('span', { role: loadFailed ? 'alert' : undefined }, t(loadFailed ? 'find.failed' : 'find.older')),
-        loadingAll
+        loadingAll || loadingOlder
           ? h('span', { className: 'dwb-find-loading' }, t('find.loading'))
           : h('button', { type: 'button', className: 'dwb-linklike', onClick: () => { void loadAll() } }, t('find.loadAll'))) : null),
       document.body) : null)
@@ -7553,21 +6453,32 @@ window.__ModuleLoader__.load({
       regions: ['page', 'editable'],
       modals: ['sidebar'],
       resolve: context => {
+        if (context?.region === 'terminal' || (context?.modal != null && context.modal !== 'sidebar')
+          || ctx.layout?.panelInfo.getSnapshot().activePanelId != null) return { status: 'pass' }
         const sessionId = findResolveSession(
           context?.target, ctx.sessions?.list?.getSnapshot?.()?.byId, findBar.getSnapshot().sessionId,
         )
         if (sessionId === undefined) return { status: 'pass' }
-        return { status: 'handled', run: () => { findBar.open(sessionId) } }
+        const target = context?.target
+        const bar = target?.closest?.('[data-dwb-find-bar]')
+        const host = target?.closest?.('[data-conversation-session]')
+          ?? (typeof document !== 'undefined' ? document.querySelector?.('[data-conversation-variant="main"]') : null)
+        const anchor = bar ?? host?.querySelector?.('[data-dwb-find-anchor]')
+        const owner = anchor?.getAttribute('data-dwb-find-owner') ?? undefined
+        if (typeof document !== 'undefined' && !owner) return { status: 'pass' }
+        return { status: 'handled', run: () => { findBar.open(sessionId, owner) } }
       },
     }), '@miint-sunny/dsh-workbench/find: shortcut'))
     keep(ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
-      { name: 'conversation.input.dock', id: 'dsh-workbench-find', order: 100, locale: 'dsh-session-desk' },
+      { name: 'conversation.input.dock', id: 'dsh-workbench-find', order: 100, locale: PACKAGE_NAME },
       props => h(FindDock, { ...props, app }))), '@miint-sunny/dsh-workbench/find: dock entry'))
     return () => {
       for (const dispose of disposers.splice(0).reverse()) dispose()
       findBar.reset()
     }
   }
+
+  defineFeature('find', { inject: FIND_INJECT, zh: FIND_ZH, en: FIND_EN, mount: applyFind })
 
   // ---- lib/organize-defaults.js ----
   /**
@@ -7661,7 +6572,7 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/organize.js ----
   /**
-   * 会话整理（dsh-workbench/organize 的网页部分，计划第 9 项，样稿「会话整理」A–D）：
+   * 会话整理（dsh-workbench/organize 的网页部分）：
    * 给会话打颜色标签、标为未读，侧边栏多一个「会话」页（按日期或标签分组、筛选、批量打
    * 标签、改标签名字）。数据存宿主（organize.json，路由 /api/dsh-workbench.organize），
    * 这里是缓存加订阅：写走 POST 用回答更新；窗口重新获得焦点、连接重置时重读一次。
@@ -7683,7 +6594,7 @@ window.__ModuleLoader__.load({
    */
 
   /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）；名字都在 0.2.2-rc.1 上验证过存在。 */
-  const ORGANIZE_INJECT = ['contextMenus', 'layout', 'uiWorkspace', 'shortcuts', 'workspaces', 'remoteAccess']
+  const ORGANIZE_INJECT = ['contextMenus', 'layout', 'uiWorkspace', 'shortcuts', 'workspaces', 'remoteAccess', 'conversation']
 
   /** 本功能的中文界面文字；键以 `organize.` 开头。有 DSH 叫法的照 DSH 写（搜索会话、
    * 未分组、取消全选、无匹配会话、取消筛选、全选、完成、全部），DSH 没有的
@@ -7747,6 +6658,7 @@ window.__ModuleLoader__.load({
     'organize.label.green': '绿色',
     'organize.label.blue': '蓝色',
     'organize.label.purple': '紫色',
+    'organize.error.unread': '未能切换已读状态，请稍后重试',
     'organize.error.storage': '无法读取或保存整理设置。',
     'organize.error.batch': '一次最多设置 200 个会话。',
     'organize.error.sessions': '整理记录的会话数超过上限（5000 个）。',
@@ -7813,6 +6725,7 @@ window.__ModuleLoader__.load({
     'organize.label.green': 'Green',
     'organize.label.blue': 'Blue',
     'organize.label.purple': 'Purple',
+    'organize.error.unread': 'Could not change the read status. Try again later.',
     'organize.error.storage': 'Could not read or save organizer settings.',
     'organize.error.batch': 'You can update up to 200 sessions at a time.',
     'organize.error.sessions': 'The organizer can track up to 5000 sessions.',
@@ -7889,6 +6802,17 @@ window.__ModuleLoader__.load({
       && Array.isArray(value.unread)
   }
 
+  // 在下一次宿主补读到达前，只展示与当前轮次和提议投影仍相符的状态。
+  function organizeCurrentStatus(status, official, entry, list) {
+    if (!status || (official?.running ?? entry?.running)) return undefined
+    if (!status.proposalId) return status
+    const cards = list?.projectionsBySession?.[entry?.id]?.values?.workbenchSessionCards?.cards
+    const card = cards?.find(item => item.id === status.proposalId)
+    if (!card || card.state === 'pending') return status
+    const { waiting, ...rest } = status
+    return rest
+  }
+
   /**
    * 会话条目并上标签和未读（之后分组、筛选、画点都只看行对象）。
    * @param {object[]} entries listedSessions 的结果。
@@ -7898,8 +6822,8 @@ window.__ModuleLoader__.load({
   function organizeRows(entries, state, officialStatus, statusState, sessionList) {
     const assignments = state?.assignments ?? {}
     return entries.map(entry => {
-      const status = statusState?.[entry.id] ?? {}
       const official = officialStatus?.get?.(entry.id)
+      const status = organizeCurrentStatus(statusState?.[entry.id], official, entry, sessionList) ?? {}
       const children = sessionList?.projectionsBySession?.[entry.id]?.values?.subagentCatalog
       const panelDotKind = organizePanelDotKind(status, official, entry, children, officialStatus, false, entry.blank === true, sessionList?.byId)
       const runningChild = organizeRunningFlags(official, entry, children, officialStatus, sessionList?.byId).child
@@ -7918,6 +6842,10 @@ window.__ModuleLoader__.load({
    * @typedef {{kind: 'all' | 'unread' | 'none'} | {kind: 'label', labelId: string}} OrganizeFilter
    */
 
+  function organizeSearchMatch(title, cwd, needle) {
+    return !needle || (title ?? '').toLowerCase().includes(needle) || sessionWorkspaceName(cwd).toLowerCase().includes(needle)
+  }
+
   /**
    * 搜索词加 chip 之后的可见行。搜索先筛（chip 上的数量按搜索后的集合算），chip 再筛。
    * @param {object[]} rows organizeRows 的结果。
@@ -7927,10 +6855,7 @@ window.__ModuleLoader__.load({
   function organizeVisible(rows, { query, filter = { kind: 'all' }, attentionIds = new Set() } = {}) {
     const needle = typeof query === 'string' && query.trim() !== '' ? query.trim().toLowerCase() : ''
     return rows.filter(row => {
-      if (needle !== '') {
-        const title = typeof row.displayTitle === 'string' ? row.displayTitle.toLowerCase() : ''
-        if (!title.includes(needle) && !sessionWorkspaceName(row.cwd).toLowerCase().includes(needle)) return false
-      }
+      if (!organizeSearchMatch(row.displayTitle, row.cwd, needle)) return false
       if (filter.kind === 'label') return row.labelId === filter.labelId
       if (filter.kind === 'unread') return row.unread === true
       if (filter.kind === 'waiting') return row.waiting === true || attentionIds.has(row.id)
@@ -7952,11 +6877,12 @@ window.__ModuleLoader__.load({
         attentionKind: pending.kind,
         attentionReceivedAt: pending.receivedAt,
         attentionUnconfirmed: pending.unconfirmed === true,
-        attentionUnavailable: unavailable,
+        attentionUnavailable: unavailable || pending.unconfirmed === true,
       } : entry
     })
     const children = attentionRows.filter(row => row.child && !known.has(row.id)).map(row => ({
       id: row.id,
+      child: true,
       displayTitle: row.title ?? childTitle,
       cwd: row.cwd,
       updatedAt: row.receivedAt ?? 0,
@@ -7972,7 +6898,7 @@ window.__ModuleLoader__.load({
       attentionKind: row.kind,
       attentionReceivedAt: row.receivedAt,
       attentionUnconfirmed: row.unconfirmed === true,
-      attentionUnavailable: unavailable,
+      attentionUnavailable: unavailable || row.unconfirmed === true,
     }))
     return [...annotated, ...children]
   }
@@ -8109,7 +7035,7 @@ window.__ModuleLoader__.load({
       id: `label-${label.id}`,
       label: organizeLabelText(t, label),
       icon: { key: `dsh-workbench.label.${label.id}`, ...(label.id === current ? { current: true } : {}) },
-      run: () => { if (label.id !== current) apply({ op: 'setLabel', sessionIds: [sessionId], labelId: label.id }) },
+      run: () => { if (label.id !== current) return apply({ op: 'setLabel', sessionIds: [sessionId], labelId: label.id }) },
     }))
     children.push({
       id: 'clear-label',
@@ -8117,7 +7043,7 @@ window.__ModuleLoader__.load({
       icon: { key: 'dsh-workbench.organize.clear' },
       separatorBefore: true,
       ...(current === null ? { disabled: true } : {}),
-      run: () => { apply({ op: 'setLabel', sessionIds: [sessionId], labelId: null }) },
+      run: () => apply({ op: 'setLabel', sessionIds: [sessionId], labelId: null }),
     })
     return [{
       id: 'set-label',
@@ -8148,17 +7074,16 @@ window.__ModuleLoader__.load({
     let error = undefined
     let snapshot = { state, error }
     // 重连发出新请求或写入成功后，先前的读取都失效。
-    let inFlight, requested = 0, loaded = false
+    let inFlight, writing, requested = 0
     const listeners = new Set()
-    const publish = initialWrite => {
+    const publish = () => {
       const next = { state, error }
       if (next.state === snapshot.state && Object.is(next.error, snapshot.error)) return
       snapshot = next
-      for (const listener of listeners) listener(initialWrite)
+      for (const listener of listeners) listener()
     }
     return {
       getSnapshot: () => snapshot,
-      loaded: () => loaded,
       subscribe(listener) {
         listeners.add(listener)
         return () => { listeners.delete(listener) }
@@ -8176,8 +7101,7 @@ window.__ModuleLoader__.load({
             const { status, body } = await fetchJson('api/dsh-workbench.organize', { method: 'GET' })
             if (mine !== requested) return
             if (body?.ok === true && organizeStateOk(body.state)) {
-              state = body.state
-              loaded = true
+              if (JSON.stringify(state) !== JSON.stringify(body.state)) state = body.state
               error = undefined
             } else if (body?.ok === false && body.reason === 'corrupt' && organizeStateOk(body.state)) {
               state = body.state
@@ -8198,25 +7122,31 @@ window.__ModuleLoader__.load({
         pending.then(settled, settled)
         return pending
       },
-      async apply(op) {
-        try {
-          const { status, body } = await fetchJson('api/dsh-workbench.organize', {
-            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(op),
-          })
-          if (body?.ok === true && organizeStateOk(body.state)) {
-            state = body.state
-            error = undefined
-            // 写之前发出的读取晚回来，也不能把写入结果盖掉。
-            ++requested
-            const initialWrite = loaded ? undefined : op
-            loaded = true
-            publish(initialWrite)
-            return { ok: true }
+      apply(op) {
+        // 每次写返回完整状态。同一窗口按序发送，避免晚到的旧响应盖住新标签。
+        const send = async () => {
+          try {
+            const { status, body } = await fetchJson('api/dsh-workbench.organize', {
+              method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(op),
+            })
+            if (body?.ok === true && organizeStateOk(body.state)) {
+              state = body.state
+              error = undefined
+              // 写之前发出的读取晚回来，也不能把写入结果盖掉。
+              ++requested
+              publish()
+              return { ok: true }
+            }
+            return { ok: false, ...(body?.code === undefined ? {} : { code: body.code }), message: body?.message ?? `HTTP ${status}` }
+          } catch (caught) {
+            return { ok: false, message: caught instanceof Error ? caught.message : String(caught) }
           }
-          return { ok: false, ...(body?.code === undefined ? {} : { code: body.code }), message: body?.message ?? `HTTP ${status}` }
-        } catch (caught) {
-          return { ok: false, message: caught instanceof Error ? caught.message : String(caught) }
         }
+        const next = writing ? writing.then(send, send) : send()
+        writing = next
+        const done = () => { if (writing === next) writing = undefined }
+        next.then(done, done)
+        return next
       },
     }
   }
@@ -8229,7 +7159,7 @@ window.__ModuleLoader__.load({
    * @param {object} officialStatus 官方 uiSession.sessionStatus。
    * @returns {(context: object) => {status: string, run?: () => void}} 快捷键的 resolve。
    */
-  function organizeUnreadResolve(ctx, officialStatus) {
+  function organizeUnreadResolve(ctx, officialStatus, t) {
     return context => {
       if (context?.modal != null) return { status: 'pass' }
       if (ctx.layout?.panelInfo?.getSnapshot?.().activePanelId != null) return { status: 'pass' }
@@ -8250,8 +7180,11 @@ window.__ModuleLoader__.load({
         const response = await fetch('api/dsh-workbench.session-unread.toggle', {
           method: 'POST', headers: { 'content-type': 'application/json' },
           credentials: 'same-origin', body: JSON.stringify({ sessionId: entry.id }),
-        })
-        if (!response.ok) return
+        }).catch(() => undefined)
+        if (!response?.ok) {
+          const binding = ctx.sessions.binding(entry.id)
+          if (binding) ctx.conversation.input.for(binding.ctx).notify('error', t('organize.error.unread'))
+        }
       } }
     }
   }
@@ -8313,7 +7246,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 行首圆点（样稿 A）：有标签画标签色点，没有标签不画。
+   * 行首圆点：有标签画标签色点，没有标签不画。
    * DSH 在行上有状态点时自己占这个格子、不渲染本插槽，标签点自动藏起来。
    * @param {{sessionId: string}} props 行首插槽属性。
    * @returns {unknown} React 节点。
@@ -8340,7 +7273,8 @@ window.__ModuleLoader__.load({
     const entry = sessions.byId?.[sessionId]
     const children = sessions.projectionsBySession?.[sessionId]?.values?.subagentCatalog
     const archived = workspaces.archivedSessionIds?.includes(sessionId) === true
-    const kind = organizeWorkbenchKind(statusSnapshot.sessions[sessionId], official, entry, children, officialSnapshot, archived, entry?.blank === true, sessions.byId)
+    const status = organizeCurrentStatus(statusSnapshot.sessions[sessionId], official, entry, sessions)
+    const kind = organizeWorkbenchKind(status, official, entry, children, officialSnapshot, archived, entry?.blank === true, sessions.byId)
     if (kind !== undefined) return h('span', { className: 'dwb-og-state-lead' }, h(OrganizeStateDot, { kind }))
     if (labelId === undefined || archived || entry?.blank === true) return null
     return h('span', { className: 'dwb-og-lead' },
@@ -8357,7 +7291,8 @@ window.__ModuleLoader__.load({
     const entry = sessions.byId?.[sessionId]
     const children = sessions.projectionsBySession?.[sessionId]?.values?.subagentCatalog
     const archived = workspaces.archivedSessionIds?.includes(sessionId) === true
-    const kind = organizeWorkbenchKind(statusSnapshot.sessions[sessionId], official, entry, children, officialSnapshot, archived, entry?.blank === true, sessions.byId)
+    const status = organizeCurrentStatus(statusSnapshot.sessions[sessionId], official, entry, sessions)
+    const kind = organizeWorkbenchKind(status, official, entry, children, officialSnapshot, archived, entry?.blank === true, sessions.byId)
     if (kind === undefined) return null
     return h('span', { className: 'dwb-og-row-state', 'data-dwb-og-kind': kind, 'aria-hidden': 'true' })
   }
@@ -8397,7 +7332,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 悬停卡片里的一两行（样稿 A）：有标签写「标签：红色」（带圆点），没有标签不画。
+   * 悬停卡片里的一两行：有标签写「标签：红色」（带圆点），没有标签不画。
    * @param {{sessionId: string}} props 悬停插槽属性。
    * @returns {unknown} React 节点。
    */
@@ -8405,7 +7340,9 @@ window.__ModuleLoader__.load({
     const { state } = organizeUseStore()
     const statusSnapshot = organizeUseStatusStore()
     const labelId = state.assignments[sessionId]
-    const status = statusSnapshot.sessions[sessionId]
+    const sessions = organizeUseSessionList()
+    const official = organizeUseOfficialStatus()
+    const status = organizeCurrentStatus(statusSnapshot.sessions[sessionId], official.get(sessionId), sessions.byId?.[sessionId], sessions)
     if (labelId === undefined && status === undefined) return null
     return h(Fragment, null,
       labelId === undefined ? null : h('div', { className: 'dwb-og-hover' },
@@ -8468,7 +7405,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 「会话」页（样稿 C、D）。搜索、分组方式、筛选 chip、批量打标签、管理标签；点一行
+   * 「会话」页。搜索、分组方式、筛选 chip、批量打标签、管理标签；点一行
    * （不点复选框）在主对话区打开这个会话。读取失败只影响标签，会话列表照常显示。
    * @param {object} props `main` 插槽属性（useSessions、useSessionStatus、useWorkspaces 等全局钩子）。
    * @returns {unknown} React 节点。
@@ -8511,7 +7448,7 @@ window.__ModuleLoader__.load({
     const searchableRows = useMemo(() => organizeVisible(rows, { query }), [rows, query])
     const rowsWithAttention = useMemo(() => organizeAttentionRows(rows, attentionRows, {
       childTitle: attentionFilter?.childTitle ?? 'Subagent request',
-      unavailable: attentionSnapshot?.phase !== 'ready',
+      unavailable: !['ready', 'syncing'].includes(attentionSnapshot?.phase),
     }), [rows, attentionRows, attentionFilter, attentionSnapshot?.phase])
     const searched = useMemo(() => organizeVisible(rowsWithAttention, { query }), [rowsWithAttention, query])
     const matchingAttentionIds = useMemo(
@@ -8520,10 +7457,8 @@ window.__ModuleLoader__.load({
     )
     const visibleRows = filter.kind === 'waiting' ? searched : searchableRows
     const visible = useMemo(() => organizeVisible(visibleRows, { filter, attentionIds: matchingAttentionIds }), [visibleRows, filter, matchingAttentionIds])
-    const selected = useMemo(() => {
-      const shown = new Set(visible.map(entry => entry.id))
-      return new Set([...selection].filter(id => shown.has(id)))
-    }, [visible, selection])
+    const selectable = useMemo(() => new Set(visible.filter(entry => !entry.child && !entry.attentionUnavailable).map(entry => entry.id)), [visible])
+    const selected = useMemo(() => new Set([...selection].filter(id => selectable.has(id))), [selectable, selection])
     useEffect(() => {
       if (selected.size !== selection.size) {
         setSelected(selected)
@@ -8548,20 +7483,21 @@ window.__ModuleLoader__.load({
       setNameProblems({})
       setManaging(true)
     }
-    const rename = async (labelId, name) => {
-      const draft = drafts?.[labelId]
-      if (!draft) return
+    const savingNames = useRef(new WeakMap())
+    const [finishing, setFinishing] = useState(false)
+    const saveName = async (labelId, draft) => {
+      const name = draft.value
       const clear = () => setDrafts(current => current[labelId] === draft ? { ...current, [labelId]: undefined } : current)
       if (draft.base === name.trim()) {
         clear()
         setNameProblems(current => ({ ...current, [labelId]: undefined }))
-        return
+        return true
       }
       // 和其他标签存着的名字、显示出来的名字都不能相同。
       const shown = state.labels.map(label => ({ id: label.id, name: organizeLabelText(t, label) }))
       const problem = organizeRenameProblem(name, [...state.labels, ...shown], labelId)
       setNameProblems(current => ({ ...current, [labelId]: problem }))
-      if (problem !== undefined) return
+      if (problem !== undefined) return false
       // 输入的是当前语言下的默认名时存默认中文名，换语言后名字照常跟着走。
       const stored = name.trim() === t(`organize.label.${labelId}`) ? ORGANIZE_DEFAULT_NAMES[labelId] : name
       const result = await organizeStore.apply({ op: 'renameLabel', labelId, name: stored, expectedName: draft.stored })
@@ -8569,7 +7505,7 @@ window.__ModuleLoader__.load({
       if (result.code === 'name.changed') {
         setNameProblems(current => ({ ...current, [labelId]: 'organize.page.nameChanged' }))
         await organizeStore.load({ fresh: true })
-        return
+        return false
       }
       if (result.ok !== true) {
         const key = result.code === 'name.empty' ? 'organize.page.nameEmpty'
@@ -8578,8 +7514,25 @@ window.__ModuleLoader__.load({
         setNameProblems(current => ({ ...current, [labelId]: key ?? { message: organizeFailureText(t, result) } }))
         if (key === undefined) console.warn(`dsh-workbench/organize: 改名失败：${result.code ?? result.message}`)
       }
+      return result.ok
+    }
+    const rename = labelId => {
+      const draft = drafts?.[labelId]
+      if (!draft) return true
+      const pending = savingNames.current.get(draft)
+      if (pending) return pending
+      const saving = saveName(labelId, draft).finally(() => savingNames.current.delete(draft))
+      savingNames.current.set(draft, saving)
+      return saving
+    }
+    const finishManage = async () => {
+      setFinishing(true)
+      const results = await Promise.all(ORGANIZE_LABEL_IDS.map(rename))
+      setFinishing(false)
+      if (results.every(Boolean)) setManaging(false)
     }
     const runBatch = async (op) => {
+      if (!op.sessionIds.every(id => selectable.has(id))) return
       setBatchFailed(undefined)
       setBatchRetry(undefined)
       const result = await organizeStore.apply(op)
@@ -8589,6 +7542,7 @@ window.__ModuleLoader__.load({
       }
     }
     const toggle = (id) => {
+      if (!selectable.has(id)) return
       setSelected(current => {
         const next = new Set(current)
         if (next.has(id)) next.delete(id)
@@ -8628,7 +7582,7 @@ window.__ModuleLoader__.load({
         onKeyDown: (event) => { if (!entry.attentionUnavailable && event.key === 'Enter') openSession(entry.id) },
       },
       h('input', {
-        type: 'checkbox', className: 'dwb-og-check', checked: selected.has(entry.id), disabled: entry.attentionUnavailable,
+        type: 'checkbox', className: 'dwb-og-check', checked: selected.has(entry.id), disabled: !selectable.has(entry.id),
         'aria-label': entry.displayTitle, tabIndex: -1,
         onClick: (event) => { event.stopPropagation() },
         onChange: () => { toggle(entry.id); setBatchFailed(undefined) },
@@ -8673,7 +7627,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dwb-og-bar' },
           h('h4', null, t('organize.page.manage')),
           h('span', { className: 'dwb-og-grow' }),
-          h(ui.Button, { variant: 'primary', size: 'sm', onClick: () => { setManaging(false) } }, t('organize.page.manageDone'))),
+          h(ui.Button, { variant: 'primary', size: 'sm', disabled: finishing, onClick: finishManage }, t('organize.page.manageDone'))),
         h('div', { className: 'dwb-og-manage-rows' }, state.labels.map(label => h('div', { key: label.id, className: 'dwb-og-manage-row' },
           h(OrganizeDot, { color: ORGANIZE_LABEL_COLORS[label.id] }),
           h('input', {
@@ -8686,12 +7640,15 @@ window.__ModuleLoader__.load({
               setDrafts(current => ({ ...current, [label.id]: { ...(nameProblems[label.id] === 'organize.page.nameChanged' ? latest : current[label.id] ?? latest), value } }))
               setNameProblems(current => ({ ...current, [label.id]: undefined }))
             },
-            onBlur: (event) => { void rename(label.id, event.target.value) },
+            readOnly: finishing,
+            'aria-invalid': nameProblems[label.id] !== undefined || undefined,
+            'aria-describedby': nameProblems[label.id] === undefined ? undefined : 'dwb-og-problem-' + label.id,
+            onBlur: () => { void rename(label.id) },
             onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); event.target.blur() } },
           }),
           h('span', { className: 'dwb-og-manage-count' }, t('organize.page.manageCount', { n: String(counts[label.id]) })),
           nameProblems[label.id] === undefined ? null
-            : h('span', { className: 'dwb-og-manage-problem', role: 'alert' }, typeof nameProblems[label.id] === 'string'
+            : h('span', { className: 'dwb-og-manage-problem', id: 'dwb-og-problem-' + label.id, role: 'alert' }, typeof nameProblems[label.id] === 'string'
               ? t(nameProblems[label.id])
               : t('organize.page.writeFailed', nameProblems[label.id]))))),
         h('p', { className: 'dwb-og-hint' }, t('organize.page.manageHint'))) : null,
@@ -8712,9 +7669,9 @@ window.__ModuleLoader__.load({
           : null) : null,
       selected.size > 0 && !managing ? h('div', { className: 'dwb-og-batch' },
         h('input', {
-          type: 'checkbox', className: 'dwb-og-check', checked: visible.every(entry => selected.has(entry.id)),
+          type: 'checkbox', className: 'dwb-og-check', checked: selectable.size === selected.size,
           'aria-label': t('organize.selectAll'),
-          onChange: (event) => { setSelected(event.target.checked ? new Set(visible.map(entry => entry.id)) : new Set()) },
+          onChange: (event) => { setSelected(event.target.checked ? new Set(selectable) : new Set()) },
         }),
         h('span', null, t('organize.page.selected', { n: String(selected.size) })),
         h('span', { className: 'dwb-og-grow' }),
@@ -8757,9 +7714,6 @@ window.__ModuleLoader__.load({
   /** 本模块自己的样式（style.js 是共用文件，别的分支同时在改，不往里加）。 */
   const ORGANIZE_CSS = `
   .dwb-og-dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}
-  .dwb-og-dot-unread{background:var(--dsw-alias-state-success-primary)}
-  .dwb-og-dot-warning{background:var(--dsw-alias-state-warn-primary)}
-  .dwb-og-dot-error{background:var(--dsw-alias-state-error-primary)}
   .dwb-og-micon{display:inline-flex;align-items:center;gap:1px}
   .dwb-og-lead{display:inline-flex;width:16px;height:20px;align-items:center;justify-content:center}
   .dwb-og-state-lead{display:inline-flex;width:16px;height:20px;align-items:center;justify-content:center}
@@ -8875,10 +7829,13 @@ window.__ModuleLoader__.load({
       target: 'session',
       // 排在官方「分叉」（300）后面、「复制 Session ID」（450）前面；标签或语言变了重算。
       order: 320,
-      observe: () => [store, ctx.locale, ...(officialStatus === undefined ? [] : [officialStatus, officialStatus.readingReady])],
+      observe: () => [store, ctx.locale],
       resolve: ({ sessionId }) => organizeMenuActions(
         store.getSnapshot().state, organizeT, sessionId,
-        op => { void store.apply(op) },
+        async op => {
+          const result = await store.apply(op)
+          if (!result.ok) throw new Error(organizeFailureText(app.t, result))
+        },
       ),
     }), '@miint-sunny/dsh-workbench/organize: session menu'))
     keep(ctx.effect(() => ctx.slots.inject('contextMenu.icon', function* () {
@@ -8896,50 +7853,57 @@ window.__ModuleLoader__.load({
         (props) => h(ui.IconCloseOutlineRegular, props))
     }), '@miint-sunny/dsh-workbench/organize: menu icons'))
     keep(ctx.effect(() => ctx.slots.inject('sidebar.session.row.leading', () => ctx.slots.register(
-      { name: 'sidebar.session.row.leading', id: 'dsh-workbench-organize', order: 50, locale: 'dsh-session-desk' },
+      { name: 'sidebar.session.row.leading', id: 'dsh-workbench-organize', order: 50, locale: PACKAGE_NAME },
       OrganizeRowDot)), '@miint-sunny/dsh-workbench/organize: row dot'))
     keep(ctx.effect(() => ctx.slots.inject('sidebar.session.row.hover', () => ctx.slots.register(
-      { name: 'sidebar.session.row.hover', id: 'dsh-workbench-organize', order: 50, locale: 'dsh-session-desk' },
+      { name: 'sidebar.session.row.hover', id: 'dsh-workbench-organize', order: 50, locale: PACKAGE_NAME },
       OrganizeRowHover)), '@miint-sunny/dsh-workbench/organize: row hover'))
     keep(ctx.effect(() => ctx.slots.inject('sidebar.workspaces.session.row.action', () => ctx.slots.register(
-      { name: 'sidebar.workspaces.session.row.action', id: 'dsh-workbench-organize-status', order: 50, locale: 'dsh-session-desk' },
+      { name: 'sidebar.workspaces.session.row.action', id: 'dsh-workbench-organize-status', order: 50, locale: PACKAGE_NAME },
       OrganizeRowStateMarker)), '@miint-sunny/dsh-workbench/organize: row state marker'))
     keep(ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
-      { name: 'sidebar.panellist', id: ORGANIZE_PANEL_ID, order: 20, locale: 'dsh-session-desk', label: () => organizeT('organize.panel') },
+      { name: 'sidebar.panellist', id: ORGANIZE_PANEL_ID, order: 20, locale: PACKAGE_NAME, label: () => organizeT('organize.panel') },
       OrganizePanelIcon)), '@miint-sunny/dsh-workbench/organize: panel button'))
     keep(ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register(
-      { name: 'main', key: ORGANIZE_PANEL_ID, locale: 'dsh-session-desk' },
+      { name: 'main', key: ORGANIZE_PANEL_ID, locale: PACKAGE_NAME },
       OrganizePage)), '@miint-sunny/dsh-workbench/organize: sessions page'))
     keep(ctx.effect(() => ctx.on('connection/reset', refetch), '@miint-sunny/dsh-workbench/organize: refetch on reconnect'))
-    // Running and unread already come from the official stores. Refresh the workbench projection when a turn or actionable status changes.
-    const statusRefreshKey = () => {
-      const list = ctx.sessions.list.getSnapshot()
-      const sessions = Object.values(list.byId ?? {}).map(item => [item.id, item.blank]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
-      const statuses = officialStatus === undefined ? [] : [...officialStatus.getSnapshot()]
-        .map(([id, value]) => [id, value.pendingInteraction?.kind, value.completionFailed])
-        .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
-      return JSON.stringify({ sessions, archived: ctx.workspaces?.list?.getSnapshot?.().archivedSessionIds ?? [], statuses })
-    }
-    let lastStatusRefreshKey = statusRefreshKey()
-    const runningSessionIds = () => {
-      const running = new Set(Object.values(ctx.sessions.list.getSnapshot().byId ?? [])
-        .filter(entry => entry.running === true).map(entry => entry.id))
-      if (officialStatus !== undefined) {
-        for (const [id, value] of officialStatus.getSnapshot()) {
-          if (value.running === true) running.add(id)
+    // 官方快照不可变。只比较影响补读的字段，避免每条通知都给整张表排序、序列化。
+    const facts = () => ({
+      list: ctx.sessions.list.getSnapshot(),
+      statuses: officialStatus?.getSnapshot() ?? new Map(),
+      archived: ctx.workspaces?.list?.getSnapshot?.().archivedSessionIds ?? [],
+    })
+    const running = (snapshot, id) => snapshot.list.byId?.[id]?.running || snapshot.statuses.get(id)?.running
+    const cardsOf = (list, id) => list.projectionsBySession?.[id]?.values?.workbenchSessionCards?.cards
+    const changed = (before, after) => {
+      if (before.archived !== after.archived && (before.archived.length !== after.archived.length
+        || after.archived.some((id, i) => id !== before.archived[i]))) return true
+      if (before.list !== after.list) {
+        const old = before.list.byId ?? {}, rows = after.list.byId ?? {}
+        if (Object.keys(old).length !== Object.keys(rows).length) return true
+        for (const id in rows) {
+          if (!old[id] || old[id].blank !== rows[id].blank || (running(before, id) && !running(after, id))) return true
+          const left = cardsOf(before.list, id), right = cardsOf(after.list, id)
+          if (left !== right && (left?.length !== right?.length || left?.some((card, i) =>
+            card.id !== right[i].id || card.state !== right[i].state))) return true
         }
       }
-      return running
+      if (before.statuses !== after.statuses) {
+        if (before.statuses.size !== after.statuses.size) return true
+        for (const [id, status] of after.statuses) {
+          const old = before.statuses.get(id)
+          if (!old || old.pendingInteraction?.kind !== status.pendingInteraction?.kind || old.completionFailed !== status.completionFailed
+            || (running(before, id) && !running(after, id))) return true
+        }
+      }
+      return false
     }
-    let previouslyRunning = runningSessionIds()
+    let previous = facts()
     const scheduleStatusRefresh = () => {
-      const key = statusRefreshKey()
-      const currentlyRunning = runningSessionIds()
-      const turnEnded = [...previouslyRunning].some(id => !currentlyRunning.has(id))
-      previouslyRunning = currentlyRunning
-      if (key === lastStatusRefreshKey && !turnEnded) return
-      lastStatusRefreshKey = key
-      statusStore.scheduleRefresh()
+      const current = facts()
+      if (changed(previous, current)) statusStore.scheduleRefresh()
+      previous = current
     }
     // 读取完成时也核对一次，覆盖快照已变、订阅通知尚未送达的情况。
     keep(statusStore.subscribe(scheduleStatusRefresh))
@@ -8958,7 +7922,7 @@ window.__ModuleLoader__.load({
         'desktop:windows': { code: 'KeyU', modifiers: ['primary', 'alt'] },
       },
       regions: ['page', 'editable'], modals: [],
-      resolve: organizeUnreadResolve(ctx, officialStatus),
+      resolve: organizeUnreadResolve(ctx, officialStatus, app.t),
     }), '@miint-sunny/dsh-workbench/organize: shortcut'))
     keep(mountOrganizeFocusReload(reload))
     reload()
@@ -8973,11 +7937,13 @@ window.__ModuleLoader__.load({
     }
   }
 
+  defineFeature('organize', { inject: ORGANIZE_INJECT, zh: ORGANIZE_ZH, en: ORGANIZE_EN, mount: applyOrganize })
+
   // ---- src/client/checkpoints.js ----
   /**
-   * 回到某条消息之前（dsh-workbench/checkpoints 的网页部分，计划第 10 项，第四批样稿 A–I）。
-   * 宿主端（lib/checkpoints*.js）在每个顶层轮次开始前存工作区检查点；这里只走接口文档
-   * docs/plans/2026-11-06-检查点接口.md 里的路由（/api/dsh-workbench.checkpoints.*）。
+   * 回到某条消息之前（dsh-workbench/checkpoints 的网页部分）。
+   * 宿主端（lib/checkpoints*.js）在每个顶层轮次开始前存工作区检查点；这里只走它的路由
+   * （/api/dsh-workbench.checkpoints.*）。
    *
    * 两个入口共用一个弹窗：回答下方的图标排（conversation.chat.assistant-actions，order 30，
    * 排在「重新生成」「编辑消息」的 20 后面）多一个时钟图标；没有最终回答的已结束轮次
@@ -8999,7 +7965,7 @@ window.__ModuleLoader__.load({
   /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重；0.2.2-rc.1 的 app.asar 里核实过）。 */
   const CHECKPOINTS_INJECT = ['sessions', 'uiWorkspace', 'uiSession', 'remote.agentPresets']
 
-  /** 本功能的中文界面文字；键以 `checkpoints.` 开头，原话照第四批样稿。 */
+  /** 本功能的中文界面文字；键以 `checkpoints.` 开头。 */
   const CHECKPOINTS_ZH = {
     'checkpoints.action': '回到这一轮开始前',
     'checkpoints.reason.running': '会话进行中，结束后才能回到这一轮开始前',
@@ -9016,6 +7982,7 @@ window.__ModuleLoader__.load({
     'checkpoints.reason.noUndo': '没有可撤销的恢复',
     'checkpoints.reason.unavailable': '检查点暂不可用：{reason}',
     'checkpoints.reason.rootUnverified': '无法确认保存检查点时的工作目录，不能恢复文件',
+    'checkpoints.reason.contentFilter': '仓库使用内容过滤器，无法从此检查点恢复文件。',
     'checkpoints.reason.forkOnly': '缺少可靠的目录记录，不能恢复文件。可以只分叉会话，文件保持不变。',
     'checkpoints.reason.forkDirectory': '无法在同一目录恢复文件并分叉会话，请重新预览后分别操作',
     'checkpoints.reason.currentUnverified': '无法确认当前工作目录，请重新打开会话后重试',
@@ -9165,6 +8132,7 @@ window.__ModuleLoader__.load({
     'checkpoints.reason.noUndo': 'There is no restore to undo',
     'checkpoints.reason.unavailable': 'Checkpoints are unavailable: {reason}',
     'checkpoints.reason.rootUnverified': 'Files cannot be restored because the checkpoint directory cannot be verified',
+    'checkpoints.reason.contentFilter': 'Files cannot be restored from this checkpoint while the repository uses content filters.',
     'checkpoints.reason.forkOnly': 'The directory history is incomplete. Files cannot be restored. You can fork the session without changing files.',
     'checkpoints.reason.forkDirectory': 'Cannot restore files and fork the session in the same directory. Preview again and use the separate actions',
     'checkpoints.reason.currentUnverified': 'Cannot verify the current working directory. Reopen the session and try again',
@@ -9385,7 +8353,7 @@ window.__ModuleLoader__.load({
     return ''
   }
 
-  /** 弹窗副标题里提问最多显示的字数（样稿：「这一轮提问的前 30 个字」）。 */
+  /** 弹窗副标题里提问最多显示的字数（「这一轮提问的前 30 个字」）。 */
   const CHECKPOINTS_QUESTION_CHARS = 30
 
   /**
@@ -9413,7 +8381,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 这一轮能不能回到开始前。输入是 list 的回答（eligible、full、entries、undo）加会话状态和
-   * 这一轮的坐标。轮次本身的原因先于环境原因（样稿 H：先「没有检查点」后「会话进行中」）：
+   * 这一轮的坐标。轮次本身的原因先于环境原因（先「没有检查点」后「会话进行中」）：
    * 等会话结束也救不了前者，提示要写救不了的那一个。full 只影响没有记录的新轮次（轮次号
    * 大于最后一条记录，或一条记录都没有），原因写成 'full'；expired 是弹窗里 preview 核对出
    * 已失效的轮次。undo 不影响入口（撤销那一行在弹窗里）。纯函数。
@@ -9453,7 +8421,7 @@ window.__ModuleLoader__.load({
     return checkpointAvailability({ ...listState.value, running, turn, seq, expired: listState.expired })
   }
 
-  /** 原因 → 词条键（接口文档的 reason 表；not-eligible 和 no-checkpoint 同一句）。 */
+  /** 原因 → 词条键（not-eligible 和 no-checkpoint 同一句）。 */
   const CHECKPOINTS_REASON_KEYS = {
     running: 'checkpoints.reason.running',
     'no-checkpoint': 'checkpoints.reason.noCheckpoint',
@@ -9464,6 +8432,7 @@ window.__ModuleLoader__.load({
     'preview-changed': 'checkpoints.reason.previewChanged',
     'fork-directory': 'checkpoints.reason.forkDirectory',
     'root-unverified': 'checkpoints.reason.rootUnverified',
+    'content-filter': 'checkpoints.reason.contentFilter',
     'current-unverified': 'checkpoints.reason.currentUnverified',
     busy: 'checkpoints.reason.busy',
     'undo-stale': 'checkpoints.reason.undoStale',
@@ -9562,7 +8531,7 @@ window.__ModuleLoader__.load({
   // ---------- 纯函数：弹窗里的文字 ----------
 
   /**
-   * 三种做法（样稿 C）：标题、说明和要不要分叉、要不要恢复文件。纯函数，文字由调用方过词典。
+   * 三种做法：标题、说明和要不要分叉、要不要恢复文件。纯函数，文字由调用方过词典。
    * @returns {{id: 'files' | 'fork' | 'both', label: string, hint: string, forks: boolean, restoresFiles: boolean}[]} 选项，按显示顺序。
    */
   function restoreOptions() {
@@ -9574,7 +8543,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 主按钮的文字（样稿 C：「恢复文件」「分叉会话」「恢复文件并分叉会话」）。纯函数。
+   * 主按钮的文字（「恢复文件」「分叉会话」「恢复文件并分叉会话」）。纯函数。
    * @param {'files' | 'fork' | 'both'} option 选中的做法。
    * @returns {string} 词条键。
    */
@@ -9633,7 +8602,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 文件列表的表头（样稿 C、I）：会变的文件总数（含不能恢复的那几条，样稿 I 的「会变的 3 个
+   * 文件列表的表头：会变的文件总数（含不能恢复的那几条，「会变的 3 个
    * 文件」）、列出的行数合计、没列出来的条数。只列了前 50 条（truncated）时合计只覆盖列出来的，
    * 不准，所以不显示合计。纯函数。
    * @param {{files: object[], total: number, truncated: boolean}} preview preview 的回答。
@@ -9676,7 +8645,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 文件列表下面的说明句（样稿 C、F、I）：git 仓库写范围（会话目录不是仓库根时带上仓库名和
+   * 文件列表下面的说明句：git 仓库写范围（会话目录不是仓库根时带上仓库名和
    * 会话目录），不在 git 里写只记文件工具改过的文件；notes 里的 'gitignore-changed'、
    * 'lfs-or-filters' 各一句，不认识的忽略。纯函数。
    * @param {{kind: string, root: string, cwdInside: boolean, notes?: string[]}} preview preview 的回答。
@@ -9716,7 +8685,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 弹窗最上面的撤销那一行（样稿 E：「你在 21:07 恢复过一次，撤销」）：今天写时分，昨天写
+   * 弹窗最上面的撤销那一行（「你在 21:07 恢复过一次，撤销」）：今天写时分，昨天写
    * 「昨天」，更早写月日（检查点默认留 14 天，撤销点可能是几天前的）。按本地时区。纯函数。
    * @param {{time: number, turn?: number} | null | undefined} undo list 的 undo。
    * @param {number} now 现在的毫秒时间戳（测试注入）。
@@ -9734,7 +8703,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 恢复或撤销结果的那一句（样稿 E、F）。撤销成功只写「已撤销。」：撤销有没写回的项时宿主答失败，弹窗走失败视图。纯函数。
+   * 恢复或撤销结果的那一句。撤销成功只写「已撤销。」：撤销有没写回的项时宿主答失败，弹窗走失败视图。纯函数。
    * @param {{restored: number, skipped: object[]}} result restore、undo 的回答。
    * @param {'restore' | 'undo'} kind 哪一种结果。
    * @returns {{key: string, params: Record<string, string>}} 词条和参数。
@@ -9752,7 +8721,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 分叉成功后新会话输入框上方那一行提示（样稿 G）。恢复后的状态没记全（afterIncomplete）时整句后面
+   * 分叉成功后新会话输入框上方那一行提示。恢复后的状态没记全（afterIncomplete）时整句后面
    * 接上弹窗里同一句提示：分叉成功弹窗就关了，这是用户唯一看得到的地方。纯函数。
    * @param {number} turn 轮次号。
    * @param {{restored: number, skipped: object[], afterIncomplete?: true} | undefined} restored 先恢复了文件时的结果；只分叉时 undefined。
@@ -9817,7 +8786,7 @@ window.__ModuleLoader__.load({
    */
   function checkpointsConfirmTask(state) {
     const choice = state?.choice
-    if (state?.error?.reason === 'root-unverified') {
+    if (state?.error?.reason === 'root-unverified' || state?.error?.reason === 'content-filter') {
       return state.error.step !== 'undo' && state.forkAllowed ? 'fork' : undefined
     }
     if (choice === 'both' && !checkpointsCanCombine(state.preview)) return undefined
@@ -9852,7 +8821,8 @@ window.__ModuleLoader__.load({
     const { phase } = state ?? {}
     if (phase === 'done') return state.restored?.undoId !== undefined && state.undone === undefined
     if (phase === 'loading' || phase === 'ready') return true
-    return phase === 'error' && (state.error?.step === 'preview' || state.error?.step === 'undo' || state.error?.undoId !== undefined)
+    return phase === 'error' && (state.error?.step === 'preview' || state.error?.step === 'undo' ||
+      state.error?.reason === 'content-filter' || state.error?.undoId !== undefined)
   }
 
   /**
@@ -9869,7 +8839,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 弹窗的状态机（样稿 C–I）。状态：closed、loading（正在算会变的文件）、ready、working、
+   * 弹窗的状态机。状态：closed、loading（正在算会变的文件）、ready、working、
    * done（只恢复文件的结果、撤销的结果）、error。异步结果（previewed、previewFailed、
    * succeeded、failed、undone）带打开时的 token，和当前的对不上就丢掉（关了又开时旧请求的
    * 回答）。working 时不响应关闭：宿主正在改文件，和 DSH 自己的弹窗一样等它做完。纯函数。
@@ -9972,9 +8942,12 @@ window.__ModuleLoader__.load({
       return body
     }
 
-    if (state.error?.reason === 'root-unverified' && state.error.step !== 'undo') {
-      const key = state.forkAllowed ? 'checkpoints.reason.forkOnly' : 'checkpoints.reason.rootUnverified'
-      view.body.push({ kind: 'result', tone: 'error', text: { key } })
+    const filtered = state.error?.reason === 'content-filter'
+    if ((filtered || state.error?.reason === 'root-unverified') && state.error.step !== 'undo') {
+      const line = filtered && undoLine(undo, now)
+      if (line) view.undoLine = { text: line, disabled: false, working: false }
+      const text = !filtered && state.forkAllowed ? { key: 'checkpoints.reason.forkOnly' } : checkpointsReasonText(state.error)
+      view.body.push({ kind: 'result', tone: 'error', text })
       view.buttons.push(button('cancel', 'checkpoints.button.cancel', state.forkAllowed ? 'ghost' : 'primary', 'close'))
       if (state.forkAllowed) view.buttons.push(button('primary', 'checkpoints.button.fork', 'primary', 'confirm'))
       return view
@@ -10100,7 +9073,7 @@ window.__ModuleLoader__.load({
   /** list 的缓存时长（毫秒）：同一个会话 5 秒内不重读。 */
   const CHECKPOINTS_LIST_TTL_MS = 5000
 
-  /** 路由前缀（和 DSH 网页端同源，带登录 cookie；接口文档的路由表）。 */
+  /** 路由前缀（和 DSH 网页端同源，带登录 cookie）。 */
   const CHECKPOINTS_ROUTE = 'api/dsh-workbench.checkpoints.'
 
   /** 异常的文字。 */
@@ -10161,7 +9134,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 失败回答里的数据字段（接口文档「失败的 reason」）：核过类型才留，类型不对的丢掉。errorCode、errorParams 是
+   * 失败回答里的数据字段：核过类型才留，类型不对的丢掉。errorCode、errorParams 是
    * 原因的错误码和参数，detail 是网页端记下的原文，cwd 是 not-in-repo 的工作目录；operation 是 'restore' 或 'undo' 时才和 changed 一起留，changed 是数组
    * 时只留字符串，不是数组（宿主答 null，不知道改了哪些）时为 null；撤销做了一部分时的 restored、skipped
    * 照 restore 的成功回答核；undoPointError 是撤销没做完时撤销进度没存上的错误码和参数。
@@ -10195,7 +9168,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 客户端的数据层：宿主是真身，这里是缓存加订阅。所有调用的失败统一成 { ok: false, reason,
-   * message } 加回答里的数据字段（checkpointsFailureData；接口文档的 reason 表）：fetch 抛错是
+   * message } 加回答里的数据字段（checkpointsFailureData）：fetch 抛错是
    * 'disconnected'，回答不是接口里的样子是 'failed'，HTTP 状态码同时记进 message 和 detail。
    * message 只供排查，界面上的句子由 checkpointsReasonText 写。list 每个会话缓存 5 秒；invalidate 作废（不清掉上一份，
    * 入口照旧显示），有入口挂着的会话马上重读，作废前发出的请求的回答丢掉（可能早于恢复）。
@@ -10379,16 +9352,21 @@ window.__ModuleLoader__.load({
 
   /**
    * 分叉出新会话、切过去、清掉继承来的排队消息，不重发（输入框留空），在新会话的输入框上方
-   * 提示（样稿 G）。依赖全部注入，测试用假的。分叉失败（fork、持有子会话、等它就绪）抛出，
+   * 提示。依赖全部注入，测试用假的。分叉失败（fork、持有子会话、等它就绪）抛出，
    * 调用方写在弹窗里；排队消息清不掉不抛：子会话已经打开，在它的输入框上方报错。
    * @param {object} deps 依赖：fork、using、openSession、inputFor、t、warn；可选 inboxWaitMs。
-   * @param {{sessionId: string, atSeq: number, turn: number, restored?: {restored: number, skipped: object[], afterIncomplete?: true}}} request 源会话、分叉点、轮次号（提示里用）、先恢复了文件时的结果。
+   * @param {{sessionId: string, atSeq: number, turn: number, childId?: string, onCreated?: (id: string) => void, restored?: {restored: number, skipped: object[], afterIncomplete?: true}}} request 源会话、分叉点、轮次号、重试时沿用的子会话、创建回调和恢复结果。
    * @returns {Promise<{outcome: 'forked' | 'queue-failed', childId: string}>} 结局。
    * @throws {Error} 分叉失败时。
    */
   async function checkpointsForkSession(deps, request) {
-    const childId = request.childId ?? await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
-    request.onCreated?.(childId)
+    let childId = request.childId
+    if (childId === undefined) {
+      // 子会话创建后，挂接工作区或更新标题仍可能失败。创建时就记下 ID 供重试。
+      const onCreated = id => { childId = id; request.onCreated?.(id) }
+      const created = await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true, onCreated })
+      if (childId === undefined) onCreated(created)
+    }
     return deps.using(childId, { source: 'workbenchCheckpoints' }, async reference => {
       await reference.ready
       deps.openSession(childId)
@@ -10462,7 +9440,7 @@ window.__ModuleLoader__.load({
 
   // ---------- 行配置（宿主是真身） ----------
 
-  /** 配置页里能改的数字（接口文档 config 一节；waitSeconds 不在页上，保存时原样带回去）。 */
+  /** 配置页里能改的数字（waitSeconds 不在页上，保存时原样带回去）。 */
   const CHECKPOINTS_NUMBER_FIELDS = ['keepDays', 'maxStoreMB', 'maxFileMB']
 
   /**
@@ -10605,7 +9583,7 @@ window.__ModuleLoader__.load({
       }))
   }
 
-  /** 弹窗：照 checkpointsDialogView 的描述渲染 ui.Modal（样稿 C–I；ui.Modal 自己 portal 到 body）。 */
+  /** 弹窗：照 checkpointsDialogView 的描述渲染 ui.Modal（ui.Modal 自己 portal 到 body）。 */
   function CheckpointsDialog({ t, dialog, act, dispatch, subtitle, context }) {
     const view = checkpointsDialogView(dialog, context)
     const say = value => checkpointsSay(t, value)
@@ -10677,7 +9655,7 @@ window.__ModuleLoader__.load({
       h('span', null, say(block.text)))
   }
 
-  /** 图标排条目（样稿 A）：从 messageId 找这一轮，找不到不渲染。钩子都在提前返回之前调用。 */
+  /** 图标排条目：从 messageId 找这一轮，找不到不渲染。钩子都在提前返回之前调用。 */
   function CheckpointsAction(props) {
     const { app, api, sessionId, messageId, useChat, useSession, useAccess, useSessions } = props
     const target = useChat(snapshot => checkpointsTurnOf(snapshot, messageId), checkpointsSameTarget)
@@ -10690,7 +9668,7 @@ window.__ModuleLoader__.load({
     return h(CheckpointsEntry, { app, api, variant: 'icon', sessionId, target, question, running, forkAllowed, cwd })
   }
 
-  /** 轮次末尾的小按钮（样稿 B）：只给图标排不出现的已结束轮次；侧边对话不存检查点，不显示。钩子都在提前返回之前调用。 */
+  /** 轮次末尾的小按钮：只给图标排不出现的已结束轮次；侧边对话不存检查点，不显示。钩子都在提前返回之前调用。 */
   function CheckpointsTail(props) {
     const { app, api, sessionId, turn, useChat, useSession, useAccess, useSessions } = props
     const target = checkpointsTailTarget(turn)
@@ -10704,7 +9682,7 @@ window.__ModuleLoader__.load({
       h(CheckpointsEntry, { app, api, variant: 'button', sessionId, target, question, running, forkAllowed, cwd }))
   }
 
-  /** 行配置页（样稿「插件页和配置」）：保留天数、每个会话最多占用、每个文件最多保存（接口文档 config 一节后加的 maxFileMB）、不保存这些预设的会话。 */
+  /** 行配置页：保留天数、每个会话最多占用、每个文件最多保存（maxFileMB）、不保存这些预设的会话。 */
   function CheckpointsConfigPage({ app, api }) {
     const t = app.t
     const [loaded, setLoaded] = useState(undefined)
@@ -10863,18 +9841,13 @@ window.__ModuleLoader__.load({
     const keep = (dispose) => { disposers.push(dispose) }
     keep(ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register(
       // 排在「重新生成」「编辑消息」（rerun，order 20）后面；官方点赞点踩是 10。
-      { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-checkpoints', order: 30, locale: 'dsh-session-desk' },
+      { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-checkpoints', order: 30, locale: PACKAGE_NAME },
       (props) => h(CheckpointsAction, { app, api, ...props }))))
     keep(ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
       // 排在官方交付物、计划、日程、动作卡片（0、20）和收尾框（20）后面。
-      { name: 'conversation.chat.turnTail', id: 'dsh-workbench-checkpoints', order: 90, locale: 'dsh-session-desk' },
+      { name: 'conversation.chat.turnTail', id: 'dsh-workbench-checkpoints', order: 90, locale: PACKAGE_NAME },
       (props) => h(CheckpointsTail, { app, api, ...props }))))
-    // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
-    for (const key of ['dsh-session-desk#dsh-workbench-checkpoints', 'dsh-desks#dsh-workbench-checkpoints']) {
-      keep(ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-        { name: 'plugins.row.config', key, locale: 'dsh-session-desk' },
-        (props) => h(CheckpointsConfigEntry, { app, api, ...props }))))
-    }
+    for (const dispose of registerRowConfig(ctx, 'checkpoints', (props) => h(CheckpointsConfigEntry, { app, api, ...props }))) keep(dispose)
     keep(ctx.effect(() => ctx.on('connection/reset', () => { api.invalidate() }), '@miint-sunny/dsh-workbench/checkpoints: refetch on reconnect'))
     keep(mountCheckpointsFocusReload(() => { api.invalidate() }))
     keep(ctx.effect(() => startCheckpointsRunWatcher({
@@ -10887,1880 +9860,7 @@ window.__ModuleLoader__.load({
     }
   }
 
-  // ---- src/client/controls.js ----
-  /** 设置页同款下拉菜单，选择后恢复触发按钮焦点。触发按钮的读屏名称是设置名加当前选的值。 */
-  function WorkbenchSelect({ label, value, options, onChange, disabled = false }) {
-    const [open, setOpen] = useState(false)
-    const id = React.useId()
-    const valueId = `${id}-value`
-    return h(
-      'div',
-      { className: 'dwb-select-field' },
-      h('span', { id }, label),
-      h(ui.Menu, {
-        open: open && !disabled,
-        onClose: () => setOpen(false),
-        items: options,
-        selectedId: value,
-        onSelect: (next) => {
-          onChange(next)
-          setOpen(false)
-        },
-        portal: true,
-        autoFocus: true,
-        minWidthFromAnchor: true,
-        anchor: h(
-          'button',
-          {
-            type: 'button',
-            className: 'dwb-select-trigger',
-            'aria-labelledby': `${id} ${valueId}`,
-            'aria-haspopup': 'menu',
-            'aria-expanded': open && !disabled,
-            disabled,
-            onClick: () => setOpen((current) => !current),
-          },
-          h('span', { id: valueId }, options.find((option) => option.id === value)?.label ?? value),
-          h(ui.IconChevronDownOutlineRegular, { size: 16 }),
-        ),
-      }),
-    )
-  }
-
-  /** 复用对话日期模板；记录列表保留月日，时间与对话一样使用 24 小时制。 */
-  function workbenchClock(time, t, now = Date.now()) {
-    const date = new Date(time)
-    const params = { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() }
-    const day = t(
-      date.getFullYear() === new Date(now).getFullYear() ? 'clock.md' : 'clock.ymd',
-      params,
-    )
-    const clock = [date.getHours(), date.getMinutes()]
-      .map((value) => String(value).padStart(2, '0'))
-      .join(':')
-    return `${day} ${clock}`
-  }
-
-  /** 使用官方折叠行；Escape 收起当前区块并把焦点放回标题。 */
-  function WorkbenchDisclosure({ title, children, ...props }) {
-    const [open, setOpen] = useState(false)
-    const root = useRef(null)
-    return h(
-      'div',
-      {
-        ref: root,
-        onKeyDown: (event) => {
-          if (event.key !== 'Escape' || !open) return
-          event.stopPropagation()
-          setOpen(false)
-          root.current?.querySelector('[data-disclosure-row]')?.focus()
-        },
-      },
-      h(
-        ui.DisclosureRow,
-        {
-          ...props,
-          title,
-          icon: h(ui.IconChevronRightOutlineRegular, { size: 14 }),
-          open,
-          expandable: true,
-          expandOnRowClick: true,
-          onToggle: () => setOpen((current) => !current),
-        },
-        children,
-      ),
-    )
-  }
-
-  /**
-   * 工具行折叠时标题后面的部分，照 DSH 自己的工具行（rc.3 的 ToolRow、TeamCommandRow）：先一个读屏不念的
-   * 分隔点，再接摘要，摘要过长时省略号截断。摘要为空时整段不出，标题后面也不留分隔点。
-   * @param {unknown} summary 摘要：文字或元素。
-   * @param {{error?: boolean, suffix?: unknown}} [options] error 为真时摘要用出错的颜色；suffix 是摘要后面
-   *   不参与截断的元素（例如「打开」按钮）。
-   * @returns {unknown} 交给 ui.DisclosureRow 的 collapsedContent；摘要为空时是 undefined。
-   */
-  function toolRowSummary(summary, { error = false, suffix } = {}) {
-    if (summary === undefined || summary === null || summary === '') return undefined
-    return h(Fragment, null,
-      h('span', { className: 'dwb-row-sep', 'data-shimmer-decoration': true, 'aria-hidden': true }),
-      h('span', { className: 'dwb-row-summary', 'data-error': error ? '' : undefined }, summary),
-      suffix === undefined ? null : h('span', { className: 'dwb-row-suffix' }, suffix))
-  }
-
-  // ---- src/client/command-palette-model.js ----
-  /** Build a directory without retaining or opening any session. */
-  function paletteItems({
-    commands = [],
-    sessions = [],
-    archivedIds = [],
-    actions = [],
-    rightEntries = [],
-    panels = [],
-    hasSession = true,
-  }) {
-    const archived = new Set(archivedIds)
-    return [
-      ...(hasSession ? commands : []).map((row) => ({
-        id: `command:${row.name}`,
-        kind: 'command',
-        name: row.name,
-        label: row.label ?? `/${row.name}`,
-        detail: row.description ?? '',
-      })),
-      ...sessions
-        .filter((row) => row.origin !== 'subagent' && row.origin !== 'side' && !row.blank && !archived.has(row.id))
-        .map((row) => ({
-          id: `session:${row.id}`,
-          kind: 'session',
-          name: row.id,
-          label: row.displayTitle,
-          updatedAt: row.updatedAt ?? 0,
-          status: row.status,
-          detail: (row.cwd ?? '')
-            .replace(/[/\\]+$/, '')
-            .split(/[/\\]/)
-            .at(-1),
-          search: row.cwd ?? '',
-        })),
-      ...actions
-        .filter((row) => hasSession || !row.requiresSession)
-        .map((row) => ({
-          ...row,
-          id: `action:${row.id}`,
-          name: row.id,
-          kind: 'action',
-          detail: row.detail ?? '',
-        })),
-      ...(hasSession ? rightEntries : []).map((row) => ({
-        ...row,
-        id: `right:${row.providerId}:${row.id}`,
-        kind: 'right',
-        name: row.kind,
-        detail: row.detail ?? '',
-      })),
-      ...panels.map((row) => ({
-        ...row,
-        id: `panel:${row.id}`,
-        kind: 'panel',
-        name: row.id,
-        detail: row.detail ?? '',
-      })),
-    ]
-  }
-
-  const PALETTE_GROUP_ORDER = ['session', 'action', 'right', 'panel', 'command']
-  const PALETTE_FILTERS = ['all', 'session', 'action', 'interface', 'command', 'shortcut']
-
-  /**
-   * The shortcut tab lists every command, then the read-only fixed keys. Held modifiers narrow to the rows
-   * that use them; a pressed combination narrows to its matches.
-   */
-  function paletteShortcutItems(catalog, fixed, captured, held) {
-    const rows = [
-      ...catalog.map((shortcut) => ({ shortcut, fixed: false })),
-      ...fixed.map((shortcut) => ({ shortcut, fixed: true })),
-    ]
-    if (held) return rows.filter(({ shortcut }) => held.every((key) => shortcut.keys?.includes(key))).map(paletteShortcutRow)
-    if (!captured) return rows.map(paletteShortcutRow)
-    const conflicts = new Set(captured.conflicts)
-    return rows.filter(({ shortcut }) => conflicts.has(shortcut.id)).map(paletteShortcutRow)
-  }
-
-  /** Commands a text search in the overview can also run: those not already listed as an action or a sidebar entry. */
-  function paletteSearchableCommands(catalog, items) {
-    const listed = new Set(items.flatMap((row) => (row.shortcut ? [row.shortcut.id] : [])))
-    return catalog.filter((row) => !listed.has(row.id)).map((shortcut) => paletteShortcutRow({ shortcut, fixed: false }))
-  }
-
-  function paletteShortcutRow({ shortcut, fixed }) {
-    return { id: `shortcut:${shortcut.id}`, name: shortcut.id, label: shortcut.label,
-      kind: 'shortcut', detail: '', shortcut, fixed }
-  }
-
-  /**
-   * What a key means while the shortcut tab listens for keys. Tab, Enter and the arrows still move through the
-   * list and Esc stops listening. Every other key is a query, and a modifier on its own reports what is held.
-   */
-  function paletteKeyCapture(event) {
-    const { key, code, ctrlKey, altKey, shiftKey, metaKey } = event
-    if (event.isComposing || event.keyCode === 229 || !code || key === 'AltGraph' || key === 'Process') return { type: 'pass' }
-    const modifiers = [ctrlKey && 'control', altKey && 'alt', shiftKey && 'shift', metaKey && 'meta'].filter(Boolean)
-    if (['Control', 'Alt', 'Shift', 'Meta'].includes(key) || /^(Control|Alt|Shift|Meta)(Left|Right)$/u.test(code)) {
-      return { type: 'modifier', modifiers }
-    }
-    if (!ctrlKey && !altKey && !metaKey) {
-      if (key === 'Escape') return { type: 'exit' }
-      if (key === 'Tab' || !shiftKey && ['Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(key)) {
-        return { type: 'pass' }
-      }
-    }
-    return { type: 'binding', binding: { code, modifiers } }
-  }
-
-  /** DSH 0.2.2-rc.1 exposes native menu invocation on the registry. */
-  function paletteShortcutInvocation(shortcuts, id, context) {
-    const registry = shortcuts.registry
-    const owner = typeof shortcuts.invoke === 'function' ? shortcuts : registry
-    const command = registry?.commands?.get?.(id)
-    if (typeof owner?.invoke !== 'function' || owner === registry && !command) return {}
-    if (command) {
-      if (context.modal !== null && !command.modals.includes(context.modal)) return {}
-      const resolution = command.resolve({ ...context, source: 'menu' })
-      if (resolution.status !== 'handled') {
-        return { reason: /^[a-z-]+$/u.test(resolution.reason ?? '') ? undefined : resolution.reason }
-      }
-    }
-    return { run: () => owner.invoke(id, context) }
-  }
-
-  /** The official shortcut window searches aliases and the key combination; rows here match the same way. */
-  function paletteShortcutNames(shortcut) {
-    if (!shortcut) return []
-    const keys = (shortcut.keys ?? []).filter((key) => key !== '+')
-    const aria = shortcut.aria?.replace('Meta', 'Cmd')
-    return [
-      ...(shortcut.aliases ?? []),
-      ...(keys.length ? [keys.join('+'), keys.join('')] : []),
-      ...(aria ? [aria, aria.replaceAll('+', '')] : []),
-    ]
-  }
-
-  function paletteSearchNames(row) {
-    return [row.label, ...(row.kind === 'command' ? [row.name] : []), ...paletteShortcutNames(row.shortcut)].map((value) =>
-      value.toLocaleLowerCase(),
-    )
-  }
-
-  /** Rank names before words, substrings, and explanatory text. */
-  function paletteMatchRank(row, needle) {
-    const names = paletteSearchNames(row)
-    if (names.some((name) => name.startsWith(needle))) return 0
-    if (names.some((name) => name.split(/[\s/\\._:+-]+/).some((word) => word.startsWith(needle))))
-      return 1
-    if (names.some((name) => name.includes(needle))) return 2
-    return `${row.detail} ${row.search ?? ''}`.toLocaleLowerCase().includes(needle) ? 3 : Infinity
-  }
-
-  /** Filter and rank the already loaded directory; a slash always narrows to commands. */
-  function paletteFilter(items, query, kind = 'all') {
-    const slash = kind !== 'shortcut' && query.trimStart().startsWith('/')
-    const needle = (slash ? query.trimStart().slice(1) : query).trim().toLocaleLowerCase()
-    const accepted = slash ? 'command' : kind
-    return items
-      .filter(
-        (row) =>
-          (accepted === 'all' && (needle !== '' || row.kind !== 'shortcut')) ||
-          row.kind === accepted ||
-          (accepted === 'interface' && ['right', 'panel'].includes(row.kind)),
-      )
-      .map((row, index) => ({ row, index, rank: needle ? paletteMatchRank(row, needle) : 0 }))
-      .filter((match) => Number.isFinite(match.rank))
-      .sort(
-        (a, b) =>
-          (kind === 'shortcut' ? Boolean(b.row.shortcut.keys?.length) - Boolean(a.row.shortcut.keys?.length) : 0) ||
-          a.rank - b.rank ||
-          (a.row.kind === 'session' && b.row.kind === 'session'
-            ? b.row.updatedAt - a.row.updatedAt
-            : 0) ||
-          (!needle
-            ? PALETTE_GROUP_ORDER.indexOf(a.row.kind) - PALETTE_GROUP_ORDER.indexOf(b.row.kind)
-            : 0) ||
-          a.index - b.index,
-      )
-      .map((match) => match.row)
-  }
-
-  const PALETTE_GROUP_LIMIT = 5
-  const PALETTE_ROW_HEIGHT = 34
-  const PALETTE_LIST_PADDING = 12
-  const PALETTE_LIST_MAX_HEIGHT = 430
-  const PALETTE_LIST_VIEWPORT_SHARE = 0.52
-
-  /** Rows that fit the result list at this window height. Matches `.dwb-cmd-results`. */
-  function paletteCapacity(windowHeight) {
-    const height = Math.min(windowHeight * PALETTE_LIST_VIEWPORT_SHARE, PALETTE_LIST_MAX_HEIGHT)
-    return Math.floor((height - PALETTE_LIST_PADDING) / PALETTE_ROW_HEIGHT)
-  }
-
-  /** Give unused rows to the first groups that still hide some. A title or a more button costs one row. */
-  function fillPaletteGroups(groups, capacity) {
-    const cost = (group) => 1 + group.items.length + (group.items.length < group.rows.length ? 1 : 0)
-    let spare = capacity - groups.reduce((sum, group) => sum + cost(group), 0)
-    for (const group of groups) {
-      if (spare <= 0) return
-      const hidden = group.rows.length - group.items.length
-      if (hidden === 0) continue
-      const added = Math.min(spare, hidden)
-      group.items = group.rows.slice(0, group.items.length + added)
-      spare += added === hidden ? 1 - added : -added
-    }
-  }
-
-  /**
-   * Exact leading names break ties between groups; each group retains its own ranking and expansion.
-   * Only the overview limits groups; a filter or a slash query shows one kind, so every match is listed.
-   */
-  function paletteGroups(items, query, kind = 'all', expanded = new Set(), capacity = 0) {
-    const groups = new Map()
-    const overview = kind === 'all' && !query.trimStart().startsWith('/')
-    for (const row of paletteFilter(items, query, kind)) {
-      if (!groups.has(row.kind)) groups.set(row.kind, { id: row.kind, rows: [], items: [], total: 0 })
-      const group = groups.get(row.kind)
-      group.total++
-      group.rows.push(row)
-      if (!overview || expanded.has(row.kind) || group.items.length < PALETTE_GROUP_LIMIT) group.items.push(row)
-    }
-    const result = [...groups.values()]
-    const needle = query.trim().replace(/^\//, '').toLocaleLowerCase()
-    if (needle) {
-      result.sort((a, b) =>
-        paletteMatchRank(a.items[0], needle) - paletteMatchRank(b.items[0], needle)
-        || Number(paletteSearchNames(b.items[0]).includes(needle))
-          - Number(paletteSearchNames(a.items[0]).includes(needle)))
-    }
-    fillPaletteGroups(result, result.length === 1 ? Infinity : capacity)
-    return result.map(({ rows: _rows, ...group }) => group)
-  }
-
-  /** Opening an unfiltered palette selects New session without waiting for command discovery. */
-  function paletteDefaultSelection(groups, query, kind) {
-    const rows = groups.flatMap((group) => group.items)
-    if (
-      !query.trim() &&
-      ['all', 'action'].includes(kind) &&
-      rows.some((row) => row.id === 'action:session.new')
-    )
-      return 'action:session.new'
-    return rows[0]?.id
-  }
-
-  /** Own one open directory generation and its optional native recording session. */
-  function createPaletteController(deps) {
-    let state = {
-      open: false,
-      items: [],
-      shortcuts: [],
-      fixed: [],
-      kind: 'all',
-      recording: false,
-      captured: undefined,
-      held: undefined,
-      loading: false,
-      error: false,
-      notice: undefined,
-      noticeDetail: undefined,
-      hasSession: false,
-    }
-    let generation = 0,
-      request,
-      target,
-      commands = [],
-      stopWatching,
-      stopFixed
-    let recordingQueue = Promise.resolve(), recordingRevision = 0
-    const listeners = new Set()
-    const publish = (patch) => {
-      state = { ...state, ...('notice' in patch ? { noticeDetail: undefined } : {}), ...patch }
-      for (const listener of listeners) listener()
-    }
-    const sameTarget = () => {
-      const current = deps.target()
-      return current?.id === target?.id && current?.binding === target?.binding
-    }
-    const entries = () => {
-      const { shortcuts = [], ...source } = deps.entries()
-      return { shortcuts, items: paletteItems({ ...source, commands, hasSession: target !== undefined }) }
-    }
-    const captureBinding = (input) => {
-      if (!state.recording) return
-      try {
-        const { keys, conflicts } = deps.describeBinding(input)
-        publish({ captured: { input, keys, conflicts }, held: undefined, notice: undefined })
-      } catch {
-        publish({ notice: 'shortcutCaptureFailed' })
-      }
-    }
-    /** Keys come from the official formatter: it labels the modifiers of any binding, so the letter is dropped. */
-    const holdModifiers = (modifiers) => {
-      if (!state.recording || !modifiers.length && !state.held) return
-      try {
-        publish({ held: modifiers.length ? deps.describeBinding({ code: 'KeyA', modifiers }).keys.slice(0, -1) : undefined })
-      } catch {
-        publish({ held: undefined })
-      }
-    }
-    const setRecording = (value) => {
-      if (value === state.recording || value && (!state.open || state.kind !== 'shortcut')) return
-      const stamp = ++recordingRevision
-      recordingQueue = recordingQueue.then(() => deps.recording(value)).catch((error) => {
-        deps.recordingError?.(error)
-        if (stamp !== recordingRevision || !state.open) return
-        if (value) setRecording(false)
-        publish({ notice: 'shortcutRecordingFailed' })
-      })
-      publish({ recording: value, captured: undefined, held: undefined, notice: undefined })
-    }
-    const watchFixedShortcuts = (active) => {
-      stopFixed?.()
-      stopFixed = active ? deps.watchFixedShortcuts?.(() => {
-        publish({ fixed: deps.fixedShortcuts?.() ?? [] })
-        if (state.captured) captureBinding(state.captured.input)
-      }) : undefined
-      publish({ fixed: active ? deps.fixedShortcuts?.() ?? [] : [] })
-    }
-    const close = () => {
-      generation++
-      request?.abort()
-      stopWatching?.()
-      stopWatching = undefined
-      commands = []
-      setRecording(false)
-      watchFixedShortcuts(false)
-      publish({ open: false, items: [], shortcuts: [], loading: false, error: false, notice: undefined })
-    }
-    const open = async () => {
-      request?.abort()
-      request = new AbortController()
-      const signal = request.signal,
-        stamp = ++generation
-      target = deps.target()
-      commands = []
-      publish({
-        open: true,
-        ...entries(),
-        kind: state.open ? state.kind : 'all',
-        loading: target !== undefined,
-        error: false,
-        notice: undefined,
-        hasSession: target !== undefined,
-      })
-      if (!stopWatching && deps.watch)
-        stopWatching = deps.watch(
-          () => controller.refresh(),
-          () => {
-            void open()
-          },
-          close,
-        )
-      if (target === undefined) return
-      try {
-        const result = await deps.commands(target, signal)
-        if (stamp !== generation || signal.aborted || !sameTarget()) return
-        commands = result
-        publish({ ...entries(), loading: false })
-      } catch {
-        if (stamp === generation && !signal.aborted) publish({ loading: false, error: true })
-      }
-    }
-    const controller = {
-      getSnapshot: () => state,
-      subscribe: (listener) => {
-        listeners.add(listener)
-        return () => listeners.delete(listener)
-      },
-      open,
-      close,
-      toggle: () => (state.open ? close() : open()),
-      setKind: (kind) => {
-        if (kind === state.kind) return
-        setRecording(false)
-        publish({ kind, notice: undefined })
-        watchFixedShortcuts(kind === 'shortcut')
-      },
-      /** The ⌘/ entry: open on the shortcut tab, move to it, or close when already there. */
-      showShortcuts: () => {
-        if (state.open && state.kind === 'shortcut') {
-          close()
-          return
-        }
-        if (!state.open) void open()
-        controller.setKind('shortcut')
-      },
-      setRecording,
-      captureBinding,
-      holdModifiers,
-      compose: (text) => {
-        if (!state.open || !text.trim()) return
-        close()
-        deps.startSession(text)
-      },
-      refresh: () => {
-        if (!state.open) return
-        if (!sameTarget()) {
-          void open()
-          return
-        }
-        const next = entries()
-        const input = next.shortcuts !== state.shortcuts ? state.captured?.input : undefined
-        publish(next)
-        if (input) captureBinding(input)
-      },
-      choose: async (id) => {
-        if (!state.open) return
-        const index = entries()
-        const rows = state.kind === 'shortcut'
-          ? paletteShortcutItems(index.shortcuts, state.fixed)
-          : [...index.items, ...paletteSearchableCommands(index.shortcuts, index.items)]
-        const row = rows.find((item) => item.id === id)
-        if (row === undefined) {
-          publish({ notice: 'unavailable' })
-          return
-        }
-        if (row.kind === 'shortcut') {
-          if (row.fixed) {
-            publish({ notice: 'shortcutFixed' })
-            return
-          }
-          let stamp = generation
-          try {
-            const invocation = deps.shortcutInvocation(row.name)
-            if (!invocation.run) {
-              publish({ notice: 'shortcutUnavailable', noticeDetail: invocation.reason })
-              return
-            }
-            close()
-            stamp = generation
-            // Closing hands focus back to where the palette opened from. Wait for that, or a command that focuses its own field loses it.
-            await deps.afterClose?.()
-            if (stamp !== generation) return
-            if (await invocation.run() === false) throw new Error('shortcut not invoked')
-          } catch {
-            if (stamp !== generation) return
-            if (!state.open) {
-              void open()
-              controller.setKind('shortcut')
-            }
-            publish({ notice: 'shortcutUnavailable' })
-          }
-          return
-        }
-        if (row.kind === 'session') {
-          close()
-          deps.openSession(row.name)
-          return
-        }
-        if (row.kind === 'action') {
-          if (row.requiresSession && (!sameTarget() || target === undefined)) {
-            publish({ notice: 'target' })
-            return
-          }
-          close()
-          deps.openAction(row.name)
-          return
-        }
-        if (row.kind === 'panel') {
-          close()
-          deps.openPanel(row.name)
-          return
-        }
-        if (row.kind === 'right') {
-          if (!sameTarget() || target === undefined) {
-            publish({ notice: 'target' })
-            return
-          }
-          close()
-          deps.openRight(row.name)
-          return
-        }
-        if (!sameTarget() || target === undefined) {
-          publish({ notice: 'target' })
-          return
-        }
-        if (state.loading) return
-        const stamp = generation,
-          selected = target,
-          signal = request.signal
-        publish({ loading: true, notice: undefined })
-        try {
-          const available = await deps.commands(selected, signal)
-          if (stamp !== generation || signal.aborted) return
-          if (!sameTarget()) {
-            publish({ loading: false, notice: 'target' })
-            return
-          }
-          if (deps.target().running) {
-            publish({ loading: false, notice: 'running' })
-            return
-          }
-          if (!available.some((item) => item.name === row.name)) {
-            publish({ loading: false, notice: 'unavailable' })
-            return
-          }
-          const input = deps.input(selected),
-            snapshot = input.state.getSnapshot()
-          if (
-            snapshot.phase !== 'plain' ||
-            snapshot.draft !== '' ||
-            snapshot.attachmentIds.length ||
-            snapshot.occurrences.length
-          ) {
-            publish({ loading: false, notice: 'draft' })
-            return
-          }
-          close()
-          const closedGeneration = generation
-          if (
-            !(await deps.focusInput(selected, input)) ||
-            generation !== closedGeneration ||
-            !sameTarget()
-          )
-            return
-          const fresh = input.state.getSnapshot()
-          if (
-            deps.target().running ||
-            fresh.phase !== 'plain' ||
-            fresh.draft !== '' ||
-            fresh.attachmentIds.length ||
-            fresh.occurrences.length
-          ) {
-            deps.refused(input, 'draft')
-            return
-          }
-          // Focus restoration must finish before setting the draft, or it restores the old caret at zero.
-          input.actions.setDraft(`/${row.name}`)
-        } catch {
-          if (stamp === generation && !signal.aborted) publish({ loading: false, error: true })
-        }
-      },
-    }
-    return controller
-  }
-
-  /** Terminal input and unrelated modals keep their keys even when Desktop dispatch bypasses region filtering. */
-  function paletteShortcutEnabled({ region, modal, ownDialog }, open, recording = false) {
-    return !recording && region !== 'terminal' && (modal == null || modal === 'sidebar' || (open && ownDialog))
-  }
-
-  /** A persisted blank draft is not an opened conversation, even while the composer retains it. */
-  function paletteHasMainSession(entry) {
-    return entry !== undefined && entry.blank !== true && entry.retainedBy?.mainView > 0
-  }
-
-  // ---- src/client/command-palette.js ----
-
-  const PALETTE_INJECT = [
-    'shortcuts',
-    'commandUi',
-    'conversation',
-    'workspaces',
-    'layout',
-    'uiWorkspace',
-    'sidebarRight',
-    'sidebarRightTabs',
-  ]
-  const PALETTE_ZH = {
-    'palette.title': '命令面板',
-    'palette.search': '搜索',
-    'palette.placeholder': '搜索会话、操作和命令',
-    'palette.close': '关闭',
-    'palette.all': '全部',
-    'palette.command': '命令',
-    'palette.session': '会话',
-    'palette.action': '操作',
-    'palette.interface': '界面',
-    'palette.recent': '最近更新',
-    'palette.right': '右侧栏',
-    'palette.panel': '侧栏',
-    'palette.loading': '正在读取…',
-    'palette.error': '命令读取失败，可以重试；其他组仍可使用。',
-    'palette.retry': '重试',
-    'palette.empty': '无匹配结果',
-    'palette.clear': '清除搜索',
-    'palette.draft': '输入框已有内容或正在处理输入，请先处理草稿和附件。',
-    'palette.target': '当前会话已变化，请重新选择。',
-    'palette.unavailable': '此入口已不可用，请重新选择。',
-    'palette.running': '会话正在运行，请结束后再添加命令。',
-    'palette.more': '显示全部 {n} 项',
-    'palette.select': '选择',
-    'palette.open': '打开',
-    'palette.execute': '执行',
-    'palette.compose': '新建会话',
-    'palette.insert': '添加到输入框',
-    'palette.openRight': '在右侧栏打开',
-    'palette.noSession': '打开会话后才能使用右侧栏和命令。',
-    'palette.shortcut': '快捷键',
-    'palette.shortcutSearch': '搜索快捷键',
-    'palette.shortcutPress': '按下快捷键',
-    'palette.shortcutByKeys': '按键搜索',
-    'palette.shortcutExit': '退出按键搜索',
-    'palette.shortcutEdit': '编辑快捷键',
-    'palette.shortcutUnbound': '暂无快捷键',
-    'palette.shortcutEmpty': '没有命令使用此组合',
-    'palette.shortcutUnavailable': '无法执行此快捷键命令。',
-    'palette.shortcutFixed': '请在对应界面按下此快捷键。',
-    'palette.shortcutCaptureFailed': '无法读取此组合，请重新按下。',
-    'palette.shortcutRecordingFailed': '无法按键搜索，请重试。',
-  }
-  const PALETTE_EN = {
-    'palette.title': 'Command palette',
-    'palette.search': 'Search',
-    'palette.placeholder': 'Search sessions, actions, and commands',
-    'palette.close': 'Close',
-    'palette.all': 'All',
-    'palette.command': 'Commands',
-    'palette.session': 'Sessions',
-    'palette.action': 'Actions',
-    'palette.interface': 'Interface',
-    'palette.recent': 'Recently updated',
-    'palette.right': 'Right sidebar',
-    'palette.panel': 'Sidebar',
-    'palette.loading': 'Reading…',
-    'palette.error': 'Commands could not be loaded. Retry, or use the other groups.',
-    'palette.retry': 'Retry',
-    'palette.empty': 'No matching results',
-    'palette.clear': 'Clear search',
-    'palette.draft':
-      'The composer has content or is processing input. Finish the draft and attachments first.',
-    'palette.target': 'The current session changed. Select an item again.',
-    'palette.unavailable': 'This entry is no longer available. Select another item.',
-    'palette.running': 'The session is running. Wait for it to finish before adding a command.',
-    'palette.more': 'Show all {n} items',
-    'palette.select': 'Select',
-    'palette.open': 'Open',
-    'palette.execute': 'Execute',
-    'palette.compose': 'New session',
-    'palette.insert': 'Add to composer',
-    'palette.openRight': 'Open in right sidebar',
-    'palette.noSession': 'Open a session to use its right sidebar and commands.',
-    'palette.shortcut': 'Shortcuts',
-    'palette.shortcutSearch': 'Search shortcuts',
-    'palette.shortcutPress': 'Press a shortcut',
-    'palette.shortcutByKeys': 'Search by keystrokes',
-    'palette.shortcutExit': 'Exit keystroke search',
-    'palette.shortcutEdit': 'Edit shortcuts',
-    'palette.shortcutUnbound': 'No shortcut',
-    'palette.shortcutEmpty': 'No command uses this combination',
-    'palette.shortcutUnavailable': 'This shortcut command could not be run.',
-    'palette.shortcutFixed': 'Press this shortcut in its original view.',
-    'palette.shortcutCaptureFailed': 'Could not read this combination. Press it again.',
-    'palette.shortcutRecordingFailed': 'Could not listen for shortcuts. Try again.',
-  }
-  const PALETTE_RIGHT_ICONS = {
-    files: 'IconFolderOpenOutlineRegular', git: 'IconBranchOutlineRegular', browser: 'IconGlobeOutlineRegular', terminal: 'IconCodeOutlineRegular',
-    subagent: 'IconChecklistOutlineRegular', sidechat: 'IconQueueOutlineRegular',
-    wbcontext: 'IconContextInjectionOutlineRegular', 'session-inspector-log': 'IconDataOutlineRegular',
-    wbmcp: 'IconCordisPluginOutlineRegular', wbrules: 'IconShieldOutlineRegular',
-  }
-  const PALETTE_PANEL_ICONS = {
-    'dsh-one-whale/main': 'FishLogo',
-    plugins: 'IconCordisPluginOutlineRegular',
-    schedules: 'IconClockOutlineRegular',
-    'dsh-workbench-organize': 'IconFlatListOutlineRegular',
-    'dsh-workbench-pages': 'IconGlobeOutlineRegular',
-    'dsh-workbench-usage': 'IconDataOutlineRegular',
-  }
-
-  function paletteIcon(row) {
-    if (row.kind === 'command') return ui.IconChecklistOutlineRegular
-    if (row.kind === 'session') return ui.IconQueueOutlineRegular
-    if (row.kind === 'action')
-      return row.name === 'session.new'
-        ? ui.IconNewChatOutlineRegular
-        : ui.IconPanelLeftOutlineRegular
-    if (row.kind === 'shortcut') return ui.IconPlayOutlineRegular
-    if (row.kind === 'right')
-      return ui[PALETTE_RIGHT_ICONS[row.name]] ?? row.icon ?? ui.IconCordisPluginOutlineRegular
-    return ui[PALETTE_PANEL_ICONS[row.name]] ?? ui.IconCordisPluginOutlineRegular
-  }
-
-  function paletteActionLabel(row, t) {
-    if (row?.kind === 'shortcut') return t('palette.execute')
-    if (row?.kind === 'command') return t('palette.insert')
-    if (row?.kind === 'right') return t('palette.openRight')
-    if (row?.kind === 'action')
-      return t(row.name === 'session.new' ? 'palette.compose' : 'palette.execute')
-    return t('palette.open')
-  }
-
-  // dsh-ui-guard: DSH 没有键盘图标。线条照它的图标：16×16、1 px、currentColor。
-  const PaletteKeyboardIcon = () => h(
-    'svg',
-    { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1, strokeLinecap: 'round', 'aria-hidden': true },
-    h('rect', { x: 1.5, y: 3.5, width: 13, height: 9, rx: 2 }),
-    h('path', { d: 'M4.25 6.25h.01M6.75 6.25h.01M9.25 6.25h.01M11.75 6.25h.01M5.5 9.75h5' }),
-  )
-
-  function PaletteDialog({ controller, app, editShortcuts }) {
-    const t = app.t
-    const snapshot = React.useSyncExternalStore(controller.subscribe, controller.getSnapshot)
-    const { kind, recording, captured, held } = snapshot
-    const pressed = held ?? captured?.keys
-    const shortcut = kind === 'shortcut'
-    const loading = !shortcut && snapshot.loading
-    const [query, setQuery] = useState('')
-    const [selected, setSelected] = useState(undefined),
-      [expanded, setExpanded] = useState(new Set())
-    const input = useRef(null),
-      list = useRef(null),
-      pointerMoved = useRef(false)
-    const effectiveKind = !shortcut && query.trimStart().startsWith('/') ? 'command' : kind
-    const groups = useMemo(
-      () => paletteGroups(
-        shortcut
-          ? paletteShortcutItems(snapshot.shortcuts, snapshot.fixed, captured, held)
-          : [...snapshot.items, ...(query.trim() ? paletteSearchableCommands(snapshot.shortcuts, snapshot.items) : [])],
-        query, kind, expanded, paletteCapacity(window.innerHeight),
-      ),
-      [snapshot.items, snapshot.shortcuts, snapshot.fixed, shortcut, captured, held, query, kind, expanded],
-    )
-    const rows = groups.flatMap((group) => group.items)
-    const indices = new Map(rows.map((row, index) => [row.id, index]))
-    const activeId = rows.some((row) => row.id === selected)
-      ? selected
-      : paletteDefaultSelection(groups, query, kind)
-    const active = rows.find((row) => row.id === activeId)
-    useEffect(() => {
-      if (snapshot.open) {
-        setQuery('')
-        setSelected(undefined)
-        setExpanded(new Set())
-        input.current?.focus()
-      }
-    }, [snapshot.open])
-    useEffect(() => {
-      if (!recording) return
-      const composition = ui.observeComposition(document)
-      const capture = (event) => {
-        if (!controller.getSnapshot().recording || composition.guards(event) || event.getModifierState('AltGraph')) return
-        const result = paletteKeyCapture(event)
-        if (result.type === 'pass') return
-        event.preventDefault()
-        event.stopPropagation()
-        if (result.type === 'modifier') controller.holdModifiers(result.modifiers)
-        else if (!event.repeat) {
-          if (result.type === 'binding') controller.captureBinding(result.binding)
-          else controller.setRecording(false)
-          setSelected(undefined)
-        }
-      }
-      const release = (event) => {
-        const result = paletteKeyCapture(event)
-        if (result.type === 'modifier') controller.holdModifiers(result.modifiers)
-      }
-      const blur = () => controller.holdModifiers([])
-      window.addEventListener('keydown', capture, true)
-      window.addEventListener('keyup', release, true)
-      window.addEventListener('blur', blur)
-      return () => {
-        window.removeEventListener('keydown', capture, true)
-        window.removeEventListener('keyup', release, true)
-        window.removeEventListener('blur', blur)
-        composition.dispose()
-      }
-    }, [controller, recording])
-    useEffect(() => {
-      // 指针选中的行已经在眼前，只有键盘和搜索换行时才滚动。
-      if (pointerMoved.current) pointerMoved.current = false
-      else list.current?.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' })
-    }, [activeId, groups.length])
-    if (!snapshot.open) return null
-    const changeQuery = (value) => {
-      setQuery(value)
-      setSelected(undefined)
-      setExpanded(new Set())
-    }
-    const changeKind = (value) => {
-      if (value !== kind && (shortcut || value === 'shortcut')) setQuery('')
-      controller.setKind(value)
-      setSelected(undefined)
-      setExpanded(new Set())
-      input.current?.focus()
-    }
-    const choose = (row) => {
-      void controller.choose(row.id)
-    }
-    const key = (event) => {
-      if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault()
-        const index = rows.findIndex((row) => row.id === activeId)
-        if (rows.length)
-          setSelected(
-            rows[(index + (event.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length].id,
-          )
-      } else if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && query === '' && !captured) {
-        event.preventDefault()
-        changeKind(
-          PALETTE_FILTERS[
-            (PALETTE_FILTERS.indexOf(kind) + (event.key === 'ArrowRight' ? 1 : PALETTE_FILTERS.length - 1)) %
-              PALETTE_FILTERS.length
-          ],
-        )
-      } else if (
-        event.key === 'Enter' &&
-        active &&
-        !(active.kind === 'command' && loading)
-      ) {
-        event.preventDefault()
-        choose(active)
-      } else if (!shortcut && event.key === 'Tab' && !event.shiftKey && query.trim()) {
-        event.preventDefault()
-        controller.compose(query)
-      }
-    }
-    const metadata = (row) => {
-      if (row.kind === 'session') {
-        if (row.status) return h('span', { className: 'dwb-cmd-meta dwb-cmd-waiting' }, t(row.status))
-        const time = organizeTimeParts(row.updatedAt, Date.now())
-        return h(
-          'span',
-          { className: 'dwb-cmd-meta' },
-          time.kind === 'today'
-            ? `${time.hh}:${time.mm}`
-            : time.kind === 'yesterday'
-              ? t('organize.time.yesterday')
-              : t('organize.time.date', { month: time.month, day: time.day }),
-        )
-      }
-      if (row.kind === 'command') return h('span', { className: 'dwb-cmd-meta' }, `/${row.name}`)
-      if (row.shortcut?.keys?.length) {
-        return h(ui.ShortcutKeys, { keys: row.shortcut.keys, className: 'dwb-cmd-meta' })
-      }
-      return row.kind === 'shortcut'
-        ? h('span', { className: 'dwb-cmd-meta' }, t('palette.shortcutUnbound'))
-        : null
-    }
-    const hint = (keys, label, className = '') =>
-      h('span', { className: `dwb-cmd-hint ${className}` }, h(ui.ShortcutKeys, { keys }), label)
-    return h(
-      ui.Modal,
-      {
-        open: true,
-        onClose: controller.close,
-        title: t('palette.title'),
-        closeLabel: t('palette.close'),
-        headless: true,
-        shortcutModal: 'other',
-        className: 'dwb-cmd-modal',
-      },
-      h(
-        'div',
-        { className: shortcut ? 'dwb-cmd dwb-cmd-shortcut-mode' : 'dwb-cmd' },
-        h(
-          'div',
-          { className: 'dwb-cmd-search' },
-          h('div', { className: recording ? 'dwb-cmd-entry dwb-cmd-capturing' : 'dwb-cmd-entry' },
-            h(ui.Input, {
-              ref: input,
-              className: 'dwb-cmd-input',
-              icon: h(ui.IconSearchOutlineRegular, { size: 16 }),
-              'aria-label': t(recording ? 'palette.shortcutPress' : shortcut ? 'palette.shortcutSearch' : 'palette.search'),
-              placeholder: pressed ? '' : t(recording ? 'palette.shortcutPress' : shortcut ? 'palette.shortcutSearch' : 'palette.placeholder'),
-              value: query,
-              readOnly: recording,
-              onChange: (event) => changeQuery(event.target.value),
-              onKeyDown: key,
-              role: 'combobox',
-              'aria-expanded': true,
-              'aria-controls': 'dwb-cmd-results',
-              'aria-autocomplete': 'list',
-              'aria-activedescendant': active ? `dwb-cmd-result-${indices.get(active.id)}` : undefined,
-            }),
-            pressed ? h('span', { className: 'dwb-cmd-captured-keys', role: 'status' },
-              h(ui.ShortcutKeys, { keys: pressed })) : null,
-          ),
-          shortcut ? h(
-            ui.Button,
-            {
-              variant: 'ghost',
-              className: 'dwb-cmd-keys',
-              'aria-label': t('palette.shortcutByKeys'),
-              'aria-pressed': recording,
-              onMouseDown: (event) => event.preventDefault(),
-              onClick: () => {
-                changeQuery('')
-                controller.setRecording(!recording)
-                input.current?.focus()
-              },
-            },
-            h(PaletteKeyboardIcon),
-          ) : null,
-          h(
-            ui.Button,
-            {
-              variant: 'ghost',
-              className: 'dwb-cmd-close',
-              'aria-label': t('palette.close'),
-              onClick: controller.close,
-            },
-            h(ui.IconCloseOutlineRegular, { size: 16 }),
-          ),
-        ),
-        h(
-          'div',
-          { className: 'dwb-cmd-filters' },
-          h(ui.SegmentedTabs, {
-            size: 'sm',
-            label: t('palette.title'),
-            value: effectiveKind,
-            onChange: changeKind,
-            items: PALETTE_FILTERS.map((value) => ({
-              id: `dwb-cmd-filter-${value}`,
-              panelId: 'dwb-cmd-results',
-              value,
-              label: t(`palette.${value}`),
-            })),
-          }),
-        ),
-        h(
-          'div',
-          { className: 'dwb-cmd-status', role: 'status' },
-          loading ? t('palette.loading') : null,
-        ),
-        !shortcut && snapshot.error
-          ? h(
-              'p',
-              { className: 'dwb-cmd-message', role: 'alert' },
-              t('palette.error'),
-              ' ',
-              h(
-                ui.Button,
-                {
-                  variant: 'ghost',
-                  onClick: () => {
-                    void controller.open()
-                  },
-                },
-                t('palette.retry'),
-              ),
-            )
-          : null,
-        snapshot.notice
-          ? h('p', { className: 'dwb-cmd-message', role: 'alert' }, snapshot.noticeDetail ?? t(`palette.${snapshot.notice}`))
-          : null,
-        h(
-          'div',
-          {
-            ref: list,
-            id: 'dwb-cmd-results',
-            className: 'dwb-cmd-results',
-            role: 'listbox',
-            'aria-label': t('palette.title'),
-          },
-          groups.map((group) =>
-            h(
-              'section',
-              { key: group.id, role: 'group', 'aria-label': shortcut ? t('palette.shortcut') : undefined,
-                'aria-labelledby': shortcut ? undefined : `dwb-cmd-group-${group.id}` },
-              shortcut ? null : h(
-                'h3',
-                { id: `dwb-cmd-group-${group.id}`, className: 'dwb-cmd-group-title' },
-                t(`palette.${group.id === 'session' && !query ? 'recent' : group.id}`),
-                h('span', { className: 'dwb-cmd-count' }, group.total),
-              ),
-              group.items.map((row) =>
-                h(
-                  ui.Button,
-                  {
-                    key: row.id,
-                    id: `dwb-cmd-result-${indices.get(row.id)}`,
-                    variant: 'ghost',
-                    type: 'button',
-                    role: 'option',
-                    tabIndex: -1,
-                    'aria-selected': activeId === row.id,
-                    'data-dwb-cmd-id': row.id,
-                    className: 'dwb-cmd-row',
-                    disabled: row.kind === 'command' && loading,
-                    onMouseMove: () => {
-                      if (activeId === row.id) return
-                      pointerMoved.current = true
-                      setSelected(row.id)
-                    },
-                    onClick: () => choose(row),
-                  },
-                  shortcut ? null : h(
-                    'span',
-                    { className: 'dwb-cmd-icon', 'aria-hidden': true },
-                    h(paletteIcon(row), { size: 16 }),
-                  ),
-                  h('span', { className: 'dwb-cmd-name' }, row.label),
-                  shortcut ? null : h('span', { className: 'dwb-cmd-detail' }, row.detail),
-                  metadata(row),
-                ),
-              ),
-              group.total > group.items.length
-                ? h(
-                    ui.Button,
-                    {
-                      variant: 'ghost',
-                      className: 'dwb-cmd-more',
-                      onClick: () => {
-                        setExpanded((old) => new Set([...old, group.id]))
-                        input.current?.focus()
-                      },
-                    },
-                    h(ui.IconChevronDownOutlineRegular, { size: 14 }),
-                    t('palette.more', { n: group.total }),
-                  )
-                : null,
-            ),
-          ),
-          !rows.length && !loading
-            ? h(
-                'div',
-                { className: pressed ? 'dwb-cmd-empty dwb-cmd-key-empty' : 'dwb-cmd-empty', role: pressed ? 'status' : undefined },
-                t('palette.empty'),
-                pressed ? h('small', null, t('palette.shortcutEmpty')) : h(
-                  ui.Button,
-                  {
-                    variant: 'ghost',
-                    onClick: () => {
-                      changeQuery('')
-                      changeKind(shortcut ? 'shortcut' : 'all')
-                    },
-                  },
-                  t('palette.clear'),
-                ),
-              )
-            : null,
-          !shortcut && !snapshot.hasSession
-            ? h('p', { className: 'dwb-cmd-message' }, t('palette.noSession'))
-            : null,
-        ),
-        h(
-          'footer',
-          { className: 'dwb-cmd-footer' },
-          (!shortcut || rows.length > 1) ? h(
-            'span',
-            { className: 'dwb-cmd-hint dwb-cmd-optional' },
-            h(ui.IconChevronUpOutlineRegular, { size: 12 }),
-            h(ui.IconChevronDownOutlineRegular, { size: 12 }),
-            t('palette.select'),
-          ) : null,
-          active ? hint(['Enter'], paletteActionLabel(active, t)) : null,
-          !shortcut && query.trim() ? hint(['Tab'], t('palette.compose')) : null,
-          hint(['Esc'], t(recording ? 'palette.shortcutExit' : 'palette.close')),
-          shortcut && editShortcuts
-            ? h(
-                ui.Button,
-                {
-                  variant: 'ghost',
-                  className: 'dwb-cmd-edit',
-                  onClick: () => editShortcuts(active?.kind === 'shortcut' && !active.fixed ? active.label : undefined),
-                },
-                t('palette.shortcutEdit'),
-              )
-            : null,
-        ),
-      ),
-    )
-  }
-
-  const PALETTE_CSS = `
-  .dwb-cmd-modal[role="dialog"] {
-    padding: 0;
-    display: flex;
-    width: min(640px, calc(100vw - 24px));
-    max-width: calc(100vw - 24px);
-    max-height: calc(100dvh - 24px);
-    overflow: hidden;
-  }
-  .dwb-cmd {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    max-height: calc(100dvh - 24px);
-    color: var(--dsw-alias-label-primary);
-    font-size: 14px;
-    line-height: 20px;
-  }
-  .dwb-cmd-search {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex: none;
-    height: 44px;
-    padding: 0 14px;
-    border-bottom: 0.5px solid var(--dsw-alias-border-l2);
-  }
-  .dwb-cmd-entry {
-    position: relative;
-    display: flex;
-    flex: 1;
-    min-width: 0;
-  }
-  .dwb-cmd-input {
-    flex: 1;
-    min-width: 0;
-    border: 0 !important;
-    border-radius: 0 !important;
-    outline: none !important;
-    box-shadow: none !important;
-    background: transparent !important;
-  }
-  .dwb-cmd-captured-keys kbd {
-    box-sizing: border-box;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-inline-size: 18px;
-    height: 19px;
-    padding-inline: 4px;
-    border: 0.5px solid var(--dsw-alias-border-l2);
-    border-radius: var(--dsw-radius-xs);
-    font-size: 12px;
-  }
-  .dwb-cmd-input input {
-    width: 100%;
-    min-width: 0;
-    border: 0;
-    border-radius: 0;
-    background: transparent;
-    color: var(--dsw-alias-label-primary);
-    font: inherit;
-    outline: none;
-    box-shadow: none;
-  }
-  .dwb-cmd .dwb-cmd-input input::placeholder {
-    color: var(--dsw-alias-label-secondary);
-    opacity: 1;
-  }
-  .dwb-cmd-captured-keys {
-    position: absolute;
-    display: flex;
-    align-items: center;
-    inset-block: 0;
-    inset-inline-start: 32px;
-    pointer-events: none;
-  }
-  .dwb-cmd-input svg,
-  .dwb-cmd-icon svg,
-  .dwb-cmd-more svg,
-  .dwb-cmd-hint svg {
-    display: block;
-  }
-  .dwb-cmd-edit {
-    margin-inline-start: auto;
-    height: 24px !important;
-    min-height: 0 !important;
-    padding: 0 6px !important;
-    font-size: 12px !important;
-    color: var(--dsw-alias-label-secondary) !important;
-    white-space: nowrap;
-  }
-  .dwb-cmd-keys,
-  .dwb-cmd-close {
-    flex: none;
-    width: 24px;
-    min-width: 24px !important;
-    height: 24px !important;
-    padding: 0 !important;
-  }
-  .dwb-cmd-keys[aria-pressed="true"] {
-    background: var(--dsw-alias-button-ghost-active-fill) !important;
-    box-shadow: inset 0 0 0 1px var(--dsw-alias-button-ghost-active-border);
-  }
-  .dwb-cmd-capturing input {
-    caret-color: transparent;
-  }
-  .dwb-cmd-filters {
-    flex: none;
-    padding: 8px 14px 4px;
-  }
-  .dwb-cmd-status:empty {
-    display: none;
-  }
-  .dwb-cmd-status,
-  .dwb-cmd-message {
-    margin: 0;
-    padding: 6px 14px;
-    color: var(--dsw-alias-label-secondary);
-    font-size: 12px;
-    line-height: 18px;
-  }
-  .dwb-cmd-message button {
-    height: 22px !important;
-    min-height: 22px !important;
-    padding: 0 6px !important;
-    font-size: 12px !important;
-  }
-  .dwb-cmd-results {
-    padding: 4px 6px 8px;
-    overflow: auto;
-    height: min(52dvh, 430px);
-    scroll-padding: 4px;
-  }
-  .dwb-cmd-group-title {
-    font-size: 12px;
-    font-weight: 400;
-    color: var(--dsw-alias-label-tertiary);
-    margin: 10px 8px 2px;
-    line-height: 18px;
-  }
-  .dwb-cmd-results > section:first-child > .dwb-cmd-group-title {
-    margin-top: 4px;
-  }
-  .dwb-cmd-count {
-    margin-inline-start: 6px;
-    font-variant-numeric: tabular-nums;
-  }
-  .dwb-cmd-row {
-    display: flex !important;
-    align-items: center;
-    justify-content: flex-start !important;
-    gap: 10px;
-    width: 100%;
-    height: 34px !important;
-    min-height: 34px !important;
-    padding: 0 8px !important;
-    border: 0 !important;
-    border-radius: var(--dsw-radius-md);
-    background: transparent;
-    color: inherit !important;
-    font: inherit !important;
-    text-align: start;
-  }
-  .dwb-cmd-row:hover {
-    background: transparent !important;
-  }
-  .dwb-cmd-row[aria-selected="true"],
-  .dwb-cmd-row[aria-selected="true"]:hover {
-    background: var(--dsw-alias-interactive-bg-hover) !important;
-  }
-  .dwb-cmd-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    line-height: 0;
-    flex: none;
-    color: var(--dsw-alias-label-secondary);
-  }
-  .dwb-cmd-name {
-    flex: none;
-    max-width: 60%;
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    line-height: 20px;
-  }
-  .dwb-cmd-shortcut-mode .dwb-cmd-name {
-    flex: 1;
-    max-width: none;
-  }
-  .dwb-cmd-detail {
-    flex: 1;
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 12px;
-    line-height: 20px;
-    color: var(--dsw-alias-label-tertiary);
-  }
-  .dwb-cmd-meta {
-    flex: none;
-    margin-inline-start: auto;
-    max-width: 40%;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 12px;
-    line-height: 20px;
-    color: var(--dsw-alias-label-tertiary);
-    font-variant-numeric: tabular-nums;
-  }
-  .dwb-cmd-waiting {
-    color: var(--dsw-alias-state-warn-primary);
-  }
-  .dwb-cmd-more {
-    display: flex !important;
-    justify-content: flex-start !important;
-    align-items: center;
-    gap: 10px;
-    height: 30px !important;
-    min-height: 30px !important;
-    padding: 0 8px !important;
-    color: var(--dsw-alias-label-tertiary) !important;
-    font-size: 12px !important;
-  }
-  .dwb-cmd-empty {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: 32px 8px;
-    color: var(--dsw-alias-label-secondary);
-  }
-  .dwb-cmd-key-empty {
-    flex-direction: column;
-    gap: 4px;
-  }
-  .dwb-cmd-key-empty small {
-    font-size: 12px;
-  }
-  .dwb-cmd-footer {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 14px;
-    min-height: 34px;
-    flex: none;
-    padding: 4px 14px;
-    box-sizing: border-box;
-    border-top: 0.5px solid var(--dsw-alias-border-l2);
-    font-size: 12px;
-    color: var(--dsw-alias-label-tertiary);
-  }
-  .dwb-cmd-hint {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    white-space: nowrap;
-  }
-  @media (max-width: 480px) {
-    .dwb-cmd-detail,
-    .dwb-cmd-optional {
-      display: none;
-    }
-    .dwb-cmd-name {
-      flex: 1;
-      max-width: none;
-    }
-    .dwb-cmd-filters {
-      padding-inline: 8px;
-    }
-    .dwb-cmd-filters [role="tablist"] {
-      display: flex;
-      overflow-x: auto;
-    }
-    .dwb-cmd-filters [role="tablist"] > [aria-hidden="true"] {
-      display: none;
-    }
-    .dwb-cmd-filters [role="tab"] {
-      flex: 1 0 auto;
-      min-inline-size: 0;
-      padding-inline: 2px !important;
-      font-size: 12px !important;
-      white-space: nowrap;
-    }
-    .dwb-cmd-filters [role="tab"][aria-selected="true"] {
-      background: var(--dsw-alias-bg-layer-1);
-      box-shadow: var(--dsw-elevation-soft);
-    }
-    .dwb-cmd-search {
-      padding-inline: 10px;
-    }
-    .dwb-cmd-input input {
-      font-size: 16px;
-    }
-    .dwb-cmd-footer {
-      gap: 8px;
-      padding-inline: 10px;
-    }
-  }
-  `
-
-  /** Mount the entry point; index feeds are subscribed only during an open palette. */
-  function applyCommandPalette(app) {
-    const { ctx, t } = app
-    const shortcuts = ctx.shortcuts
-    let focusFrame,
-      resolveFocus,
-      navigationFrame,
-      shortcutTarget,
-      preparingShortcut = false,
-      active = true
-    const shortcutContext = () => {
-      const target = shortcutTarget?.isConnected ? shortcutTarget : document.body
-      const modal = [...document.querySelectorAll(ui.modalSelector)].findLast(node => !node.matches('.dwb-cmd-modal'))
-      return {
-        target,
-        region: target?.closest('.xterm') ? 'terminal'
-          : target?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]') ? 'editable' : 'page',
-        modal: modal ? modal.dataset.shortcutModal ?? 'other' : null,
-      }
-    }
-    const currentTarget = () => {
-      if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null) return undefined
-      const id = ctx.uiSession.adapter.current.getSnapshot()?.key
-      const entry = ctx.sessions.list.getSnapshot().byId[id]
-      if (!paletteHasMainSession(entry)) return undefined
-      const binding = id ? ctx.sessions.binding(id) : undefined
-      if (
-        !binding ||
-        binding.session.getSnapshot().openState !== 'open' ||
-        ctx.sessions.subagentAddress(id) !== undefined
-      )
-        return undefined
-      return { id, binding, running: binding.session.getSnapshot().running }
-    }
-    const navigate = (action) => {
-      cancelAnimationFrame(navigationFrame)
-      navigationFrame = requestAnimationFrame(() => {
-        if (active && !controller.getSnapshot().open) action()
-      })
-    }
-    const startSession = (prompt) =>
-      navigate(() =>
-        prompt === undefined
-          ? ctx.uiWorkspace.startSession()
-          : ctx.uiWorkspace.startSession(undefined, { prompt, whenDraftExists: 'append' }),
-      )
-    const controller = createPaletteController({
-      target: currentTarget,
-      entries: () => {
-        const catalog = shortcuts.catalog.getSnapshot()
-        const shortcut = (id) => catalog.find((row) => row.id === id)
-        const statuses = ctx.uiSession.sessionStatus.getSnapshot()
-        return {
-          shortcuts: catalog,
-          sessions: Object.values(ctx.sessions.list.getSnapshot().byId).map((row) => ({
-            ...row,
-            status: sessionStatusKey(row, statuses.get(row.id)),
-          })),
-          archivedIds: ctx.workspaces.list.getSnapshot().archivedSessionIds,
-          actions: ['session.new', 'sidebar.left.toggle', 'sidebar.right.toggle'].flatMap((id) => {
-            const entry = shortcut(id)
-            return entry
-              ? [
-                  {
-                    id,
-                    label: entry.label,
-                    shortcut: entry,
-                    requiresSession: id === 'sidebar.right.toggle',
-                  },
-                ]
-              : []
-          }),
-          rightEntries: ctx.sidebarRightTabs
-            .guide()
-            .map((entry) => ({
-              ...entry,
-              label: entry.title(),
-              detail: entry.description?.() ?? '',
-              shortcut: shortcut(
-                entry.commandId ?? (entry.kind === 'terminal' ? 'terminal.new' : undefined),
-              ),
-            })),
-          panels: ['sidebar.panellist', USAGE_PALETTE_SLOT]
-            .flatMap(name => ctx.slots.entriesOfSlot(name))
-            .map(({ options }) => ({
-              id: options.id,
-              label: (typeof options.label === 'function' ? options.label() : options.label) ?? options.id,
-            })),
-        }
-      },
-      watch: (refresh, reload, close) => {
-        const disposers = [
-          ctx.sessions.list.subscribe(refresh),
-          ctx.workspaces.list.subscribe(refresh),
-          ctx.uiSession.adapter.current.subscribe(refresh),
-          ctx.layout.panelInfo.subscribe(refresh),
-          ctx.uiSession.sessionStatus.subscribe(refresh),
-          ctx.sidebarRightTabs.subscribe(refresh),
-          ctx.slots.subscribe('sidebar.panellist', refresh),
-          ctx.slots.subscribe(USAGE_PALETTE_SLOT, refresh),
-          shortcuts.catalog.subscribe(refresh),
-          ctx.remote.$on('commands/change', reload),
-          ctx.on('connection/reset', close),
-        ]
-        return () => {
-          for (const dispose of disposers.reverse()) dispose()
-        }
-      },
-      commands: (target, signal) =>
-        ctx.commandUi.candidates(target.binding.session, { query: '', position: 'leading', signal }),
-      recording: active => shortcuts.recording(active),
-      recordingError: error => ctx.logger.warn(error),
-      describeBinding: binding => shortcuts.describeBinding(binding),
-      fixedShortcuts: () => shortcuts.fixedCatalog?.getSnapshot() ?? [],
-      watchFixedShortcuts: refresh => shortcuts.fixedCatalog?.subscribe(refresh),
-      afterClose: () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-      shortcutInvocation: (id) => {
-        // The official shortcuts window has its own command in the catalog.
-        if (id === 'shortcuts.open' && referenceStore()?.actions?.open) return { run: () => editShortcuts() }
-        // The palette's own row can be selected explicitly. Native input remains paused.
-        preparingShortcut = true
-        try {
-          return paletteShortcutInvocation(shortcuts, id, shortcutContext())
-        } finally {
-          preparingShortcut = false
-        }
-      },
-      input: (target) => ctx.conversation.input.for(target.binding.ctx),
-      focusInput: (target, input) =>
-        new Promise((resolve) => {
-          resolveFocus?.(false)
-          cancelAnimationFrame(focusFrame)
-          resolveFocus = resolve
-          focusFrame = requestAnimationFrame(() => {
-            resolveFocus = undefined
-            const current =
-              !controller.getSnapshot().open && currentTarget()?.binding === target.binding
-            if (current) input.focus()
-            resolve(current)
-          })
-        }),
-      refused: (input, reason) => input.notify('info', t(`palette.${reason}`)),
-      openSession: (id) => {
-        ctx.uiWorkspace.openSession(id)
-      },
-      openPanel: (id) => {
-        ctx.layout.selectPanel(id)
-      },
-      openRight: (kind) => {
-        ctx.sidebarRight.openTab(kind)
-      },
-      openAction: (id) => {
-        if (id === 'session.new') startSession()
-        else if (id === 'sidebar.left.toggle') ctx.layout.toggleSidebar()
-        else if (id === 'sidebar.right.toggle') ctx.sidebarRight.toggleExpanded()
-      },
-      startSession,
-    })
-    /** The official window stays the place to change keys. It has no public entry, so reach its store through its overlay. */
-    const referenceStore = () => ctx.slots.entriesOfSlot('shell.overlay')
-      .find(({ options }) => options.id === 'shortcuts')?.store?.create?.()
-    const editShortcuts = (label) => {
-      const store = referenceStore()
-      controller.close()
-      store?.actions?.open?.()
-      if (label) store?.actions?.search?.(label)
-    }
-    const removeStyle = mountModuleStyle('dsh-workbench-command-palette', PALETTE_CSS)
-    const disposers = [
-      () => {
-        active = false
-        cancelAnimationFrame(focusFrame)
-        cancelAnimationFrame(navigationFrame)
-        resolveFocus?.(false)
-        controller.close()
-        removeStyle()
-      },
-    ]
-    const keep = (dispose) => disposers.push(dispose)
-    keep(
-      ctx.effect(
-        () =>
-          ctx.slots.inject('shell.overlay', () =>
-            ctx.slots.register({ name: 'shell.overlay', id: 'dsh-workbench-command-palette' }, () =>
-              h(PaletteDialog, { controller, app, editShortcuts: referenceStore()?.actions?.open ? editShortcuts : undefined }),
-            ),
-          ),
-        '@miint-sunny/dsh-workbench/command-palette: dialog',
-      ),
-    )
-    keep(
-      ctx.effect(
-        () =>
-          ctx.slots.inject('sidebar.panellist.actions', () =>
-            ctx.slots.register(
-              { name: 'sidebar.panellist.actions', id: 'dsh-workbench-command-palette', order: 40 },
-              ({ onDismiss }) =>
-                h(
-                  ui.MenuItemButton,
-                  {
-                    icon: h(ui.IconSearchOutlineRegular, { size: 16 }),
-                    onSelect: () => {
-                      onDismiss()
-                      queueMicrotask(() => {
-                        if (active) {
-                          shortcutTarget = document.activeElement
-                          void controller.open()
-                        }
-                      })
-                    },
-                  },
-                  t('palette.title'),
-                ),
-            ),
-          ),
-        '@miint-sunny/dsh-workbench/command-palette: menu',
-      ),
-    )
-    keep(
-      ctx.effect(
-        () =>
-          shortcuts.register({
-            id: 'dsh-workbench.command-palette',
-            label: () => t('palette.title'),
-            aliases: [],
-            // Desktop session.search owns Cmd+K. Use a distinct default without modifying the official command table.
-            defaults: {
-              'desktop:macos': { code: 'KeyP', modifiers: ['primary', 'shift'] },
-              'desktop:windows': { code: 'KeyP', modifiers: ['primary', 'shift'] },
-            },
-            regions: ['page', 'editable'],
-            modals: ['sidebar', 'other'],
-            resolve: (context) => {
-              const { open, recording } = controller.getSnapshot()
-              return paletteShortcutEnabled(
-                {
-                  region: context.region,
-                  modal: context.modal,
-                  ownDialog: !!context.target?.closest?.('.dwb-cmd-modal'),
-                },
-                open,
-                recording && !preparingShortcut,
-              )
-                ? {
-                    status: 'handled',
-                    run: () => {
-                      if (!controller.getSnapshot().open) shortcutTarget = context.target
-                      void controller.toggle()
-                    },
-                  }
-                : { status: 'pass' }
-            },
-          }),
-        '@miint-sunny/dsh-workbench/command-palette: shortcut',
-      ),
-    )
-    return () => {
-      for (const dispose of disposers.reverse()) dispose()
-    }
-  }
-
-  // ---- src/client/attention-model.js ----
-  /** Project only the interaction currently selected by the official Session status owner. */
-  function createAttentionStore(read, now = Date.now) {
-    let snapshot = { phase: 'loading', rows: [] }, tracked = new Map(), generation, established = false, suspended = false, order = 0
-    let unconfirmed = new Map()
-    const listeners = new Set()
-    const publish = (phase, rows) => {
-      const keys = ['id', 'key', 'kind', 'title', 'cwd', 'child', 'parentId', 'receivedAt', 'unconfirmed']
-      if (phase === snapshot.phase && rows.length === snapshot.rows.length
-        && rows.every((row, i) => keys.every(key => row[key] === snapshot.rows[i][key]))) return
-      snapshot = { phase, rows }
-      for (const listener of listeners) listener()
-    }
-    return {
-      getSnapshot: () => snapshot,
-      subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener) },
-      update: () => {
-        const value = read()
-        const connected = value.connected && value.generation !== undefined
-        if (!connected || !value.ready) {
-          if (established && !suspended) unconfirmed = new Map(snapshot.rows.map(row => [row.id, row]))
-          suspended = true
-          publish(!connected && established ? 'offline' : 'loading', snapshot.rows)
-          return
-        }
-        const baseline = !established || suspended || generation !== value.generation
-        if (baseline) { if (established && !suspended) unconfirmed = new Map(snapshot.rows.map(row => [row.id, row])); tracked = new Map(); order = 0 }
-        const synchronizing = baseline || unconfirmed.size > 0
-        const archived = new Set(value.archivedIds), next = new Map(), rows = []
-        const ids = new Set([...value.list.ids, ...value.statuses.keys()])
-        for (const id of ids) {
-          const pending = value.statuses.get(id)?.pendingInteraction
-          if (!pending || !['approval', 'question', 'plan-review'].includes(pending.kind) || archived.has(id)) continue
-          const entry = value.list.byId[id]
-          const address = !entry || entry.origin === 'subagent' ? value.addressFor(id) : undefined
-          const parentId = address?.parentSessionId ?? (entry?.origin === 'subagent' ? entry.parentSessionId : undefined)
-          const parent = parentId === undefined ? undefined : value.list.byId[parentId]
-          if (!entry && !parent || parentId !== undefined && archived.has(parentId)) continue
-          const previous = tracked.get(id)
-          const observation = previous?.key === pending.key ? previous : { key: pending.key, order: order++, receivedAt: synchronizing ? null : now() }
-          unconfirmed.delete(id)
-          next.set(id, observation)
-          rows.push({ id, key: pending.key, kind: pending.kind, title: entry?.displayTitle ?? null,
-            cwd: entry?.cwd ?? parent?.cwd ?? '', child: entry?.origin === 'subagent' || address !== undefined,
-            parentId, receivedAt: observation.receivedAt, order: observation.order })
-        }
-        rows.sort((left, right) => left.order - right.order)
-        tracked = next; generation = value.generation; established = true; suspended = false
-        for (const [id, old] of unconfirmed) {
-          if (archived.has(id) || old.parentId && archived.has(old.parentId) || !value.list.byId[id] && !(old.parentId && value.list.byId[old.parentId])) unconfirmed.delete(id)
-        }
-        publish(unconfirmed.size ? 'syncing' : 'ready', [...rows, ...[...unconfirmed.values()].map(row => ({ ...row, unconfirmed: true }))])
-      },
-    }
-  }
-
-  /** Filter without changing the official interaction order or unread marks. */
-  function attentionFilter(rows, { kind = 'all', query = '' } = {}) {
-    const needle = query.trim().toLocaleLowerCase()
-    return rows.filter(row => (kind === 'all' || kind === row.kind) && `${row.title ?? ''} ${row.cwd}`.toLocaleLowerCase().includes(needle))
-  }
-
-  /** Choose the next still-pending visible Session; unknown or disconnected state cannot navigate. */
-  function attentionNext(snapshot, currentId, filter) {
-    if (snapshot.phase !== 'ready') return undefined
-    const rows = attentionFilter(snapshot.rows, filter)
-    return rows[(rows.findIndex(row => row.id === currentId) + 1) % rows.length]?.id
-  }
-
-  /** Dictionary key for why attentionNext found nothing; a state that is not ready never claims the list is empty. */
-  function attentionNextNotice(snapshot) {
-    if (snapshot.phase !== 'ready') return 'attention.unavailable'
-    return snapshot.rows.length ? 'attention.noMatch' : 'attention.empty'
-  }
-
-  // ---- src/client/attention.js ----
-
-  const ATTENTION_INJECT = ['connection', 'workspaces', 'shortcuts', 'uiWorkspace', 'conversation']
-  const ATTENTION_ZH = {
-    'attention.syncing': '连接已恢复，部分旧请求的状态尚待确认。可重新加载页面重新读取。', 'attention.unknown': '状态未知', 'attention.unknownCount': '待确认', 'attention.reload': '重新加载页面',
-    'attention.nextShortcut': '下一个待处理的会话',
-    'attention.empty': '当前没有需要处理的会话。', 'attention.noMatch': '无匹配会话',
-    'attention.loading': '正在读取…', 'attention.offline': '连接已中断，显示上次收到的状态。重新连接后才能打开会话。',
-    'attention.child': '子智能体请求', 'attention.timeHint': '收到时间只表示本次连接首次看到请求的时刻；连接前已存在的请求不显示时间。',
-    'attention.unavailable': '请求已解除或连接不可用，请查看最新列表。',
-  }
-  const ATTENTION_EN = {
-    'attention.syncing': 'Connected. Some previous requests are not confirmed yet. Reload the page to read them again.', 'attention.unknown': 'Unknown status', 'attention.unknownCount': 'Unconfirmed', 'attention.reload': 'Reload page',
-    'attention.nextShortcut': 'Next session needing your action',
-    'attention.empty': 'No sessions need your action.', 'attention.noMatch': 'No matching sessions',
-    'attention.loading': 'Reading…', 'attention.offline': 'Disconnected. Showing the last received state. Reconnect to open sessions.',
-    'attention.child': 'Subagent request', 'attention.timeHint': 'Received at is when this connection first observed the request. Requests already pending on connection have no timestamp.',
-    'attention.unavailable': 'The request was resolved or the connection is unavailable. Check the latest list.',
-  }
-
-  /** Subscribe to official stores only; no polling, log reads, new tools or answering capability. */
-  function applyAttention(app) {
-    const { ctx, t } = app
-    let observedGeneration = ctx.connection.generation.getSnapshot(), listGeneration = observedGeneration, active = true
-    const store = createAttentionStore(() => ({
-      connected: ctx.connection.state.getSnapshot() === 'connected', generation: ctx.connection.generation.getSnapshot(),
-      ready: listGeneration === ctx.connection.generation.getSnapshot() && ctx.sessions.list.getSnapshot().phase === 'ready' && ctx.workspaces.list.getSnapshot().phase === 'ready',
-      list: ctx.sessions.list.getSnapshot(), statuses: ctx.uiSession.sessionStatus.getSnapshot(),
-      archivedIds: ctx.workspaces.list.getSnapshot().archivedSessionIds, addressFor: id => ctx.sessions.subagentAddress(id),
-    }))
-    let activeFilter = { kind: 'all', query: '' }
-    const inform = key => {
-      const id = mainViewSessionId(ctx.sessions.list.getSnapshot().byId), binding = id && ctx.sessions.binding(id)
-      if (binding) ctx.conversation.input.for(binding.ctx).notify('info', t(key))
-    }
-    const open = id => { store.update(); if (store.getSnapshot().phase === 'ready' && store.getSnapshot().rows.some(row => row.id === id)) ctx.uiWorkspace.openSession(id); else inform('attention.unavailable') }
-    const next = () => {
-      store.update()
-      const id = attentionNext(store.getSnapshot(), mainViewSessionId(ctx.sessions.list.getSnapshot().byId), activeFilter)
-      if (id) open(id); else inform(attentionNextNotice(store.getSnapshot()))
-    }
-    const disposers = [() => { active = false }]
-    const update = () => {
-      const generation = ctx.connection.generation.getSnapshot()
-      if (generation && generation !== observedGeneration) {
-        observedGeneration = generation; listGeneration = undefined
-        // The list baseline is reusable, but it does not certify pending-domain completeness.
-        void ctx.sessions.refresh().then(() => { if (active && ctx.connection.generation.getSnapshot() === generation) { listGeneration = generation; store.update() } }).catch(() => { /* Keep loading when the official baseline read failed. */ })
-      }
-      store.update()
-    }
-    for (const source of [ctx.sessions.list, ctx.workspaces.list, ctx.uiSession.sessionStatus, ctx.connection.state, ctx.connection.generation]) {
-      disposers.push(ctx.effect(() => source.subscribe(update), '@miint-sunny/dsh-workbench/attention: official state'))
-    }
-    store.update()
-    disposers.push(registerOrganizeFilter({
-      id: 'attention',
-      store,
-      childTitle: t('attention.child'),
-      setOrganizerFilter: ({ active, query }) => { activeFilter = { kind: 'all', query: active ? query : '' } },
-    }))
-    disposers.push(ctx.effect(() => ctx.shortcuts.register({ id: 'dsh-workbench.attention.next', label: () => t('attention.nextShortcut'), aliases: [],
-      // 官方注册时把全部平台的默认键都查一遍，查不过就抛错，所以只声明桌面端的这两个。
-      // 12-08 照 Claude 改成 ⇧⌘J（Windows 上 Ctrl+Shift+J）：原来的 ⌥⌘A 让出来给归档。
-      defaults: {
-        'desktop:macos': { code: 'KeyJ', modifiers: ['primary', 'shift'] },
-        'desktop:windows': { code: 'KeyJ', modifiers: ['primary', 'shift'] },
-      }, regions: ['page', 'editable'], modals: [],
-      resolve: context => context.modal != null && context.modal !== 'sidebar' ? { status: 'pass' } : { status: 'handled', run: next },
-    }), '@miint-sunny/dsh-workbench/attention: shortcut'))
-    return () => { for (const dispose of disposers.reverse()) dispose() }
-  }
+  defineFeature('checkpoints', { inject: CHECKPOINTS_INJECT, zh: CHECKPOINTS_ZH, en: CHECKPOINTS_EN, mount: app => applyCheckpoints(app) })
 
   // ---- src/client/turn-nav-model.js ----
   /** Turn navigation's semantic host selector and DSH stylesheet compatibility checks. */
@@ -12897,7 +9997,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 把一根刻度挪进轨道里不淡出的那一段，挪得最少（样稿的 reveal）。
+   * 把一根刻度挪进轨道里不淡出的那一段，挪得最少。
    * @param {number} index 刻度序号。
    * @param {{scrollTop: number, height: number, total: number}} view 轨道滚动区现在滚到哪、看得见多高、刻度容器多高。
    * @param {{pitch: number, inset: number}} geometry turnNavGeometry 的结果。
@@ -13108,9 +10208,8 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/turn-nav.js ----
   /**
-   * 轮次导航（dsh-workbench/turn-nav 的网页部分）。DSH 的对话页自己有轮次导航，但主区域宽过 964 才出；
-   * 右侧栏开着时主区域常常只有四百来宽，所以从来不出。这里加一条容器查询样式，让它在主区域 380 以上就出；
-   * 刻度、预览（指针移到刻度上、键盘聚焦刻度就出）、加载没加载的轮次、跳转都还是 DSH 的，不另画一条。主区域本来就够宽时不出两条。
+   * 增强 DSH 自带的轮次导航。DSH 根据对话左侧的留白控制轨道是否显示，
+   * 并负责绘制刻度和预览、加载历史轮次以及跳转。
    *
    * 在 DSH 的轮次轨道上增加以下操作：
    * - 指针在刻度上时，指着的那根最长最亮，上下三根依次变短；指针不在刻度上就不放大。样式按 `:hover` 和相邻的刻度算。
@@ -13569,8 +10668,7 @@ window.__ModuleLoader__.load({
     const { ctx, t } = app
     const placeholder = '\u0000'
     const label = (key, turn) => String(app.clock(key, { turn: String(turn) }))
-    const loadedTurn = turnNavTurnMatcher(label('chat.turnNavigation.jump', placeholder), placeholder)
-    const unloadedTurn = turnNavTurnMatcher(label('chat.turnNavigation.jumpLoad', placeholder), placeholder)
+    let loadedTurn, unloadedTurn
     const env = {
       loaded: name => loadedTurn(name) !== undefined,
       turnOf: name => loadedTurn(name) ?? unloadedTurn(name),
@@ -13602,7 +10700,13 @@ window.__ModuleLoader__.load({
     }
     // 这一行关着的时候别的窗口可能改过书签，接上时先读一遍。
     turnNavBookmarks.reload()
-    paintBookmarks()
+    const refreshLabels = () => {
+      loadedTurn = turnNavTurnMatcher(labels.loaded(placeholder), placeholder)
+      unloadedTurn = turnNavTurnMatcher(labels.unloaded(placeholder), placeholder)
+      paintBookmarks()
+    }
+    refreshLabels()
+    const offLocale = ctx.locale.subscribe(refreshLabels)
     const unsubscribe = turnNavBookmarks.subscribe(paintBookmarks)
     const storage = (event) => { if (event.key === null || event.key === TURN_NAV_BOOKMARK_KEY || event.key?.startsWith(TURN_NAV_BOOKMARK_KEY + ':')) turnNavBookmarks.reload() }
     const attached = new Map()
@@ -13632,6 +10736,7 @@ window.__ModuleLoader__.load({
     window.addEventListener('storage', storage)
     return () => {
       for (const dispose of menus) dispose()
+      offLocale()
       unsubscribe()
       unsheet()
       document.removeEventListener('pointerover', adopt, true)
@@ -13683,10 +10788,7 @@ window.__ModuleLoader__.load({
     const { ctx } = app
     turnNavStatus.reset()
     turnNavWarned.clear()
-    // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
-    const disposers = ['dsh-session-desk#dsh-workbench-turn-nav', 'dsh-desks#dsh-workbench-turn-nav'].map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-      { name: 'plugins.row.config', key, locale: 'dsh-session-desk' },
-      (props) => h(TurnNavConfigEntry, { app, ...props }))))
+    const disposers = registerRowConfig(ctx, 'turn-nav', (props) => h(TurnNavConfigEntry, { app, ...props }))
     const dshStyle = typeof document === 'undefined' ? null : document.querySelector(`style[data-plugin="@deepseek-ai/dsh-client-ui-chat"][data-path="${TURN_NAV_DSH_STYLE_PATH}"]`)
     if (!turnNavStyleMatches(dshStyle?.textContent ?? null)) {
       turnNavReport({ state: 'mismatch', reason: 'style' })
@@ -13695,7 +10797,7 @@ window.__ModuleLoader__.load({
       const css = previewPlacementMatches ? TURN_NAV_CSS + TURN_NAV_PLACE_CSS : TURN_NAV_CSS
       if (!previewPlacementMatches) console.warn(`dsh-workbench/turn-nav: DSH's turn preview no longer positions from ${TURN_NAV_PREVIEW_CENTER}; the preview keeps DSH's placement.`)
       disposers.push(ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
-        { name: 'conversation.input.dock', id: 'dsh-workbench-turn-nav', order: 101, locale: 'dsh-session-desk' },
+        { name: 'conversation.input.dock', id: 'dsh-workbench-turn-nav', order: 101, locale: PACKAGE_NAME },
         props => h(TurnNavDock, { ...props, app }))))
       /** 挂着的样式和控制器的撤销函数；没挂时 null。 */
       let active = null
@@ -13723,6 +10825,2420 @@ window.__ModuleLoader__.load({
     }
   }
 
+  defineFeature('turn-nav', { inject: TURN_NAV_INJECT, zh: TURN_NAV_ZH, en: TURN_NAV_EN, mount: applyTurnNav })
+
+  // ---- lib/session-cards-state.js ----
+  /**
+   * 新会话卡片的纯函数：propose_session 的参数
+   * 校验、一轮三张和不重复的规矩、用户原话的核对、开始时的默认选项、workbenchSessionCards
+   * 投影的折叠。不 import 任何 @deepseek-ai 包，`node --test` 直接可跑；网页端也拼进同一份，
+   * 默认选项的算法两边一致。
+   *
+   * 投影从日志还原原生调用和 PTC 子调用（结果的 meta
+   * 带着宿主核对、解析过的卡片）、工作台的插件记录 plugin:dsh-workbench/session-card（开始、
+   * 在当前会话处理、关闭、撤回、过期）、来源是 workbench-session-report 的回报消息和本会话最近一轮的起止事件。
+   */
+
+  /** 模型提议新会话的工具。 */
+  const PROPOSE_TOOL = 'propose_session'
+  /** 卡片决定（开始、在当前会话处理、关闭）的插件记录类型。 */
+  const CARD_RECORD = 'plugin:dsh-workbench/session-card'
+  /** 新会话回报父会话时消息的来源种类。 */
+  const REPORT_SOURCE = 'workbench-session-report'
+  /** 题目的长度上限（字符）。 */
+  const MAX_TITLE_CHARS = 80
+  /** 说明的长度上限（字符）：说明就是新会话的第一条消息。 */
+  const MAX_BRIEF_CHARS = 4000
+  /** 每个选项文字的长度上限。 */
+  const MAX_OPTION_CHARS = 200
+  /** 用户原话摘录的长度上限。 */
+  const MAX_QUOTE_CHARS = 200
+  /** 一轮最多几张卡。 */
+  const MAX_CARDS_PER_TURN = 3
+  /** 投影里最多留几张卡。 */
+  const MAX_CARDS = 50
+  /** 这一轮用户的话最多留多少字（核对原话用）。 */
+  const MAX_TURN_TEXT = 4000
+  /** 回报里「最后一句」最多多少字。 */
+  const MAX_REPORT_LAST = 300
+
+  /** 模型可以在提议时定的选项。 */
+  const OPTION_KEYS = ['workspace', 'worktree', 'agentPreset', 'model', 'reasoningEffort', 'permission']
+  /** 卡片的几种状态。 */
+  const CARD_STATES = ['pending', 'started', 'here', 'dismissed', 'withdrawn', 'expired']
+  /** 插件记录里的动作。 */
+  const RECORD_ACTIONS = { start: 'started', here: 'here', dismiss: 'dismissed', withdraw: 'withdrawn', expire: 'expired' }
+  /** 结束结果能由子会话日志确认，等待类回报只表示当时的交互。 */
+  const CARD_TURN_OUTCOMES = ['done', 'error', 'stopped', 'interrupted']
+  const REPORT_STATES = [...CARD_TURN_OUTCOMES, 'waiting', 'approval', 'plan']
+
+  /** 只有正常结束算完成。用户主动停止单列，宿主退出、异常中断和其他未完成的结束原因都算中断。 */
+  function cardTurnOutcome(reason) {
+    if (reason?.kind === 'completed') return 'done'
+    if (reason?.kind === 'error') return 'error'
+    if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') return 'stopped'
+    return 'interrupted'
+  }
+
+  /** 一个字符串参数的规范化：去空白、不许空、不许超长。 */
+  function textOf(value, name, max) {
+    if (value === undefined || value === null) throw new Error(`propose_session ${name} is required`)
+    if (typeof value !== 'string') throw new Error(`propose_session ${name} must be a string`)
+    const text = value.trim()
+    if (text === '') throw new Error(`propose_session ${name} must not be blank`)
+    if (text.length > max) throw new Error(`propose_session ${name} must be at most ${max} characters`)
+    return text
+  }
+
+  /** 选项的规范化：只认 OPTION_KEYS；null 当没给。 */
+  function optionsOf(raw) {
+    if (raw === undefined || raw === null) return {}
+    if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('propose_session options must be an object')
+    const options = {}
+    for (const [key, value] of Object.entries(raw)) {
+      if (!OPTION_KEYS.includes(key)) throw new Error(`propose_session options.${key} is not an option; use ${OPTION_KEYS.join(', ')}`)
+      if (value === undefined || value === null) continue
+      if (key === 'worktree') {
+        if (typeof value !== 'boolean') throw new Error('propose_session options.worktree must be true or false')
+        options.worktree = value
+      } else {
+        options[key] = textOf(value, `options.${key}`, MAX_OPTION_CHARS)
+      }
+    }
+    return options
+  }
+
+  /**
+   * 校验并规范化 propose_session 的参数（JSON Schema 之外的约束）。
+   * @param {unknown} raw 模型给的参数。
+   * @returns {{title: string, brief: string, options: object, userQuote?: string, ask?: true}} 规范化后的参数。
+   * @throws {Error} 参数不合法时，消息给模型看。
+   */
+  function proposalArgsOf(raw) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('propose_session requires an object')
+    if (raw.ask !== undefined && raw.ask !== null && typeof raw.ask !== 'boolean') {
+      throw new Error('propose_session ask must be true or false')
+    }
+    const title = textOf(raw.title, 'title', MAX_TITLE_CHARS)
+    const brief = textOf(raw.brief, 'brief', MAX_BRIEF_CHARS)
+    if (raw.ask === true) {
+      if ((raw.options !== undefined && raw.options !== null) || (raw.userQuote !== undefined && raw.userQuote !== null)) {
+        const error = new Error('With ask, leave out options and userQuote: the new session uses this session\'s settings. When the user asked for a separate session in their own words, do not ask; start it with userQuote.')
+        error.code = 'ask-args'
+        throw error
+      }
+      return { title, brief, options: {}, ask: true }
+    }
+    const options = optionsOf(raw.options)
+    if (raw.userQuote === undefined || raw.userQuote === null) return { title, brief, options }
+    return { title, brief, options, userQuote: textOf(raw.userQuote, 'userQuote', MAX_QUOTE_CHARS) }
+  }
+
+  /** propose_session 的撤回动作只接收卡片题目，按题目键定位当前会话提出的卡片。 */
+  function withdrawArgsOf(raw) {
+    if (!isRecord(raw)) throw new Error('propose_session withdraw requires an object')
+    return { title: textOf(raw.title, 'title', MAX_TITLE_CHARS) }
+  }
+
+  /**
+   * 判断「同一件事」用的题目键：全半角、大小写、空白和句末标点不算差别。
+   * @param {string} title 题目。
+   * @returns {string} 键。
+   */
+  function titleKey(title) {
+    return String(title).normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ')
+      .replace(/[\s。.!！?？…]+$/u, '').trim()
+  }
+
+  /**
+   * 宿主在出卡前查的规矩：新会话不能提卡；卡片 A 一轮最多问一次；一轮最多三张；同一件事不管上一张怎样了都不再提。
+   * @param {{cards: Array<{turn: number, title: string, state: string, kind?: string}>, turn: number, title: string, isChild: boolean, ask?: boolean, accepted?: Array<{turn: number, key: string, ask?: boolean}>}} input
+   *   投影里的卡、这一轮的轮次、新卡的题目、调用的会话是不是从卡片开出来的、是不是卡片 A，以及已经放行、日志里还没有的卡。
+   * @returns {{ok: true} | {ok: false, code: 'child'|'ask-limit'|'limit'|'duplicate', state?: string}} 结论。
+   */
+  function checkProposal({ cards, turn, title, isChild, ask = false, accepted = [] }) {
+    if (isChild) return { ok: false, code: 'child' }
+    if (ask && (cards.some(card => card.turn === turn && card.kind === 'ask') || accepted.some(item => item.turn === turn && item.ask === true))) {
+      return { ok: false, code: 'ask-limit' }
+    }
+    const inTurn = cards.filter(card => card.turn === turn).length + accepted.filter(item => item.turn === turn).length
+    if (inTurn >= MAX_CARDS_PER_TURN) return { ok: false, code: 'limit' }
+    const key = titleKey(title)
+    const same = cards.find(card => titleKey(card.title) === key)
+    if (same !== undefined) return { ok: false, code: 'duplicate', state: same.state }
+    if (accepted.some(item => item.key === key)) return { ok: false, code: 'duplicate', state: 'pending' }
+    return { ok: true }
+  }
+
+  /** 中日文字和全角标点（它们旁边的空白不算差别）。 */
+  const CJK = '\\u2e80-\\u9fff\\u3000-\\u303f\\uff00-\\uffef'
+
+  /** 比较原话用：全半角、大小写统一，空白折成一个空格，中文旁边的空白去掉。 */
+  function squash(text) {
+    return String(text ?? '').normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim()
+      .replace(new RegExp(` (?=[${CJK}])|(?<=[${CJK}]) `, 'gu'), '')
+  }
+
+  /**
+   * 要求另开会话的说法：要有动作，也要有会话。中文是「另开／新开／新建／单独开／再开……（一个）
+   * 会话」「开（一）个新的／单独的会话」；英文是 open/start/create… 加 new/separate… session。
+   * 只提到「会话」或 session 这个词的不算。
+   */
+  const ASK_FOR_SESSION = [
+    /(?:另|新|单独|再|重新)(?:开|建|起)(?:一个|一|个)?(?:新的?|单独的?|独立的?)?会话/gu,
+    /开(?:一个|一|个)?(?:新的?|单独的?|独立的?|另一个|另外一个)会话/gu,
+    /\b(?:open|start|create|launch|begin|spin up|kick off)\s+(?:up\s+)?(?:(?:a|an|one)\s+)?(?:brand\s+)?(?:new|separate|fresh|different|dedicated|another)\s+session\b/gu,
+  ]
+  /** 同一小句里写在要求前面、表示不要的词（「不如」这类不算）。 */
+  const REFUSAL = /不要|不用|不必|不需要|无需|没必要|别|勿|不想|不准|不许|不该|不应该|先不|暂时不|暂不|而不是|不(?:再|能|会|愿意|打算|考虑|允许)?\s*$|禁止|\b(?:don['’]?t|doesn['’]?t|won['’]?t|can['’]?t|shouldn['’]?t|wouldn['’]?t|mustn['’]?t|cannot|no need|not|never|without|instead of|rather than)\b/u
+  /** 介绍按钮、说明或假设时，命令的字样只是被提及。 */
+  const MENTION = /文案|字样|示例|假如|假设|如果|说过|写着|说明(?:里|上|中)?(?:写|说)|\b(?:if|unless|how to|for example|the phrase|instructions? (?:say|says|said)|button (?:labeled|labelled))\b/u
+  const LABEL_AFTER_ASK = /^\s*(?:这(?:几个字|句话)|(?:是|指的是|作为).{0,32}(?:文案|标签|字样|名称)|(?:is|was)\s+(?:(?:the|a|an)\s+)?(?:label|phrase|text|wording)\b)/u
+  /** 引号或代码里的文字可能是界面名称、文档或他人原话，改由用户在卡片上确认。 */
+  const QUOTED_TEXT = /「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|«[^»]*»|"[^"]*"|\x60[^\x60]*\x60|(?<![\p{L}\p{N}])'[^']*'(?![\p{L}\p{N}])/gu
+
+  /** text[at] 是不是小句的分隔：句号、逗号、分号、问号、叹号（全角的经 NFKC 已是半角），英文句点要后面是空白或结尾。 */
+  function breaksAt(text, at) {
+    const char = text[at]
+    if ('。!?;,'.includes(char)) return true
+    return char === '.' && (at + 1 >= text.length || text[at + 1] === ' ')
+  }
+
+  /**
+   * 核对所在小句，排除引述、询问，以及出现在动作前后的明确否定。
+   * @param {string} text 规范化以后的整段话。
+   * @param {number} start 要求的起点。
+   * @param {number} end 要求的终点。
+   * @returns {boolean} 是。
+   */
+  function plainAsk(text, start, end) {
+    let from = start
+    while (from > 0 && !breaksAt(text, from - 1)) from -= 1
+    const prefix = text.slice(from, start)
+    if (REFUSAL.test(prefix) || MENTION.test(prefix) || /能否|是否|可否|能不能|可不可以|\b(?:should|shall|could|can)\s+(?:we|you|i)\s*$/u.test(prefix)) return false
+    for (const segment of text.matchAll(QUOTED_TEXT)) {
+      if (segment.index < start && end <= segment.index + segment[0].length) return false
+    }
+    let to = end
+    while (to < text.length && !breaksAt(text, to)) to += 1
+    const suffix = text.slice(end, to).trim()
+    if (/^(?:这件事|的话)?(?:就|先|暂时|还是)?(?:不必|没必要|不用|不需要|无需|不要|算了|不行)|^(?:is |was )?(?:not (?:needed|necessary)|unnecessary)\b/u.test(suffix)) return false
+    return text[to] !== '?' && !/(?:[吗么呢]|好不好|行不行|是否合适|可不可以|怎么样)$/u.test(suffix) && !LABEL_AFTER_ASK.test(suffix)
+  }
+
+  /**
+   * 模型说「用户这一轮亲口要求另开会话」时，核对它摘录的原话：逐字出现在这一轮用户自己发的
+   * 话里（不计大小写、全半角和空白的差别），并且摘录里有一处真的是要求另开会话（有动作也有会话，
+   * 前面没有「不要」之类，也不是在问要不要开）。核对不过就只能出卡。
+   * @param {string} quote 模型摘录的原话。
+   * @param {string} turnText 这一轮用户发的话（投影里记的）。
+   * @returns {boolean} 核对通过。
+   */
+  function quoteFromUser(quote, turnText) {
+    const words = squash(quote)
+    const text = squash(turnText)
+    if (words.length < 2) return false
+    const spans = []
+    for (let at = text.indexOf(words); at >= 0; at = text.indexOf(words, at + 1)) spans.push([at, at + words.length])
+    if (spans.length === 0) return false
+    for (const pattern of ASK_FOR_SESSION) {
+      for (const match of text.matchAll(pattern)) {
+        const start = match.index
+        const end = start + match[0].length
+        if (spans.some(([from, to]) => start >= from && end <= to) && plainAsk(text, start, end)) return true
+      }
+    }
+    return false
+  }
+
+  /** 三种权限从低到高。 */
+  const PERMISSION_ORDER = ['read-only', 'workspace-write', 'danger-full-access']
+
+  /**
+   * 权限的高低：仅可查看 < 工作区内修改 < 完全权限；custom、取不到的按仅可查看算。
+   * @param {string | undefined} permission 权限的取值。
+   * @returns {number} 越大越高。
+   */
+  function permissionRank(permission) {
+    return Math.max(0, PERMISSION_ORDER.indexOf(permission))
+  }
+
+  /**
+   * 不出卡、直接开会话还要满足的：工作区和当前会话相同，权限不高于当前会话（按当前会话实际的
+   * 权限比，custom 或取不到的按仅可查看算）。模型、Agent 预设、推理等级、工作树不限。
+   * @param {{workspaceId?: string, permission?: string}} chosen 要用的选项（cardDefaults 加核对以后）。
+   * @param {{workspaceId?: string, permission?: string}} current 当前会话的选项（currentOf，不带回退）。
+   * @param {(permission: string) => {sandbox: string, approval: string}} [resolvePermission] 宿主目录中的实际沙箱和审批规则。
+   * @returns {'workspace' | 'permission' | undefined} 不能直接开的原因；能开是 undefined。
+   */
+  function directStartBlock(chosen, current, resolvePermission) {
+    if (current.workspaceId === undefined || chosen.workspaceId !== current.workspaceId) return 'workspace'
+    // 未知的父权限按只读比较；未知的目标（包括没有可设置的权限）必须留给用户确认。
+    if (!PERMISSION_ORDER.includes(chosen.permission)) return 'permission'
+    if (permissionRank(chosen.permission) > permissionRank(current.permission)) return 'permission'
+    if (resolvePermission !== undefined) {
+      try {
+        const target = resolvePermission(chosen.permission)
+        const source = PERMISSION_ORDER.includes(current.permission) ? resolvePermission(current.permission) : undefined
+        if (!PERMISSION_ORDER.includes(target?.sandbox) || !['ask', 'never'].includes(target.approval)) return 'permission'
+        const targetRank = permissionRank(target.sandbox)
+        const sourceRank = permissionRank(source?.sandbox)
+        if (targetRank > sourceRank) return 'permission'
+        // rc.3 的 never 自动拒绝每个审批请求。改成 ask 以后原先被拒的请求可能获批。
+        // 从官方完全权限降到真正的受限模式是约定的降级，其余交叉变化留给用户确认。
+        if (target.approval === 'ask' && source?.approval !== 'ask') {
+          const fromFullAccess = current.permission === 'danger-full-access' && source?.sandbox === 'danger-full-access' && source.approval === 'never'
+          if (!fromFullAccess || chosen.permission !== target.sandbox || targetRank >= sourceRank) return 'permission'
+        }
+      } catch {
+        return 'permission'
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * 模型给的推理等级在这个模型上不能用时换成模型的默认等级；模型没有推理等级就不带。
+   * @param {string | undefined} effort 想用的推理等级。
+   * @param {{efforts?: Array<{id: string}>, defaultEffort?: string} | undefined} info 模型目录里的这一项；不知道是哪个模型时 undefined。
+   * @returns {string | undefined} 能用的推理等级。
+   */
+  function fitEffort(effort, info) {
+    if (info === undefined) return effort
+    const efforts = (info.efforts ?? []).map(item => item.id)
+    if (efforts.length === 0) return undefined
+    return effort !== undefined && efforts.includes(effort) ? effort : info.defaultEffort ?? efforts[0]
+  }
+
+  /** 当前会话的权限是 custom、取不到或不在可选里时，依次换成这几种（绝不换成完全权限）。 */
+  const FALLBACK_PERMISSIONS = ['workspace-write', 'read-only']
+  /** 当前会话的 Agent 预设不在可选里时先换成它（标准模式），没有就换成第一项。 */
+  const FALLBACK_PRESET = 'standard'
+
+  /**
+   * 开始时用的选项：模型在提议时定了的照它的（用户在对话里说过的，模型照用户说的定）；
+   * 模型没定模型时，第一次用当前会话的模型，以后用上一次选的模型（它已不在模型目录里时用当前会话的）；
+   * 其余没定的和当前会话一样。
+   * 工作树默认不用。给了 choices 时，当前会话的权限（custom、取不到）、Agent 预设、工作区不在可选
+   * 里的，换成可选的一项，默认选项总能直接开始：权限换成工作区内修改，没有就仅可查看，绝不换成
+   * 完全权限；预设换成标准模式，没有就第一项；工作区换成当前会话所在的那个，没有就第一项。
+   * @param {{proposed?: object, current?: object, lastModel?: {provider: string, model: string}, models?: Array<object>, choices?: object}} input
+   *   模型定的选项（已解析成标准值）、当前会话的选项、上一次选的模型、模型目录（默认取 choices.models）、宿主现在能选的。
+   * @returns {{workspaceId?: string, worktree: boolean, agentPreset?: string, model?: {provider: string, model: string}, reasoningEffort?: string, permission?: string}} 选项。
+   */
+  function cardDefaults({ proposed = {}, current = {}, lastModel, models = undefined, choices = undefined }) {
+    const catalog = models ?? choices?.models ?? []
+    /** 模型目录里的这一项；不在目录里（比如已被移除）是 undefined。 */
+    const infoOf = model => model === undefined ? undefined : catalog.find(item => item.provider === model.provider && item.model === model.model)
+    const model = proposed.model ?? (infoOf(lastModel) !== undefined ? lastModel : current.model)
+    const info = infoOf(model)
+    let workspaceId = proposed.workspaceId ?? current.workspaceId
+    let agentPreset = proposed.agentPreset ?? current.agentPreset
+    let permission = proposed.permission ?? current.permission
+    if (choices !== undefined) {
+      /** 依次取第一个可选的。 */
+      const pick = (allowed, ...candidates) => candidates.find(value => value !== undefined && allowed.includes(value))
+      const workspaces = choices.workspaces.map(item => item.id)
+      workspaceId = pick(workspaces, proposed.workspaceId, current.workspaceId) ?? workspaces[0]
+      const presets = choices.presets.map(item => item.id)
+      agentPreset = pick(presets, proposed.agentPreset, current.agentPreset, FALLBACK_PRESET) ?? presets[0]
+      const permissions = choices.permissions.map(item => item.value)
+      permission = permissions.length === 0 ? undefined : pick(permissions, proposed.permission, current.permission, ...FALLBACK_PERMISSIONS)
+    }
+    return {
+      workspaceId,
+      worktree: proposed.worktree ?? false,
+      agentPreset,
+      model,
+      reasoningEffort: fitEffort(proposed.reasoningEffort ?? current.reasoningEffort, info),
+      permission,
+    }
+  }
+
+  /** 比较名字用：全半角、大小写、首尾空白不算差别。 */
+  function foldName(text) {
+    return String(text ?? '').normalize('NFKC').trim().toLowerCase()
+  }
+
+  /** 路径比较用：再去掉末尾的斜杠。 */
+  function foldPath(text) {
+    return foldName(text).replace(/[\\/]+$/u, '')
+  }
+
+  /** 路径的最后一段。 */
+  function lastSegment(path) {
+    return foldPath(path).split(/[\\/]/u).at(-1) ?? ''
+  }
+
+  /** 三种权限的官方叫法（DSH 权限选择器的中英文），模型照界面上的叫法说也认得。 */
+  const PERMISSION_LABELS = {
+    'read-only': ['仅可查看', 'read only'],
+    'workspace-write': ['工作区内修改', 'workspace write'],
+    'danger-full-access': ['完全权限', 'full access'],
+  }
+
+  /** 认不出时给模型的话：哪个选项、给了什么、能选什么。 */
+  function unknownOption(name, value, allowed) {
+    return new Error(`propose_session options.${name} "${value}" is not available; choose one of: ${allowed.join(', ')}`)
+  }
+
+  /**
+   * 把模型在提议时给的选项解析成 DSH 用的标准值：工作区认 id、名字、路径和路径末段，预设认
+   * id 和名字，模型认「提供方/模型」、模型 id 和显示名，推理等级认 id 和名字，权限认取值、名字
+   * 和界面上的叫法。认不出就报错并列出能选的，模型据此改。
+   * @param {object} options proposalArgsOf 规范化后的 options。
+   * @param {{workspaces: Array<{id: string, title?: string, path?: string}>, presets: Array<{id: string, name?: string}>, models: Array<object>, permissions: Array<{value: string, name?: string}>, worktree: boolean}} choices 宿主现在能选的。
+   * @returns {{workspaceId?: string, worktree?: boolean, agentPreset?: string, model?: {provider: string, model: string}, reasoningEffort?: string, permission?: string}} 标准值。
+   * @throws {Error} 有认不出的选项时。
+   */
+  function resolveProposedOptions(options, choices) {
+    const resolved = {}
+    if (options.workspace !== undefined) {
+      const want = foldPath(options.workspace)
+      let hits = []
+      for (const matches of [
+        item => foldName(item.id) === want,
+        item => item.path !== undefined && foldPath(item.path) === want,
+        item => foldName(item.title) === want,
+        item => item.path !== undefined && lastSegment(item.path) === want,
+      ]) {
+        hits = choices.workspaces.filter(matches)
+        if (hits.length) break
+      }
+      if (hits.length !== 1) throw unknownOption('workspace', options.workspace, choices.workspaces.map(item => hits.length ? item.id : item.title || item.path || item.id))
+      const [hit] = hits
+      resolved.workspaceId = hit.id
+    }
+    if (options.worktree !== undefined) {
+      if (options.worktree && !choices.worktree) throw new Error('propose_session options.worktree is not available: this DSH has no worktree support (the official change requests and worktrees bundle)')
+      resolved.worktree = options.worktree
+    }
+    if (options.agentPreset !== undefined) {
+      const want = foldName(options.agentPreset)
+      const hit = choices.presets.find(item => foldName(item.id) === want || foldName(item.name) === want)
+      if (hit === undefined) throw unknownOption('agentPreset', options.agentPreset, choices.presets.map(item => item.id))
+      resolved.agentPreset = hit.id
+    }
+    let modelInfo
+    if (options.model !== undefined) {
+      const want = foldName(options.model)
+      const fullName = item => `${item.provider}/${item.model}`
+      let hits = choices.models.filter(item => foldName(fullName(item)) === want)
+      if (!hits.length) hits = choices.models.filter(item => foldName(item.model) === want)
+      if (!hits.length) hits = choices.models.filter(item => foldName(item.name) === want)
+      if (hits.length !== 1) throw unknownOption('model', options.model, (hits.length ? hits : choices.models).map(fullName))
+      modelInfo = hits[0]
+      resolved.model = { provider: modelInfo.provider, model: modelInfo.model }
+    }
+    if (options.reasoningEffort !== undefined) {
+      const efforts = modelInfo !== undefined ? modelInfo.efforts ?? []
+        : [...new Map(choices.models.flatMap(item => item.efforts ?? []).map(item => [item.id, item])).values()]
+      const want = foldName(options.reasoningEffort)
+      const hit = efforts.find(item => foldName(item.id) === want || foldName(item.name) === want)
+      if (hit === undefined) throw unknownOption('reasoningEffort', options.reasoningEffort, efforts.map(item => item.id))
+      resolved.reasoningEffort = hit.id
+    }
+    if (options.permission !== undefined) {
+      const want = foldName(options.permission)
+      const hit = choices.permissions.find(item => foldName(item.value) === want || foldName(item.name) === want
+        || (PERMISSION_LABELS[item.value] ?? []).some(label => foldName(label) === want))
+      if (hit === undefined) throw unknownOption('permission', options.permission, choices.permissions.map(item => item.value))
+      resolved.permission = hit.value
+    }
+    return resolved
+  }
+
+  /** 开始时选项不对：带着是哪一项，网页按它报错。 */
+  function invalidStart(field) {
+    const error = new Error(`invalid ${field}`)
+    error.code = 'invalid-options'
+    error.field = field
+    return error
+  }
+
+  /**
+   * 开始时核对网页送来的选项：都还在、互相配得上（推理等级是这个模型有的；没有推理等级的模型不带）。
+   * @param {unknown} options 网页送来的选项。
+   * @param {object} choices 宿主现在能选的（同 resolveProposedOptions）。
+   * @returns {{workspaceId: string, worktree: boolean, agentPreset: string, model: {provider: string, model: string}, reasoningEffort?: string, permission?: string}} 核对过的选项。
+   * @throws {Error} 有一项不对时，error.field 说是哪一项。
+   */
+  function validateStartOptions(options, choices) {
+    if (!isRecord(options)) throw invalidStart('options')
+    const { workspaceId, worktree, agentPreset, model, reasoningEffort, permission } = options
+    if (!choices.workspaces.some(item => item.id === workspaceId)) throw invalidStart('workspace')
+    if (typeof worktree !== 'boolean' || (worktree && !choices.worktree)) throw invalidStart('worktree')
+    if (!choices.presets.some(item => item.id === agentPreset)) throw invalidStart('preset')
+    const info = isRecord(model) ? choices.models.find(item => item.provider === model.provider && item.model === model.model) : undefined
+    if (info === undefined) throw invalidStart('model')
+    const efforts = (info.efforts ?? []).map(item => item.id)
+    if (efforts.length === 0 ? reasoningEffort !== undefined && reasoningEffort !== null : !efforts.includes(reasoningEffort)) throw invalidStart('effort')
+    if (choices.permissions.length > 0 ? !choices.permissions.some(item => item.value === permission) : permission !== undefined && permission !== null) throw invalidStart('permission')
+    return {
+      workspaceId, worktree, agentPreset, model: { provider: info.provider, model: info.model },
+      reasoningEffort: efforts.length === 0 ? undefined : reasoningEffort,
+      permission: choices.permissions.length === 0 ? undefined : permission,
+    }
+  }
+
+  /** 投影的空状态。turnText 是这一轮用户发的话（核对原话用，不发给网页）。 */
+  function cardsInit() {
+    return { lastTurn: 0, turnOutcome: null, turnText: '', turnSource: null, calls: {}, cards: [] }
+  }
+
+  /** 先排除引用和缩进代码再截长，避免丢掉行首标记后把它们当成用户原话。 */
+  function unquotedUserText(content) {
+    if (!Array.isArray(content)) return ''
+    const text = content.filter(block => block?.type === 'text').map(block => block.text).join('\n')
+    return text.split(/\r\n?|\n/u).filter(line => {
+      // 只用归一化后的行判断，保留正文原样。全角 ＞ 会转成 >，其他相似符号（如 ›）不处理。
+      const normalized = line.normalize('NFKC')
+      return !/^(?: {4}| *\t)/u.test(normalized) && !normalized.trimStart().startsWith('>')
+    }).join('\n')
+  }
+
+  /** 普通对象（不是数组、不是 null）。 */
+  function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+  }
+
+  /** 卡片 A 在 meta 和投影里带的 ask 记录校验。 */
+  function isAskRecord(value) {
+    if (!isRecord(value) || (value.choice !== 'new' && value.choice !== 'here')) return false
+    // 按设置自动处理、记住这次的选择、使用自填文字是三种互斥的出处。
+    const { choice, auto, remember, custom } = value
+    if (auto !== undefined) {
+      return remember === undefined && custom === undefined && (auto === 'setting' || (auto === 'no-answer' && choice === 'here'))
+    }
+    if (remember !== undefined) return custom === undefined && remember === (choice === 'new' ? 'always-new' : 'always-here')
+    return custom === undefined || (choice === 'here' && typeof custom === 'string')
+  }
+
+  /** 卡片 A 选择另开时，日志和检查点都要记下实际子会话和启动选项。 */
+  function hasAskStart(childId, options) {
+    return typeof childId === 'string' && childId.trim() !== '' && isRecord(options)
+  }
+
+  /** 从 meta.card.ask 复制干净的字段；形状不对返回 undefined。 */
+  function askMetaOf(value) {
+    if (!isAskRecord(value)) return undefined
+    return {
+      choice: value.choice,
+      ...(value.auto === undefined ? {} : { auto: value.auto }),
+      ...(value.remember === undefined ? {} : { remember: value.remember }),
+      ...(value.custom === undefined ? {} : { custom: value.custom }),
+    }
+  }
+
+  /** 结果 meta 里的卡片；形状不对就当没有。 */
+  function cardOfMeta(meta) {
+    const card = isRecord(meta) && meta.ok === true ? meta.card : undefined
+    if (!isRecord(card) || typeof card.title !== 'string' || typeof card.brief !== 'string') return undefined
+    const options = isRecord(card.options) ? card.options : {}
+    const started = isRecord(card.started) && typeof card.started.childId === 'string' ? card.started : undefined
+    const createdAt = Number.isFinite(card.createdAt) ? card.createdAt : undefined
+    if (card.kind === undefined) return card.ask === undefined ? { title: card.title, brief: card.brief, options, started, ...(createdAt === undefined ? {} : { createdAt }) } : undefined
+    if (card.kind !== 'ask') return undefined
+    if (card.ask === undefined) return card.started === undefined ? { title: card.title, brief: card.brief, options, kind: 'ask', ...(createdAt === undefined ? {} : { createdAt }) } : undefined
+    const ask = askMetaOf(card.ask)
+    if (ask === undefined) return undefined
+    if (ask.choice === 'new' ? !hasAskStart(started?.childId, started?.options) : card.started !== undefined) return undefined
+    return { title: card.title, brief: card.brief, options, kind: 'ask', ask, started, ...(createdAt === undefined ? {} : { createdAt }) }
+  }
+
+  /**
+   * workbenchSessionCards 投影的折叠。认不出的事件、形状不对的记录都跳过（抛错会让这个
+   * 会话以后每次读都失败）。
+   * @param {object} state 当前状态。
+   * @param {{type: string, data: any, ignorable?: boolean}} event 会话事件。
+   * @returns {object} 新状态。
+   */
+  function cardsFold(state, event) {
+    const data = event.data
+    switch (event.type) {
+      case 'turn/start':
+        return typeof data?.turn === 'number' ? { ...state, lastTurn: data.turn, turnOutcome: 'open', turnText: '', turnSource: null } : state
+      case 'turn/end':
+        return data?.turn === state.lastTurn ? { ...state, turnOutcome: cardTurnOutcome(data.reason) } : state
+      case 'user/message': {
+        const source = data?.source
+        const turnSource = state.turnSource === null
+          ? (source?.kind === 'user' ? 'user' : 'automatic')
+          : state.turnSource
+        if (source?.kind === 'user') {
+          const text = unquotedUserText(data.content)
+          if (text === '') return { ...state, turnSource }
+          return { ...state, turnSource, turnText: `${state.turnText}\n${text}`.slice(-MAX_TURN_TEXT) }
+        }
+        if (source?.kind !== REPORT_SOURCE) return { ...state, turnSource }
+        const reports = Array.isArray(source.reports) ? source.reports : [source]
+        const cards = state.cards.slice()
+        for (const report of reports) {
+          if (!isRecord(report) || !REPORT_STATES.includes(report.state) || typeof report.cardId !== 'string') continue
+          const at = cards.findIndex(card => card.id === report.cardId)
+          if (at < 0) continue
+          const last = typeof report.last === 'string' ? report.last.slice(0, MAX_REPORT_LAST) : ''
+          cards[at] = { ...cards[at], report: { state: report.state, last } }
+        }
+        return { ...state, turnSource, cards }
+      }
+      case 'tool/call':
+        if (data?.name !== PROPOSE_TOOL || typeof data.callId !== 'string') return state
+        return { ...state, calls: { ...state.calls, [data.callId]: { turn: data.turn } } }
+      case 'tool/ptc-dispatch':
+      case 'tool/result': {
+        // PTC 结果自己带工具名和子调用号，在所属轮次内提交。只还原元数据，不执行动作。
+        const ptc = event.type === 'tool/ptc-dispatch'
+        const message = ptc ? data : data?.message
+        const callId = ptc ? data?.subCallId : message?.toolCallId ?? message?.source?.callId
+        if (typeof callId !== 'string' || (ptc ? data.name !== PROPOSE_TOOL : !Object.hasOwn(state.calls, callId))) return state
+        const turn = ptc ? state.lastTurn : state.calls[callId].turn
+        const calls = ptc ? state.calls : { ...state.calls }
+        if (!ptc) delete calls[callId]
+        const meta = message.isError || data.error !== undefined ? undefined : cardOfMeta(data.meta)
+        if (meta === undefined) return ptc ? state : { ...state, calls }
+        const order = state.cards.filter(card => card.turn === turn).length
+        const isAsk = meta.kind === 'ask'
+        const card = {
+          id: callId, turn, order, title: meta.title, brief: meta.brief, options: meta.options,
+          ...(Number.isFinite(meta.createdAt) ? { createdAt: meta.createdAt } : Number.isFinite(event.time) ? { createdAt: event.time } : {}),
+          ...(isAsk ? { kind: 'ask' } : {}),
+          ...(meta.ask === undefined ? {} : { ask: meta.ask }),
+          state: meta.started !== undefined ? 'started' : meta.ask !== undefined ? 'here' : 'pending',
+          ...(meta.started === undefined ? {} : { childId: meta.started.childId, started: isRecord(meta.started.options) ? meta.started.options : {} }),
+        }
+        const cards = [...state.cards, card]
+        if (cards.length > MAX_CARDS) cards.splice(0, cards.length - MAX_CARDS)
+        return { ...state, calls, cards }
+      }
+      default: {
+        if (event.type !== CARD_RECORD || event.ignorable !== true || !isRecord(data)) return state
+        const at = state.cards.findIndex(card => card.id === data.cardId)
+        if (at < 0) return state
+        const target = state.cards[at]
+        if (target.kind === 'ask') {
+          if (data.action === 'withdraw' || data.action === 'expire') {
+            if (target.state !== 'pending') return state
+            const cards = state.cards.slice()
+            cards[at] = { ...target, state: data.action === 'withdraw' ? 'withdrawn' : 'expired' }
+            return { ...state, cards }
+          }
+          if (target.state !== 'pending') return state
+          if (data.action === 'start') {
+            if (!hasAskStart(data.childId, data.options)) return state
+            if (data.remember !== undefined && data.remember !== 'always-new') return state
+            const ask = data.remember === 'always-new' ? { choice: 'new', remember: 'always-new' } : { choice: 'new' }
+            const cards = state.cards.slice()
+            cards[at] = { ...target, state: 'started', childId: data.childId, started: data.options, ask }
+            return { ...state, cards }
+          }
+          if (data.action !== 'here' || (data.remember !== undefined && data.remember !== 'always-here')) return state
+          const ask = data.remember === 'always-here' ? { choice: 'here', remember: 'always-here' } : { choice: 'here' }
+          const cards = state.cards.slice()
+          cards[at] = { ...target, state: 'here', ask }
+          return { ...state, cards }
+        }
+        // 只认 RECORD_ACTIONS 自己的键：toString 这类原型上的名字、['dismiss'] 这类数组都不算。
+        const next = typeof data.action === 'string' && Object.hasOwn(RECORD_ACTIONS, data.action) ? RECORD_ACTIONS[data.action] : undefined
+        if (next === undefined || (next === 'started' && typeof data.childId !== 'string')
+          || (next !== 'started' && target.state !== 'pending')) return state
+        const cards = state.cards.slice()
+        cards[at] = next === 'started'
+          ? { ...target, state: next, childId: data.childId, started: isRecord(data.options) ? data.options : {} }
+          : { ...target, state: next }
+        return { ...state, cards }
+      }
+    }
+  }
+
+  const DAY_MS = 24 * 60 * 60 * 1000
+
+  /** 取出已经超过保留天数的待处理卡；没有创建时间的旧卡不猜过期。 */
+  function expiredCardIds(state, { now = Date.now(), expiryDays } = {}) {
+    if (!Number.isFinite(now) || !Number.isFinite(expiryDays) || expiryDays <= 0) return []
+    const cutoff = now - expiryDays * DAY_MS
+    return state.cards.filter(card => card.state === 'pending' && Number.isFinite(card.createdAt) && card.createdAt <= cutoff).map(card => card.id)
+  }
+
+  /** 网页只收轮次、结束结果和卡片。本轮用户的话和故障详情留在宿主。 */
+  function cardsViewOf(state, options = {}) {
+    const expired = new Set(expiredCardIds(state, options))
+    const cards = expired.size === 0 ? state.cards : state.cards.map(card => expired.has(card.id) ? { ...card, state: 'expired' } : card)
+    return { lastTurn: state.lastTurn, turnOutcome: state.turnOutcome ?? null, cards }
+  }
+
+  /** 旧记录里没有本轮结果时保留未知状态。 */
+  function parseTurnOutcome(value) {
+    if (value == null) return null
+    if (value === 'open' || CARD_TURN_OUTCOMES.includes(value)) return value
+    throw new Error('workbenchSessionCards turn outcome is malformed')
+  }
+
+  /** 校验一张卡的形状。 */
+  function parseCard(card) {
+    if (!isRecord(card) || typeof card.id !== 'string' || !Number.isInteger(card.turn) || !Number.isInteger(card.order)
+      || typeof card.title !== 'string' || typeof card.brief !== 'string' || !isRecord(card.options) || !CARD_STATES.includes(card.state)) {
+      throw new Error('workbenchSessionCards card is malformed')
+    }
+    if (card.createdAt !== undefined && !Number.isFinite(card.createdAt)) throw new Error('workbenchSessionCards card is malformed')
+    if (card.kind === undefined && card.ask === undefined) return card
+    if (card.kind === 'ask') {
+      if (card.state === 'pending' && card.ask === undefined && card.childId === undefined && card.started === undefined) return card
+      if (['withdrawn', 'expired'].includes(card.state) && card.ask === undefined && card.childId === undefined && card.started === undefined) return card
+      if (isAskRecord(card.ask)) {
+        if (card.ask.choice === 'new' && card.state === 'started' && hasAskStart(card.childId, card.started)) return card
+        if (card.ask.choice === 'here' && card.state === 'here' && card.childId === undefined && card.started === undefined) return card
+      }
+    }
+    throw new Error('workbenchSessionCards card is malformed')
+  }
+
+  /**
+   * 校验持久化的投影状态（检查点文件里的 JSON 是文件边界）。
+   * @param {unknown} value 存档里的值。
+   * @returns {object} 状态。
+   * @throws {Error} 形状不对时（检查点作废，从空状态重放）。
+   */
+  function parseCardsState(value) {
+    if (!isRecord(value) || !Number.isInteger(value.lastTurn) || typeof value.turnText !== 'string'
+      || (value.turnSource !== undefined && value.turnSource !== null && value.turnSource !== 'user' && value.turnSource !== 'automatic')
+      || !isRecord(value.calls) || !Array.isArray(value.cards)) {
+      throw new Error('workbenchSessionCards state is malformed')
+    }
+    return {
+      lastTurn: value.lastTurn, turnOutcome: parseTurnOutcome(value.turnOutcome), turnText: value.turnText, turnSource: value.turnSource ?? null,
+      calls: value.calls, cards: value.cards.map(parseCard),
+    }
+  }
+
+  /**
+   * 校验发给网页的视图。
+   * @param {unknown} value 视图。
+   * @returns {{lastTurn: number, turnOutcome: string | null, cards: Array<object>}} 视图。
+   */
+  function parseCardsView(value) {
+    if (!isRecord(value) || !Number.isInteger(value.lastTurn) || !Array.isArray(value.cards)) throw new Error('workbenchSessionCards view is malformed')
+    return { lastTurn: value.lastTurn, turnOutcome: parseTurnOutcome(value.turnOutcome), cards: value.cards.map(parseCard) }
+  }
+
+  /** 「模型提议另开会话时」这项设置的三个值：询问（默认）、总是新建会话、总是在当前会话处理。 */
+  const OWN_SESSION_MODES = ['ask', 'always-new', 'always-here']
+
+  /** 默认设置：每次询问。 */
+  function defaultOwnSessionPrefs() {
+    return { ownSession: 'ask' }
+  }
+
+  /**
+   * 校验这项设置：存档文件和网页送来的值都要过这一道。
+   * @param {unknown} value 读到的值。
+   * @returns {{ownSession: 'ask' | 'always-new' | 'always-here'}} 设置。
+   * @throws {Error} ownSession 不是这三个值之一时。
+   */
+  function ownSessionPrefsOf(value) {
+    if (!isRecord(value) || !OWN_SESSION_MODES.includes(value.ownSession)) {
+      throw new Error(`ownSession must be one of ${OWN_SESSION_MODES.join(', ')}`)
+    }
+    return { ownSession: value.ownSession }
+  }
+
+  // ---- src/client/session-links-model.js ----
+  /**
+   * 关联会话的纯函数：宿主父子记录的解析和索引、会话面板「关联会话」清单每一行的状态和时间列、
+   * 子会话「环境」分栏里的「来自」行、侧边栏缩进的相邻判断和样式、什么时候重读宿主的父子记录。
+   * 不碰 DOM，node --test 直接可跑；界面在 session-links.js，父子记录在宿主的 session-cards.json。
+   * 顶层名字都带 links 前缀：客户端各模块拼进同一个作用域，不能和别的模块重名。
+   */
+
+  /** 会话编号的样子（和宿主 session-cards.js 的 SESSION_ID 一致）；也保证能直接写进样式的属性选择器。 */
+  const LINKS_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/u
+
+  /** 侧边栏子会话的缩进。 */
+  const LINKS_INDENT_PX = 16
+
+  /** 普通对象。 */
+  function linksIsRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+  }
+
+  /**
+   * 读宿主 /api/dsh-workbench.session-cards.links 的回答（网络边界）：形状不对的单条记录丢掉。
+   * @param {unknown} body 回答的 JSON。
+   * @returns {Array<{childId: string, parentId: string, title: string, startedAt: number, state?: string, reportedAt?: number}> | undefined}
+   *   父子记录；整份回答不对时 undefined（调用方保留上一次读到的）。
+   */
+  function linksParse(body) {
+    if (!linksIsRecord(body) || body.ok !== true || !linksIsRecord(body.value) || !Array.isArray(body.value.links)) return undefined
+    const links = []
+    for (const item of body.value.links) {
+      if (!linksIsRecord(item) || typeof item.childId !== 'string' || typeof item.parentId !== 'string'
+        || !LINKS_SESSION_ID.test(item.childId) || !LINKS_SESSION_ID.test(item.parentId)
+        || typeof item.title !== 'string' || !Number.isFinite(item.startedAt)) continue
+      links.push({
+        childId: item.childId, parentId: item.parentId, title: item.title, startedAt: item.startedAt,
+        ...(typeof item.state === 'string' ? { state: item.state } : {}),
+        ...(Number.isFinite(item.reportedAt) ? { reportedAt: item.reportedAt } : {}),
+      })
+    }
+    return links
+  }
+
+  /**
+   * 父子记录的两个索引。
+   * @param {ReturnType<typeof linksParse>} links 父子记录。
+   * @returns {{parentOf: Map<string, object>, childrenOf: Map<string, object[]>}} 子会话 → 记录；来源会话 → 它开出的记录（按开出时间）。
+   */
+  function linksIndex(links) {
+    const parentOf = new Map()
+    const childrenOf = new Map()
+    for (const item of links ?? []) {
+      parentOf.set(item.childId, item)
+      const list = childrenOf.get(item.parentId)
+      if (list === undefined) childrenOf.set(item.parentId, [item])
+      else list.push(item)
+    }
+    return { parentOf, childrenOf }
+  }
+
+  /** 等待类交互对应的时间列简写（和官方侧边栏行尾同一个词）。 */
+  const LINKS_PENDING_KEYS = { waiting: 'links.compact.answer', approval: 'links.compact.approval', plan: 'links.compact.plan' }
+
+  /**
+   * 卡片和关联清单共用。实时交互和运行状态优先。停下后用子会话自己的投影，父会话的回报可能
+   * 还停在上一轮或上一次提问。只有已知空闲、但日志还有未闭合的一轮时，才把这一轮视为中断。
+   */
+  function linksChildState(status, entry, reported) {
+    const kind = status?.pendingInteraction?.kind
+    if (kind === 'question') return 'waiting'
+    if (kind === 'approval') return 'approval'
+    if (kind === 'plan-review') return 'plan'
+    const running = status?.running ?? entry?.running
+    if (running === true) return 'running'
+    const outcome = entry?.projectionValues?.workbenchSessionCards?.turnOutcome
+    if (outcome === 'open') return running === false ? 'interrupted' : 'running'
+    if (CARD_TURN_OUTCOMES.includes(outcome)) return outcome
+    if (CARD_TURN_OUTCOMES.includes(reported)) return reported
+    if (running === false) return 'inactive'
+    return ['waiting', 'approval', 'plan'].includes(reported) ? reported : 'running'
+  }
+
+  /** 会话现在的名字；没有时用卡片题目。 */
+  function linksTitleOf(entry, fallback) {
+    return typeof entry?.displayTitle === 'string' && entry.displayTitle.trim() !== '' ? entry.displayTitle : fallback
+  }
+
+  /**
+   * 「关联会话」清单的行，状态词用官方活动条目的七种状态。等待回答、审批、计划审阅是「需要处理」，时间列写简写；
+   * 进行中交给官方计时；中断用官方取消图标，行尾写明中断。已归档和找不到的会话
+   * 留一行，不跳转，时间列写原因（排序由官方面板做：文字时间排在已结束的最后）。
+   * @param {{children: object[], byId: Record<string, object>, statuses: Map<string, object> | undefined, archivedIds: string[] | Set<string>}} input
+   *   这个会话开出的记录、会话列表、官方的会话状态、已归档的会话。
+   * @returns {Array<{id: string, text: string, status: string, time?: number | null, timeKey?: string, kind: 'live' | 'archived' | 'missing'}>} 行。
+   */
+  function linksItemsOf({ children, byId, statuses, archivedIds }) {
+    const archived = archivedIds instanceof Set ? archivedIds : new Set(archivedIds ?? [])
+    return (children ?? []).map((item) => {
+      const entry = byId?.[item.childId]
+      const base = { id: item.childId, text: linksTitleOf(entry, item.title) }
+      if (archived.has(item.childId)) return { ...base, kind: 'archived', status: 'inactive', timeKey: 'links.archived' }
+      if (entry === undefined) return { ...base, kind: 'missing', status: 'inactive', timeKey: 'links.missing' }
+      const state = linksChildState(statuses?.get(item.childId), entry, item.state)
+      const pending = LINKS_PENDING_KEYS[state]
+      if (pending !== undefined) return { ...base, kind: 'live', status: 'attention', timeKey: pending }
+      if (state === 'running') return { ...base, kind: 'live', status: 'running', time: undefined }
+      if (state === 'interrupted') return { ...base, kind: 'live', status: 'canceled', timeKey: 'scard.state.interrupted' }
+      const stopped = state === 'error' ? 'failed' : state === 'stopped' ? 'canceled' : state
+      const time = Number.isFinite(entry.updatedAt) ? entry.updatedAt : Number.isFinite(item.reportedAt) ? item.reportedAt : null
+      return { ...base, kind: 'live', status: stopped, time }
+    })
+  }
+
+  /**
+   * 子会话「环境」分栏里的「来自」行。
+   * @param {{sessionId: string, parentOf: Map<string, object>, byId: Record<string, object>, archivedIds: string[] | Set<string>}} input
+   * @returns {{parentId: string, title: string | undefined, kind: 'live' | 'archived' | 'missing'} | undefined} 来源会话；不是子会话时 undefined。
+   */
+  function linksFromOf({ sessionId, parentOf, byId, archivedIds }) {
+    const item = parentOf?.get(sessionId)
+    if (item === undefined) return undefined
+    const archived = archivedIds instanceof Set ? archivedIds : new Set(archivedIds ?? [])
+    const entry = byId?.[item.parentId]
+    const title = entry === undefined ? undefined : linksTitleOf(entry, item.parentId)
+    const kind = archived.has(item.parentId) ? 'archived' : entry === undefined ? 'missing' : 'live'
+    return { parentId: item.parentId, title, kind }
+  }
+
+  /**
+   * 侧边栏里要缩进的子会话：一行是子会话，往上数紧挨着的会话行，跳过同一来源的子会话，碰到的第一行是它的来源会话。
+   * 中间隔着分组标题、「更多」行或别的会话就不缩进（按「最近更新」排序时子会话离开来源会话，只留行尾标记）。
+   * @param {string[]} rowKeys 官方侧边栏各行的 data-row-key，按页面顺序。
+   * @param {Map<string, {parentId: string}>} parentOf 子会话 → 记录。
+   * @returns {Set<string>} 要缩进的子会话编号。
+   */
+  function linksIndented(rowKeys, parentOf) {
+    const indented = new Set()
+    const sessionAt = index => (typeof rowKeys[index] === 'string' && rowKeys[index].startsWith('session:') ? rowKeys[index].slice('session:'.length) : undefined)
+    for (let index = 0; index < rowKeys.length; index += 1) {
+      const id = sessionAt(index)
+      const parentId = id === undefined ? undefined : parentOf.get(id)?.parentId
+      if (parentId === undefined) continue
+      for (let back = index - 1; back >= 0; back -= 1) {
+        const above = sessionAt(back)
+        if (above === parentId) { indented.add(id); break }
+        if (above === undefined || parentOf.get(above)?.parentId !== parentId) break
+      }
+    }
+    return indented
+  }
+
+  /**
+   * 缩进的样式：给官方会话行（data-row-key="session:<编号>"）的第一个子元素加起始外边距，行的底色仍占满整行。
+   * 官方改了行属性时选择器不再命中，侧边栏退回不缩进。
+   * @param {Set<string>} ids 要缩进的子会话。
+   * @returns {string} 样式文本；没有要缩进的时是空串。
+   */
+  function linksIndentCss(ids) {
+    return [...ids].filter(id => LINKS_SESSION_ID.test(id))
+      .map(id => `[data-row-key="session:${id}"]>:first-child{margin-inline-start:${LINKS_INDENT_PX}px}`)
+      .join('\n')
+  }
+
+  /**
+   * 会话列表里有没有没见过的会话（可能是刚开出的子会话，要重读父子记录）。
+   * @param {Set<string>} seen 上次读父子记录时已有的会话。
+   * @param {Record<string, unknown>} byId 现在的会话列表。
+   * @returns {boolean} 有没见过的。
+   */
+  function linksUnseen(seen, byId) {
+    for (const id of Object.keys(byId ?? {})) if (!seen.has(id)) return true
+    return false
+  }
+
+  /**
+   * 有没有子会话从进行中停下（宿主的回报状态会变，要重读父子记录）。
+   * @param {Map<string, {running?: boolean}> | undefined} previous 上一次的官方会话状态。
+   * @param {Map<string, {running?: boolean}> | undefined} next 这一次的。
+   * @param {Set<string>} childIds 子会话。
+   * @returns {boolean} 有子会话停下。
+   */
+  function linksStopped(previous, next, childIds) {
+    if (previous === undefined || next === undefined) return false
+    for (const id of childIds) {
+      if (previous.get(id)?.running === true && next.get(id)?.running !== true) return true
+    }
+    return false
+  }
+
+  // ---- src/client/session-links.js ----
+  /**
+   * 关联会话（dsh-workbench/session-cards 行的网页部分）：从新会话卡片开出的会话叫子会话，
+   * 开它的叫来源会话。官方 0.3.0 的会话面板、会话岛、会话菜单、归档和右侧栏都直接用，这里只补三处：
+   * 1. 会话面板的活动分栏「关联会话」（官方 sessionPanelActivities）：列这个会话开出的会话和状态，单击行在主视图
+   *    打开，行尾在右侧栏打开（官方 subagentchat 标签），右键是官方会话菜单。面板负责排序、折叠和会话岛。
+   * 2. 子会话「环境」分栏里的「来自」行（官方 conversation.session.panel.environment.row），单击回到来源会话。
+   * 3. 侧边栏：子会话行尾一个「关联」图标（官方 sidebar.session.row.trailing）；子会话紧跟来源会话时缩进 16。
+   *    缩进越过官方接口：只靠官方会话行的 data-row-key，写法全在 linksIndentCss 和 linksMountIndent 里；
+   *    找不到这个属性时不缩进，只留行尾标记。子会话的右键菜单加「打开来源会话」；「在右侧栏打开」由会话快捷键行给所有会话加。
+   * 父子记录来自宿主 /api/dsh-workbench.session-cards.links（只读）。不轮询：页面打开、连接重置、会话列表里
+   * 出现没见过的会话、子会话从进行中停下时重读；状态和名字取官方的会话列表、会话状态和工作区快照。
+   * 宿主读不到或官方服务不在时，分栏和「来自」行不出现，侧边栏照官方原样。
+   * 顶层名字都带 links / LINKS 前缀：客户端各模块拼进同一个作用域，不能和别的模块重名。
+   */
+
+  /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。会话面板的服务另用 ctx.inject 等，不在这里。 */
+  const SESSION_LINKS_INJECT = ['workspaces', 'contextMenus', 'uiWorkspace', 'sidebarRight']
+
+  /** 本功能的中文界面文字；键以 `links.` 开头。 */
+  const SESSION_LINKS_ZH = {
+    'links.title': '关联会话',
+    'links.from': '来自：{title}',
+    'links.fromUnknown': '来自：找不到会话',
+    'links.fromAria': '回到来源会话「{name}」',
+    'links.openSource': '打开来源会话',
+    'links.openInSidebarAria': '在右侧栏打开「{name}」',
+    'links.childMark': '由其他会话开出',
+    'links.compact.answer': '待回答',
+    'links.compact.approval': '待审批',
+    'links.compact.plan': '计划待审',
+    'links.archived': '已归档',
+    'links.missing': '找不到会话',
+    'links.archivedHint': '已归档的会话取消归档后才能打开。',
+    'links.missingHint': '会话记录已不存在。',
+  }
+
+  /** 本功能的英文界面文字，键和 SESSION_LINKS_ZH 一一对应。 */
+  const SESSION_LINKS_EN = {
+    'links.title': 'Linked sessions',
+    'links.from': 'From: {title}',
+    'links.fromUnknown': 'From: session not found',
+    'links.fromAria': 'Back to the source session “{name}”',
+    'links.openSource': 'Open source session',
+    'links.openInSidebarAria': 'Open “{name}” in the right sidebar',
+    'links.childMark': 'Started from another session',
+    'links.compact.answer': 'Answer',
+    'links.compact.approval': 'Approval',
+    'links.compact.plan': 'Plan review',
+    'links.archived': 'Archived',
+    'links.missing': 'Session not found',
+    'links.archivedHint': 'Unarchive the session to open it.',
+    'links.missingHint': 'The session record no longer exists.',
+  }
+
+  /** 会话面板里的活动 id，也是活动图标和行尾控件插槽的 key。 */
+  const LINKS_ACTIVITY_ID = 'dsh-workbench.linked-sessions'
+
+  /** 活动在面板里的排序：官方变更请求 100、子智能体 200、共享任务 250，排在子智能体后面。 */
+  const LINKS_ACTIVITY_ORDER = 205
+
+  /** 官方右侧栏会话标签的地址前缀（dsh-client-ui-subagent 的 sessionChatAddress）。 */
+  const LINKS_CHAT_ADDRESS = 'dsh-resource://subagentchat/session/'
+
+  /** 子会话菜单项排在官方「复制 Session ID」（450）前面。 */
+  const LINKS_MENU_ORDER = 320
+
+  /** 宿主的父子记录接口。 */
+  const LINKS_PATH = 'api/dsh-workbench.session-cards.links'
+
+  /** 列表里出现没见过的会话后，再读一次父子记录前等多久（宿主在建好会话后才写记录）。 */
+  const LINKS_UNSEEN_RETRY_MS = 1500
+
+  /** 子会话停下后等宿主写回报的时间（宿主判断停下要 400 毫秒）。 */
+  const LINKS_SETTLE_MS = 600
+
+
+  /**
+   * 父子记录的读取器：getSnapshot 是 { links, parentOf, childrenOf }，宿主读失败时留着上一次的；
+   * 同一时间只发一个请求，期间又要求重读的，结束后再读一次。
+   * @returns {{getSnapshot: Function, subscribe: Function, onReload: Function, load: () => void, dispose: () => void}} 读取器。
+   */
+  function linksCreateStore() {
+    let snapshot = { links: [], ...linksIndex([]) }
+    const listeners = new Set()
+    const reloadListeners = new Set()
+    let inFlight = false
+    let again = false
+    let alive = true
+    const load = () => {
+      if (!alive) return
+      if (inFlight) { again = true; return }
+      inFlight = true
+      void (async () => {
+        try {
+          const response = await fetch(LINKS_PATH, { cache: 'no-store' })
+          const links = linksParse(await response.json())
+          if (!alive || links === undefined) return
+          if (JSON.stringify(links) !== JSON.stringify(snapshot.links)) {
+            snapshot = { links, ...linksIndex(links) }
+            for (const listener of [...listeners]) listener()
+          }
+          // 父子关系没变时，先前没读到的投影仍有机会在本次重读时补齐。
+          for (const listener of [...reloadListeners]) listener()
+        } catch {
+          // 宿主没开这一行、连接断开或回答不是 JSON：留着上一次的记录，分栏和缩进照旧（第一次就失败时都不出现）。
+        } finally {
+          inFlight = false
+          if (again) { again = false; load() }
+        }
+      })()
+    }
+    return {
+      getSnapshot: () => snapshot,
+      subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      onReload: (listener) => { reloadListeners.add(listener); return () => { reloadListeners.delete(listener) } },
+      load,
+      dispose: () => { alive = false; listeners.clear(); reloadListeners.clear() },
+    }
+  }
+
+  /**
+   * 请父子记录重读一次（新会话卡片「新建会话」成功后调用）；这一行没挂时什么都不做。
+   * @returns {void}
+   */
+  function linksRequestReload() {
+    linksStore?.load()
+  }
+
+  /**
+   * 旧版缓存缺少结束原因，宿主退出时的缓存也可能还停在轮次中。按需向官方控制器读一次
+   * 确切投影，不打开会话、不恢复 Agent。卡片和面板共用控制器的加载状态和在途请求。
+   */
+  function linksReadOutcome(sessions, entry, allowRetry = true) {
+    if (!entry || entry.running || entry.blank || entry.formatStatus === 'migration-required') return
+    if (typeof sessions?.refreshProjections !== 'function') return
+    const outcome = entry.projectionValues?.workbenchSessionCards?.turnOutcome
+    if (outcome != null && outcome !== 'open') return
+    const read = sessions.list.getSnapshot().projectionsBySession?.[entry.id]
+    if (read && read.state !== 'idle' && !(allowRetry && read.state === 'error')) return
+    void sessions.refreshProjections(entry.id).catch(() => {
+      // 读取失败时保留能确定的回报或空闲状态。
+    })
+  }
+
+  /** 投影失败也会发布列表快照，不能据此立刻再试。只在挂载或重读父子关系时重试。 */
+  function linksWatchOutcomes(sessions, children) {
+    if (typeof sessions?.refreshProjections !== 'function') return () => {}
+    const read = allowRetry => {
+      const { byId } = sessions.list.getSnapshot()
+      for (const { childId } of children() ?? []) linksReadOutcome(sessions, byId?.[childId], allowRetry)
+    }
+    const offList = sessions.list.subscribe(() => read(false))
+    const offReload = linksStore?.onReload(() => read(true))
+    read(true)
+    return () => { offList(); offReload?.() }
+  }
+
+  /** 入口上下文和父子记录读取器，applySessionLinks 时记下（插槽组件用）。 */
+  let linksApp
+  let linksStore
+
+  /** 订阅一个快照。官方的快照对象靠 this 取值，方法要带着对象调用，不能拆下来单传。 */
+  function linksUse(source) {
+    const bound = useMemo(() => ({
+      subscribe: listener => source.subscribe(listener),
+      getSnapshot: () => source.getSnapshot(),
+    }), [source])
+    return useSyncExternalStore(bound.subscribe, bound.getSnapshot)
+  }
+
+  /**
+   * 在右侧栏打开一个会话（官方 subagentchat 标签；已开着时官方聚焦那个标签）。作为当前窗格里的一个标签打开，
+   * 不另分窗格：右侧栏常在 300 宽，再分一格两边都放不下对话。
+   */
+  function linksOpenAside(sessionId) {
+    linksApp.ctx.sidebarRight.openResource(LINKS_CHAT_ADDRESS + encodeURIComponent(sessionId), { kind: 'subagentchat' })
+  }
+
+  /**
+   * 「关联会话」行尾：在右侧栏打开。已归档、找不到的行不放。
+   * @param {{itemId: string, dismissOverlay: () => void}} props 官方给的行 id 和关浮层。
+   * @returns {unknown} React 节点。
+   */
+  function LinksRowActions({ itemId, dismissOverlay }) {
+    const { ctx, t } = linksApp
+    const entry = linksUse(ctx.sessions.list).byId?.[itemId]
+    const archived = (linksUse(ctx.workspaces.list).archivedSessionIds ?? []).includes(itemId)
+    if (entry === undefined || archived) return null
+    return h('button', {
+      type: 'button',
+      'aria-label': t('links.openInSidebarAria', { name: entry.displayTitle || itemId }),
+      onClick: () => { linksOpenAside(itemId); dismissOverlay() },
+    }, h(ui.IconChevronRightOutlineRegular, { size: 14 }))
+  }
+
+  /**
+   * 子会话「环境」分栏里的「来自」行：照官方行的结构（data-session-panel-row、data-row-part），单击回到来源会话。
+   * 来源会话已归档或找不到时整行置灰、不能点，行尾写原因。不是子会话时不画。
+   * @param {{sessionId: string, dismissOverlay: () => void}} props 官方给的会话和关浮层。
+   * @returns {unknown} React 节点。
+   */
+  function LinksFromRow({ sessionId, dismissOverlay }) {
+    const { ctx, t } = linksApp
+    const { parentOf } = linksUse(linksStore)
+    const byId = linksUse(ctx.sessions.list).byId
+    const archivedIds = linksUse(ctx.workspaces.list).archivedSessionIds
+    const from = linksFromOf({ sessionId, parentOf, byId, archivedIds })
+    if (from === undefined) return null
+    const live = from.kind === 'live'
+    const label = from.title === undefined ? t('links.fromUnknown') : t('links.from', { title: from.title })
+    const parts = [
+      h('span', { key: 'icon', 'data-row-part': 'icon' }, h(ui.IconLinkOutlineRegular, { size: 16 })),
+      h('span', { key: 'content', 'data-row-part': 'content' }, label),
+    ]
+    return h('div', { 'data-session-panel-row': '', 'data-dwb-links-from': from.kind },
+      live
+        ? h('button', {
+          type: 'button', 'data-row-part': 'body', 'aria-label': t('links.fromAria', { name: from.title }),
+          onClick: () => { ctx.uiWorkspace.openSession(from.parentId); dismissOverlay() },
+        }, parts)
+        : h('span', { 'data-row-part': 'body' }, parts),
+      h('span', { 'data-row-part': 'trailing' }, live
+        ? h('span', { className: 'dwb-links-goto', 'aria-hidden': true }, h(ui.IconRightUpOutlineRegular, { size: 14 }))
+        : t(from.kind === 'archived' ? 'links.archived' : 'links.missing')))
+  }
+
+  /**
+   * 侧边栏子会话的行尾标记。每次画完都请缩进重算一次（行挪了位置时官方会重画这一行）。
+   * @param {{sessionId: string}} props 官方给的会话。
+   * @returns {unknown} React 节点。
+   */
+  function LinksRowMark({ sessionId }) {
+    const { t } = linksApp
+    const { parentOf } = linksUse(linksStore)
+    const child = parentOf.has(sessionId)
+    useEffect(() => { linksScheduleIndent?.() })
+    useEffect(() => () => { linksScheduleIndent?.() }, [])
+    if (!child) return null
+    return h('span', { className: 'dwb-links-mark', role: 'img', 'aria-label': t('links.childMark') },
+      h(ui.IconLinkOutlineRegular, { size: 12 }))
+  }
+
+  /** 请缩进在下一帧重算；applySessionLinks 时设好。 */
+  let linksScheduleIndent
+
+  /**
+   * 侧边栏缩进（越过官方接口的唯一一处）：读官方会话行的 data-row-key 顺序，算出紧跟来源会话的子会话，
+   * 写进一个样式元素。在父子记录、会话列表、工作区快照变化和行尾标记画完时重算，一帧最多一次。
+   * @param {object} ctx 客户端上下文。
+   * @returns {() => void} 撤销函数：移走样式元素，侧边栏回到官方原样。
+   */
+  function linksMountIndent(ctx) {
+    if (typeof document === 'undefined') return () => {}
+    const style = document.createElement('style')
+    style.dataset.plugin = 'dsh-workbench-session-links-indent'
+    document.head.appendChild(style)
+    let frame
+    const recompute = () => {
+      frame = undefined
+      const keys = [...document.querySelectorAll('[data-row-key]')].map(element => element.getAttribute('data-row-key'))
+      const css = linksIndentCss(linksIndented(keys, linksStore.getSnapshot().parentOf))
+      if (style.textContent !== css) style.textContent = css
+    }
+    const schedule = () => { if (frame === undefined) frame = requestAnimationFrame(recompute) }
+    linksScheduleIndent = schedule
+    const offs = [linksStore.subscribe(schedule), ctx.sessions.list.subscribe(schedule), ctx.workspaces.list.subscribe(schedule)]
+    schedule()
+    return () => {
+      for (const off of offs) off()
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      linksScheduleIndent = undefined
+      style.remove()
+    }
+  }
+
+  /**
+   * 「关联会话」活动：某个会话开出的会话，按官方活动条目给出。快照只在父子记录、会话列表、会话状态、
+   * 工作区或语言变了时重算。
+   * @param {object} ctx 客户端上下文。
+   * @param {Function} t 词典。
+   * @returns {object} 官方 SessionPanelActivity。
+   */
+  function linksActivity(ctx, t) {
+    return {
+      id: LINKS_ACTIVITY_ID,
+      order: LINKS_ACTIVITY_ORDER,
+      title: () => t('links.title'),
+      observe: (sessionId) => {
+        const sources = [linksStore, ctx.sessions.list, ctx.uiSession.sessionStatus, ctx.workspaces.list, ctx.locale]
+        let inputs = []
+        let cached = []
+        // 行的跳转函数按会话固定，官方面板比较条目时按函数身份比。
+        const openers = new Map()
+        const openerOf = (id) => {
+          if (!openers.has(id)) openers.set(id, () => { ctx.uiWorkspace.openSession(id) })
+          return openers.get(id)
+        }
+        return {
+          getSnapshot: () => {
+            const next = sources.map(source => source.getSnapshot())
+            if (next.every((value, index) => value === inputs[index])) return cached
+            inputs = next
+            const [links, list, statuses, workspaces] = next
+            const rows = linksItemsOf({ children: links.childrenOf.get(sessionId), byId: list.byId, statuses, archivedIds: workspaces.archivedSessionIds })
+            cached = rows.map(row => ({
+              id: row.id,
+              status: row.status,
+              text: row.text,
+              time: row.timeKey === undefined ? row.time : t(row.timeKey),
+              ...(row.status === 'canceled' ? { details: { statusText: t(row.timeKey ?? 'scard.state.stopped') } } : {}),
+              ...(row.status === 'failed' ? { details: { statusText: t('scard.state.error') } } : {}),
+              ...(row.kind === 'live' ? { action: { kind: 'goto', onClick: openerOf(row.id) } } : {}),
+              ...(row.kind === 'missing' ? {} : { contextMenu: { kind: 'session', value: { sessionId: row.id, displayTitle: row.text } } }),
+              ...(row.kind === 'archived' ? { details: { description: [t('links.archivedHint')] } } : {}),
+              ...(row.kind === 'missing' ? { details: { description: [t('links.missingHint')] } } : {}),
+            }))
+            return cached
+          },
+          subscribe: (listener) => {
+            const offs = sources.map(source => source.subscribe(listener))
+            // 即便卡片在尚未加载的历史轮次里，面板也要能显示子会话的实际结果。
+            offs.push(linksWatchOutcomes(ctx.sessions, () => linksStore.getSnapshot().childrenOf.get(sessionId)))
+            return () => { for (const off of offs) off() }
+          },
+        }
+      },
+    }
+  }
+
+  /**
+   * 重读父子记录的时机（不轮询）：会话列表里出现没见过的会话；子会话从进行中停下（等宿主写完回报再读）。
+   * @param {object} ctx 客户端上下文。
+   * @returns {() => void} 撤销函数。
+   */
+  function linksMountReload(ctx) {
+    let seen = new Set(Object.keys(ctx.sessions.list.getSnapshot().byId ?? {}))
+    let statuses = ctx.uiSession.sessionStatus.getSnapshot()
+    let timer
+    let unseenTimer
+    const offList = ctx.sessions.list.subscribe(() => {
+      const byId = ctx.sessions.list.getSnapshot().byId ?? {}
+      if (!linksUnseen(seen, byId)) return
+      seen = new Set(Object.keys(byId))
+      linksStore.load()
+      // 会话控制器建好会话后宿主才写父子记录：列表先看到新会话时，过一会儿再读一次。
+      clearTimeout(unseenTimer)
+      unseenTimer = setTimeout(() => { linksStore?.load() }, LINKS_UNSEEN_RETRY_MS)
+    })
+    const offStatus = ctx.uiSession.sessionStatus.subscribe(() => {
+      const next = ctx.uiSession.sessionStatus.getSnapshot()
+      const stopped = linksStopped(statuses, next, new Set(linksStore.getSnapshot().parentOf.keys()))
+      statuses = next
+      if (!stopped) return
+      clearTimeout(timer)
+      timer = setTimeout(() => { linksStore.load() }, LINKS_SETTLE_MS)
+    })
+    const offReset = ctx.on('connection/reset', () => { linksStore.load() })
+    return () => {
+      offList()
+      offStatus()
+      offReset?.()
+      clearTimeout(timer)
+      clearTimeout(unseenTimer)
+    }
+  }
+
+  /** 本模块的样式：侧边栏行尾标记、「来自」行。 */
+  const SESSION_LINKS_CSS = `
+  .dwb-links-mark{display:inline-flex;align-items:center;flex:none;margin-inline-start:6px;color:var(--dsw-alias-label-tertiary)}
+  [data-dwb-links-from] [data-row-part=content]{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  [data-dwb-links-from] [data-row-part=icon]{color:var(--dsw-alias-label-tertiary)}
+  [data-dwb-links-from=archived],[data-dwb-links-from=missing]{color:var(--dsw-alias-label-tertiary)}
+  [data-dwb-links-from] [data-row-part=trailing]{flex:none;font-size:12px;color:var(--dsw-alias-label-tertiary)}
+  .dwb-links-goto{display:inline-flex;color:var(--dsw-alias-label-tertiary)}
+  `
+
+  /**
+   * 挂关联会话的三处界面（新会话卡片这一行开着时调用）。
+   * @param {{ctx: object, t: Function, store: {has: (id: string) => boolean}}} app 入口上下文。
+   * @returns {() => void} 撤销函数。
+   */
+  function applySessionLinks(app) {
+    const { ctx, t } = app
+    linksApp = app
+    linksStore = linksCreateStore()
+    const disposers = [mountModuleStyle('dsh-workbench-session-links', SESSION_LINKS_CSS)]
+    const keep = (dispose) => { disposers.push(dispose) }
+    // 会话面板的服务可能不在（官方改版或关掉了会话面板）：那时不注册，分栏不出现，其余照常。
+    const fiber = ctx.inject(['sessionPanelActivities'], (inner) => {
+      inner.effect(() => inner.sessionPanelActivities.register(linksActivity(ctx, t)), '@miint-sunny/dsh-workbench/session-links: activity')
+    })
+    keep(() => { fiber.dispose() })
+    keep(ctx.slots.inject('conversation.session.panel.activity.icon', () => ctx.slots.register(
+      { name: 'conversation.session.panel.activity.icon', key: LINKS_ACTIVITY_ID },
+      () => h(ui.IconNewChatOutlineRegular, { size: 16 }))))
+    keep(ctx.slots.inject('conversation.session.panel.activity.item.actions', () => ctx.slots.register(
+      { name: 'conversation.session.panel.activity.item.actions', key: LINKS_ACTIVITY_ID },
+      LinksRowActions)))
+    keep(ctx.slots.inject('conversation.session.panel.environment.row', () => ctx.slots.register(
+      { name: 'conversation.session.panel.environment.row', id: 'dsh-workbench-session-from', order: 10 },
+      LinksFromRow)))
+    keep(ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register(
+      { name: 'sidebar.session.row.trailing', id: 'dsh-workbench-session-links', order: 50 },
+      LinksRowMark)))
+    keep(ctx.slots.inject('contextMenu.icon', function* () {
+      yield ctx.slots.register({ name: 'contextMenu.icon', key: 'dsh-workbench.links.source' }, (props) => h(ui.IconRightUpOutlineRegular, props))
+    }))
+    keep(ctx.effect(() => ctx.contextMenus.register({
+      id: 'dsh-workbench.session-links',
+      target: 'session',
+      order: LINKS_MENU_ORDER,
+      observe: () => [linksStore, ctx.sessions.list, ctx.workspaces.list, ctx.locale],
+      resolve: ({ sessionId }) => {
+        const link = linksStore.getSnapshot().parentOf.get(sessionId)
+        if (link === undefined) return []
+        const byId = ctx.sessions.list.getSnapshot().byId ?? {}
+        const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds ?? []
+        const current = mainViewSessionId(byId)
+        const items = []
+        // 已经在来源会话里时不列「打开来源会话」（会话面板「关联会话」行的右键就是这种情况）。
+        if (current !== link.parentId) {
+          items.push({
+            id: 'open-source', label: t('links.openSource'), icon: { key: 'dsh-workbench.links.source' },
+            ...(byId[link.parentId] === undefined || archived.includes(link.parentId) ? { disabled: true } : {}),
+            run: () => { ctx.uiWorkspace.openSession(link.parentId) },
+          })
+        }
+        return items
+      },
+    }), '@miint-sunny/dsh-workbench/session-links: menu'))
+    keep(linksMountIndent(ctx))
+    keep(linksMountReload(ctx))
+    linksStore.load()
+    return () => {
+      for (const dispose of disposers.splice(0).reverse()) dispose()
+      linksStore.dispose()
+      linksStore = undefined
+      linksApp = undefined
+    }
+  }
+
+  // ---- src/client/session-ask.js ----
+  /**
+   * 新会话询问卡：模型调 propose_session 并填
+   * ask: true 时，宿主在这一轮末尾出一张待处理的卡片 A（投影 workbenchSessionCards 里 kind 是 ask），
+   * 这一轮照常结束，输入框一直能用。卡片本身和卡片 B 是同一个组件（session-cards.js 的 SessionCard）；这里是
+   * 只有卡片 A 才有的：「不再询问」菜单、Esc、工具行的状态，以及插件页那一行的设置。
+   *
+   * 菜单里是「总是新建会话」「总是在当前会话处理」和「设置」（打开插件页里装着本功能的包）；「总是……」带上 remember。
+   *
+   * Esc 只认最新一轮的待处理卡片 A：焦点在页面上（不在输入框和别的可编辑区域里）、没有弹窗菜单弹层、会话没在
+   * 运行、没有待处理的交互。DSH 在会话运行时连按两下 Esc 停止这一轮（rc.3 dsh-client-ui-conversation 的
+   * stop-shortcut.ts），焦点多半在输入框里；输入框里的 Esc 不算，这一轮刚好停下时，停止的那一下就不会替用户选
+   * 「在当前会话处理」。按钮上的 Esc 也只在焦点在页面上时标出。Esc 挂在冒泡阶段，轮次预览、查找条这些上层收起了
+   * 东西（defaultPrevented）的那一下不算。
+   *
+   * 处理后显示已开始或用户在卡上选择的结果。按设置留在当前会话及旧版自填回复不出卡。
+   * 插件页那一行的设置（plugins.row.config）读写宿主的 /api/dsh-workbench.session-cards.prefs。
+   */
+
+  /** 设置的路由。 */
+  const ASK_PREFS_PATH = 'api/dsh-workbench.session-cards.prefs'
+  /** 新建会话带不过去时宿主给的原因（scard 的 notStartedReasons 同名）。 */
+  const ASK_REASONS = ['options', 'workspace', 'permission']
+
+  /**
+   * 这张卡要不要挂在这一轮末尾：卡片 B 都挂；卡片 A 里，按设置处理的，以及上一版在通用界面里回答的
+   * （没有人在卡片上选），在当前会话处理以后不出卡。纯函数。
+   * @param {{kind?: string, state: string, ask?: {auto?: string, custom?: string}}} card 投影里的卡。
+   * @returns {boolean} 挂不挂。
+   */
+  function askCardShown(card) {
+    if (card.kind !== 'ask' || card.state !== 'here') return true
+    return card.ask?.auto === undefined && card.ask?.custom === undefined
+  }
+
+  /**
+   * 这次按键是不是卡片 A 的 Esc：带修饰键、按住不放的重复、输入法组字都不算。纯函数。
+   * @param {{key?: string, metaKey?: boolean, ctrlKey?: boolean, altKey?: boolean, shiftKey?: boolean, repeat?: boolean, isComposing?: boolean} | undefined} event 键盘事件。
+   * @returns {boolean} 是不是。
+   */
+  function askEscOf(event) {
+    if (event?.key !== 'Escape' || dismissedPreviewEvents.has(event)) return false
+    return !(event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.repeat || event.isComposing)
+  }
+
+  /**
+   * Esc 这一下要不要回答卡片 A（在当前会话处理）。规矩同 next-step.js 的 shouldRunNextStep，只是焦点只认页面：
+   * 空的输入框也不算（见文件开头）。纯函数。
+   * @param {{focus: string, modal: string | null | undefined, overlay?: boolean, running?: boolean, pending?: boolean}} input
+   *   焦点（focusKindOf 的结果）、最上面一层弹窗、有没有开着的菜单／候选列表／弹层、会话在不在运行、有没有待处理的交互。
+   * @returns {boolean} 要不要。
+   */
+  function askEscAnswers({ focus, modal, overlay = false, running = false, pending = false }) {
+    if (overlay || running || pending) return false
+    // DSH 把焦点在侧边栏也记成 modal 'sidebar'，那不是弹窗。
+    if (modal !== null && modal !== undefined && modal !== 'sidebar') return false
+    return focus === 'page'
+  }
+
+  /**
+   * 焦点在不在页面上（focusKindOf 是 page）：按钮上的 Esc 只在这时标出。随 focusin、focusout 更新。
+   * @param {boolean} enabled 这张卡接不接 Esc；不接时不装监听，返回 false。
+   * @returns {boolean} 在页面上。
+   */
+  function usePageFocus(enabled) {
+    // 网页测试的环境里可能没有 document，按焦点在页面上算。
+    const read = () => focusKindOf(typeof document === 'undefined' ? null : document.activeElement, () => false) === 'page'
+    const [page, setPage] = useState(() => enabled && read())
+    useEffect(() => {
+      if (!enabled) return undefined
+      const update = () => { setPage(read()) }
+      update()
+      window.addEventListener('focusin', update)
+      window.addEventListener('focusout', update)
+      return () => {
+        window.removeEventListener('focusin', update)
+        window.removeEventListener('focusout', update)
+      }
+    }, [enabled])
+    return enabled && page
+  }
+
+  /**
+   * 工具行上写什么：还在问（运行中，或者卡片待处理）；开了会话；用户在卡片上选了在当前会话处理；按设置
+   * 在当前会话处理；上一版里没有人选（没有界面能回答，或者用户在通用界面里自己打字回复）。纯函数。
+   * @param {unknown} meta 工具结果的 meta（{ ok, card }）；还没有结果时 undefined。
+   * @returns {'asking' | 'new' | 'here' | 'hereSetting' | 'hereOther'} 工具行的状态。
+   */
+  function askRowStateOf(meta) {
+    const ask = meta?.ok === true ? meta.card?.ask : undefined
+    if (ask?.choice === 'new' && typeof meta.card.started?.childId === 'string') return 'new'
+    if (ask?.choice !== 'here') return 'asking'
+    if (ask.auto === 'setting') return 'hereSetting'
+    return ask.auto === undefined && ask.custom === undefined ? 'here' : 'hereOther'
+  }
+
+  /**
+   * 各会话最新一轮的待处理卡片 A：sessionId → 选择函数，按挂上的先后排。同一会话可能同时开着几张（复制
+   * 出来的侧栏标签），是同一张卡；Esc 交给最后挂上、还在的那张，关掉其中一张不影响别的。
+   */
+  const askCards = new Map()
+
+  /** Esc 在这台设备上的写法（DSH 的 describeBinding）；拿不到就写 Esc。 */
+  function escKeys(shortcuts) {
+    try {
+      const keys = shortcuts?.describeBinding?.({ code: 'Escape', modifiers: [] })?.keys
+      if (Array.isArray(keys) && keys.length > 0) return keys
+    } catch {
+      // 拿不到就用下面的默认写法。
+    }
+    return ['Esc']
+  }
+
+  /**
+   * 插件页只列 profile 直接装的包：装合集时四个台是它的依赖，不单独列出。先取启用着的，本包在前；
+   * 读不到列表时按单装处理。
+   */
+  async function settingsPackage(app) {
+    const [own] = ROW_PACKAGES
+    try {
+      const result = await app.ctx.get?.('remote.pluginManager')?.listBundles({ names: ROW_PACKAGES })
+      if (!result?.ok) return own
+      const installed = ROW_PACKAGES.map(name => result.value.find(bundle => bundle.name === name && bundle.installed)).filter(Boolean)
+      return (installed.find(bundle => bundle.enabled) ?? installed[0])?.name ?? own
+    } catch {
+      // 插件管理的接口不可用（例如没有权限）时，和读到空列表一样处理。
+      return own
+    }
+  }
+
+  /** 打开插件页里装着本功能的包（「设置」）。打不开返回 false。 */
+  async function openWorkbenchSettings(app) {
+    const navigation = app.ctx.get?.('pluginNavigation')
+    if (typeof navigation?.openBundle !== 'function') return false
+    navigation.openBundle(await settingsPackage(app))
+    return true
+  }
+
+  /**
+   * 最新一轮的待处理卡片 A 接 Esc（installAskKeys）。
+   * @param {string | undefined} sessionId 会话。
+   * @param {boolean} offered 这张卡接不接。
+   * @param {() => void} run 选「在当前会话处理」；每次都用最新的一份。
+   */
+  function useAskEsc(sessionId, offered, run) {
+    const latest = useRef(run)
+    latest.current = run
+    useEffect(() => {
+      if (!offered || sessionId === undefined) return undefined
+      const answer = () => { latest.current() }
+      askCards.set(sessionId, [...askCards.get(sessionId) ?? [], answer])
+      return () => {
+        const rest = (askCards.get(sessionId) ?? []).filter(item => item !== answer)
+        if (rest.length === 0) askCards.delete(sessionId)
+        else askCards.set(sessionId, rest)
+      }
+    }, [sessionId, offered])
+  }
+
+  /** 卡片 A 右上角的「不再询问」菜单；选了哪一项交给 onPick。 */
+  function AskMenu({ app, disabled, onPick }) {
+    const t = app.t
+    const [menuOpen, setMenuOpen] = useState(false)
+    const open = menuOpen && !disabled
+    return h(ui.Menu, {
+      open,
+      onClose: () => setMenuOpen(false),
+      items: [
+        { id: 'always-new', label: t('ask.alwaysNew') },
+        { id: 'always-here', label: t('ask.alwaysHere') },
+        { id: 'settings', label: t('ask.settings'), separatorBefore: true },
+      ],
+      onSelect: (id) => { setMenuOpen(false); onPick(id) },
+      align: 'start',
+      portal: true,
+      autoFocus: true,
+      anchor: h('button', {
+        type: 'button',
+        className: 'dwb-ask-select',
+        'aria-haspopup': 'menu',
+        'aria-expanded': open,
+        disabled,
+        onClick: () => setMenuOpen(current => !current),
+      },
+      h('span', null, t('ask.dontAsk')),
+      open ? h(ui.IconChevronUpOutlineRegular, { size: 14 }) : h(ui.IconChevronDownOutlineRegular, { size: 14 })),
+    })
+  }
+
+  /** 装上 Esc 的监听（冒泡阶段，见文件开头）；返回撤销函数。 */
+  function installAskKeys(app) {
+    const { ctx } = app
+    const onKeyDown = (event) => {
+      if (!askEscOf(event) || event.defaultPrevented) return
+      const element = keyTargetOf(event)
+      const sessionId = element?.closest?.('[data-conversation-session]')?.getAttribute('data-conversation-session') ?? mainViewSession(ctx)
+      const run = sessionId === undefined ? undefined : askCards.get(sessionId)?.at(-1)
+      if (run === undefined) return
+      const binding = ctx.sessions?.binding?.(sessionId)
+      const focus = focusKindOf(element, () => {
+        try {
+          return composerIsEmpty(ctx.conversation?.input?.for(binding.ctx)?.state?.getSnapshot())
+        } catch {
+          return false
+        }
+      })
+      const running = binding?.session?.getSnapshot?.()?.running === true
+      if (!askEscAnswers({ focus, modal: topModal(), overlay: overlayOpen(), running, pending: pendingInteractionOf(ctx, sessionId) })) return
+      event.preventDefault()
+      event.stopPropagation()
+      run()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('keydown', onKeyDown) }
+  }
+
+  /** 读设置；读不到时抛错。 */
+  async function loadAskPrefs() {
+    const response = await fetch(ASK_PREFS_PATH, { credentials: 'same-origin', cache: 'no-store' })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    return ownSessionPrefsOf(await response.json())
+  }
+
+  /** 存设置；存不进时抛错。 */
+  async function saveAskPrefs(ownSession) {
+    const response = await fetch(ASK_PREFS_PATH, {
+      method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ownSession }),
+    })
+    const body = await response.json().catch(() => undefined)
+    if (!response.ok || body?.ok !== true) throw new Error(body?.message ?? `HTTP ${response.status}`)
+    return ownSessionPrefsOf(body.config)
+  }
+
+  /** 插件页里这一行的设置：「模型提议另开会话时」，选了就存。 */
+  function AskPrefsPage({ app }) {
+    const t = app.t
+    const [prefs, setPrefs] = useState(undefined)
+    const [failure, setFailure] = useState(undefined)
+    const [saving, setSaving] = useState(false)
+    useEffect(() => {
+      let live = true
+      loadAskPrefs().then((value) => { if (live) setPrefs(value) }, () => { if (live) setFailure(t('ask.setting.loadFailed')) })
+      return () => { live = false }
+    }, [])
+    if (prefs === undefined) return failure === undefined ? null : h('p', { className: 'dwb-wrapup-note', 'data-tone': 'error', role: 'alert' }, failure)
+    const change = async (next) => {
+      if (next === prefs.ownSession) return
+      setSaving(true)
+      setFailure(undefined)
+      try {
+        setPrefs(await saveAskPrefs(next))
+      } catch {
+        setFailure(t('ask.setting.saveFailed'))
+      } finally {
+        setSaving(false)
+      }
+    }
+    return h('div', { className: 'dwb-ask-prefs' },
+      h(WorkbenchSelect, {
+        label: t('ask.setting.label'),
+        value: prefs.ownSession,
+        disabled: saving,
+        options: OWN_SESSION_MODES.map(mode => ({ id: mode, label: t(`ask.setting.${mode}`) })),
+        onChange: (next) => { void change(next) },
+      }),
+      failure === undefined ? null : h('p', { className: 'dwb-wrapup-note', 'data-tone': 'error', role: 'alert' }, failure))
+  }
+
+  /** 插件页这一行：收起时一句说明，展开时是设置。 */
+  function AskPrefsEntry(props) {
+    const { app, view } = props
+    return view === 'summary' ? app.t('ask.setting.summary') : h(AskPrefsPage, { app })
+  }
+
+  /**
+   * 卡片 A 的样式：卡片的外壳和按钮都在 choice.js 和 session-cards.js；这里只有「不再询问」的下拉
+   * 按钮和插件页那一行的设置。
+   */
+  const SESSION_ASK_CSS = `
+  .dwb-ask-select{display:inline-flex;flex:none;align-items:center;gap:6px;height:28px;padding:0 8px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
+  .dwb-ask-select>svg{display:block;flex:none}
+  .dwb-ask-select:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
+  .dwb-ask-select:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
+  .dwb-ask-prefs{display:grid;gap:8px;min-width:0}
+  `
+
+  /**
+   * 挂卡片 A：样式、Esc、插件页那一行的设置；返回撤销函数（session-cards 行关掉时调）。卡片本身由
+   * SessionCards 挂在这一轮末尾。
+   * @param {object} app 入口准备的上下文。
+   * @returns {() => void} 撤销函数。
+   */
+  function applySessionAsk(app) {
+    const { ctx } = app
+    const disposers = [
+      mountModuleStyle('dsh-workbench-session-ask', SESSION_ASK_CSS),
+      mountChoiceStyle(),
+      installAskKeys(app),
+      ...registerRowConfig(ctx, 'session-cards', (props) => h(AskPrefsEntry, { app, ...props })),
+    ]
+    return () => {
+      askCards.clear()
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+
+  // ---- src/client/session-cards.js ----
+  /**
+   * 新会话卡片（dsh-workbench/session-cards 的网页部分），样子和 DSH 文件卡相同：
+   * 模型调 propose_session 后，这一轮末尾（conversation.chat.turnTail，收尾卡之前）出一张卡片。卡片 B 是提议；
+   * 卡片 A（ask: true）问要不要另开会话。两种用同一个组件，只有这几处不同：
+   * - 卡片 A 右上角是「不再询问」菜单，卡片 B 是「关闭」；卡片 A 还认 Esc（session-ask.js）。
+   * - 卡片 A 没改过选项时，新会话原样沿用当前会话的设置，由宿主核对；改过就和卡片 B 一样按选的开。
+   *
+   * 待回答时顶上是题目和说明（超过三行收起），下面一排按钮：「新建会话」（推荐，标 ⌘↵，规则见
+   * next-step.js）、「选项」、「在当前会话处理」；再下面是选项摘要，点「选项」展开工作区、工作树、Agent 预设、
+   * 模型、推理等级、权限。选项默认值和宿主用同一个函数算（lib/session-cards-state.js 的 cardDefaults）：
+   * 卡片 B 里模型定的照它的，没定模型时第一次用当前会话的、以后用上一次选的（它已不在模型目录里时用当前
+   * 会话的），其余和当前会话一样（当前会话的权限、预设、工作区不在可选里时换成可选的一项）；卡片 A 都用
+   * 当前会话的。要用完全权限而当前会话不是时，点「新建会话」或按 ⌘↵ 先照官方弹出确认，同一张卡确认过一次
+   * 就不再问。
+   *
+   * 一轮有几项提议时只露出一项，其余收在「另有 N 项新会话提议」后面。
+   *
+   * 处理以后只留选中的那一行和勾，其余收在「其余 N 项」后面，关闭的写「N 个选项，没有选」。开始以后说明换成
+   * 状态（进行中、等待回答……，取 DSH 的会话状态和子会话最近一轮的结果）和用到的选项，下面有最后一句，右上角
+   * 换成「查看会话」。卡片和决定都在投影 workbenchSessionCards 里，动作走宿主的
+   * /api/dsh-workbench.session-cards.act。
+   */
+
+  const SESSION_CARDS_INJECT = ['uiWorkspace', 'uiSession', 'remote.agentPresets']
+
+  const SESSION_CARDS_ZH = {
+    'scard.head': '新会话',
+    'scard.close': '关闭',
+    'scard.open': '查看会话',
+    'scard.rest': '另有 {n} 项新会话提议',
+    'scard.here': '在当前会话处理',
+    'scard.options': '选项',
+    'scard.workspace': '工作区',
+    'scard.worktree': '工作树',
+    'scard.worktree.none': '不使用工作树',
+    'scard.worktree.new': '新建工作树',
+    'scard.preset': 'Agent 预设',
+    'scard.model': '模型',
+    'scard.effort': '推理等级',
+    'scard.effort.clear': '不指定推理等级',
+    'scard.permission.clear': '不指定权限',
+    'scard.permission': '权限',
+    'scard.permission.read-only': '仅可查看',
+    'scard.permission.workspace-write': '工作区内修改',
+    'scard.permission.danger-full-access': '完全权限',
+    'scard.loading': '正在加载选项…',
+    'scard.loadFailed': '未能加载选项：{reason}',
+    'scard.state.running': '进行中',
+    'scard.state.waiting': '等待回答',
+    'scard.state.approval': '等待审批',
+    'scard.state.plan': '计划待审',
+    'scard.state.done': '已完成',
+    'scard.state.error': '错误',
+    'scard.state.stopped': '已停止',
+    'scard.state.interrupted': '已中断',
+    'scard.state.inactive': '未运行',
+    'scard.lastLine': '最后一句：{text}',
+    'scard.hereMessage': '在当前会话处理：{title}',
+    'scard.defaultWorkspace': '默认工作区',
+    'scard.presetName.standard': '标准模式',
+    'scard.presetName.ptc': 'PTC 模式',
+    'scard.presetName.minimal': '极简模式',
+    'scard.presetName.cordis': '创造模式',
+    'scard.dismissedNote': '已关闭，未开新会话。',
+    'scard.withdrawnNote': '已撤回，未开新会话。',
+    'scard.expiredNote': '已过期，未开新会话。',
+    'scard.failed': '操作未完成：{reason}',
+    'scard.error.invalid-options': '选项「{field}」已不可用，请重新选择。',
+    'scard.error.card-decided': '此卡片已处理。',
+    'scard.error.busy': '这张卡片正在处理中。',
+    'scard.error.card-not-found': '找不到这张卡片，请刷新后重试。',
+    'scard.error.session-unavailable': '当前会话不可用。',
+    'scard.error.send-failed': '消息没有发出。',
+    'scard.error.start-failed': '新建会话失败。',
+    'scard.error.record-pending': '已处理，未能写入会话记录。再次选择同一操作可补写记录，不会重复处理。',
+    'scard.error.worktreeLeft': '新建会话失败；新建的工作树未能删除，仍在 {path}。',
+    'scard.error.unknown': '和 DSH 的连接出错',
+    'scard.error.other': '请刷新后重试。',
+    'scard.field.workspace': '工作区',
+    'scard.field.worktree': '工作树',
+    'scard.field.preset': 'Agent 预设',
+    'scard.field.model': '模型',
+    'scard.field.effort': '推理等级',
+    'scard.field.permission': '权限',
+    'scard.confirm.title': '确认启用完全权限？',
+    'scard.confirm.description': '启用完全权限后，新会话将减少确认步骤，并且可以直接执行更多操作，包括敏感操作、文件修改或外部命令。仅建议在你信任后续任务时使用。',
+    'scard.confirm.acknowledge': '我已了解风险，并愿意继续',
+    'scard.confirm.cancel': '取消',
+    'scard.confirm.enable': '启用完全权限',
+    'scard.toolRow': '提议新会话',
+    'ask.question': '要另开一个会话吗？',
+    'ask.new': '新建会话',
+    'ask.dontAsk': '不再询问',
+    'ask.alwaysNew': '总是新建会话',
+    'ask.alwaysHere': '总是在当前会话处理',
+    'ask.settings': '设置',
+    'ask.notSaved': '「总是……」没有保存，以后仍按原来的设置处理。',
+    'ask.error.notInheritable': '没有新建：新会话不能原样沿用当前会话的设置（{reason}）。可以在「选项」里更改。',
+    'ask.reason.options': '有选项已不可用',
+    'ask.reason.workspace': '工作区不一致',
+    'ask.reason.permission': '权限不能原样沿用',
+    'ask.settingsUnavailable': '无法打开插件页。请在「插件」页的「已安装插件」中打开本插件，修改「新会话提议」这一行。',
+    'ask.row.asking': '询问是否另开会话',
+    'ask.row.new': '已新建会话',
+    'ask.row.here': '已选择在当前会话处理',
+    'ask.row.hereSetting': '按设置在当前会话处理',
+    'ask.row.hereOther': '在当前会话处理',
+    'ask.setting.label': '模型提议另开会话时',
+    'ask.setting.ask': '询问',
+    'ask.setting.always-new': '总是新建会话',
+    'ask.setting.always-here': '总是在当前会话处理',
+    'ask.setting.summary': '模型提议另开会话时怎么办：询问、总是新建会话或总是在当前会话处理。',
+    'ask.setting.loadFailed': '未能读取设置。',
+    'ask.setting.saveFailed': '设置未保存，请重试',
+  }
+
+  const SESSION_CARDS_EN = {
+    'scard.head': 'New session',
+    'scard.close': 'Close',
+    'scard.open': 'Open session',
+    'scard.rest': 'More proposed sessions: {n}',
+    'scard.here': 'Handle in this session',
+    'scard.options': 'Options',
+    'scard.workspace': 'Workspace',
+    'scard.worktree': 'Worktree',
+    'scard.worktree.none': 'No worktree',
+    'scard.worktree.new': 'New worktree',
+    'scard.preset': 'Agent preset',
+    'scard.model': 'Model',
+    'scard.effort': 'Effort',
+    'scard.effort.clear': 'Clear effort selection',
+    'scard.permission.clear': 'Clear permission selection',
+    'scard.permission': 'Permission',
+    'scard.permission.read-only': 'Read Only',
+    'scard.permission.workspace-write': 'Workspace Write',
+    'scard.permission.danger-full-access': 'Full access',
+    'scard.loading': 'Loading options…',
+    'scard.loadFailed': 'Could not load options: {reason}',
+    'scard.state.running': 'In progress',
+    'scard.state.waiting': 'Waiting for answer',
+    'scard.state.approval': 'Waiting for approval',
+    'scard.state.plan': 'Plan review',
+    'scard.state.done': 'Completed',
+    'scard.state.error': 'Error',
+    'scard.state.stopped': 'Stopped',
+    'scard.state.interrupted': 'Interrupted',
+    'scard.state.inactive': 'Inactive',
+    'scard.lastLine': 'Last sentence: {text}',
+    'scard.hereMessage': 'Handle it in this session: {title}',
+    'scard.defaultWorkspace': 'Default workspace',
+    'scard.presetName.standard': 'Standard mode',
+    'scard.presetName.ptc': 'PTC mode',
+    'scard.presetName.minimal': 'Minimal mode',
+    'scard.presetName.cordis': 'Creator mode',
+    'scard.dismissedNote': 'Closed; no session was started.',
+    'scard.withdrawnNote': 'Withdrawn; no session was started.',
+    'scard.expiredNote': 'Expired; no session was started.',
+    'scard.failed': 'Not done: {reason}',
+    'scard.error.invalid-options': 'The option "{field}" is no longer available. Choose again.',
+    'scard.error.card-decided': 'This card has already been handled.',
+    'scard.error.busy': 'This card is being handled.',
+    'scard.error.card-not-found': 'This card was not found. Refresh and try again.',
+    'scard.error.session-unavailable': 'This session is unavailable.',
+    'scard.error.send-failed': 'The message was not sent.',
+    'scard.error.start-failed': 'New session failed.',
+    'scard.error.record-pending': 'It was handled, but the session record was not updated. Choose the same action again to record it; it will not run twice.',
+    'scard.error.worktreeLeft': 'New session failed; the new worktree could not be removed and is still at {path}.',
+    'scard.error.unknown': 'the connection to DSH failed',
+    'scard.error.other': 'Refresh and try again.',
+    'scard.field.workspace': 'Workspace',
+    'scard.field.worktree': 'Worktree',
+    'scard.field.preset': 'Agent preset',
+    'scard.field.model': 'Model',
+    'scard.field.effort': 'Effort',
+    'scard.field.permission': 'Permission',
+    'scard.confirm.title': 'Enable Full access?',
+    'scard.confirm.description': 'Full access lets new sessions reduce confirmation steps and perform more actions directly, including sensitive operations, file changes, or external commands. Only use it when you trust subsequent tasks.',
+    'scard.confirm.acknowledge': 'I understand the risks and want to continue',
+    'scard.confirm.cancel': 'Cancel',
+    'scard.confirm.enable': 'Enable Full access',
+    'scard.toolRow': 'Propose a new session',
+    'ask.question': 'Start this in its own session?',
+    'ask.new': 'New session',
+    'ask.dontAsk': "Don't ask again",
+    'ask.alwaysNew': 'Always create a new session',
+    'ask.alwaysHere': 'Always handle in this session',
+    'ask.settings': 'Settings',
+    'ask.notSaved': 'The "always" choice was not saved; later proposals follow your previous setting.',
+    'ask.error.notInheritable': 'Not started: the new session cannot reuse this session\'s settings as they are ({reason}). Change them in Options.',
+    'ask.reason.options': 'an option is no longer available',
+    'ask.reason.workspace': 'the workspace does not match',
+    'ask.reason.permission': 'the permission cannot be reused as it is',
+    'ask.settingsUnavailable': 'Could not open the plugin page. In Plugins, open this plugin under Installed plugins and change the New session proposals row.',
+    'ask.row.asking': 'Asking about a new session',
+    'ask.row.new': 'Started a new session',
+    'ask.row.here': 'Chose to handle it in this session',
+    'ask.row.hereSetting': 'Handled in this session by your setting',
+    'ask.row.hereOther': 'Handled in this session',
+    'ask.setting.label': 'When the model offers a new session',
+    'ask.setting.ask': 'Ask',
+    'ask.setting.always-new': 'Always create a new session',
+    'ask.setting.always-here': 'Always handle in this session',
+    'ask.setting.summary': 'When the model offers a new session: ask, always create one, or always handle it in this session.',
+    'ask.setting.loadFailed': 'Could not load the setting.',
+    'ask.setting.saveFailed': 'The setting was not saved. Try again.',
+  }
+
+  /** DSH 内置的几个 Agent 预设（界面按 id 取名字）。 */
+  const BUILTIN_PRESETS = ['standard', 'ptc', 'minimal', 'cordis']
+
+  /** 完全权限的取值（官方选它时要确认）。 */
+  const FULL_ACCESS = 'danger-full-access'
+
+  /**
+   * 点「新建会话」（或按 ⌘↵）前要不要先确认完全权限：要用的是完全权限，而当前会话不是。纯函数。
+   * @param {string | undefined} permission 卡片要用的权限。
+   * @param {string | undefined} currentPermission 当前会话的权限（custom、取不到时是 undefined）。
+   * @returns {boolean} 要先确认。
+   */
+  function needsFullAccessConfirm(permission, currentPermission) {
+    return permission === FULL_ACCESS && currentPermission !== FULL_ACCESS
+  }
+
+  /**
+   * 卡片的回报来自父会话日志。子会话自己的结果可用时，按清单同一规则显示。
+   * @param {{running?: boolean, pendingInteraction?: {kind?: string}} | undefined} status 新会话在 DSH 里的状态。
+   * @param {{state: string} | undefined} report 宿主最近一次回报。
+   * @param {object | undefined} entry 子会话的列表条目。
+   * @returns {string} 状态。
+   */
+  function startedStateOf(status, report, entry) {
+    return linksChildState(status, entry, report?.state)
+  }
+
+  /** 状态对应的 DSH 状态点。 */
+  function dotOf(state) {
+    if (state === 'running') return 'ongoing'
+    if (state === 'done') return 'done'
+    if (state === 'error') return 'error'
+    if (state === 'stopped' || state === 'inactive') return 'idle'
+    return 'warning'
+  }
+
+  /**
+   * 卡片上一行的选项摘要：工作区 · 预设 · 模型 · 推理等级 X · 权限。纯函数。
+   * @param {object} options 选项（cardDefaults 的形状）。
+   * @param {object} names 各项的显示名查找函数。
+   * @returns {string} 摘要。
+   */
+  function cardSummaryOf(options, names) {
+    if (options === undefined) return ''
+    return [
+      names.workspace(options.workspaceId),
+      options.worktree ? names.worktree() : undefined,
+      names.preset(options.agentPreset),
+      options.model === undefined ? undefined : names.model(options.model),
+      options.reasoningEffort === undefined ? undefined : names.effort(options.model, options.reasoningEffort),
+      options.permission === undefined ? undefined : names.permission(options.permission),
+    ].filter(part => typeof part === 'string' && part !== '').join(' · ')
+  }
+
+  /** 各会话的选项资料（宿主的 context 路由）和预设名：sessionId → { at, promise }。 */
+  const cardContexts = new Map()
+  /** 资料多久重读一次。 */
+  const CARD_CONTEXT_TTL = 15_000
+
+  /** 读这个会话的选项资料（当前会话的选项、上一次选的模型、能选的）。宿主答错误时抛出的错误带宿主的 error.code。 */
+  function loadCardContext(app, sessionId, fresh = false) {
+    const now = Date.now()
+    for (const [id, context] of cardContexts) {
+      if (now - context.at >= CARD_CONTEXT_TTL) cardContexts.delete(id)
+    }
+    const cached = cardContexts.get(sessionId)
+    if (!fresh && cached !== undefined) return cached.promise
+    const promise = (async () => {
+      const response = await fetch(`api/dsh-workbench.session-cards.context?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
+      const body = await response.json()
+      if (!body?.ok) throw Object.assign(new Error(`session-cards context: HTTP ${response.status}`), { code: body?.error?.code ?? `http-${response.status}` })
+      let presetNames = {}
+      try {
+        const roster = await app.ctx.remote.agentPresets?.list?.()
+        if (roster?.ok) presetNames = Object.fromEntries(roster.value.presets.map(preset => [preset.id, preset.name ?? preset.id]))
+      } catch {
+        // 拿不到 DSH 的预设名就用宿主给的名字或 id。
+      }
+      return { ...body.value, presetNames }
+    })()
+    cardContexts.delete(sessionId)
+    if (cardContexts.size >= 50) cardContexts.delete(cardContexts.keys().next().value)
+    cardContexts.set(sessionId, { at: now, promise })
+    promise.catch(() => { if (cardContexts.get(sessionId)?.promise === promise) cardContexts.delete(sessionId) })
+    return promise
+  }
+
+  /** 显示名查找：工作区、预设、模型、推理等级、权限。 */
+  function cardNamesOf(app, context) {
+    const t = app.t
+    const choices = context?.choices
+    const modelNames = new Map()
+    for (const item of choices?.models ?? []) {
+      const label = item.name ?? item.model
+      modelNames.set(label, (modelNames.get(label) ?? 0) + 1)
+    }
+    const modelLabel = item => {
+      const label = item.name ?? item.model
+      return modelNames.get(label) > 1 ? `${label} · ${item.providerName ?? item.provider}` : label
+    }
+    return {
+      workspace: id => {
+        const workspace = choices?.workspaces.find(item => item.id === id)
+        // DSH 的默认工作区存的名字是 default-workspace，界面上叫「默认工作区」（照 workspaceDisplayTitle）。
+        if (workspace?.title === 'default-workspace') return t('scard.defaultWorkspace')
+        return workspace?.title || (workspace?.path ?? '').split(/[\\/]/u).filter(Boolean).at(-1) || id
+      },
+      worktree: () => t('scard.worktree.new'),
+      // 内置预设的名字由 DSH 界面按 id 查词典（照 presetDisplayText），这里一样；自定义预设用它自己的名字。
+      preset: id => (BUILTIN_PRESETS.includes(id) ? t(`scard.presetName.${id}`) : context?.presetNames?.[id] ?? choices?.presets.find(item => item.id === id)?.name ?? id),
+      model: model => modelLabel(choices?.models.find(item => item.provider === model.provider && item.model === model.model) ?? model),
+      modelLabel,
+      effort: (model, effort) => {
+        const name = choices?.models.find(item => item.provider === model?.provider && item.model === model?.model)?.efforts?.find(item => item.id === effort)?.name ?? effort
+        return `${t('scard.effort')} ${name}`
+      },
+      permission: value => {
+        const known = ['read-only', 'workspace-write', FULL_ACCESS].includes(value)
+        return known ? t(`scard.permission.${value}`) : choices?.permissions.find(item => item.value === value)?.name ?? value
+      },
+    }
+  }
+
+  /** 卡片有自己一句话的宿主错误码（scard.error.<码>）。 */
+  const CARD_ERROR_CODES = ['card-decided', 'busy', 'card-not-found', 'session-unavailable', 'send-failed', 'start-failed', 'record-pending']
+
+  /**
+   * 宿主回答的错误码换成给人看的一句话，错误码本身不显示：认得的码用 scard.error.<码>，
+   * 不认得的用通用的 scard.error.other，没有码（没连上 DSH、回答不是 JSON）用 scard.error.unknown。
+   * 读选项失败和卡片动作失败共用。
+   * @param {(key: string) => string} t 词典。
+   * @param {unknown} code 宿主回答里的 error.code。
+   * @returns {string} 原因。
+   */
+  function cardErrorText(t, code) {
+    if (typeof code !== 'string') return t('scard.error.unknown')
+    return CARD_ERROR_CODES.includes(code) ? t(`scard.error.${code}`) : t('scard.error.other')
+  }
+
+  /**
+   * 卡片的动作（宿主的 /act）。
+   * @param {object} app 入口准备的上下文。
+   * @param {{sessionId: string, cardId: string, verb: 'start' | 'here' | 'dismiss', options?: object, text?: string, remember?: 'always-new' | 'always-here'}} body 请求体。
+   * @returns {Promise<{reason?: string, notSaved?: boolean}>} reason 是没做成时给人看的原因；notSaved 是「总是……」的设置没存上。
+   */
+  async function sessionCardAct(app, body) {
+    const t = app.t
+    try {
+      const response = await fetch('api/dsh-workbench.session-cards.act', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      const result = await response.json()
+      if (result?.ok) return { notSaved: result.notSaved === true }
+      const code = result?.error?.code
+      if (code === 'invalid-options') return { reason: t('scard.error.invalid-options', { field: t(`scard.field.${result.error.field ?? 'workspace'}`) }) }
+      if (code === 'ask-not-inheritable') {
+        const reason = ASK_REASONS.includes(result.error.reason) ? result.error.reason : 'options'
+        return { reason: t('ask.error.notInheritable', { reason: t(`ask.reason.${reason}`) }) }
+      }
+      if (code === 'start-failed' && typeof result.error.worktree === 'string') return { reason: t('scard.error.worktreeLeft', { path: result.error.worktree }) }
+      return { reason: cardErrorText(t, code) }
+    } catch {
+      return { reason: t('scard.error.unknown') }
+    }
+  }
+
+  /** 选「完全权限」时的确认（照官方权限选择器的确认框）。 */
+  function FullAccessConfirm({ app, onCancel, onConfirm }) {
+    const t = app.t
+    const [acknowledged, setAcknowledged] = useState(false)
+    return h(ui.Modal, { open: true, onClose: onCancel, title: t('scard.confirm.title'), closeLabel: t('scard.confirm.cancel'), className: 'dwb-scard-confirm' },
+      h('div', { className: 'dwb-scard-confirm-body' },
+        h('p', null, t('scard.confirm.description')),
+        h(ui.Checkbox, { checked: acknowledged, label: t('scard.confirm.acknowledge'), onChange: () => setAcknowledged(current => !current) }),
+        h('div', { className: 'dwb-scard-confirm-btns' },
+          h(ui.Button, { variant: 'ghost', className: 'dwb-scard-btn', 'data-tone': 'secondary', onClick: onCancel }, t('scard.confirm.cancel')),
+          h(ui.Button, { variant: 'primary', className: 'dwb-scard-btn', disabled: !acknowledged, onClick: onConfirm }, t('scard.confirm.enable')))))
+  }
+
+  /** 展开后的选项。改成完全权限要先确认：交给卡片弹确认框（onFullAccess），确认过的直接改。 */
+  function SessionCardOptions({ app, context, options, onChange, onFullAccess, acknowledged, disabled }) {
+    const t = app.t
+    const choices = context.choices
+    const names = cardNamesOf(app, context)
+    const model = choices.models.find(item => item.provider === options.model?.provider && item.model === options.model?.model)
+    const modelId = item => `${item.provider}/${item.model}`
+    const clearOption = (value, label, patch) => h('div', { className: 'dwb-select-field' },
+      h('span', null, value),
+      h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => onChange(patch) }, t(label)))
+    return h('div', { className: 'dwb-scard-opts' },
+      h(WorkbenchSelect, {
+        label: t('scard.workspace'), value: options.workspaceId, disabled,
+        options: choices.workspaces.map(item => ({ id: item.id, label: names.workspace(item.id) })),
+        onChange: id => onChange({ workspaceId: id }),
+      }),
+      choices.worktree ? h('div', { className: 'dwb-select-field' },
+        h('span', null, t('scard.worktree')),
+        h(ui.SegmentedControl, {
+          label: t('scard.worktree'), value: options.worktree ? 'new' : 'none', disabled,
+          options: [{ value: 'none', label: t('scard.worktree.none') }, { value: 'new', label: t('scard.worktree.new') }],
+          onChange: next => onChange({ worktree: next === 'new' }),
+        })) : options.worktree ? clearOption(t('scard.worktree.new'), 'scard.worktree.none', { worktree: false }) : null,
+      h(WorkbenchSelect, {
+        label: t('scard.preset'), value: options.agentPreset, disabled,
+        options: choices.presets.map(item => ({ id: item.id, label: names.preset(item.id) })),
+        onChange: id => onChange({ agentPreset: id }),
+      }),
+      h(WorkbenchSelect, {
+        label: t('scard.model'), value: options.model === undefined ? undefined : modelId(options.model), disabled,
+        options: choices.models.map(item => ({ id: modelId(item), label: names.modelLabel(item) })),
+        onChange: (id) => {
+          const next = choices.models.find(item => modelId(item) === id)
+          if (next !== undefined) onChange({ model: { provider: next.provider, model: next.model }, reasoningEffort: fitEffort(options.reasoningEffort, next) })
+        },
+      }),
+      (model?.efforts?.length ?? 0) > 0 ? h(WorkbenchSelect, {
+        label: t('scard.effort'), value: options.reasoningEffort, disabled,
+        options: model.efforts.map(item => ({ id: item.id, label: item.name ?? item.id })),
+        onChange: id => onChange({ reasoningEffort: id }),
+      }) : model && options.reasoningEffort != null
+        ? clearOption(names.effort(options.model, options.reasoningEffort), 'scard.effort.clear', { reasoningEffort: undefined }) : null,
+      choices.permissions.length > 0 ? h(WorkbenchSelect, {
+        label: t('scard.permission'), value: options.permission, disabled,
+        options: choices.permissions.map(item => ({ id: item.value, label: names.permission(item.value) })),
+        onChange: (value) => {
+          if (value === FULL_ACCESS && options.permission !== FULL_ACCESS && !acknowledged) onFullAccess()
+          else onChange({ permission: value })
+        },
+      }) : options.permission != null
+        ? clearOption(names.permission(options.permission), 'scard.permission.clear', { permission: undefined }) : null)
+  }
+
+  /** 一张卡（卡片 A 和卡片 B 都是它，差别见文件开头）。 */
+  function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSessions }) {
+    const t = app.t
+    const ask = card.kind === 'ask'
+    const pending = card.state === 'pending'
+    // 键只给最新一轮的待处理卡。
+    const offered = pending && card.turn === latestTurn
+    const [context, setContext] = useState(undefined)
+    const [loadError, setLoadError] = useState(undefined)
+    const [readAttempt, setReadAttempt] = useState(0)
+    const [edits, setEdits] = useState({})
+    const [optionsOpen, setOptionsOpen] = useState(false)
+    // 正在做的动作：'start'、'here' 或 'dismiss'；没在做是 undefined。对应的那个按钮转圈。
+    const [busy, setBusy] = useState(undefined)
+    const idle = busy === undefined
+    const [failure, setFailure] = useState(undefined)
+    const [note, setNote] = useState(undefined)
+    // 上一次点的动作（按钮、Esc、⌘↵ 或菜单里的一项）；失败后「重试」重做它。
+    const [last, setLast] = useState(undefined)
+    // 完全权限的确认框开着：why 是 'select'（在选项里改成完全权限）或 'start'（点「新建会话」、按 ⌘↵）。
+    const [confirming, setConfirming] = useState(undefined)
+    // 这张卡已经确认过完全权限（改回别的权限就作废）。
+    const [acknowledged, setAcknowledged] = useState(false)
+    const live = useRef(true)
+    useEffect(() => () => { live.current = false }, [])
+    const childStatus = useSessionStatus(map => (card.childId === undefined ? undefined : map.get(card.childId)))
+    const child = useSessions?.(list => card.childId === undefined ? undefined : list.byId?.[card.childId])
+    useEffect(() => {
+      if (card.childId !== undefined) return linksWatchOutcomes(app.ctx.sessions, () => [card])
+    }, [app.ctx.sessions, card.childId])
+    // 待处理的卡要算默认选项，开始以后的卡要把用到的选项写成名字；其余两种不用读。
+    const needsContext = pending || card.state === 'started'
+    useEffect(() => {
+      if (!needsContext) return undefined
+      let reading = true
+      loadCardContext(app, sessionId).then((value) => { if (reading) { setContext(value); setLoadError(undefined) } }, (error) => { if (reading) setLoadError(cardErrorText(app.t, error?.code)) })
+      return () => { reading = false }
+    }, [sessionId, needsContext, readAttempt])
+    const defaults = context === undefined ? undefined
+      : cardDefaults({ proposed: card.options, current: context.current, lastModel: ask ? undefined : context.lastModel ?? undefined, choices: context.choices })
+    const options = defaults === undefined ? undefined : { ...defaults, ...edits }
+    // 卡片 A 没改过选项就不带选项，宿主原样沿用当前会话的设置；选项读不出来也不影响它。
+    const inherits = ask && Object.keys(edits).length === 0
+    const act = async (verb, remember) => {
+      setLast({ verb, remember })
+      setBusy(verb)
+      setFailure(undefined)
+      setNote(undefined)
+      const result = await sessionCardAct(app, {
+        sessionId, cardId: card.id, verb,
+        ...(verb === 'start' && !inherits ? { options } : {}),
+        ...(verb === 'here' ? { text: t('scard.hereMessage', { title: card.title }) } : {}),
+        ...(remember === undefined ? {} : { remember }),
+      })
+      if (verb === 'start' && result.reason === undefined) {
+        cardContexts.delete(sessionId)
+        // 新开的会话进了父子记录：关联会话分栏和侧边栏马上更新。
+        linksRequestReload()
+      }
+      if (!live.current) return
+      setBusy(undefined)
+      if (result.reason !== undefined) setFailure(result.reason)
+      else if (result.notSaved) setNote(t('ask.notSaved'))
+    }
+    /**
+     * 点「新建会话」或按 ⌘↵：要用完全权限而当前会话不是、这张卡又没确认过时，先弹确认。卡片等待时当前会话的
+     * 权限可能在官方的权限菜单里改过，所以按重读到的权限判断；读不到就不开始，写明原因。
+     */
+    const requestStart = async (remember) => {
+      if (!idle) return
+      if (inherits) { void act('start', remember); return }
+      if (options === undefined) return
+      setLast({ verb: 'start', remember })
+      setBusy('start')
+      setFailure(undefined)
+      let permission
+      try {
+        const fresh = await loadCardContext(app, sessionId, true)
+        setContext(fresh)
+        setLoadError(undefined)
+        // 保留卡片展示过的选择，目录变动不能替用户改选。
+        setEdits(options)
+        validateStartOptions(options, fresh.choices)
+        permission = fresh.current?.permission
+      } catch (error) {
+        if (error?.code === 'invalid-options') {
+          setOptionsOpen(true)
+          setFailure(t('scard.error.invalid-options', { field: t(`scard.field.${error.field}`) }))
+        } else setFailure(cardErrorText(t, error?.code))
+        return
+      } finally {
+        setBusy(undefined)
+      }
+      if (!acknowledged && needsFullAccessConfirm(options.permission, permission)) setConfirming({ why: 'start', remember })
+      else void act('start', remember)
+    }
+    const confirmFullAccess = () => {
+      const { why, remember } = confirming
+      setConfirming(undefined)
+      setAcknowledged(true)
+      if (why === 'select') setEdits(current => ({ ...current, permission: FULL_ACCESS }))
+      else void act('start', remember)
+    }
+    const editOptions = (patch) => {
+      if (Object.hasOwn(patch, 'permission') && patch.permission !== FULL_ACCESS) setAcknowledged(false)
+      setEdits(current => ({ ...current, ...patch }))
+    }
+    /** 「不再询问」菜单（卡片 A）。 */
+    const pickMenu = (id) => {
+      if (id === 'always-new') { void requestStart(id); return }
+      if (id === 'always-here') { void act('here', id); return }
+      setLast({ verb: 'settings' })
+      setFailure(undefined)
+      void openWorkbenchSettings(app).then(opened => { if (!opened) setFailure(t('ask.settingsUnavailable')) })
+    }
+    const retryLast = () => {
+      if (last?.verb === 'start') void requestStart(last.remember)
+      else if (last?.verb === 'settings') pickMenu('settings')
+      else if (last !== undefined) void act(last.verb, last.remember)
+    }
+    useAskEsc(sessionId, ask && offered, () => { if (idle) void act('here') })
+    const escShown = usePageFocus(ask && offered)
+    const names = cardNamesOf(app, context)
+    // 卡片 B 要等默认选项算出来才能开始；读不出来时只停用「新建会话」。
+    const waiting = pending && !ask && options === undefined
+    const question = h(ChoiceQuestion, {
+      app,
+      sessionId,
+      stepKey: `card:${card.id}`,
+      stepKind: 'card',
+      stepOrder: card.order,
+      label: card.title,
+      layout: 'buttons',
+      options: [{ label: t('ask.new') }, { label: t('scard.here') }],
+      answer: card.state === 'started' ? 0 : card.state === 'here' ? 1 : ['dismissed', 'withdrawn', 'expired'].includes(card.state) ? null : undefined,
+      sending: busy === 'start' ? 0 : busy === 'here' ? 1 : undefined,
+      live: pending,
+      offer: card.turn === latestTurn,
+      disabled: !idle || (waiting && loadError === undefined),
+      disabledOptions: waiting ? [0] : [],
+      hints: [undefined, escShown && idle ? escKeys(app.ctx.shortcuts) : undefined],
+      afterFirst: h('button', {
+        key: 'options', type: 'button', className: 'dwb-ch-btn dwb-scard-toggle', 'aria-expanded': optionsOpen,
+        disabled: options === undefined || !idle, onClick: () => setOptionsOpen(!optionsOpen),
+      },
+      h('span', null, t('scard.options')),
+      h(optionsOpen ? ui.IconChevronUpOutlineRegular : ui.IconChevronDownOutlineRegular, { size: 14 })),
+      onAnswer: index => { void (index === 0 ? requestStart() : act('here')) },
+    })
+    const noteLine = note === undefined ? null : h('p', { className: 'dwb-wrapup-note', role: 'status' }, note)
+    if (!pending) {
+      const started = card.state === 'started'
+      const state = started ? startedStateOf(childStatus, card.report, child) : undefined
+      const summary = started && context !== undefined && card.started !== undefined ? cardSummaryOf(card.started, names) : ''
+      return h(ChoiceCard, {
+        label: t('scard.head'), className: 'dwb-scard', testId: 'dwb-session-card', 'data-state': card.state,
+        icon: 'IconNewChatOutlineRegular', title: card.title,
+        desc: started
+          ? h('p', { className: 'dwb-ch-desc' },
+            h('span', { className: 'dwb-scard-state', 'data-state': state },
+              h('span', { className: 'dwb-scard-dot', 'aria-hidden': true }, h(ui.StateDot, { state: dotOf(state) })),
+              t(`scard.state.${state}`)),
+            summary === '' ? null : h('span', { className: 'dwb-scard-summary' }, summary))
+          : ['dismissed', 'withdrawn', 'expired'].includes(card.state)
+            ? h('p', { className: 'dwb-ch-desc dwb-scard-note' }, t(`scard.${card.state}Note`))
+            : null,
+        trailing: started && card.childId !== undefined
+          ? h(ui.Button, { variant: 'ghost', className: 'dwb-wrapup-close', 'aria-label': t('scard.open'), title: t('scard.open'), onClick: () => app.ctx.uiWorkspace.openSession(card.childId) },
+            h(ui.IconRightUpOutlineRegular, { size: 16 }))
+          : null,
+      },
+      h('div', { className: 'dwb-ch-body' },
+        started && card.report?.last ? h('p', { className: 'dwb-scard-report' }, t('scard.lastLine', { text: card.report.last })) : null,
+        question,
+        noteLine))
+    }
+    return h(ChoiceCard, {
+      focus: true, label: t(ask ? 'ask.question' : 'scard.head'), testId: ask ? 'dwb-ask-card' : 'dwb-session-card', 'data-state': 'pending',
+      icon: 'IconNewChatOutlineRegular', title: card.title, desc: h(ChoiceDesc, { app, text: card.brief }),
+      trailing: ask
+        ? h(AskMenu, { app, disabled: !idle, onPick: pickMenu })
+        : h(ui.Button, { variant: 'ghost', className: 'dwb-wrapup-close', 'aria-label': t('scard.close'), disabled: !idle, onClick: () => { void act('dismiss') } },
+          h(ui.IconCloseOutlineRegular, { size: 16 })),
+    },
+    h('div', { className: 'dwb-ch-inset' },
+      question,
+      options !== undefined
+        ? optionsOpen
+          ? h(SessionCardOptions, { app, context, options, acknowledged, disabled: !idle, onChange: editOptions, onFullAccess: () => setConfirming({ why: 'select' }) })
+          : h('p', { className: 'dwb-scard-summary' }, cardSummaryOf(options, names))
+        : ask && loadError === undefined ? null : h('p', { className: 'dwb-scard-summary' }, loadError === undefined ? t('scard.loading') : t('scard.loadFailed', { reason: loadError })),
+      loadError !== undefined && options === undefined ? h('button', {
+        type: 'button', className: 'dwb-ch-link', disabled: !idle,
+        onClick: () => { setLoadError(undefined); setReadAttempt(n => n + 1) },
+      }, t('choice.retry')) : null,
+      failure === undefined ? null : h(ChoiceFailure, { app, text: ask ? failure : t('scard.failed', { reason: failure }), onRetry: retryLast }),
+      noteLine),
+    confirming !== undefined ? h(FullAccessConfirm, { app, onCancel: () => setConfirming(undefined), onConfirm: confirmFullAccess }) : null)
+  }
+
+  /**
+   * 几项提议里先露出哪一项：第一张还没处理或已经开了会话的；都处理完了是第一张。纯函数。
+   * @param {Array<{state: string}>} cards 这一轮的卡，按提议的先后。
+   * @returns {object | undefined} 露出的那一张。
+   */
+  function leadCardOf(cards) {
+    return cards.find(card => card.state === 'pending' || card.state === 'started') ?? cards[0]
+  }
+
+  /** 这一轮末尾的卡片：只露出一张，其余收在「另有 N 项新会话提议」后面。 */
+  function SessionCards(props) {
+    const { app, turn, useProjection, sessionId, useSessionStatus, useSessions } = props
+    const [open, setOpen] = useState(false)
+    const view = useProjection('workbenchSessionCards')
+    const number = typeof turn?.turn === 'number' ? turn.turn : undefined
+    // 卡片 A 按设置在当前会话处理的不出卡（askCardShown，session-ask.js）。
+    const cards = view === undefined || view === null || number === undefined ? [] : view.cards.filter(card => card.turn === number && askCardShown(card))
+    if (cards.length === 0) return null
+    const rest = cards.length - 1
+    const shown = open ? cards : [leadCardOf(cards)]
+    return h('div', { className: 'dwb-scards', 'data-stack': rest > 0 ? '' : undefined },
+      shown.map(card => h(SessionCard, { key: card.id, app, card, sessionId, latestTurn: view.lastTurn, useSessionStatus, useSessions })),
+      rest > 0
+        ? h('button', { key: 'rest', type: 'button', className: 'dwb-scards-rest', 'aria-expanded': open, onClick: () => { setOpen(!open) } },
+          h('span', null, open ? app.t('choice.collapse') : app.t('scard.rest', { n: rest })),
+          h(open ? ui.IconChevronUpOutlineRegular : ui.IconChevronDownOutlineRegular, { size: 14 }))
+        : null)
+  }
+
+  /**
+   * 工具行标题的键。DSH 给工具行三个阶段（rc.3 dsh-client-ui-tool 的 ToolCallViewProps）：preparing 参数
+   * 还没写完；start 已经发出、在等结果，参数里 ask 为 true 就是卡片 A 正在问；result 只看结果里的卡是不是
+   * 卡片 A。被拒、出错，或者选了新建会话却退回出卡（结果是卡片 B 的卡）的，写卡片 B 的「提议新会话」。结果标成
+   * 出错的先算出错：包在工具外面的插件可以把成功改成错误、meta 留着成功的样子（rc.3 dsh-tools 的 pipeline.ts）。
+   * @param {string} phase 工具行的阶段。
+   * @param {{argsRaw?: string, meta?: unknown} | undefined} block 这一阶段的节点。
+   * @returns {string} 文字的键。
+   */
+  function sessionCardRowKey(phase, block) {
+    if (phase === 'result') return block?.isError !== true && block?.meta?.ok === true && block.meta.card?.kind === 'ask' ? `ask.row.${askRowStateOf(block.meta)}` : 'scard.toolRow'
+    if (phase !== 'start') return 'scard.toolRow'
+    try {
+      return JSON.parse(block?.argsRaw ?? '')?.ask === true ? 'ask.row.asking' : 'scard.toolRow'
+    } catch {
+      return 'scard.toolRow'
+    }
+  }
+
+  /**
+   * propose_session 的工具调用行：收成一行，摘要是题目。标题：卡片 B 是「提议新会话」；卡片 A 写
+   * 「询问是否另开会话」「已新建会话」「已选择在当前会话处理」。
+   */
+  function SessionCardToolRow(props) {
+    const { app, phase, block } = props
+    const title = phase === 'preparing' ? undefined : block?.args?.text('title')
+    return h(ui.DisclosureRow, {
+      icon: h(ui.IconNewChatOutlineRegular, { size: 14 }),
+      title: app.t(sessionCardRowKey(phase, block)),
+      open: false,
+      expandable: false,
+      onToggle: () => {},
+      collapsedContent: toolRowSummary(title),
+    })
+  }
+
+  /**
+   * 卡片的样式。外壳、按钮和选项行在 choice.js，「关闭」和「查看会话」沿用收尾卡的 .dwb-wrapup-close（style.js）；
+   * 这里管几项提议叠在一起时的外框、状态和摘要，以及展开的选项。
+   */
+  const SESSION_CARDS_CSS = `
+  .dwb-scards{min-width:0}
+  .dwb-scards[data-stack]{overflow:hidden;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill)}
+  .dwb-scards[data-stack]:has(>.dwb-ch-card[data-focus]){border-color:var(--dsw-alias-border-l4)}
+  .dwb-scards[data-stack]>.dwb-ch-card{border:0;border-radius:0;background:none}
+  .dwb-scards[data-stack]>.dwb-ch-card+.dwb-ch-card{border-top:.5px solid var(--dsw-alias-border-l2)}
+  .dwb-scards-rest{display:flex;align-items:center;gap:4px;width:100%;margin:0;padding:10px 14px;border:0;border-top:.5px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;line-height:18px;text-align:left;cursor:pointer}
+  .dwb-scards-rest:hover{background:var(--dsw-alias-interactive-bg-hover)}
+  .dwb-scards-rest:focus-visible{outline:none;box-shadow:inset 0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
+  .dwb-scard-state{display:inline-flex;align-items:center;gap:6px;margin-inline-end:8px}
+  .dwb-scard-dot{display:inline-grid;place-items:center;width:12px;height:12px}
+  .dwb-scard-dot>*{width:12px;height:12px}
+  .dwb-scard-summary{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
+  .dwb-scard-report{margin:0;padding:4px 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+  .dwb-scard-opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px 12px;min-width:0}
+  .dwb-scard-opts .dwb-select-field{grid-template-columns:minmax(0,1fr);align-content:start;gap:4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+  .dwb-scard-opts .dwb-select-trigger{min-height:30px;padding:0 10px;font-size:12px}
+  .dwb-scard-btn{max-width:100%}
+  .dwb-scard-btn[data-tone=secondary]{background:transparent;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l3)}
+  .dwb-scard-btn[data-tone=secondary]:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
+  .dwb-scard-confirm-body{display:grid;gap:14px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-secondary)}
+  .dwb-scard-confirm-body>p{margin:0}
+  .dwb-scard-confirm-btns{display:flex;gap:8px;justify-content:flex-end}
+  `
+
+  /**
+   * 挂卡片、工具行和 ⌘↵；返回撤销函数（这一行在插件页里关掉时，入口用它撤掉这些界面）。
+   * @param {object} app 入口准备的上下文。
+   * @returns {() => void} 撤销函数。
+   */
+  function applySessionCards(app) {
+    const { ctx } = app
+    const disposers = [
+      mountModuleStyle('dsh-workbench-session-cards', SESSION_CARDS_CSS),
+      mountNextStepKeys(app),
+      mountChoiceStyle(),
+      ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
+        { name: 'conversation.chat.turnTail', id: 'dsh-workbench-session-cards', order: 30 },
+        (props) => h(SessionCards, { app, ...props }))),
+      ctx.slots.inject('tool.call.toolview', () => ctx.slots.register(
+        { name: 'tool.call.toolview', key: 'propose_session' },
+        (props) => h(SessionCardToolRow, { app, ...props }))),
+      applySessionAsk(app),
+      // 关联会话：会话面板分栏、「来自」行、侧边栏标记和缩进，用这一行的父子记录。
+      applySessionLinks(app),
+    ]
+    return () => {
+      cardContexts.clear()
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+
+  defineFeature('session-cards', { inject: [...SESSION_CARDS_INJECT, ...SESSION_LINKS_INJECT], zh: { ...SESSION_CARDS_ZH, ...SESSION_LINKS_ZH }, en: { ...SESSION_CARDS_EN, ...SESSION_LINKS_EN }, mount: applySessionCards })
+
   // ---- src/client/session-title.js ----
   /**
    * 会话标题这一行的网页端：侧栏会话菜单里的「重新生成标题」，加在 DSH 的 ctx.contextMenus 上（target `session`，
@@ -13731,6 +13247,13 @@ window.__ModuleLoader__.load({
    * 命令结果和手打的 `/retitle` 一样记在会话里。宿主拒绝、没有 `/retitle` 或命令报错时 reject，菜单显示 DSH 自己的失败提示。
    * 从独立插件 dsh-session-title-headtail 的 lib/client.js 搬来。
    */
+
+  const SESSION_TITLE_ZH = {
+    'sessionTitle.retitle': '重新生成标题',
+  }
+  const SESSION_TITLE_EN = {
+    'sessionTitle.retitle': 'Regenerate title',
+  }
 
   /** 「重新生成标题」要用的 DSH 服务，只给这一行的子 fiber。 */
   const SESSION_TITLE_INJECT = ['slots', 'contextMenus', 'remote', 'remote.commands']
@@ -13787,6 +13310,8 @@ window.__ModuleLoader__.load({
     return () => { fiber.dispose() }
   }
 
+  defineFeature('session-title', { zh: SESSION_TITLE_ZH, en: SESSION_TITLE_EN, mount: applySessionTitle })
+
   // ---- src/client/session-keys-model.js ----
   /**
    * 会话快捷键的纯逻辑：侧边栏上一个／下一个和第几个会话。
@@ -13822,11 +13347,11 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/session-keys.js ----
   /**
-   * 会话快捷键（dsh-workbench/session-keys 的网页部分，feat#316）。
+   * 会话快捷键（dsh-workbench/session-keys 的网页部分）。
    *
    * 全局快捷键：上一个／下一个会话（侧边栏顺序）、跳到侧边栏第 1–9 个会话、聚焦输入框。
    *    照 find.js、attention.js 的写法用 ctx.shortcuts.register，只声明桌面端的默认键。
-   * 输入框里的 /btw：打开官方的侧边对话，和官方的 /side 是同一个（feat#340）；没装官方那个插件时不出现。
+   * 输入框里的 /btw：打开官方的侧边对话，和官方的 /side 是同一个；没装官方那个插件时不出现。
    *
    * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：模块之间共用同一个
    * 作用域，所以本模块的顶层名字都带 SessionKeys／SESSION_KEYS 标记，不能和别的模块重名。
@@ -13859,6 +13384,7 @@ window.__ModuleLoader__.load({
     'sessionKeys.focusInput': '聚焦输入框',
     'sessionKeys.openRight': '在右侧栏打开',
     'sessionKeys.sideChat': '侧边对话',
+    'sessionKeys.sideSource': '请在主区域打开此会话后再创建侧边对话',
     'sessionKeys.sideChatHint': '从当前位置分支，在右侧栏继续',
   }
 
@@ -13870,6 +13396,7 @@ window.__ModuleLoader__.load({
     'sessionKeys.focusInput': 'Focus input',
     'sessionKeys.openRight': 'Open in right sidebar',
     'sessionKeys.sideChat': 'Side conversation',
+    'sessionKeys.sideSource': 'Open this session in the main area to start a side conversation.',
     'sessionKeys.sideChatHint': 'Branch here and continue in the right sidebar',
   }
 
@@ -13892,7 +13419,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 输入框里的 /btw：打开官方的侧边对话，和官方的 /side 是同一个。官方只把打开侧边对话交给它自己的命令和
-   * 快捷键，这里执行它的快捷键命令，来源会话由它按输入框认；没装官方插件时不出现。
+   * 快捷键，这里执行它的快捷键命令，只在侧栏所属会话与命令来源一致时执行；没装官方插件时不出现。
    * @param {object} ctx 客户端上下文。
    * @param {(key: string) => string} t 词典。
    * @returns {object} commandUi 的命令。
@@ -13906,9 +13433,15 @@ window.__ModuleLoader__.load({
       available: () => ctx.shortcuts.catalog.getSnapshot().some(row => row.id === SESSION_KEYS_SIDE_CHAT),
       ui: {
         kind: 'action',
-        run: () => {
+        run: ({ sessionId }) => {
+          const target = document.activeElement
+          if (ctx.sidebarRight.commandTarget(target)?.sessionId !== sessionId) {
+            const binding = ctx.sessions.binding(sessionId)
+            if (binding) ctx.conversation.input.for(binding.ctx).notify('error', t('sessionKeys.sideSource'))
+            return
+          }
           const owner = typeof ctx.shortcuts.invoke === 'function' ? ctx.shortcuts : ctx.shortcuts.registry
-          owner?.invoke?.(SESSION_KEYS_SIDE_CHAT, { region: 'editable', modal: null, target: document.activeElement })
+          owner?.invoke?.(SESSION_KEYS_SIDE_CHAT, { region: 'editable', modal: null, target })
         },
       },
     }
@@ -13997,6 +13530,536 @@ window.__ModuleLoader__.load({
     }
   }
 
+  defineFeature('session-keys', { inject: SESSION_KEYS_INJECT, zh: SESSION_KEYS_ZH, en: SESSION_KEYS_EN, mount: applySessionKeys })
+
+  // ---- lib/ask-state.js ----
+  /**
+   * ask_user_question 的参数解析和 workbenchAsk 投影的折叠——纯函数，不 import 任何
+   * @deepseek-ai 包，`node --test` 直接可跑（注册路径在 lib/ask.js）。客户端的节点定义
+   * （src/client/ask.js）也用它判断哪一次调用出卡片，所以它同时登记在 scripts/build-client.mjs
+   * 的 ORDER 里：顶层名字都带 ask 前缀，和别的模块不重名。
+   *
+   * DSH 自己的 userQuestions 投影只跟带倒计时的调用（dsh-user-questions/src/projection.ts），
+   * 这里两种都跟：旧的阻塞式调用和带倒计时的调用。回答状态按会话记录判断，刷新、往上翻旧轮次都一样。
+   */
+
+  /** 工具名。 */
+  const ASK_TOOL = 'ask_user_question'
+  /** 投影里保留最近多少次提问（往上翻旧轮次还能看到）。 */
+  const ASK_MAX_ENTRIES = 50
+  /** 条目的几种状态：还在问；已继续（超时，或恢复时补的结果）；已回答；失败（出错、取消、读不出答案）。 */
+  const ASK_STATES = ['open', 'continued', 'answered', 'failed']
+  /** 会话恢复时补的合成工具结果（dsh-session 的 TOOL_OUTCOME_UNKNOWN）：这次调用没跑完。 */
+  const ASK_OUTCOME_UNKNOWN = 'TOOL_OUTCOME_UNKNOWN'
+
+  /** 是不是一个普通对象（不是数组、不是 null）。 */
+  function askRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+  }
+
+  /** 内容里第一段文字；没有文字返回 undefined。 */
+  function askTextOf(content) {
+    if (!Array.isArray(content)) return undefined
+    const block = content.find(item => askRecord(item) && item.type === 'text')
+    const text = block?.text
+    return typeof text === 'string' ? text : undefined
+  }
+
+  /**
+   * 一个问题规范化成 {id, question, header?, options?: [{label, description?}], multiSelect?}；
+   * 类型不对、带计划审阅意图（intent.kind === 'plan-review'）的返回 null。
+   * 工具参数里多选字段叫 multi_select，投影里存成 multiSelect。
+   * @param {unknown} item 模型给的问题，或投影里存的问题。
+   * @returns {object | null} 规范化后的问题。
+   */
+  function askQuestionOf(item) {
+    if (!askRecord(item) || typeof item.id !== 'string' || typeof item.question !== 'string') return null
+    if (askRecord(item.intent) && item.intent.kind === 'plan-review') return null
+    if (item.header !== undefined && typeof item.header !== 'string') return null
+    const multi = item.multi_select !== undefined ? item.multi_select : item.multiSelect
+    if (multi !== undefined && typeof multi !== 'boolean') return null
+    let options
+    if (item.options !== undefined) {
+      if (!Array.isArray(item.options)) return null
+      options = []
+      for (const option of item.options) {
+        if (!askRecord(option) || typeof option.label !== 'string') return null
+        if (option.description !== undefined && typeof option.description !== 'string') return null
+        options.push(option.description === undefined ? { label: option.label } : { label: option.label, description: option.description })
+      }
+    }
+    return {
+      id: item.id,
+      question: item.question,
+      ...(item.header === undefined ? {} : { header: item.header }),
+      ...(options === undefined ? {} : { options }),
+      ...(multi === true ? { multiSelect: true } : {}),
+    }
+  }
+
+  /**
+   * 一批问题；空数组、id 重复、任何一个读不出的都返回 null。
+   * @param {unknown} list 问题列表。
+   * @returns {Array<object> | null} 规范化后的问题。
+   */
+  function askQuestionListOf(list) {
+    if (!Array.isArray(list) || list.length === 0) return null
+    const ids = new Set()
+    const questions = []
+    for (const item of list) {
+      const question = askQuestionOf(item)
+      if (question === null || ids.has(question.id)) return null
+      ids.add(question.id)
+      questions.push(question)
+    }
+    return questions
+  }
+
+  /**
+   * 读出一次调用里的问题。参数可以是 tool/call 记下的 JSON 文本，也可以是 PTC 记下的对象。
+   * 读不出问题、问题 id 重复、带计划审阅意图的调用不出卡片。
+   * @param {unknown} raw 工具参数。
+   * @returns {Array<object> | null} 规范化后的问题。
+   */
+  function askQuestionsOf(raw) {
+    let parsed = raw
+    if (typeof raw === 'string') {
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        // 模型给的参数不是 JSON：这次调用会被工具拒绝，没有卡片。
+        return null
+      }
+    }
+    if (!askRecord(parsed)) return null
+    return askQuestionListOf(parsed.questions)
+  }
+
+  /**
+   * 这次事件是不是一次会出卡片的 ask_user_question 调用（tool/call 或 PTC 的子调用开始）。
+   * 宿主折叠和客户端的节点定义共用它，两边对「哪些调用出卡片」的判断一致。
+   * @param {{type?: unknown, data?: unknown} | null | undefined} event 会话事件。
+   * @returns {{callId: string, questions: Array<object>} | null} 调用和它的问题。
+   */
+  function askCardCallOf(event) {
+    if (!askRecord(event) || (event.type !== 'tool/call' && event.type !== 'tool/ptc-dispatch-start')) return null
+    const data = event.data
+    if (!askRecord(data) || data.name !== ASK_TOOL) return null
+    const id = event.type === 'tool/call' ? data.callId : data.subCallId
+    if (typeof id !== 'string' && typeof id !== 'number') return null
+    const questions = askQuestionsOf(data.arguments)
+    return questions === null ? null : { callId: String(id), questions }
+  }
+
+  /**
+   * 一批答案 {id, selected: string[], custom?}；任何一项类型不对返回 null。
+   * @param {unknown} list 答案列表。
+   * @returns {Array<{id: string, selected: string[], custom?: string}> | null} 规范化后的答案。
+   */
+  function askAnswerListOf(list) {
+    if (!Array.isArray(list)) return null
+    const answers = []
+    for (const item of list) {
+      if (!askRecord(item) || typeof item.id !== 'string' || !Array.isArray(item.selected)) return null
+      if (!item.selected.every(label => typeof label === 'string')) return null
+      if (item.custom !== undefined && typeof item.custom !== 'string') return null
+      answers.push({ id: item.id, selected: [...item.selected], ...(item.custom === undefined ? {} : { custom: item.custom }) })
+    }
+    return answers
+  }
+
+  /**
+   * 读出记下来的答案批次（工具结果和迟到回复用的是同一种写法：{answers: [...]}）。
+   * @param {unknown} content 消息的内容块。
+   * @returns {Array<{id: string, selected: string[], custom?: string}> | null} 答案批次；读不出是 null。
+   */
+  function askAnswersOf(content) {
+    return askAnswerListOf(askPayload(content)?.answers)
+  }
+
+  /** 同一段结果只读一次，再判断它是等待标记还是答案。 */
+  function askPayload(content) {
+    const text = askTextOf(content)
+    if (text === undefined) return null
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      // 出错、取消这类结果文字不是 JSON，没有批次。
+      return null
+    }
+    return askRecord(parsed) ? parsed : null
+  }
+
+  /** 投影的空状态。 */
+  function askInit() {
+    return { entries: [] }
+  }
+
+  /** 加一条（或把同一个 callId 的旧条目换到末尾），只留最近 ASK_MAX_ENTRIES 条。 */
+  function askAppend(state, entry) {
+    const entries = [...state.entries.filter(item => item.callId !== entry.callId), entry]
+    if (entries.length > ASK_MAX_ENTRIES) entries.splice(0, entries.length - ASK_MAX_ENTRIES)
+    return { entries }
+  }
+
+  /** 结算一条已经在投影里的调用；它不在投影里时原样交回状态。位置不变。 */
+  function askSettle(state, callId, next, answers) {
+    const at = state.entries.findIndex(entry => entry.callId === callId)
+    if (at < 0) return state
+    const entries = [...state.entries]
+    entries[at] = { callId, questions: entries[at].questions, state: next, ...(next === 'answered' ? { answers } : {}) }
+    return { entries }
+  }
+
+  /**
+   * workbenchAsk 投影的折叠：ask_user_question 的调用记成一条还在问的条目；工具结果、PTC 子调用的结果
+   * 和迟到的回复决定它变成已回答、已继续还是失败。工具结果和用户消息只认追加的那一份（surfaceOp 是
+   * 'append'；替换件是给模型看的副本，原追加件仍在日志里）。
+   * @param {{entries: Array<{callId: string, questions: Array<object>, state: string, answers?: Array<object>}>}} state 当前状态。
+   * @param {{type?: unknown, data?: unknown, surfaceOp?: unknown}} event 会话事件。
+   * @returns {{entries: Array<object>}} 新状态；事件无关时原样交回 state。
+   */
+  function askFold(state, event) {
+    if (!askRecord(event) || typeof event.type !== 'string') return state
+    const data = event.data
+    switch (event.type) {
+      case 'tool/call':
+      case 'tool/ptc-dispatch-start': {
+        const call = askCardCallOf(event)
+        return call === null ? state : askAppend(state, { callId: call.callId, questions: call.questions, state: 'open' })
+      }
+      case 'tool/ptc-dispatch': {
+        if (!askRecord(data) || data.name !== ASK_TOOL) return state
+        if (typeof data.subCallId !== 'string' && typeof data.subCallId !== 'number') return state
+        const callId = String(data.subCallId)
+        if (data.isError === true) return askSettle(state, callId, 'failed')
+        const payload = askPayload(data.content)
+        if (payload?.pending === true) {
+          if (state.entries.some(entry => entry.callId === callId)) return askSettle(state, callId, 'continued')
+          // 没有开始事件的 PTC 子调用（DSH 的投影也是这样认的）：按待回答补一条。
+          const questions = askQuestionsOf(data.arguments)
+          return questions === null ? state : askAppend(state, { callId, questions, state: 'continued' })
+        }
+        const answers = askAnswerListOf(payload?.answers)
+        return askSettle(state, callId, answers === null ? 'failed' : 'answered', answers ?? undefined)
+      }
+      case 'tool/result': {
+        if (event.surfaceOp !== 'append' || !askRecord(data) || !askRecord(data.message)) return state
+        const message = data.message
+        const source = askRecord(message.source) ? message.source : undefined
+        const callId = typeof message.toolCallId === 'string' ? message.toolCallId
+          : typeof source?.callId === 'string' ? source.callId : undefined
+        if (callId === undefined || !state.entries.some(entry => entry.callId === callId)) return state
+        const error = askRecord(data.error) ? data.error : undefined
+        const payload = askPayload(message.content)
+        if (error?.code === ASK_OUTCOME_UNKNOWN || payload?.pending === true) return askSettle(state, callId, 'continued')
+        const answers = error === undefined && message.isError !== true ? askAnswerListOf(payload?.answers) : null
+        return askSettle(state, callId, answers === null ? 'failed' : 'answered', answers ?? undefined)
+      }
+      case 'user/message': {
+        if (event.surfaceOp !== 'append' || !askRecord(data)) return state
+        const source = data.source
+        if (!askRecord(source) || source.kind !== 'user-question-reply' || typeof source.callId !== 'string') return state
+        // 回复里读不出批次时按空批次记（DSH 的投影也是这样）。
+        return askSettle(state, source.callId, 'answered', askAnswersOf(data.content) ?? [])
+      }
+      default:
+        return state
+    }
+  }
+
+  /**
+   * 校验持久化的投影状态（检查点文件里的 JSON 是文件边界，要校验）。
+   * @param {unknown} value 存档里的值。
+   * @returns {{entries: Array<object>}} 规范化后的状态。
+   * @throws {Error} 形状不对时（这一轮的检查点作废，从空状态重放）。
+   */
+  function parseAskState(value) {
+    if (!askRecord(value)) throw new Error('workbenchAsk state must be an object')
+    if (!Array.isArray(value.entries)) throw new Error('workbenchAsk state.entries must be an array')
+    const entries = value.entries.map((entry) => {
+      if (!askRecord(entry) || typeof entry.callId !== 'string' || entry.callId === '') {
+        throw new Error('workbenchAsk entry.callId must be a non-empty string')
+      }
+      const questions = askQuestionListOf(entry.questions)
+      if (questions === null) throw new Error('workbenchAsk entry.questions must be a readable question list')
+      if (!ASK_STATES.includes(entry.state)) throw new Error('workbenchAsk entry.state must be open, continued, answered or failed')
+      if (entry.state !== 'answered') {
+        if (entry.answers !== undefined) throw new Error('workbenchAsk entry.answers belong to an answered entry only')
+        return { callId: entry.callId, questions, state: entry.state }
+      }
+      const answers = askAnswerListOf(entry.answers)
+      if (answers === null) throw new Error('workbenchAsk entry.answers must be an answer batch')
+      return { callId: entry.callId, questions, state: entry.state, answers }
+    })
+    return { entries }
+  }
+
+  // ---- src/client/ask-model.js ----
+  /** 中途提问记录卡的纯函数：读取会话投影里的问答状态，并把已选答案映射到可见选项。 */
+
+  function askIsRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+  }
+
+  /**
+   * 对话里的提问记录：等待态和非答案终态都不带选项，回答后按投影里的答案显示。
+   * @param {{callId: string, questions: Array<object>, state: string, answers?: Array<object>} | null | undefined} entry
+   *   workbenchAsk 投影里的条目。
+   * @returns {{callId: string, phase: 'pending' | 'none' | 'answered', continued: boolean, questions: Array<object>} | undefined}
+   */
+  function askCardViewOf(entry) {
+    if (!askIsRecord(entry) || typeof entry.callId !== 'string' || !Array.isArray(entry.questions)) return undefined
+    const answered = entry.state === 'answered'
+    const recorded = answered && Array.isArray(entry.answers) ? entry.answers : []
+    const phase = answered ? 'answered' : entry.state === 'open' ? 'pending' : 'none'
+    return {
+      callId: entry.callId,
+      phase,
+      continued: entry.state === 'continued',
+      questions: entry.questions.filter(askIsRecord).map(question => ({
+        ...question,
+        answer: answered
+          ? askQuestionAnswerOf(question, recorded.find(item => askIsRecord(item) && item.id === question.id))
+          : undefined,
+      })),
+    }
+  }
+
+  /** 官方提问面板提交时去掉的推荐后缀（dsh-client-ui-user-questions 的 QuestionComposer，parseRecommendedLabel）。 */
+  const ASK_RECOMMENDED = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
+
+  /**
+   * 记录里的答案是哪个选项：先按全文找；找不到时去掉选项的推荐后缀再找（官方提交的是去掉后缀的文字）。
+   * @param {Array<{label: string}>} options 问题的选项。
+   * @param {string} label 记录里的文字。
+   * @returns {number} 下标，没有对得上的是 -1。
+   */
+  function askOptionIndexOf(options, label) {
+    const exact = options.findIndex(option => option.label === label)
+    return exact >= 0 ? exact : options.findIndex(option => option.label.replace(ASK_RECOMMENDED, '') === label)
+  }
+
+  /**
+   * 把投影里记录的答案换成显示用的选项下标；自定义答案和跳过题目也会保留。
+   * @param {{options?: Array<{label: string}>}} question 投影中的问题。
+   * @param {{selected: string[], custom?: string} | undefined} answer 投影中的答案。
+   * @returns {{selected: number[], custom?: string} | undefined} 显示用答案。
+   */
+  function askQuestionAnswerOf(question, answer) {
+    if (!askIsRecord(answer) || !Array.isArray(answer.selected)) return undefined
+    const options = choiceOptionsOf(question?.options)
+    const selected = []
+    for (const label of answer.selected) {
+      if (typeof label !== 'string') continue
+      const index = askOptionIndexOf(options, label)
+      if (index >= 0 && !selected.includes(index)) selected.push(index)
+    }
+    const custom = typeof answer.custom === 'string' ? answer.custom.trim() : ''
+    return custom === '' ? { selected } : { selected, custom }
+  }
+
+  /**
+   * DSH 的官方提问面板会生成 question-reply 节点。它已经是完整记录时隐藏重复的工作台卡片。
+   * @param {object} snapshot DSH ChatSnapshot。
+   * @param {object} node 当前提问调用节点。
+   * @param {object} view askCardViewOf 的回答视图。
+   * @param {(key: string) => string} translate question 命名空间的翻译函数。
+   * @returns {boolean} 同一轮后续的 question-reply 节点已包含全部问答时为 true。
+   */
+  function askQuestionReplyPresentOf(snapshot, node, view) {
+    if (!askIsRecord(snapshot) || !askIsRecord(node) || view?.phase !== 'answered') return false
+    const location = node.location
+    let turnNumber = location?.kind === 'turn' || location?.kind === 'step'
+      ? location.turn?.turn : undefined
+    const sourceSeq = Number.isSafeInteger(node.seq) ? node.seq : node.anchorSeq
+    if (!Number.isFinite(sourceSeq)) return false
+    if (!Number.isSafeInteger(turnNumber) && snapshot.timeline?.turns instanceof Map) {
+      const candidates = [...snapshot.timeline.turns.values()].filter(turn =>
+        Number.isSafeInteger(turn?.turn) && Number.isFinite(turn.start?.seq) && turn.start.seq <= sourceSeq &&
+        (!Number.isFinite(turn.end?.seq) || sourceSeq <= turn.end.seq))
+      if (candidates.length === 1) turnNumber = candidates[0].turn
+    }
+    if (!Number.isSafeInteger(turnNumber)) return false
+    const keys = snapshot.locations?.getTurn?.(turnNumber)
+    if (!Array.isArray(keys)) return false
+    const sourceIndex = keys.findIndex(key => {
+      const item = snapshot.nodes?.get?.(key)
+      return item?.kind === 'dsh-workbench-ask' && item.data?.callId === view.callId
+    })
+    const replies = keys.flatMap((key, index) => {
+      const item = snapshot.nodes?.get?.(key)
+      const afterSource = sourceIndex >= 0 ? index > sourceIndex : item?.seq > sourceSeq
+      return afterSource && askIsRecord(item) && item.kind === 'question-reply' &&
+        item.data?.callId === view.callId && item.data?.outcome === 'answered' &&
+        Array.isArray(item.data?.questions) && Array.isArray(item.data?.answers)
+        ? [item] : []
+    })
+    return replies.some(reply => {
+      const replyData = reply.data
+      if (replyData.questions.length !== view.questions.length || replyData.answers.length !== view.questions.length) return false
+      return view.questions.every(question => {
+        const pairedQuestion = replyData.questions.find(item => item?.id === question.id)
+        const answer = replyData.answers.find(item => item?.id === question.id)
+        if (pairedQuestion?.question !== question.question || !Array.isArray(answer?.selected)) return false
+        const options = choiceOptionsOf(question.options)
+        const chosen = question.answer?.selected ?? []
+        const custom = typeof question.answer?.custom === 'string' ? question.answer.custom : undefined
+        const recordedCustom = typeof answer.custom === 'string' && answer.custom !== '' ? answer.custom : undefined
+        return chosen.length === answer.selected.length && chosen.every((index, at) => index === askOptionIndexOf(options, answer.selected[at])) &&
+          custom === recordedCustom
+      })
+    })
+  }
+
+  // ---- src/client/ask.js ----
+  /** 中途提问记录：问题由 DSH 官方提问面板回答，工作台只在对话里保留问题和答案。 */
+
+  /** 本功能的中文界面文字。 */
+  const ASK_ZH = {
+    'ask.row.summary': '提问由 DSH 官方面板回答，对话中保留问题和答案。',
+    'ask.status.on': '提问由 DSH 官方面板回答，对话中保留问题和答案。',
+    'ask.status.waitingAnswer': '等待回答',
+    'ask.status.continued': '模型已继续，仍等待回答',
+    'ask.status.failed': '没有收到回答',
+    'ask.answer.skipped': '没有选择',
+    'ask.answer.separator': '、',
+    'ask.card.label': '提问记录',
+  }
+
+  /** 本功能的英文界面文字，键和 ASK_ZH 一一对应。 */
+  const ASK_EN = {
+    'ask.row.summary': 'Questions are answered in DSH’s panel; the conversation keeps the questions and answers.',
+    'ask.status.on': 'Questions are answered in DSH’s panel; the conversation keeps the questions and answers.',
+    'ask.status.waitingAnswer': 'Waiting for an answer',
+    'ask.status.continued': 'The model continued and is still waiting for an answer',
+    'ask.status.failed': 'No answer was received',
+    'ask.answer.skipped': 'No option selected',
+    'ask.answer.separator': ', ',
+    'ask.card.label': 'Question history',
+  }
+
+  const ASK_CSS = `
+  .dwb-ask-card{margin:8px 0}
+  .dwb-ask-question{margin:6px 0 0;font-size:13px;font-weight:500;line-height:20px;overflow-wrap:anywhere;white-space:pre-wrap}
+  .dwb-ask-status{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
+  .dwb-ask-row{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
+  `
+
+  /**
+   * 提问工具调用在对话中留下一个记录节点，问题和答案从 workbenchAsk 投影读取。
+   * 同一个 callId 只对应这一个节点。
+   */
+  const askDefinition = {
+    kind: 'dsh-workbench-ask',
+    target: 'chat',
+    match: event => {
+      const call = askCardCallOf(event)
+      return call === null ? null : { id: call.callId, role: 'start' }
+    },
+    start: (context, match) => ({ seq: match.event.seq, callId: context.id, data: { callId: context.id } }),
+    update: context => context.state,
+    buildViewNode: context => {
+      const start = context.start
+      if (start === undefined) return null
+      return {
+        key: context.key,
+        kind: 'dsh-workbench-ask',
+        id: context.id,
+        target: 'chat',
+        anchorSeq: start.event.seq + 0.1,
+        location: start.location ?? { kind: 'unresolved' },
+        groupTree: 'turn',
+        visibility: 'visible',
+        data: context.state.data,
+      }
+    },
+  }
+
+  function askStatusLine(app, key) {
+    return h('p', { className: 'dwb-ask-status', role: 'status' }, app.t(key))
+  }
+
+  function askAnswerText(question, app) {
+    const options = choiceOptionsOf(question.options)
+    const selected = (question.answer?.selected ?? [])
+      .map(index => options[index]?.label)
+      .filter(label => typeof label === 'string' && label !== '')
+    const custom = question.answer?.custom?.trim()
+    if (custom) selected.push(custom)
+    return selected.length > 0 ? selected.join(app.t('ask.answer.separator')) : app.t('ask.answer.skipped')
+  }
+
+  function AskRecord({ app, view }) {
+    if (view.phase === 'pending') return askStatusLine(app, 'ask.status.waitingAnswer')
+    if (view.phase === 'none') {
+      return askStatusLine(app, view.continued ? 'ask.status.continued' : 'ask.status.failed')
+    }
+    // 第一题是卡片的标题，答案是说明；还有别的题时接着往下写。
+    return h(ChoiceCard, {
+      className: 'dwb-ask-card',
+      label: app.t('ask.card.label'),
+      'data-call-id': view.callId,
+      'data-phase': 'answered',
+      icon: 'IconQuestionOutlineRegular',
+      title: view.questions[0]?.question,
+      desc: view.questions.map((question, at) => h(Fragment, { key: question.id },
+        at === 0 ? null : h('p', { className: 'dwb-ask-question' }, question.question),
+        h('p', { className: 'dwb-ch-desc dwb-ask-answer' }, askAnswerText(question, app)))),
+    })
+  }
+
+  /** 对话节点按调用号读取投影；投影尚未到达时只显示等待状态。 */
+  function AskNodeView({ app, node, useProjection, useChat }) {
+    const callId = node?.data?.callId
+    if (typeof callId !== 'string' || callId === '') return null
+    const projection = typeof useProjection === 'function' ? useProjection('workbenchAsk') : undefined
+    const questions = typeof useProjection === 'function' ? useProjection('userQuestions') : undefined
+    const entries = Array.isArray(projection?.entries) ? projection.entries : []
+    const entry = entries.find(item => item?.callId === callId)
+    const view = askCardViewOf(entry)
+    const duplicate = typeof useChat === 'function'
+      ? useChat(snapshot => askQuestionReplyPresentOf(snapshot, node, view))
+      : false
+    if (view === undefined) return projection == null ? askStatusLine(app, 'ask.status.waitingAnswer') : null
+    if (duplicate) return null
+    // 阻塞式提问中断后也有未知结果，只有官方仍接受回答时才显示继续等待。
+    if (view.continued && Array.isArray(questions?.active)
+      && !questions.active.some(item => item.callId === callId)) return askStatusLine(app, 'ask.status.failed')
+    return h(AskRecord, { app, view })
+  }
+
+  function AskRow({ app, view }) {
+    const key = view === 'summary' ? 'ask.row.summary' : 'ask.status.on'
+    return h('p', { className: 'dwb-ask-row' }, app.t(key))
+  }
+
+  /**
+   * 挂提问记录功能：登记插件页说明、对话记录渲染器和事件定义。
+   * 交互面板与输入框仍由 DSH 自己处理。
+   */
+  function applyAsk(app) {
+    const { ctx } = app
+    const uiConversation = ctx.uiConversation ?? ctx.get?.('uiConversation')
+    const disposers = [mountModuleStyle('dsh-workbench-ask', ASK_CSS), mountChoiceStyle()]
+    try {
+      disposers.push(...registerRowConfig(ctx, 'ask', props => h(AskRow, { app, ...props })))
+      disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
+        { name: 'conversation.chat.node', key: 'dsh-workbench-ask', locale: PACKAGE_NAME },
+        props => h(AskNodeView, { app, ...props }))))
+      disposers.push(uiConversation.events.register(askDefinition))
+    } catch (error) {
+      for (const dispose of disposers.reverse()) dispose?.()
+      throw error
+    }
+    return () => {
+      for (const dispose of disposers.reverse()) dispose?.()
+    }
+  }
+
+  defineFeature('ask', { zh: ASK_ZH, en: ASK_EN, mount: applyAsk })
+
   // ---- src/client/main.js ----
   /**
    * 客户端入口：读功能清单，按开着的行挂各功能的界面。插件页的行开关经 HMR 即时生效
@@ -14005,39 +14068,20 @@ window.__ModuleLoader__.load({
    * 焦点（focus、visibilitychange）、插件管理的变更事件（plugin-manager/changed）。
    */
 
-  /** 客户端要用的 DSH 服务：共用的这几个，加上各功能自己要的服务，去重。 */
+  /** 客户端要用的 DSH 服务：共用的这几个，加上各功能登记的（defineFeature），去重。 */
   const INJECT = [...new Set([
     'slots', 'locale', 'remote', 'sessions', 'uiSession',
     'remote.agentPresets', 'remote.models', 'remote.desktopFiles', 'uiSession.sessionStatus', 'sidebarRightTabs',
-    ...TODO_LIST_INJECT, ...RERUN_INJECT, ...FIND_INJECT, ...ORGANIZE_INJECT, ...CHECKPOINTS_INJECT, ...PALETTE_INJECT, ...ATTENTION_INJECT, ...TURN_NAV_INJECT, ...SESSION_CARDS_INJECT, ...SESSION_LINKS_INJECT, ...SESSION_KEYS_INJECT, 
+    ...FEATURE_INJECT,
   ])]
-
-  /** 各功能行的界面挂载（都返回撤销函数）。app 在 applyClient 里建好后再被调用。 */
-  const FEATURE_UI = {
-    attention: (app) => applyAttention(app),
-    'command-palette': (app) => applyCommandPalette(app),
-    tasks: (app) => mountSequence(app, applyTodoList, applyWrapUp),
-    notify: (app) => applyNotify(app),
-    rerun: (app) => applyRerun(app),
-    reply: (app) => applyReply(app),
-    find: (app) => applyFind(app),
-    organize: (app) => applyOrganize(app),
-    checkpoints: (app) => applyCheckpoints(app),
-    'turn-nav': (app) => applyTurnNav(app),
-    'session-cards': (app) => applySessionCards(app),
-    'session-title': (app) => applySessionTitle(app),
-    'session-keys': (app) => applySessionKeys(app),
-    ask: (app) => applyAsk(app),
-  }
 
   /**
    * 客户端入口。
    * @param {object} ctx 客户端上下文。
    */
   function applyClient(ctx) {
-    const t = registerClientCopy(ctx, 'dsh-session-desk', {
-      zh: { ...zh, ...TODO_LIST_ZH, ...CHOICE_ZH, ...RERUN_ZH, ...REPLY_ZH, ...FIND_ZH, ...ORGANIZE_ZH, ...CHECKPOINTS_ZH, ...PALETTE_ZH, ...ATTENTION_ZH, ...TURN_NAV_ZH, ...SESSION_CARDS_ZH, ...SESSION_LINKS_ZH, ...SESSION_KEYS_ZH, ...ASK_ZH },
-      en: { ...en, ...TODO_LIST_EN, ...CHOICE_EN, ...RERUN_EN, ...REPLY_EN, ...FIND_EN, ...ORGANIZE_EN, ...CHECKPOINTS_EN, ...PALETTE_EN, ...ATTENTION_EN, ...TURN_NAV_EN, ...SESSION_CARDS_EN, ...SESSION_LINKS_EN, ...SESSION_KEYS_EN, ...ASK_EN },
+    const t = registerClientCopy(ctx, PACKAGE_NAME, {
+      zh: { ...SHARED_ZH, ...FEATURE_COPY.zh }, en: { ...SHARED_EN, ...FEATURE_COPY.en },
     }, 'dsh-workbench: dictionaries')
     mountStyle(ctx)
     const store = createFeatureStore()

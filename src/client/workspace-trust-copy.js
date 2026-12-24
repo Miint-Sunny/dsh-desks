@@ -1,5 +1,5 @@
 /** 工作区信任的界面文字。用语查过 dsh-terms：工作区、信任、撤销（Revoke）、未找到、重试、查看、收起都是 DSH 的词。 */
-const WORKSPACE_TRUST_ZH = {
+export const WORKSPACE_TRUST_ZH = {
   'trust.notice.static': '未运行脚本，未加载本地和网络资源',
   'trust.notice.changed': '工作区或预览文件已变化，请重新确认是否信任工作区 {path}。确认后，页面脚本可读取工作区中允许的资源，也可将其发送到外部。',
   'trust.notice.untrusted': '工作区 {path} 未被信任，预览仅显示页面本身的静态内容。信任后将运行页面脚本，读取工作区中的样式、脚本、图片、字体、音视频和字幕；页面中的脚本可读取这些文件的内容，也可将其发送到外部。点文件和工作区之外的文件仍不读取。',
@@ -22,9 +22,7 @@ const WORKSPACE_TRUST_ZH = {
   'trust.reason.limit': '超过读取上限',
   'trust.reason.not-file': '不是普通文件',
   'trust.reason.changed': '读取时文件已变化',
-  'trust.reason.document-outside': '文件不在工作区内',
   'trust.reason.missing': '未找到',
-  'trust.reason.untrusted': '工作区未被信任',
   'trust.reason.error': '无法读取',
   'trust.reason.no-workspace': '未找到工作区',
   'trust.settings.title': '工作区信任',
@@ -35,7 +33,7 @@ const WORKSPACE_TRUST_ZH = {
   'trust.settings.loadFailed': '无法读取已信任的工作区。',
 }
 
-const WORKSPACE_TRUST_EN = {
+export const WORKSPACE_TRUST_EN = {
   'trust.notice.static': 'Scripts not run; local and network resources not loaded',
   'trust.notice.changed': 'The workspace or preview file changed. Confirm whether you trust workspace {path}. After confirmation, scripts on the page can read permitted workspace resources and send them elsewhere.',
   'trust.notice.untrusted': 'Workspace {path} is not trusted, so the preview shows only the page’s static content. Once trusted, the preview runs page scripts and reads styles, scripts, images, fonts, audio, video and subtitles inside the workspace, and scripts on the page can read these files and send them elsewhere; dotfiles and files outside it stay unread.',
@@ -58,9 +56,7 @@ const WORKSPACE_TRUST_EN = {
   'trust.reason.limit': 'Over the read limit',
   'trust.reason.not-file': 'Not a regular file',
   'trust.reason.changed': 'File changed while reading',
-  'trust.reason.document-outside': 'File outside the workspace',
   'trust.reason.missing': 'Not found',
-  'trust.reason.untrusted': 'Workspace not trusted',
   'trust.reason.error': 'Could not read',
   'trust.reason.no-workspace': 'Workspace not found',
   'trust.settings.title': 'Workspace trust',

@@ -77,6 +77,8 @@ export function createSessionUnreadService(options = {}) {
   const firstReady = new Promise(resolve => { readyResolve = resolve })
   const finishReady = value => { if (firstReadyDone) return; firstReadyDone = true; readyResolve(value) }
   const targets = new Map()
+  const restoring = new Set()
+  let recovering = false, needsRecovery = false, retryWrite = false
   const enqueue = operation => {
     const next = queue.then(operation)
     queue = next.catch(() => {})
@@ -100,11 +102,12 @@ export function createSessionUnreadService(options = {}) {
     if (!readable) return
     const next = state()
     const serialized = JSON.stringify(next)
+    retryWrite = false
     if (serialized === persisted) return
     try {
       write(next)
       persisted = serialized
-    } catch { /* The same desired state is retried on changes, maintenance and stop. */ }
+    } catch { retryWrite = true }
   }
   function load() {
     let result
@@ -130,39 +133,52 @@ export function createSessionUnreadService(options = {}) {
     for (const record of records.values()) update(record, false)
     trim()
     loaded = true
+    needsRecovery = sessions.size > 0
     persist()
   }
   async function recover() {
-    if (closed || !baselineReady || !readable) return
+    if (closed || !baselineReady || !readable || !needsRecovery) return
     let archivedIds
     try { archivedIds = new Set(await archived()) } catch { return }
-    for (const id of [...sessions]) {
-      if (closed || !baselineReady) return
-      if (records.has(id)) continue
-      let found
-      try { found = await exists(id) } catch { continue }
-      // Keep consuming the feed during stat/mark so a newer record wins.
-      if (closed || !baselineReady || records.has(id) || !sessions.has(id)) continue
-      if (found === false) {
-        sessions.delete(id)
-        persist()
-      } else if (!archivedIds.has(id)) {
-        try { await official.mark(id, { type: 'unread' }) } catch { /* Retry from U next baseline or maintenance. */ }
+    recovering = true
+    try {
+      for (const id of [...sessions]) {
+        if (closed || !baselineReady) return
+        if (records.has(id) || archivedIds.has(id)) continue
+        let found
+        try { found = await exists(id) } catch { continue }
+        if (closed || !baselineReady || records.has(id) || !sessions.has(id)) continue
+        if (found === false) {
+          sessions.delete(id)
+          restoring.delete(id)
+        } else {
+          restoring.add(id)
+          try { await official.mark(id, { type: 'unread' }) } catch { restoring.delete(id) }
+        }
       }
+    } finally {
+      recovering = false
+      needsRecovery = [...sessions].some(id => !records.has(id))
+      persist()
     }
   }
   function frame(value) {
     if (value?.type === 'baseline') {
       records = new Map()
       targets.clear()
+      restoring.clear()
       for (const record of value.items ?? []) update(record, false)
       baselineReady = true
+      needsRecovery = [...sessions].some(id => !records.has(id))
       persist()
       void enqueue(recover)
       finishReady(true)
     } else if (value?.type === 'changed') {
-      update(value.state)
-      persist()
+      const record = value.state
+      const confirmation = restoring.delete(record.sessionId) && record.manualUnread && record.completedTurn === 0
+      update(record)
+      // 恢复确认也要按到达顺序更新。合并这些确认的写入，真实的已读或新轮次仍立即保存。
+      if (!confirmation || (!recovering && !restoring.size)) persist()
     }
   }
   function scheduleMaintenance() {
@@ -171,7 +187,7 @@ export function createSessionUnreadService(options = {}) {
       void enqueue(async () => {
         if (closed) return
         if (!readable) load()
-        persist()
+        if (retryWrite) persist()
         await recover()
       }).finally(scheduleMaintenance)
     }, retryInterval)
@@ -259,6 +275,7 @@ export function createSessionUnreadService(options = {}) {
         if (await exists(id) !== false) return
         sessions.delete(id)
         records.delete(id)
+        restoring.delete(id)
         targets.delete(id)
         persist()
       } catch { /* A failed stat cannot establish deletion. */ }

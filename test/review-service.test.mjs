@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { reviewHunkDigest } from '../lib/review/copy.js'
 import { createReviewService } from '../lib/review/service.js'
 import { createRevertStore } from '../lib/review/store.js'
 import { tempDir } from './helpers/temp-dir.mjs'
@@ -410,7 +411,7 @@ test('撤销回退不动已有文件的权限：改内容不重设权限位', as
   assert.equal((await stat(file)).mode & 0o777, 0o640)
 })
 
-test('FW2-21 回退记录落盘期间被编辑，拒绝覆盖或删除', async () => {
+test('回退记录落盘期间被编辑，拒绝覆盖或删除', async () => {
   for (const added of [false, true]) {
     const diff = added ? { ...EDIT_DIFF, before: false, hunks: [{ newStart: 1, oldStart: 0, lines: ['+l1', '+L2', '+l3'] }] } : EDIT_DIFF
     const { service, workspace, store } = await setup(summaryOf, { 0: diff })
@@ -425,7 +426,7 @@ test('FW2-21 回退记录落盘期间被编辑，拒绝覆盖或删除', async (
   }
 })
 
-test('FW2-22 重复片段不允许同一坐标执行两次或跳过手改', async () => {
+test('重复片段不允许同一坐标执行两次或跳过手改', async () => {
   for (const edit of [false, true]) {
     const { workspace, service } = await setup(summaryOf, { 0: EDIT_DIFF })
     const file = join(workspace, 'a.ts')
@@ -438,7 +439,7 @@ test('FW2-22 重复片段不允许同一坐标执行两次或跳过手改', asyn
   }
 })
 
-test('FW2-24 轮次结束后出现非法 UTF-8，局部回退和撤销均保留原字节', async () => {
+test('轮次结束后出现非法 UTF-8，局部回退和撤销均保留原字节', async () => {
   const { workspace, service, store } = await setup(summaryOf, { 0: EDIT_DIFF })
   const file = join(workspace, 'a.ts')
   for (const op of ['revert', 'undo']) {
@@ -454,7 +455,7 @@ test('FW2-24 轮次结束后出现非法 UTF-8，局部回退和撤销均保留�
   }
 })
 
-test('FW2-26 回退和撤销沿用当前权限而不受掩码影响', { skip: process.platform === 'win32' }, async () => {
+test('回退和撤销沿用当前权限而不受掩码影响', { skip: process.platform === 'win32' }, async () => {
   for (const whole of [true, false]) {
     const { service, workspace } = await setup(summaryOf, { 0: EDIT_DIFF })
     const file = join(workspace, 'a.ts'), item = coord({ hunkIndex: whole ? null : 0 })
@@ -470,7 +471,7 @@ test('FW2-26 回退和撤销沿用当前权限而不受掩码影响', { skip: pr
   }
 })
 
-test('FW2-28 记录写成后运行或取消阻止写回，撤销同样复核', async () => {
+test('记录写成后运行或取消阻止写回，撤销同样复核', async () => {
   for (const how of ['abort', 'running', 'undo']) {
     let running = false
     const ctl = new AbortController()
@@ -493,7 +494,7 @@ test('FW2-28 记录写成后运行或取消阻止写回，撤销同样复核', a
   }
 })
 
-test('FW2-29 空文件和缺失路径不可互换', async () => {
+test('空文件和缺失路径不可互换', async () => {
   for (const after of [true, false]) {
     const diff = { ...EDIT_DIFF, after, hunks: [{ oldStart: 1, newStart: 1, lines: ['-old'] }] }
     const { service, workspace } = await setup(summaryOf, { 0: diff })
@@ -505,7 +506,7 @@ test('FW2-29 空文件和缺失路径不可互换', async () => {
   }
 })
 
-test('FW2-30 存储竞争失败不删胜者的撤销记录', async () => {
+test('存储竞争失败不删胜者的撤销记录', async () => {
   const { service, workspace, store } = await setup(summaryOf, { 0: EDIT_DIFF })
   const file = join(workspace, 'a.ts')
   await writeFile(file, 'l1\nL2\nl3\n')
@@ -519,7 +520,7 @@ test('FW2-30 存储竞争失败不删胜者的撤销记录', async () => {
   assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
 })
 
-test('FW2-31 撤销写完后记录清理失败不允许再执行', async () => {
+test('撤销写完后记录清理失败不允许再执行', async () => {
   const { service, workspace, store } = await setup(summaryOf, { 0: EDIT_DIFF })
   const file = join(workspace, 'a.ts')
   await writeFile(file, 'l1\nL2\nl3\n')
@@ -534,7 +535,7 @@ test('FW2-31 撤销写完后记录清理失败不允许再执行', async () => {
   assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
 })
 
-test('FW2-32 同目录较长文件名可回退和撤销', async () => {
+test('同目录较长文件名可回退和撤销', async () => {
   const name = 'x'.repeat(225)
   const { workspace, service } = await setup(cwd => ({ ...summaryOf(cwd), files: [row(name, name)] }), { 0: { ...EDIT_DIFF, path: name } })
   const file = join(workspace, name)
@@ -544,7 +545,7 @@ test('FW2-32 同目录较长文件名可回退和撤销', async () => {
   assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
 })
 
-test('FW2-31 记录目录暂不可写时已撤销的坐标不再可执行，恢复权限后只补清理', { skip: process.getuid?.() === 0 }, async () => {
+test('记录目录暂不可写时已撤销的坐标不再可执行，恢复权限后只补清理', { skip: process.getuid?.() === 0 }, async () => {
   const { service, workspace, store, records } = await setup(summaryOf, { 0: EDIT_DIFF })
   const file = join(workspace, 'a.ts'), dir = join(records, 's1')
   await writeFile(file, 'l1\nL2\nl3\n')
@@ -563,7 +564,7 @@ test('FW2-31 记录目录暂不可写时已撤销的坐标不再可执行，恢�
 })
 
 for (const edge of ['first', 'last']) {
-  for (const op of ['revert', 'whole', 'undo']) test('FW2-22 补 原位置冲突不改另一处重复段 ' + edge + '/' + op, async () => {
+  for (const op of ['revert', 'whole', 'undo']) test('原位置冲突不改另一处重复段 ' + edge + '/' + op, async () => {
     const first = edge === 'first', start = first ? 1 : 6
     const lines = first ? ['-old', '+new', ' a', ' b', ' c'] : [' a', ' b', ' c', '-old', '+new']
     const hunk = { oldStart: start, newStart: start, oldLines: 4, newLines: 4, lines }
@@ -583,7 +584,7 @@ for (const edge of ['first', 'last']) {
   })
 }
 
-test('FW2-31 补 两层记录目录均不可写时不开始撤销，恢复后仅能执行一次', { skip: process.getuid?.() === 0 }, async () => {
+test('两层记录目录均不可写时不开始撤销，恢复后仅能执行一次', { skip: process.getuid?.() === 0 }, async () => {
   const { service, workspace, records } = await setup(summaryOf, { 0: EDIT_DIFF })
   const path = join(workspace, 'a.ts'), dir = join(records, 's1')
   await writeFile(path, 'l1\nL2\nl3\n')
@@ -605,7 +606,7 @@ test('FW2-31 补 两层记录目录均不可写时不开始撤销，恢复后仅
   assert.equal(await createRevertStore(records).load(coord()), undefined)
 })
 
-test('FW2-31 补 撤销写回后移除与改名同时失败，新实例仍不执行已用记录', async () => {
+test('撤销写回后移除与改名同时失败，新实例仍不执行已用记录', async () => {
   const { service, workspace, store, records } = await setup(summaryOf, { 0: EDIT_DIFF })
   const path = join(workspace, 'a.ts')
   await writeFile(path, 'l1\nL2\nl3\n')
@@ -617,7 +618,7 @@ test('FW2-31 补 撤销写回后移除与改名同时失败，新实例仍不执
   assert.equal(await readFile(path, 'utf8'), 'l1\nL2\nl3\n')
 })
 
-for (const changed of [false, true]) test('FW2-31 补 意外退出后核对撤销前后指纹 ' + changed, async () => {
+for (const changed of [false, true]) test('意外退出后核对撤销前后指纹 ' + changed, async () => {
   const { execFileSync } = await import('node:child_process')
   const { service, workspace, records } = await setup(summaryOf, { 0: EDIT_DIFF })
   const path = join(workspace, 'a.ts')
@@ -635,4 +636,39 @@ for (const changed of [false, true]) test('FW2-31 补 意外退出后核对撤�
   assert.equal(Boolean(await reopened.load(coord())), !changed)
   assert.equal((await service.undo(coord())).ok, !changed)
   assert.equal(await readFile(path, 'utf8'), 'l1\nL2\nl3\n')
+})
+
+test('逐块回退拒绝把所见的普通差异换成全文粗差异或反向替换', async () => {
+  const fine = EDIT_DIFF.hunks[0]
+  const coarse = { ...fine, lines: ['-l1', '-l2', '-l3', '+l1', '+L2', '+l3'] }
+  for (const wasCoarse of [true, false]) {
+    const { service, workspace, store } = await setup(summaryOf, {
+      0: { ...EDIT_DIFF, coarse: !wasCoarse, hunks: [wasCoarse ? fine : coarse] },
+    })
+    const file = join(workspace, 'a.ts')
+    await writeFile(file, 'l1\nL2\nl3\n')
+    const hunkDigest = reviewHunkDigest({ coarse: wasCoarse, hunks: [{ oldStart: 1, oldLines: 3, newStart: 1, newLines: 3, lines: (wasCoarse ? coarse : fine).lines }] }, 0)
+    const result = await service.revert(coord({ hunkDigest }))
+    assert.equal(result.code, 'hunk-changed')
+    assert.equal(await readFile(file, 'utf8'), 'l1\nL2\nl3\n')
+    assert.deepEqual(await store.list('s1', 3), [])
+  }
+})
+
+test('纯改名或权限变化不可按文本回退，空文件新增与删除仍可回退', async () => {
+  for (const [before, after] of [[true, true], [false, true], [true, false]]) {
+    const { service, workspace, store } = await setup(summaryOf, { 0: { ...EDIT_DIFF, before, after, hunks: [] } })
+    const file = join(workspace, 'a.ts')
+    if (after) await writeFile(file, before ? 'unchanged' : '')
+    const result = await service.revert(coord({ hunkIndex: null }))
+    if (before && after) {
+      assert.equal(result.code, 'no-text-change')
+      assert.equal(await readFile(file, 'utf8'), 'unchanged')
+      assert.deepEqual(await store.list('s1', 3), [])
+    } else {
+      assert.equal(result.ok, true)
+      if (before) assert.equal(await readFile(file, 'utf8'), '')
+      else await assert.rejects(stat(file), { code: 'ENOENT' })
+    }
+  }
 })

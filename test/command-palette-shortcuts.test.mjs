@@ -244,29 +244,11 @@ test('听按键被拒绝时提示并释放，文字搜索还能用', async () =>
   assert.equal(h.controller.getSnapshot().notice, 'shortcutRecordingFailed')
 })
 
-test('⌘/：关着时打开并进快捷键一项，在别的项就切过去，已经在这一项就关闭；不自动听按键', async () => {
-  const h = recorder()
-  const c = h.controller
-  c.showShortcuts()
-  await settle()
-  assert.equal(c.getSnapshot().open, true)
-  assert.equal(c.getSnapshot().kind, 'shortcut')
-  assert.equal(c.getSnapshot().recording, false)
-  c.setKind('command')
-  c.showShortcuts()
-  assert.equal(c.getSnapshot().kind, 'shortcut')
-  c.showShortcuts()
-  assert.equal(c.getSnapshot().open, false)
-  await c.open()
-  assert.equal(c.getSnapshot().kind, 'all', '⌘⇧P 重开回到默认的全部')
-  c.close()
-})
-
 test('听按键时按 ⌘/ 也只是查询，面板不关', async () => {
   const h = recorder({ describe: { keys: ['⌘', '/'], conflicts: ['shortcuts.open'] } })
   const c = h.controller
-  c.showShortcuts()
-  await settle()
+  await c.open()
+  c.setKind('shortcut')
   c.setRecording(true)
   c.captureBinding({ code: 'Slash', modifiers: ['meta'] })
   assert.equal(c.getSnapshot().open, true)

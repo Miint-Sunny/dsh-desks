@@ -6,10 +6,19 @@ import { chmod, mkdir, readdir, readFile, rm, writeFile, symlink } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  captureFile, captureNow, lineCounts, planFilesRestore, previewFiles, relativeInside,
+  captureFile, lineCounts, planFilesRestore, previewFiles, relativeInside,
   restoreTargets, safeRelative,
 } from '../lib/checkpoints-files.js'
 import { restoreFiles } from './checkpoints-spawn.mjs'
+
+async function captureNow(root, capturesDir, paths, maxBytes) {
+  const captures = Object.create(null)
+  for (const path of paths) {
+    const capture = await captureFile(join(root, path), capturesDir, maxBytes)
+    if (capture !== undefined) captures[path] = capture
+  }
+  return { ...captures }
+}
 
 test('W-003: capture skips live and dangling links without following targets', async t => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-link-'))
@@ -115,7 +124,7 @@ test('files：previewFiles 列会变的、跳过没变的；restoreFiles 写回�
     await writeFile(join(root, 'big.bin'), 'whatever')
 
     const preview = await previewFiles(root, captures, targets, 1024)
-    // 先列删除、再列恢复、最后列跳过（第 40 件 #13）。
+    // 先列删除、再列恢复、最后列跳过。
     assert.deepEqual(preview.map(file => [file.path, file.action, file.reason ?? '']), [
       ['src/new.js', 'delete', ''],
       ['plan.md', 'restore', ''],
@@ -128,7 +137,7 @@ test('files：previewFiles 列会变的、跳过没变的；restoreFiles 写回�
     assert.deepEqual([created.added, created.deleted], [0, 2])
 
     const result = await restoreFiles(root, captures, targets, 1024)
-    // plan.md、run.sh 写回、src/new.js 删；same.txt 内容和权限都没变，不再原样重写（第 40 件 #13 的共用计划）。
+    // plan.md、run.sh 写回、src/new.js 删；same.txt 内容和权限都没变，不再原样重写。
     assert.equal(result.restored, 3)
     assert.deepEqual(result.skipped, [{ path: 'big.bin', reason: 'oversized' }])
     assert.equal(await readFile(join(root, 'plan.md'), 'utf8'), '一\n二\n')
@@ -165,7 +174,7 @@ test('文件父目录被普通文件替换，保留该文件并报告冲突', as
   }
 })
 
-// ---- 第 40 件阶段一（记录要安全）的回归测试 ----
+// ---- 记录要安全 ----
 
 test('files：被截断的副本按名字不再被信任，再捕获一次会修好（先写临时文件再改名并校验大小）', async () => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-files-'))
@@ -185,7 +194,7 @@ test('files：被截断的副本按名字不再被信任，再捕获一次会修
   }
 })
 
-test('files：restoreFiles 用传进来的计划，计划之后改的文件不重算（第 41 件第 3 项）', async () => {
+test('files：restoreFiles 用传进来的计划，计划之后改的文件不重算', async () => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-files-'))
   try {
     const root = join(work, 'root')

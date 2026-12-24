@@ -1,20 +1,15 @@
 /**
- * 审阅面板（feat#189，dsh-workbench/review 这一行的网页部分）：右侧栏一个标签「审阅」，一个会话一个，地址
- * `dsh-resource://wbreview/session/<会话>`，入口要的范围走 navigation.params。它合并了改动审阅（接管官方
- * 「第 N 轮改动」页）：
- * - 范围：未暂存、已暂存、未提交、分支走宿主 /api/dsh-workbench.git-review（设计说明第 8 节）；第 N 轮改动走 DSH 的
- *   api/changes.summary、api/changes.diff 和改动审阅的 /api/dsh-workbench.review.*。轮次从对话快照里官方 deliverables
- *   记下的 workspace/changes 序号列出。
- * - 写操作带上读到的 version，POST 带宿主进程的令牌头；宿主回 403 时重新取令牌再试一次，回 stale 时说明并重读。
- * - 入口：官方每轮卡片打开的 changes-review 地址和右侧栏新标签页打开的页标签，正文把自己换成本会话的审阅标签
- *   （openResource 同一个地址只会聚焦已开的标签），再关掉自己；会话「更多操作」和 /review 跑完直接开审阅标签。
- * - 刷新时机：打开、换范围、每次操作以后、会话一轮结束、点「刷新变更」；不轮询（生成提交信息的作业状态除外）。
- * - 右键菜单用 DSH 的「文件」目标：打开、复制路径这些项由 DSH 的 open-in-app 给，本面板只加暂存、回退、评论这些项。
+ * 右侧栏的代码评审标签按会话打开，导航参数指定范围和文件。
+ * 官方改动卡片和新标签页转到该会话的标签，会话菜单直接打开它。
+ * Git 范围使用 git-review，逐轮比较从 DSH 读取，回退和撤销使用 review 路由。
+ * 切换范围、手动刷新及写入后重新读取，隐藏时的轮末刷新延后到标签可见时。
  */
+import { REVIEW_PANEL_EN, REVIEW_PANEL_ZH } from './review-panel-copy.js'
+import { PACKAGE_NAME } from './package.js'
 import { mountModuleStyle } from './style.js'
-import { sendUserMessage } from './features.js'
+import { sendUserMessage, defineFeature } from './features.js'
 import { addRoundComment, clearSentRoundComments, fetchJson, hunkRows, insertIntoDraft, loadSeen, navigatedFileIndex, parseReviewAddress, removeRoundComment, revertNews, roundCommentDraft, roundCommentState, saveSeen, sentRevertsByRound, sentRevertsOf, subscribeRoundComments, updateRoundCommentDraft, updateRoundCommentState } from './review.js'
-import { composeReviewMessage } from '../../lib/review/copy.js'
+import { composeReviewMessage, reviewHunkDigest } from '../../lib/review/copy.js'
 import { REVIEW_PANEL_KIND, REVIEW_PANEL_TAB_ID, commitSelection, composeScopeMessage, fileActions, hunkActions, parseReviewPanelAddress, reviewAgo, reviewEntryOf, reviewErrorKey, reviewPanelAddress, revertAllSummary, revertWhat, scopeActions, scopeKey, scopeMenuEntries, scopeMessageText, splitPath, turnEntriesOf, turnFailureText } from './review-panel-model.js'
 
 export const REVIEW_PANEL_INJECT = ['sidebarRight', 'sidebarRightTabs', 'resources', 'contextMenus', 'uiConversation', 'uiWorkspace', 'sessions']
@@ -37,9 +32,9 @@ let rpPanelSeq = 0
  * @param {Record<string, string>} params 查询参数。
  * @returns {Promise<object>} 宿主的回答；失败时 `{ ok: false, code, detail? }`，连不上是 network。
  */
-async function rpGet(params) {
+async function rpGet(params, signal) {
   try {
-    const { status, ok, body } = await fetchJson(`${RP_ROUTE}?${new URLSearchParams(params)}`)
+    const { status, ok, body } = await fetchJson(`${RP_ROUTE}?${new URLSearchParams(params)}`, signal)
     if (ok && body?.ok === true) return body
     return { ok: false, code: typeof body?.code === 'string' ? body.code : `http-${status}`, detail: body?.detail }
   } catch {
@@ -49,7 +44,7 @@ async function rpGet(params) {
 }
 
 /**
- * 调审阅宿主的 POST 路由：正文是 JSON，带令牌头（设计说明第 7 节）。
+ * 调审阅宿主的 POST 路由：正文是 JSON，带令牌头。
  * @param {string} token GET status 给的令牌。
  * @param {object} body 请求正文（action 和它的字段）。
  * @returns {Promise<object>} 宿主的回答；失败时 `{ ok: false, code, detail? }`。
@@ -69,7 +64,7 @@ async function rpPost(token, body) {
       value = undefined
     }
     if (response.ok && value?.ok === true) return value
-    return { ok: false, code: typeof value?.code === 'string' ? value.code : `http-${response.status}`, detail: value?.detail }
+    return { ok: false, status: response.status, code: typeof value?.code === 'string' ? value.code : `http-${response.status}`, detail: value?.detail }
   } catch {
     // fetch 本身被拒：和 DSH 的连接断了。
     return { ok: false, code: 'network' }
@@ -235,12 +230,40 @@ function useRpTurns(app, sessionId) {
   return React.useSyncExternalStore(subscribe, getSnapshot)
 }
 
+/** 同一批轮次摘要和文件差异最多同时读四项。切换范围后不再派发队列中的旧请求。 */
+function rpReadBatch() {
+  const controller = new AbortController()
+  const { signal } = controller
+  const pending = new Set(), queue = []
+  let active = 0
+  const next = () => {
+    if (signal.aborted || active >= 4 || !queue.length) return
+    const [key, read] = queue.shift()
+    active++
+    void read(signal).finally(() => {
+      pending.delete(key)
+      active--
+      next()
+    })
+  }
+  return {
+    signal,
+    abort() { controller.abort(); queue.length = 0 },
+    enqueue(key, read) {
+      if (signal.aborted || pending.has(key)) return
+      pending.add(key)
+      queue.push([key, read])
+      next()
+    },
+  }
+}
+
 function rpSelectedRepo(repos, choice) {
   return repos.find(item => item.id === choice || (choice?.root !== undefined && item.root === choice.root))
     ?? repos.find(item => item.kind === 'git') ?? repos[0]
 }
 
-/** 审阅面板主体：宿主状态、仓库、范围、差异、通知、报告和对话框都在这里，各部分画在下面的组件里。 */
+/** 管理当前查看的仓库、范围、差异和操作状态。 */
 function ReviewPanel(props) {
   const { app, sessionId, useTabInfo, useSessionStatus, inputActions } = props
   const t = app.t
@@ -249,7 +272,7 @@ function ReviewPanel(props) {
   const panelId = useMemo(() => `rp${++rpPanelSeq}`, [])
   const turns = useRpTurns(app, sessionId)
   const tokenRef = useRef(undefined)
-  const loadSeq = useRef(0)
+  const reads = useRef(undefined)
   const writing = useRef(false)
   const [host, setHost] = useState({ phase: 'loading' })
   const [view, setView] = useState({ scope: { kind: 'unstaged' }, repoChoice: undefined })
@@ -259,7 +282,7 @@ function ReviewPanel(props) {
   const [loadedBranches, setBranches] = useState(undefined)
   const [loadedCommits, setCommits] = useState(undefined)
   const [turnData, setTurnData] = useState(undefined)
-  const [turnFiles, setTurnFiles] = useState(() => new Map())
+  const turnFiles = useMemo(() => new Map(), [sessionId])
   const [notice, setNotice] = useState(undefined)
   const [dialog, setDialog] = useState(undefined)
   const [split, setSplit] = useState(false)
@@ -270,7 +293,7 @@ function ReviewPanel(props) {
   const [openMenu, setOpenMenu] = useState(undefined)
   const menuTrigger = useRef(null)
   const contextTrigger = useRef(null)
-  const [, setReviewedTick] = useState(0)
+  const [, setToolbarTick] = useState(0)
 
   // 共享菜单的 Tab 会执行聚焦项。审阅菜单的 Tab 只离开菜单，执行用 Enter 或空格。
   useEffect(() => {
@@ -319,20 +342,20 @@ function ReviewPanel(props) {
   /** POST 一个写操作；令牌过期（403，宿主重启过）时重新取一次令牌再试。 */
   const post = useCallback(async (body) => {
     const loadToken = async () => {
-      const status = await rpGet({ sessionId })
+      const status = await rpGet({ sessionId }, reads.current?.signal)
       if (status.ok) tokenRef.current = status.token
       return status
     }
     if (tokenRef.current === undefined) await loadToken()
     let result = await rpPost(tokenRef.current ?? '', body)
-    if (!result.ok && result.code === 'forbidden') {
+    if (!result.ok && result.code === 'forbidden' && reads.current !== null) {
       const fresh = await loadToken()
-      if (fresh.ok) result = await rpPost(fresh.token, body)
+      if (fresh.ok && reads.current !== null) result = await rpPost(fresh.token, body)
     }
     return result
   }, [sessionId])
 
-  const loadGitDiff = useCallback(async (target, nextScope, base, seq) => {
+  const loadGitDiff = useCallback(async (target, nextScope, base, signal) => {
     const key = scopeKey(nextScope.kind === 'branch' ? { ...nextScope, base } : nextScope)
     const repoId = target.id
     const params = { sessionId, repo: target.id, scope: nextScope.kind }
@@ -344,56 +367,55 @@ function ReviewPanel(props) {
       }
       if (nextScope.includeUncommitted === true) params.includeUncommitted = '1'
     }
-    const body = await rpGet(params)
-    if (seq !== loadSeq.current) return
+    const body = await rpGet(params, signal)
+    if (signal.aborted) return
     setDiff(body.ok ? { ...body, phase: 'ready', key, repoId } : { phase: 'error', key, repoId, code: body.code, detail: body.detail })
   }, [sessionId])
 
-  const loadTurn = useCallback(async (nextScope, seq) => {
-    const params = new URLSearchParams({ sessionId, seq: String(nextScope.seq) })
-    setTurnData(current => (current?.seq === nextScope.seq ? current : { seq: nextScope.seq, summary: 'loading', diffs: new Map(), reverts: [], revertsLoaded: false, errors: new Map() }))
-    let summary = 'missing'
-    try {
-      const { ok, body } = await fetchJson(`api/changes.summary?${params}`)
-      if (ok && Array.isArray(body?.files)) summary = body
-    } catch {
-      // 连不上：和 DSH 重启后一样当作这一轮不可用。
-      summary = 'missing'
-    }
-    let reverts
-    try {
-      const { ok, body } = await fetchJson(`api/dsh-workbench.review.state?${params}`)
-      if (ok && body?.ok === true && Array.isArray(body.reverts)) reverts = body.reverts
-    } catch {
-      // 回退清单读不到：当作没读到，消息里不报回退的变化。
-      reverts = undefined
-    }
-    if (seq !== loadSeq.current) return
-    setTurnFiles(current => new Map(current).set(nextScope.seq, summary === 'missing' ? null : summary.files.length))
-    setTurnData(current => ({
-      seq: nextScope.seq, summary,
-      diffs: current?.seq === nextScope.seq ? new Map([...current.diffs].filter(([, value]) => value !== 'missing')) : new Map(),
-      reverts: reverts ?? [], revertsLoaded: reverts !== undefined,
-      errors: current?.seq === nextScope.seq ? current.errors : new Map(),
-    }))
-  }, [sessionId])
+  const readSummary = useCallback(async (seq, signal) => {
+    if (turnFiles.get(seq) === null) return 'missing'
+    const params = new URLSearchParams({ sessionId, seq: String(seq) })
+    const result = await fetchJson(`api/changes.summary?${params}`, signal).catch(() => undefined)
+    if (signal.aborted) return 'missing'
+    const summary = result?.ok && Array.isArray(result.body?.files) ? result.body : undefined
+    turnFiles.set(seq, summary ? { count: summary.files.length, total: summary.total } : result?.status === 404 ? null : 'error')
+    return summary ?? 'missing'
+  }, [sessionId, turnFiles])
 
-  /** 只接受最近一次刷新的状态和差异，写操作完成时重读当时显示的范围。 */
+  const loadTurn = useCallback(async ({ seq }, signal) => {
+    const params = new URLSearchParams({ sessionId, seq: String(seq) })
+    setTurnData(current => (current?.seq === seq ? current : { seq, summary: 'loading', diffs: new Map(), reverts: [], revertsLoaded: false, errors: new Map() }))
+    const [summary, state] = await Promise.all([
+      readSummary(seq, signal),
+      fetchJson(`api/dsh-workbench.review.state?${params}`, signal).catch(() => undefined),
+    ])
+    if (signal.aborted) return
+    const reverts = state?.ok && state.body?.ok && Array.isArray(state.body.reverts) ? state.body.reverts : undefined
+    setTurnData(current => ({
+      seq, summary,
+      diffs: current?.seq === seq ? new Map([...current.diffs].filter(([, value]) => value !== 'missing')) : new Map(),
+      reverts: reverts ?? [], revertsLoaded: reverts !== undefined,
+      errors: current?.seq === seq ? current.errors : new Map(),
+    }))
+  }, [readSummary, sessionId])
+
+  /** 每次刷新取消上一批读取，写请求按各自的操作处理。 */
   const refresh = useCallback(async () => {
-    const seq = ++loadSeq.current
+    if (reads.current === null) return
+    reads.current?.abort()
+    reads.current = rpReadBatch()
+    const { signal } = reads.current
     const { scope: nextScope, repoChoice: nextRepo } = activeView.current
-    const status = await rpGet({ sessionId })
-    if (seq !== loadSeq.current) return
+    const turn = nextScope.kind === 'turn' ? loadTurn(nextScope, signal) : undefined
+    const status = await rpGet({ sessionId }, signal)
+    if (signal.aborted) return
     if (status.ok) {
       tokenRef.current = status.token
       setHost({ phase: 'ready', repos: status.repos, running: status.running })
     } else {
       setHost({ phase: 'error', code: status.code })
     }
-    if (nextScope.kind === 'turn') {
-      await loadTurn(nextScope, seq)
-      return
-    }
+    if (turn) return turn
     const target = rpSelectedRepo(status.ok ? status.repos : [], nextRepo)
     if (target?.kind !== 'git') {
       setDiff({ phase: 'idle' })
@@ -401,8 +423,8 @@ function ReviewPanel(props) {
     }
     let base = null
     if (nextScope.kind === 'branch') {
-      const body = await rpGet({ sessionId, repo: target.id, branches: '1' })
-      if (seq !== loadSeq.current) return
+      const body = await rpGet({ sessionId, repo: target.id, branches: '1' }, signal)
+      if (signal.aborted) return
       const defaultBase = body.ok ? body.defaultBase : null
       setBranches({ repo: target.id, defaultBase, local: body.local ?? [], remote: body.remote ?? [], failed: !body.ok })
       base = nextScope.base ?? defaultBase
@@ -411,20 +433,24 @@ function ReviewPanel(props) {
         return
       }
       const loadCommits = async () => {
-        const listed = await rpGet({ sessionId, repo: target.id, commits: '1', base })
-        if (seq !== loadSeq.current) return
+        const listed = await rpGet({ sessionId, repo: target.id, commits: '1', base }, signal)
+        if (signal.aborted) return
         setCommits({ repo: target.id, base, list: listed.commits ?? [], truncated: listed.truncated, failed: !listed.ok })
       }
-      await Promise.all([loadCommits(), loadGitDiff(target, nextScope, base, seq)])
+      await Promise.all([loadCommits(), loadGitDiff(target, nextScope, base, signal)])
       return
     }
-    await loadGitDiff(target, nextScope, base, seq)
+    await loadGitDiff(target, nextScope, base, signal)
   }, [loadTurn, loadGitDiff, sessionId])
 
-  // 打开面板时读一次；入口带来的范围、文件和报告在下面的导航里处理。
+  // 没有导航参数的标签在挂载时加载默认范围。
   useEffect(() => {
+    reads.current = undefined
     if (tab.navigation?.revision === undefined) void refresh()
-    return () => { loadSeq.current += 1 }
+    return () => {
+      reads.current?.abort()
+      reads.current = null
+    }
   }, [])
 
   // 入口：同一个标签里换到入口要的范围（不开第二个标签）。
@@ -456,11 +482,19 @@ function ReviewPanel(props) {
     }
   }, [visible])
 
+  useEffect(() => app.ctx.on?.('connection/reset', () => {
+    turnFiles.clear()
+    reads.current?.abort()
+    setDiff({ phase: 'loading' })
+    if (visibleRef.current) void refresh()
+    else dirtyRefresh.current = true
+  }), [app.ctx, refresh, turnFiles])
+
   function changeScope(next, nextRepo = activeView.current.repoChoice) {
     const previous = activeView.current
     if (scopeKey(previous.scope) !== scopeKey(next) || previous.repoChoice !== nextRepo) {
       setDiff({ phase: 'loading' })
-      setDialog(undefined)
+      setDialog(current => current?.kind === 'commit' ? current : undefined)
     }
     const nextView = { scope: next, repoChoice: nextRepo }
     activeView.current = nextView
@@ -525,39 +559,54 @@ function ReviewPanel(props) {
     }),
     undo: async (record) => {
       const result = await act({ action: 'undo', undoId: record.undoId }, { onOk: () => dropUndo(record.undoId) })
-      if (result !== undefined && !result.ok && (result.code === 'stale' || result.code === 'not-found')) dropUndo(record.undoId)
+      if (result?.status === 404 && result.code === 'not-found') dropUndo(record.undoId)
     },
     push: () => act({ action: 'push', expected: { branch: repo.branch, sha: repo.headOid, pushTarget: repo.pushTarget } }, { onOk: result => setNotice({ tone: 'ok', text: t('rp.pushed', { remote: result.remote }) }) }),
     refresh: () => {
+      turnFiles.clear()
       setNotice(undefined)
       void refresh()
     },
     afterWrite: () => refresh(),
     changeScope, changeRepo, setSplit, setWrap, setDialog, setNotice, setOpenMenu, post,
-    touchReviewed: () => setReviewedTick(value => value + 1),
+    touchReviewed: () => setToolbarTick(value => value + 1),
     /** 打开范围菜单时读一次分支清单，「分支」后面写对比的基准。 */
     loadBranches: async () => {
       if (repo?.kind !== 'git' || (branches !== undefined && !branches.failed)) return
-      const seq = loadSeq.current
-      const body = await rpGet({ sessionId, repo: repo.id, branches: '1' })
-      if (body.ok && seq === loadSeq.current) setBranches({ repo: repo.id, defaultBase: body.defaultBase, local: body.local, remote: body.remote })
+      const signal = reads.current?.signal
+      if (!signal || signal.aborted) return
+      const body = await rpGet({ sessionId, repo: repo.id, branches: '1' }, signal)
+      if (body.ok && !signal.aborted) setBranches({ repo: repo.id, defaultBase: body.defaultBase, local: body.local, remote: body.remote })
     },
-    loadTurnDiff: async (index) => {
-      const seqAt = turnData?.seq
-      if (seqAt === undefined) return
-      setTurnData(current => (current?.seq === seqAt && !current.diffs.has(index) ? { ...current, diffs: new Map(current.diffs).set(index, 'loading') } : current))
-      let value = 'missing'
-      try {
-        const { ok, body } = await fetchJson(`api/changes.diff?${new URLSearchParams({ sessionId, seq: String(seqAt), index: String(index) })}`)
-        if (ok) value = body
-      } catch {
-        // 连不上：这个文件显示不可用。
-        value = 'missing'
+    loadTurnCounts: () => {
+      for (const { seq } of turns) {
+        if (turnFiles.has(seq) && turnFiles.get(seq) !== 'error') continue
+        reads.current?.enqueue('turn:' + seq, async signal => {
+          await readSummary(seq, signal)
+          if (!signal.aborted) setToolbarTick(value => value + 1)
+        })
       }
-      setTurnData(current => (current?.seq === seqAt ? { ...current, diffs: new Map(current.diffs).set(index, value) } : current))
+    },
+    loadTurnDiff: index => {
+      const seq = turnData?.seq
+      if (seq === undefined || activeView.current.scope.seq !== seq) return
+      reads.current?.enqueue('diff:' + seq + ':' + index, async signal => {
+        const params = new URLSearchParams({ sessionId, seq: String(seq), index: String(index) })
+        const response = await fetchJson(`api/changes.diff?${params}`, signal).catch(() => undefined)
+        if (signal.aborted) return
+        const value = response?.ok && response.body ? response.body : 'missing'
+        setTurnData(current => current?.seq === seq ? { ...current, diffs: new Map(current.diffs).set(index, value) } : current)
+      })
     },
     turnAction: async (path, fileIndex, hunkIndex) => {
-      const result = await rpTurnPost(path, { sessionId, seq: scope.seq, fileIndex, hunkIndex })
+      const coordinate = { sessionId, seq: scope.seq, fileIndex, hunkIndex }
+      if (hunkIndex !== null && path.endsWith('.revert')) coordinate.hunkDigest = reviewHunkDigest(turnData.diffs.get(fileIndex), hunkIndex)
+      const result = await rpTurnPost(path, coordinate)
+      if (result.code === 'hunk-changed') {
+        setNotice({ tone: 'error', text: turnFailureText(t, result) })
+        controller.loadTurnDiff(fileIndex)
+        return
+      }
       const key = `${fileIndex}:${hunkIndex ?? 'w'}`
       setTurnData((current) => {
         if (current?.seq !== scope.seq) return current
@@ -575,17 +624,17 @@ function ReviewPanel(props) {
   }
 
   const toolbarFiles = scope.kind === 'turn'
-    ? (turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? { files: turnData.summary.files.length, added: turnData.summary.added ?? 0, deleted: turnData.summary.deleted ?? 0 } : undefined)
+    ? (turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? { files: turnData.summary.total ?? turnData.summary.files.length, added: turnData.summary.added ?? 0, deleted: turnData.summary.deleted ?? 0 } : undefined)
     : diff.phase === 'ready' && git ? diff.totals : undefined
   return h('div', { className: 'dwb-rp', 'data-testid': 'dwb-review-panel', onKeyDown: leaveMenu },
-    h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, turns, turnFiles, setTurnFiles, diff, turnData }),
+    h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, diff, turnData }),
     host.phase === 'error' ? h(RpHostError, { t, code: host.code, retry: () => controller.refresh() }) : null,
     running ? h('div', { className: 'dwb-rp-banner', role: 'status' }, h(ui.IconWarningOutlineRegular, { size: 16 }), h('span', null, t('review.running'))) : null,
     git && (repo.conflicts ?? 0) > 0 && scope.kind !== 'turn' && scope.kind !== 'branch'
       ? h('div', { className: 'dwb-rp-banner', role: 'status' }, h(ui.IconWarningOutlineRegular, { size: 16 }), h('span', null, t('rp.conflicts', { n: repo.conflicts }))) : null,
     notice !== undefined ? h(RpNotice, { notice }) : null,
     h(RpPanelBody, { t, scope, repo, git, host, controller, turnData, diff, branches, commits, branchBase, inputActions, undos }),
-    dialog !== undefined && repo !== undefined ? h(RpDialog, { controller, dialog, diff }) : null)
+    dialog && (dialog.kind === 'commit' || repo !== undefined) ? h(RpDialog, { controller, dialog, diff }) : null)
 }
 
 /** 审阅面板主体区域：根据范围渲染轮次视图、非 Git 提示或 Git 差异视图。 */
@@ -618,25 +667,14 @@ function RpNotice({ notice }) {
 }
 
 /** 工具栏：范围、仓库、文件数和行数、左右对比、自动换行、刷新（窄时后三个收进「更多视图选项」）。 */
-function RpToolbar({ controller, entries, repos, files, turns, turnFiles, setTurnFiles, diff, turnData }) {
+function RpToolbar({ controller, entries, repos, files, diff, turnData }) {
   const { t, scope, repo, split, wrap, openMenu, setOpenMenu } = controller
   const scopeId = scope.kind === 'turn' ? `turn:${scope.seq}` : scope.kind
-  const pendingCounts = useRef(new Set())
-  const loadTurnCounts = () => {
-    if (openMenu === 'scope') return
-    for (const { seq } of turns) {
-      if (turnFiles.get(seq) != null || pendingCounts.current.has(seq)) continue
-      pendingCounts.current.add(seq)
-      void fetchJson(`api/changes.summary?${new URLSearchParams({ sessionId: controller.sessionId, seq: String(seq) })}`)
-        .then(({ ok, body }) => { setTurnFiles(current => new Map(current).set(seq, ok && Array.isArray(body?.files) ? body.files.length : null)) })
-        .catch(() => { setTurnFiles(current => new Map(current).set(seq, null)) })
-        .finally(() => pendingCounts.current.delete(seq))
-    }
-  }
   const sub = entry => (entry.reason === 'not-git' ? t('rp.menu.notGit')
     : entry.unavailable ? t('rp.menu.unavailable')
       : entry.id === 'branch' ? (entry.base ? t('rp.menu.compare', { base: entry.base }) : '')
-        : entry.count === undefined ? '' : t('rp.menu.files', { n: entry.count }))
+        : entry.total > entry.count ? t('rp.filesTruncated', { n: entry.count, total: entry.total })
+          : entry.count === undefined ? '' : t('rp.menu.files', { n: entry.count }))
   const scopeItems = entries.map(entry => (entry.separator ? { type: 'separator', id: entry.id } : {
     id: entry.id, disabled: entry.disabled,
     label: h('span', { className: 'dwb-rp-mi' }, h('span', { className: 'dwb-rp-mi-name' }, rpScopeName(t, entry.scope)), h('span', { className: 'dwb-rp-mi-sub' }, sub(entry))),
@@ -666,7 +704,7 @@ function RpToolbar({ controller, entries, repos, files, turns, turnFiles, setTur
       anchor: h('button', {
         type: 'button', className: 'dwb-rp-scope', 'aria-haspopup': 'menu', 'aria-expanded': openMenu === 'scope', 'aria-label': t('rp.scope.aria', { scope: rpScopeName(t, scope) }),
         onClick: (event) => {
-          loadTurnCounts()
+          if (openMenu !== 'scope') controller.loadTurnCounts()
           void controller.loadBranches()
           controller.setMenuFrom(event, openMenu === 'scope' ? undefined : 'scope')
         },
@@ -716,7 +754,7 @@ function RpReviewedProgress({ controller, diff, turnData }) {
     const files = turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? turnData.summary.files : []
     if (files.length === 0) return null
     const seen = rpTurnSeen(`${sessionId}/${scope.seq}`)
-    return h('span', { className: 'dwb-rp-meta' }, t('rp.reviewedProgress', { viewed: files.filter((_file, index) => seen.has(index)).length, total: files.length }))
+    return h('span', { className: 'dwb-rp-meta' }, t(turnData.summary.total > files.length ? 'rp.reviewedListed' : 'rp.reviewedProgress', { viewed: files.filter((_file, index) => seen.has(index)).length, total: files.length }))
   }
   if (scope.kind !== 'branch' || diff.phase !== 'ready' || diff.files.length === 0) return null
   const seen = rpReviewedOf(controller)
@@ -1002,9 +1040,13 @@ function RpGitBar({ controller, diff, branches, commits, branchBase }) {
     repo.detached ? h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: () => controller.setDialog({ kind: 'branch' }) }, t('rp.createBranch')) : null,
     h('span', { className: 'dwb-rp-grow' }),
     actions.stageAll ? h(ui.Button, { variant: 'outline', size: 'sm', disabled: actions.stageAll.disabled || busy, onClick: () => { void controller.stage() } }, t('rp.stageAll')) : null,
-    actions.revertAll ? h(ui.Button, { variant: 'ghost', size: 'sm', disabled: actions.revertAll.disabled || busy, onClick: () => controller.setDialog({ kind: 'revert-all' }) }, t('rp.revertAll')) : null,
+    actions.revertAll ? h(ui.Button, { variant: 'ghost', size: 'sm', disabled: actions.revertAll.disabled || busy,
+      onClick: () => controller.setDialog({ kind: 'revert-all', repoId: repo.id, scope: scope.kind, version: diff.version, summary: revertAllSummary(diff.files) }),
+    }, t('rp.revertAll')) : null,
     actions.unstageAll ? h(ui.Button, { variant: 'ghost', size: 'sm', disabled: actions.unstageAll.disabled || busy, onClick: () => { void controller.unstage() } }, t('rp.unstageAll')) : null,
-    actions.commit ? h(ui.Button, { variant: 'primary', size: 'sm', disabled: actions.commit.disabled || busy, onClick: () => controller.setDialog({ kind: 'commit' }) }, t('rp.commit')) : null)
+    actions.commit ? h(ui.Button, { variant: 'primary', size: 'sm', disabled: actions.commit.disabled || busy, onClick: () => controller.setDialog({
+      kind: 'commit', repo, sessionId: controller.sessionId, version: diff.version, files: diff.files.length, totals: diff.totals,
+    }) }, t('rp.commit')) : null)
 }
 
 /** 基准分支的菜单（照官方「变更」页：搜索框，本地分支、远程分支两组，默认的标出来）。 */
@@ -1149,6 +1191,8 @@ function RpFile({ controller, comment, file, collapsed, toggle, reviewed, setRev
       }, h(ui.IconEllipsisOutlineRegular, { size: 16 }))),
     file.readOnlyReason === 'path-conflict' ? h('p', { className: 'dwb-rp-note' }, t('rp.pathConflict')) : null,
     file.readOnlyReason === 'parent-file' ? h('p', { className: 'dwb-rp-note' }, t('rp.parentFile')) : null,
+    file.readOnlyReason === 'hidden-copy' ? h('p', { className: 'dwb-rp-note' }, t('rp.hiddenCopy')) : null,
+    file.noTextChange ? h('p', { className: 'dwb-rp-note' }, t('rp.turn.no-text-change')) : null,
     file.oldPath !== undefined ? h('div', { className: 'dwb-rp-info' }, t('rp.renamed', { from: file.oldPath })) : null,
     turn?.header ?? null,
     collapsed ? null : h(Fragment, null,
@@ -1242,7 +1286,7 @@ function RpHunk({ controller, comment, file, hunk, hunkIndex, absolute, turn }) 
         actions.unstage ? h(ui.Button, { variant: 'ghost', size: 'sm', disabled: busy, onClick: () => { void controller.unstage(file.path, hunk.id) } }, t('rp.unstageHunk')) : null,
         actions.revert ? h(ui.Button, {
           variant: 'ghost', size: 'sm', disabled: actions.revert.disabled || busy || turn?.wholeReverted === true,
-          onClick: () => { void (turn !== undefined ? turn.revert(hunkIndex) : controller.revert(file.path, hunk)) },
+          onClick: () => turn !== undefined ? turn.revert(hunkIndex) : controller.revert(file.path, hunk),
         }, t('rp.revertHunk')) : null),
     error !== undefined ? h('div', { className: 'dwb-rp-notice', 'data-tone': 'error', role: 'alert' }, h(ui.IconWarningOutlineRegular, { size: 14 }), h('span', null, error)) : null,
     segments)
@@ -1357,6 +1401,7 @@ function RpTurnView({ controller, turnData, inputActions }) {
     const raw = turnData?.diffs.get(index)
     return {
       path: file.path, display: file.display, index,
+      noTextChange: raw?.kind === 'text' && raw.before === raw.after && raw.hunks.length === 0,
       status: raw?.before === false ? 'added' : raw?.after === false ? 'deleted' : 'modified',
       binary: file.binary === true || raw?.kind === 'binary', tooLarge: file.oversized === true || raw?.kind === 'oversized', added: file.added, deleted: file.deleted,
       hunks: raw === undefined || raw === 'loading' ? 'loading'
@@ -1406,6 +1451,8 @@ function RpTurnView({ controller, turnData, inputActions }) {
   if (summary === 'loading') return h('p', { className: 'dwb-rp-note' }, t('review.loading'))
   if (summary === 'missing') return h('div', { className: 'dwb-rp-empty' }, h('b', null, t('review.missingTitle')), h('span', null, t('review.missingBody')))
   return h(Fragment, null,
+    summary.total > files.length ? h('div', { className: 'dwb-rp-info', role: 'status' },
+      t('rp.filesTruncated', { n: files.length, total: summary.total })) : null,
     h('div', { className: 'dwb-rp-files', 'data-rp-panel': controller.panelId },
       shown.map((file) => {
         const index = file.index
@@ -1445,25 +1492,29 @@ function RpTurnView({ controller, turnData, inputActions }) {
 
 /** 对话框：全部回退的确认、提交和在此建分支。 */
 function RpDialog({ controller, dialog, diff }) {
-  if (dialog.kind === 'revert-all') return h(RpRevertAllDialog, { controller, diff })
-  if (dialog.kind === 'commit') return h(RpCommitDialog, { controller, diff })
+  if (dialog.kind === 'revert-all') return h(RpRevertAllDialog, { controller, dialog, diff })
+  if (dialog.kind === 'commit') return h(RpCommitDialog, { controller, diff, dialog })
   if (dialog.kind === 'branch') return h(RpBranchDialog, { controller })
   return null
 }
 
 /** 全部回退：先确认，按钮写清回退几个文件，说明未跟踪的文件移到废纸篓。 */
-function RpRevertAllDialog({ controller, diff }) {
+function RpRevertAllDialog({ controller, dialog, diff }) {
   const { t } = controller
-  const summary = revertAllSummary(diff.phase === 'ready' ? diff.files : [])
+  const { summary } = dialog
   const close = () => controller.setDialog(undefined)
   return h(ui.Modal, {
     open: true, onClose: close, title: t('rp.revertAll.title'), closeLabel: t('rp.close'), className: 'dwb-rp-dialog',
     footer: h(Fragment, null,
       h(ui.Button, { variant: 'outline', onClick: close }, t('rp.cancel')),
       h(ui.Button, {
-        variant: 'primary', className: 'dwb-rp-danger',
+        variant: 'primary', className: 'dwb-rp-danger', disabled: controller.running || controller.busy,
         onClick: () => {
           close()
+          if (controller.repo.id !== dialog.repoId || controller.scope.kind !== dialog.scope || diff.version !== dialog.version) {
+            controller.setNotice({ tone: 'error', text: t('rp.err.stale') })
+            return
+          }
           void controller.revert(undefined, undefined, summary.count)
         },
       }, t('rp.revertAll.confirm', { n: summary.count }))),
@@ -1473,12 +1524,13 @@ function RpRevertAllDialog({ controller, diff }) {
 }
 
 /** 提交框显示实际推送目标。钩子失败时保留提交信息并显示输出。 */
-function RpCommitDialog({ controller, diff }) {
+function RpCommitDialog({ controller, diff, dialog }) {
   const { t } = controller
-  const [{ repo, sessionId, version, files, totals }] = useState(() => ({
-    repo: controller.repo, sessionId: controller.sessionId, version: diff.version, files: diff.files.length,
-    totals: { added: diff.totals.added, deleted: diff.totals.deleted },
-  }))
+  const { repo, sessionId, version, files, totals } = dialog
+  const current = controller.repo
+  const ready = current && diff.phase === 'ready'
+  const matches = Boolean(ready && current.id === repo.id && controller.scope.kind === 'staged'
+    && current.headOid === repo.headOid && current.branch === repo.branch && diff.version === version)
   const [message, setMessage] = useState('')
   const [pushSelected, setPush] = useState(false)
   const pushTarget = repo.pushTarget
@@ -1495,6 +1547,7 @@ function RpCommitDialog({ controller, diff }) {
   }
   const cancel = async (job) => {
     job.stopped = true
+    job.poll.abort()
     if (job.requestId === undefined || job.cancelSent) return
     job.cancelSent = true
     const result = await controller.post({ action: 'cancel-generate', requestId: job.requestId, sessionId, repo: repo.id })
@@ -1515,13 +1568,18 @@ function RpCommitDialog({ controller, diff }) {
   }, [])
   const close = () => { if (phase !== 'committing') controller.setDialog(undefined) }
   const generate = async () => {
-    if (jobRef.current !== undefined || phase !== 'idle') return
-    const job = { requestId: undefined, stopped: false, cancelSent: false }
+    if (!matches || jobRef.current !== undefined || phase !== 'idle') return
+    const job = { requestId: undefined, stopped: false, cancelSent: false, poll: new AbortController() }
     jobRef.current = job
     setGeneration(undefined)
     setPhase('generating')
-    const started = await controller.post({ action: 'generate-message', sessionId, repo: repo.id })
+    const started = await controller.post({ action: 'generate-message', sessionId, repo: repo.id, version })
     if (!started.ok) {
+      if (started.code === 'stale' && finish(job)) {
+        setGeneration({ tone: 'error', text: t('rp.commit.reviewAgain') })
+        await controller.afterWrite()
+        return
+      }
       if (finish(job)) setGeneration(job.stopped
         ? { tone: 'note', text: t('rp.commit.generateCancelled') }
         : { tone: 'error', text: t('rp.commit.generateFailed', { reason: rpErrorText(t, started, 'generate-message') }) })
@@ -1533,7 +1591,7 @@ function RpCommitDialog({ controller, diff }) {
       return
     }
     while (!job.stopped) {
-      const state = await rpGet({ requestId: job.requestId })
+      const state = await rpGet({ requestId: job.requestId }, job.poll.signal)
       if (job.stopped) return
       if (!state.ok && state.code !== 'not-found') {
         // 查询失败不代表作业已经退出，保留停止按钮和卸载时的取消路径。
@@ -1557,16 +1615,14 @@ function RpCommitDialog({ controller, diff }) {
     void cancel(job)
   }
   const submit = async () => {
+    if (!matches || phase !== 'idle') return
     setPhase('committing')
     setFailure(undefined)
     const expected = { version, branch: repo.branch, head: repo.head, pushTarget }
     const result = await controller.post({ action: 'commit', sessionId, repo: repo.id, message, push, expected })
     setPhase('idle')
     if (!result.ok) {
-      if (result.code === 'stale') {
-        controller.setDialog(undefined)
-        controller.setNotice({ tone: 'error', text: rpErrorText(t, result, 'commit') })
-      } else setFailure(result)
+      setFailure(result)
       await controller.afterWrite()
       return
     }
@@ -1583,17 +1639,20 @@ function RpCommitDialog({ controller, diff }) {
     open: true, onClose: close, title: t('rp.commit.title', { n: files }), closeLabel: t('rp.close'), className: 'dwb-rp-dialog',
     footer: h(Fragment, null,
       h(ui.Button, { variant: 'outline', disabled: phase === 'committing', onClick: close }, t('rp.cancel')),
-      h(ui.Button, { variant: 'primary', disabled: message.trim() === '' || phase !== 'idle', onClick: () => { void submit() } }, push ? t('rp.commit.submitPush') : t('rp.commit.submit'))),
+      h(ui.Button, { variant: 'primary', disabled: !matches || message.trim() === '' || phase !== 'idle', onClick: () => { void submit() } }, push ? t('rp.commit.submitPush') : t('rp.commit.submit'))),
   },
   h('p', { className: 'dwb-rp-dlg-meta' }, h('span', { className: 'dwb-rp-mono' }, repo.branch ?? ''), h(RpCounts, { added: totals.added, deleted: totals.deleted })),
   h('div', { className: 'dwb-rp-dlg-lab' }, h('span', null, t('rp.commit.message')), h('span', { className: 'dwb-rp-grow' }),
     generating
       ? h(ui.Button, { variant: 'ghost', size: 'sm', onClick: () => { void stop() } }, t('rp.commit.stopGenerate'))
-      : h(ui.Button, { variant: 'ghost', size: 'sm', icon: h(ui.IconEnhanceOutlineRegular, { size: 14 }), disabled: phase !== 'idle', onClick: () => { void generate() } }, t('rp.commit.generate'))),
+      : h(ui.Button, { variant: 'ghost', size: 'sm', icon: h(ui.IconEnhanceOutlineRegular, { size: 14 }), disabled: !matches || phase !== 'idle', onClick: () => { void generate() } }, t('rp.commit.generate'))),
   h('textarea', {
     className: 'dwb-rp-input dwb-rp-commit-input', value: message, rows: 5, placeholder: t('rp.commit.placeholder'), 'aria-label': t('rp.commit.message'),
     readOnly: generating, onChange: event => setMessage(event.target.value),
   }),
+  !ready ? h('div', { className: 'dwb-rp-dlg-error', role: 'alert' },
+    t('rp.commit.unverified'), h(ui.Button, { size: 'sm', variant: 'outline', onClick: controller.refresh }, t('rp.refresh'))) : null,
+  ready && !matches && failure?.code !== 'stale' ? h('p', { className: 'dwb-rp-dlg-error', role: 'alert' }, t('rp.commit.changed')) : null,
   generating ? h('p', { className: 'dwb-rp-dlg-small', role: 'status' }, t('rp.commit.generating')) : null,
   phase === 'stopping' ? h('p', { className: 'dwb-rp-dlg-small', role: 'status' }, t('rp.commit.stopping')) : null,
   generation !== undefined ? h('p', { className: 'dwb-rp-dlg-small', 'data-tone': generation.tone, role: generation.tone === 'error' ? 'alert' : 'status' }, generation.text) : null,
@@ -1602,7 +1661,7 @@ function RpCommitDialog({ controller, diff }) {
   phase === 'committing' ? h('p', { className: 'dwb-rp-dlg-small', role: 'status' }, t('rp.commit.committing')) : null,
   failure !== undefined ? h('div', { className: 'dwb-rp-dlg-error', role: 'alert' },
     h('p', null, rpErrorText(t, failure, 'commit')),
-    failure.code === 'hook-failed' && failure.detail ? h(Fragment, null, h('p', { className: 'dwb-rp-dlg-small' }, t('rp.commit.hookOutput')), h('pre', { className: 'dwb-rp-pre' }, failure.detail)) : null) : null)
+    ['commit-failed', 'hook-failed'].includes(failure.code) && failure.detail ? h(Fragment, null, h('p', { className: 'dwb-rp-dlg-small' }, t('rp.commit.gitOutput')), h('pre', { className: 'dwb-rp-pre' }, failure.detail)) : null) : null)
 }
 
 /** 在此建分支：名字由宿主用 git check-ref-format --branch 校验，不合法时写在框里。 */
@@ -1719,7 +1778,6 @@ const REVIEW_PANEL_CSS = `
 .dwb-rp-notice[data-tone=error]>svg{color:var(--dsw-alias-state-error-primary)}
 .dwb-rp-notice-body{display:grid;gap:4px;min-width:0}
 .dwb-rp-pre{margin:0;padding:6px 8px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-markdown-code-block);font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);max-height:180px;overflow:auto}
-/* 按钮一组不换行；窄了标题和等级在左边换行。图标挂在左内边距里，换下去的等级和下面几行一样从标题的位置开始。 */
 .dwb-rp-note{margin:0;padding:10px 14px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .dwb-rp-empty{flex:1 1 auto;display:grid;gap:6px;justify-items:center;align-content:start;text-align:center;padding:40px 24px;color:var(--dsw-alias-label-tertiary);font-size:13px}
 .dwb-rp>.dwb-rp-note{flex:1 1 auto}
@@ -1837,7 +1895,7 @@ function applyReview(app) {
   }), 'dsh-workbench: changes-review takeover'))
   for (const key of [REVIEW_PANEL_TAB_ID, RP_TURN_TAB_ID]) {
     keep(ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register(
-      { name: 'sidebar.right.pane.tab', key, locale: '@miint-sunny/dsh-workbench' },
+      { name: 'sidebar.right.pane.tab', key, locale: PACKAGE_NAME },
       props => h(ReviewPanelTab, { app, ...props }))))
   }
   keep(ctx.effect(() => ctx.contextMenus.register({
@@ -1857,3 +1915,5 @@ function applyReview(app) {
   }))
   return () => { for (const dispose of disposers.reverse()) dispose() }
 }
+
+defineFeature('review', { inject: REVIEW_PANEL_INJECT, zh: REVIEW_PANEL_ZH, en: REVIEW_PANEL_EN, mount: applyReview })

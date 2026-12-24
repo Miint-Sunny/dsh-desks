@@ -36,21 +36,38 @@ for (const cached of [true, false]) {
   })
 }
 
+function source(initial) {
+  const listeners = new Set()
+  let value = initial
+  return {
+    getSnapshot: () => value,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    publish(next) { value = next; for (const listener of listeners) listener() },
+  }
+}
+
+function usageFeatures() {
+  const state = source(true)
+  return { has: id => id === 'usage' || (id === 'quota' && state.getSnapshot()), subscribe: state.subscribe, quota: state.publish }
+}
+
 async function mountGlance(t, { fetch, pinned = true, active = false }) {
   const window = createWindow()
   window.localStorage = { getItem: key => key.endsWith('.expanded') && pinned ? '1' : null, setItem() {} }
   const document = { ...createWindow(), visibilityState: 'visible', hasFocus: () => true }
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { window, document, fetch })
-  const info = { subscribe: () => () => {}, getSnapshot: () => new Map() }
-  const layout = { panelInfo: { ...info, getSnapshot: () => ({ activePanelId: active ? 'dsh-workbench-usage' : null }) } }
-  client.set('usageCtx', { layout, uiSession: { sessionStatus: info } })
+  const sessionStatus = source(new Map())
+  const layout = { panelInfo: source({ activePanelId: active ? 'dsh-workbench-usage' : null }) }
+  const features = usageFeatures()
+  client.set('usageCtx', { layout, uiSession: { sessionStatus } })
   client.set('usageT', usageTranslator())
-  client.set('usageStore', { has: () => true })
+  client.set('usageStore', features)
   const { react } = client
   t.after(() => react.unmount())
-  react.mount(react.React.createElement(client.get('UsageCard'), { wide: true }))
+  const card = wide => react.React.createElement(client.get('UsageCard'), { wide })
+  react.mount(card(true))
   await react.settle()
-  return { window, react, client }
+  return { window, document, react, client, features, sessionStatus, setWide: wide => react.update(card(wide)) }
 }
 
 test('A13 速览官方分项和自动跨日更新使用同一统计日起点', async t => {
@@ -101,6 +118,150 @@ test('C8 统计日内无请求，速览不把费用写成免费', async t => {
 })
 
 const officialQuota = { providers: [{ id: 'deepseek-official', name: 'DeepSeek', state: 'ok', balances: [{ currency: 'CNY', total: '88' }] }] }
+
+test('用量主页停用额度后立即清除余额与故障，重新启用补读且不再为旧查询对账', async t => {
+  const features = usageFeatures(), delayed = Promise.withResolvers(), calls = []
+  let reads = 0, onSettings
+  const { react } = await mountUsagePage(pageOverview({ idleDays: 70 }), {
+    before(client) {
+      client.set('usageStore', features)
+      client.get('usageCtx').remote = { $on(event, listener) {
+        if (event === 'settings/document-updated') onSettings = listener
+        return () => { onSettings = undefined }
+      } }
+    },
+    fetchCalls: calls,
+    quota: () => {
+      if (++reads === 2) return delayed.promise
+      return Response.json(reads === 1 ? { providers: [...officialQuota.providers, { id: 'p', name: 'Plan', state: 'unreachable' }] } : officialQuota)
+    },
+  })
+  t.after(() => react.unmount())
+  const shown = () => textOf(react.one(n => n.props.className === 'dwb-us-page'))
+  assert.match(shown(), /¥88\.00/)
+  assert.match(shown(), /额度读取失败/)
+  react.fire(react.one(n => n.props.className === 'dwb-us-refresh'), 'onClick')
+  await react.settle()
+  features.quota(false)
+  await react.settle()
+  assert.doesNotMatch(shown(), /¥88\.00|额度读取失败/)
+  onSettings('llm-pi-ai', 5)
+  assert.equal(reads, 2)
+  features.quota(true)
+  await react.settle()
+  assert.match(shown(), /¥88\.00/)
+  delayed.resolve(Response.json({ providers: [], spend: { since: start, cny: 20 } }))
+  await react.settle()
+  assert.match(shown(), /¥88\.00/)
+  assert.equal(reads, 3)
+  assert.equal(calls.filter(([url]) => url.includes('usage.overview')).length, 2)
+  assert.equal(calls.some(([url]) => url.includes('usage.cost')), false)
+  onSettings('llm-pi-ai', 6)
+  await react.settle()
+  assert.equal(reads, 4)
+})
+
+test('固定卡片停用额度时丢弃旧请求，隐藏时重启额度等到前台再补读', async t => {
+  const delayed = Promise.withResolvers()
+  let reads = 0
+  const { react, client, document, features } = await mountGlance(t, { fetch: async url => {
+    if (!url.includes('quota.overview')) return Response.json({ vitals: [] })
+    return ++reads === 2 ? delayed.promise : Response.json(officialQuota)
+  } })
+  const spoken = () => react.one(n => n.props.className === 'dwb-us-glance-main').props['aria-label']
+  assert.match(spoken(), /¥88\.00/)
+  client.get('usageCardSink')({ vitals: [] })
+  await react.settle()
+  features.quota(false)
+  await react.settle()
+  assert.doesNotMatch(spoken(), /¥88\.00/)
+  delayed.resolve(Response.json(officialQuota))
+  await react.settle()
+  assert.doesNotMatch(spoken(), /¥88\.00/)
+  document.visibilityState = 'hidden'
+  features.quota(true)
+  await react.settle()
+  assert.equal(reads, 2)
+  document.visibilityState = 'visible'
+  document.dispatchEvent({ type: 'visibilitychange' })
+  await react.settle()
+  assert.equal(reads, 3)
+  assert.match(spoken(), /¥88\.00/)
+})
+
+test('侧栏收起期间结束会话，恢复宽栏后按一分钟间隔补读，卡片展开才查额度', async t => {
+  let now = start + 3600e3, reads = 0, extras = 0
+  t.mock.method(Date, 'now', () => now)
+  const { react, window, features, sessionStatus, setWide } = await mountGlance(t, { pinned: false, fetch: async url => {
+    if (url.includes('quota.overview')) { extras++; return Response.json(officialQuota) }
+    return Response.json({ todayStart: start, tomorrowStart: start + day, vitals: [{ key: 'token', x: 100 * ++reads }] })
+  } })
+  for (const gap of [5000, 60000]) {
+    sessionStatus.publish(new Map([['s', { running: true }]]))
+    setWide(false)
+    sessionStatus.publish(new Map([['s', { running: false }]]))
+    now += gap
+    setWide(true)
+    await react.settle()
+    if (gap < 60000) {
+      assert.equal(reads, 1)
+      now += 55000
+      window.dispatchEvent({ type: 'focus' })
+      await react.settle()
+    }
+    assert.equal(reads, gap < 60000 ? 2 : 3)
+  }
+  features.quota(false)
+  await react.settle()
+  features.quota(true)
+  await react.settle()
+  assert.equal(extras, 0)
+  react.fire(react.one(n => n.props.className === 'dwb-us-glance-toggle'), 'onClick')
+  await react.settle()
+  assert.equal(extras, 1)
+  assert.match(textOf(react.one(n => n.props.className === 'dwb-us-glance-head')), /300/)
+})
+
+test('时段结束后重新展开或聚焦时刷新卡片，没有新会话也不显示过去的时段', async t => {
+  const config = officialConfig('Asia/Shanghai')
+  let now = Date.parse('2026-12-22T11:59:55+08:00'), reads = 0
+  t.mock.method(Date, 'now', () => now)
+  const { react, window } = await mountGlance(t, { pinned: false, fetch: async url => {
+    if (url.includes('quota.overview')) return Response.json(officialQuota)
+    reads++
+    return Response.json(buildOverview([], config, { now }))
+  } })
+  now += 5000
+  react.fire(react.one(n => n.props.className === 'dwb-us-glance-toggle'), 'onClick')
+  await react.settle()
+  assert.match(textOf(react.one(n => n.props.className === 'dwb-us-glance')), /空闲时段/)
+  now += 2 * 3600e3
+  window.dispatchEvent({ type: 'focus' })
+  await react.settle()
+  assert.equal(reads, 3)
+  assert.match(textOf(react.one(n => n.props.className === 'dwb-us-glance')), /高峰时段/)
+})
+
+test('速览首读失败后后台会话结束不触发请求，回到前台仍遵守自动读取间隔', async t => {
+  let now = start, reads = 0
+  t.mock.method(Date, 'now', () => now)
+  const { react, window, document, sessionStatus } = await mountGlance(t, { pinned: false, fetch: async () => {
+    return ++reads === 1 ? Response.json({}, { status: 503 }) : Response.json({ vitals: [] })
+  } })
+  document.visibilityState = 'hidden'
+  for (const running of [true, false]) sessionStatus.publish(new Map([['s', { running }]]))
+  await react.settle()
+  assert.equal(reads, 1)
+  document.visibilityState = 'visible'
+  window.dispatchEvent({ type: 'focus' })
+  await react.settle()
+  assert.equal(reads, 1)
+  now += 60000
+  window.dispatchEvent({ type: 'focus' })
+  await react.settle()
+  assert.equal(reads, 2)
+})
+
 const officialUsage = (t, units, p = 'deepseek-official') => ({
   t, s: 'a', m: 'known', p, kind: 'main', turn: t, input: units * 1e6, prompt: units * 1e6, rd: 0, wr: 0, out: 0, hit: 0,
 })

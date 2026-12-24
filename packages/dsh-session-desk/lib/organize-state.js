@@ -8,20 +8,18 @@
  * （JSON 坏了或形状不对）时读接口按默认状态回答并带 reason: 'corrupt'，不覆盖坏
  * 文件；第一次写之前先把它改名成 organize.json.bad（已有一份就加时间戳）。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { plainJsonResponse as json, workbenchDataDir } from './data-dir.js'
-import { ORGANIZE_DEFAULT_NAMES, ORGANIZE_LABEL_IDS, defaultOrganizeState } from './organize-defaults.js'
+import { plainJsonResponse as json, workbenchDataDir, writeJsonConfig } from './data-dir.js'
+import { readSessionUnreadState } from './session-unread-state.js'
+import { ORGANIZE_LABEL_IDS, defaultOrganizeState } from './organize-defaults.js'
 
 /** 标签 id，顺序也是「会话」页里的显示顺序（红、橙、黄、绿、蓝、紫）。 */
 export const LABEL_IDS = ORGANIZE_LABEL_IDS
 
-/** 标签的默认名字。 */
-export const DEFAULT_LABEL_NAMES = ORGANIZE_DEFAULT_NAMES
-
 export { defaultOrganizeState }
 
-/** 状态文件最多记多少个会话（assignments 和 unread 合起来按会话 id 去重算）。 */
+/** 未读迁移前与标签共用上限。迁移后仍写旧版能读的 v1 结构。 */
 export const MAX_SESSIONS = 5000
 
 /** 一次操作最多带多少个会话 id；每个会话 id 的最长长度。 */
@@ -31,13 +29,18 @@ export const MAX_SESSION_ID = 200
 /** 标签名去首尾空白后的最长长度。 */
 export const MAX_NAME = 20
 
+function withinOrganizeLimit(assignments, unread) {
+  return new Set([...Object.keys(assignments), ...unread]).size <= MAX_SESSIONS
+}
+
 /**
  * 校验并规范化状态文件的内容。
  * @param {unknown} value 文件里解析出来的 JSON。
+ * @param {boolean} imported 未读列表是否已成功迁移到单独的文件。
  * @returns {object} 规范化后的状态。
  * @throws {Error} 形状不对时（按损坏处理）。
  */
-export function parseOrganizeState(value) {
+export function parseOrganizeState(value, imported = false) {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('organize state must be an object')
   if (value.version !== 1) throw new Error('organize state version must be 1')
   if (!Array.isArray(value.labels) || value.labels.length !== LABEL_IDS.length) {
@@ -73,8 +76,8 @@ export function parseOrganizeState(value) {
     if (typeof id !== 'string' || id === '' || id.length > MAX_SESSION_ID) throw new Error('organize state unread entries must be session ids')
     unread.add(id)
   }
-  const sessions = new Set([...Object.keys(assignments), ...unread])
-  if (sessions.size > MAX_SESSIONS) throw new Error(`organize state lists more than ${MAX_SESSIONS} sessions`)
+  if (imported) unread.clear()
+  if (!withinOrganizeLimit(assignments, unread)) throw new Error(`organize state lists more than ${MAX_SESSIONS} sessions`)
   return { version: 1, labels, assignments, unread: [...unread] }
 }
 
@@ -90,8 +93,7 @@ function sessionIdsProblem(value) {
 
 /** 新的 assignments / unread 超过会话数上限时的失败码。 */
 function commit(state, assignments, unread) {
-  const sessions = new Set([...Object.keys(assignments), ...unread])
-  if (sessions.size > MAX_SESSIONS) return { ok: false, code: 'sessions.tooMany' }
+  if (!withinOrganizeLimit(assignments, unread)) return { ok: false, code: 'sessions.tooMany' }
   return { ok: true, state: { version: 1, labels: state.labels, assignments, unread } }
 }
 
@@ -155,25 +157,22 @@ export function readOrganizeState(dir) {
     return { state: defaultOrganizeState(), corrupt: false }
   }
   try {
-    return { state: parseOrganizeState(JSON.parse(raw)), corrupt: false }
+    const value = JSON.parse(raw)
+    // 只认落盘成功的导入标记。下一次正常写入才清空旧数组，回退后两表并集仍不超过上限。
+    const imported = value?.unread?.length > 0 && readSessionUnreadState(dir).state?.legacyImported === true
+    return { state: parseOrganizeState(value, imported), corrupt: false }
   } catch {
     return { state: defaultOrganizeState(), corrupt: true }
   }
 }
 
 /**
- * 把状态写进数据目录（原子写：先写临时文件再改名）。
+ * 把状态写进数据目录。
  * @param {string} dir 数据目录。
  * @param {object} state organizeApply 产出的状态。
  * @returns {void}
  */
-export function writeOrganizeState(dir, state) {
-  mkdirSync(dir, { recursive: true })
-  const file = join(dir, 'organize.json')
-  const temp = `${file}.tmp`
-  writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`)
-  renameSync(temp, file)
-}
+export const writeOrganizeState = (dir, state) => writeJsonConfig(dir, 'organize.json', state)
 
 /**
  * 把损坏的状态文件改名备份成 organize.json.bad（已有一份就加时间戳）。写第一个操作

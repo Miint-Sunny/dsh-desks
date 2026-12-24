@@ -1,4 +1,7 @@
 /** 紧凑的上下文页：用量、按会话的压缩下拉、构成表；/context 与原生 guide 共享入口，兼容 better-sidebar。 */
+import { CONTEXT_EN, CONTEXT_ZH } from './context-copy.js'
+import { defineFeature } from './features.js'
+import { PACKAGE_NAME } from './package.js'
 import { mountModuleStyle } from './style.js'
 import { idleThresholds } from './context-model.js'
 const CONTEXT_INJECT = ['sidebarRight', 'resources', 'commandUi', 'uiSession']
@@ -133,29 +136,6 @@ const CONTEXT_STYLE = `
 .dwb-ctx-state button:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
-}
-.dwb-ctx-opt {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.dwb-ctx-opt.is-dimmed > span:first-child {
-  color: var(--dsw-alias-label-tertiary);
-}
-.dwb-ctx-opt small {
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-  line-height: 1.35;
-}
-.dwb-ctx-pill {
-  flex: none;
-  font-size: 12px;
-  line-height: 18px;
-  padding: 0 6px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-sm);
-  color: var(--dsw-alias-label-secondary);
 }
 .dwb-ctx-cap {
   margin-top: 4px !important;
@@ -376,6 +356,32 @@ button.dwb-ctx-row:hover {
   font-size: 13px;
   font-weight: 500;
 }
+`
+// 设置和上下文页的压缩菜单都只在压缩行启用时出现。
+const COMPACTION_STYLE = `
+.dwb-ctx-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dwb-ctx-opt.is-dimmed > span:first-child {
+  color: var(--dsw-alias-label-tertiary);
+}
+.dwb-ctx-opt small {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.dwb-ctx-pill {
+  flex: none;
+  font-size: 12px;
+  line-height: 18px;
+  padding: 0 6px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+}
 .dwb-cs {
   padding: 16px;
   height: 100%;
@@ -464,15 +470,6 @@ const contextHourMinute = (time) => {
   const date = new Date(time)
   return [date.getHours(), date.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':')
 }
-/** 缓存还在和过期时压一次的钱。摘要按 2000 token、新内容按 600 token 算。 */
-const contextCompactCost = (used, prices) =>
-  prices && (prices.cur === 'USD' || prices.cur === 'CNY')
-    ? {
-        cur: prices.cur,
-        warm: (used * prices.hit + 600 * prices.miss + 2000 * prices.out) / 1e6,
-        cold: ((used + 600) * prices.miss + 2000 * prices.out) / 1e6,
-      }
-    : null
 /** 只解析本功能的会话资源；guide 页由所在会话决定。 */
 export function contextAddressSession(address, fallback) {
   if (!address?.startsWith(CONTEXT_PREFIX)) return fallback
@@ -685,14 +682,23 @@ function contextCaption({ comp, data, reducible, after, cost, status, t, onCance
   if (data.pressure.window == null) add(t('context.capNoWindow'))
   if (data.lastRequest?.calibration === 'divergent') add(t('context.capDivergent'))
   if (data.current.unknownMedia) add(t('context.capMedia', { n: data.current.unknownMedia }))
-  if (data.baseline.available && data.baseline.anomaly)
-    add(t('context.capBaseline', { days: data.baseline.days, median: contextTokens(data.baseline.median), z: data.baseline.z == null ? '—' : data.baseline.z.toFixed(1) }), true)
+  if (data.baseline.available && data.baseline.anomaly) {
+    const key = data.lastRequest.actual < data.baseline.median ? 'context.capBaselineBelow' : 'context.capBaseline'
+    add(t(key, { days: data.baseline.days, median: contextTokens(data.baseline.median), z: data.baseline.z == null ? '—' : data.baseline.z.toFixed(1) }), true)
+  }
   return lines
+}
+function watchContextVisibility(listener) {
+  document.addEventListener('visibilitychange', listener)
+  return () => document.removeEventListener('visibilitychange', listener)
 }
 function ContextPanel({ sessionId, useTabInfo, app }) {
   const { tab } = useTabInfo(),
     t = app.t
   const addressed = contextAddressSession(tab.contentId, sessionId)
+  const foreground = useSyncExternalStore(watchContextVisibility, () => document.visibilityState !== 'hidden')
+  const visible = foreground && tab.visible !== false
+  const compactionEnabled = useSyncExternalStore(app.store.subscribe, () => app.store.has('compaction'))
   const [snapshot, setData] = useState(null),
     [compState, setComp] = useState(null),
     [error, setError] = useState(false),
@@ -702,7 +708,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     [status, setStatus] = useState(null),
     [saveFailed, setSaveFailed] = useState(false)
   const compTicket = useRef(0)
-  const comp = compState?.id === addressed ? compState.value : null
+  const comp = compactionEnabled && compState?.id === addressed ? compState.value : null
   const data = snapshot?.sessionId === addressed ? snapshot : null
   const provider = data?.provider ?? data?.lastRequest?.provider
   const query = useCallback(
@@ -710,7 +716,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     [],
   )
   useEffect(() => {
-    if (tab.visible === false) return
+    if (!visible) { setLoading(true); return }
     if (!addressed) {
       setError(true)
       setLoading(false)
@@ -720,20 +726,15 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     setLoading(true)
     setError(false)
     let current = true
-    const read = ++compTicket.current
     fetch(`/api/dsh-workbench.context?sessionId=${encodeURIComponent(addressed)}`, { signal: controller.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error('context read')
         return r.json()
       })
-      .then(async (value) => {
+      .then((value) => {
         if (!current) return
         setData(value)
         setReadAt(Date.now())
-        // 这一行关掉时路由是 404：下拉不出现，表还在。
-        const response = await fetch(query(addressed, value.provider ?? value.lastRequest?.provider), { signal: controller.signal })
-        const valueRead = response.ok ? await response.json() : null
-        if (current && read === compTicket.current) setComp({ id: addressed, value: valueRead })
       })
       .catch(() => {
         if (current && !controller.signal.aborted) setError(true)
@@ -745,7 +746,27 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
       current = false
       controller.abort()
     }
-  }, [addressed, revision, tab.visible, query])
+  }, [addressed, revision, visible])
+  // 压缩行可以单独启停。切换时只更新压缩控件，不重读会话。
+  useEffect(() => {
+    const read = ++compTicket.current
+    if (!compactionEnabled) {
+      setComp(null)
+      setSaveFailed(false)
+      return
+    }
+    if (!visible || !data || loading || error) return
+    const controller = new AbortController()
+    fetch(query(addressed, provider), { signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(value => {
+        if (!controller.signal.aborted && read === compTicket.current) setComp({ id: addressed, value })
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && read === compTicket.current) setError(true)
+      })
+    return () => controller.abort()
+  }, [compactionEnabled, visible, data, loading, error, addressed, provider, query])
   // 这个会话从运行变空闲时刷新一次。不轮询。
   useEffect(() => {
     const source = app.ctx.uiSession?.sessionStatus
@@ -765,7 +786,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
   const runtimeState = comp?.runtime?.state
   const dueAt = comp?.runtime?.dueAt
   useEffect(() => {
-    if (tab.visible === false || !addressed) return
+    if (!visible || !addressed) return
     const waiting = runtimeState === 'compacting' || runtimeState === 'queued'
     if (!waiting && runtimeState !== 'armed') return
     let live = true
@@ -783,7 +804,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
       live = false
       clearTimeout(timer)
     }
-  }, [comp, addressed, provider, tab.visible, query])
+  }, [comp, addressed, provider, visible, query])
   const post = async (body) => {
     const mine = ++compTicket.current
     const response = await fetch('/api/dsh-workbench.compaction', {
@@ -828,13 +849,13 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     const allowed = comp ? comp.allowed ?? comp.presets.includes(data.preset ?? comp.defaultPreset) : false
     const subagent = comp ? (comp.root === null ? data.origin === 'subagent' : !comp.root) : false
     const compView = comp ? { ...comp, excluded: !allowed && !subagent, subagent } : null
-    const line = comp?.official?.official ?? data.threshold.tokens
+    const line = comp?.official?.official
     const reserve = comp?.official?.output ?? data.maxOutput
     const headroom = comp?.official?.headroom ?? null
     const settings = comp?.settings
     const reducible = data.display.reducible
     const after = Math.max(0, used - reducible) + 2000
-    const cost = contextCompactCost(used, data.prices)
+    const cost = comp?.estimate === undefined ? data.estimate : comp.estimate
     const blue = CONTEXT_BLUE.reduce((n, k) => n + parts[k], 0) + data.display.since
     const g1 = CONTEXT_TOOLS.reduce((n, k) => n + parts[k], 0)
     const g2 = CONTEXT_FIXED.reduce((n, k) => n + parts[k], 0)
@@ -980,7 +1001,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
       ),
       meter,
       pickers,
-      saveFailed ? h('p', { className: 'dwb-ctx-cap is-warn', role: 'alert' }, t('compaction.saveError')) : null,
+      comp && saveFailed ? h('p', { className: 'dwb-ctx-cap is-warn', role: 'alert' }, t('compaction.saveError')) : null,
       captions,
       empty
         ? h('div', { className: 'dwb-ctx-state' }, h('h3', null, t('context.empty')))
@@ -1113,7 +1134,7 @@ function CompactionSettings({ app }) {
             setSaved(false)
             setEditCustom(next === 'custom')
             if (next === 'custom' && !data.prompt.custom.trim()) return
-            void save({ prompt: { selection: next, custom: data.prompt.custom, locale } })
+            void save({ prompt: { selection: next, locale } })
           },
         }),
         h('p', { className: 'dwb-cs-note' }, t('compaction.promptNote')),
@@ -1180,10 +1201,11 @@ function applyCompactionSettings(app) {
   const { ctx, t } = app,
     disposers = [],
     keep = (d) => disposers.push(d)
+  keep(mountModuleStyle('dsh-workbench-compaction', COMPACTION_STYLE))
   keep(
     ctx.slots.inject('settings.section', () =>
       ctx.slots.register(
-        { name: 'settings.section', id: 'dsh-workbench-compaction', order: 25, label: () => t('compaction.title'), locale: '@miint-sunny/dsh-workbench' },
+        { name: 'settings.section', id: 'dsh-workbench-compaction', order: 25, label: () => t('compaction.title'), locale: PACKAGE_NAME },
         (props) => h(CompactionSettings, { ...props, app }),
       ),
     ),
@@ -1246,7 +1268,7 @@ function applyContext(app) {
       () =>
         ctx.slots.inject('sidebar.right.pane.tab', () =>
           ctx.slots.register(
-            { name: 'sidebar.right.pane.tab', key: CONTEXT_TAB, locale: '@miint-sunny/dsh-workbench' },
+            { name: 'sidebar.right.pane.tab', key: CONTEXT_TAB, locale: PACKAGE_NAME },
             (props) => h(ContextPanel, { ...props, app }),
           ),
         ),
@@ -1270,3 +1292,6 @@ function applyContext(app) {
     for (const dispose of disposers.reverse()) dispose()
   }
 }
+
+defineFeature('context', { inject: CONTEXT_INJECT, zh: CONTEXT_ZH, en: CONTEXT_EN, mount: applyContext })
+defineFeature('compaction', { mount: applyCompactionSettings })

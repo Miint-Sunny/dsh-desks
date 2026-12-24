@@ -1,11 +1,9 @@
 /** 按需上下文页：固定观察、官方估算、数值响应；无模型调用或原文接口。 */
-import { registerFeature } from './features.js'
 import { parseContextConfig } from './context-config.js'
 import { summarizeContext } from './context-stats.js'
 import { createContextStore } from './context-store.js'
-import { SESSION_ID_PATTERN, noStoreResponse as reply, workbenchDataDir } from './data-dir.js'
-import { readActiveCapabilities } from './model-settings/capabilities-store.js'
-import { priceRows, readUsageConfig } from './usage-config.js'
+import { SESSION_ID_PATTERN, jsonResponse as reply, workbenchDataDir } from './data-dir.js'
+import { priceUsageReadOnly } from './usage-prices-store.js'
 export const name = '@miint-sunny/dsh-workbench/context'
 
 /** 注册读取路由，严格接受一个会话标识。 */
@@ -22,7 +20,6 @@ export function applyContextRoutes(ctx,store) {
 export const inject = ['connection','sessionData','sessionQuery','sessions','tokenMeter']
 export async function apply(ctx,options) {
   const config=parseContextConfig(options)
-  ctx.effect(()=>registerFeature('context'),'workbench context feature')
   let closed=false
   ctx.effect(()=>()=>{closed=true},'workbench context startup')
   const [sessionApi,sessionDataApi]=await Promise.all([
@@ -31,7 +28,7 @@ export async function apply(ctx,options) {
   ])
   if(closed||ctx.fiber?.uid===null)return
   const store=createContextStore({sessionQuery:ctx.sessionQuery,config,
-    price:rows=>{const dir=workbenchDataDir();return priceRows(rows,readUsageConfig(dir),readActiveCapabilities(dir)).rows},
+    price: rows => priceUsageReadOnly(workbenchDataDir(), rows),
     aggregate:(lease,{signal})=>summarizeContext(lease,{
     config,signal,estimateMessage:message=>ctx.tokenMeter.estimateMessage(message),
     measure:()=>{

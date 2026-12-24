@@ -1,6 +1,6 @@
-/** 用量主页响应；算法来自 research/raw/M 的样稿脚本，费用按当前配置计算。 */
-import { calendar, hasExplicitUsagePrices, peakPeriod, priceRows } from './usage-config.js'
-import { equivalentApiCost } from './usage-api-cost.js'
+/** 用量主页响应，费用按当前配置计算。 */
+import { calendar, peakPeriod, priceRows } from './usage-config.js'
+import { groupPricedApiCost } from './usage-api-cost.js'
 import { usageBreakdown } from './usage-breakdown.js'
 import { FAMILIES, routeMeta } from './provider-catalog.js'
 import { moneyAdd, moneyOf, moneyToCny, moneyRank, moneySample } from './usage-money.js'
@@ -279,10 +279,10 @@ export function buildCost(digests, config, { providers, since, now = Date.now(),
  * 生成概览；分组按配置顺序首次命中。已删除会话仍参与累计和窗口统计。
  * @param {object[]} digests 会话摘要。
  * @param {object} config 已校验配置。
- * @param {{now?:number,group?:string,rmb?:{rate:number,date:string,day:string}|null}} [options] 固定观察时间与范围；`rmb` 是可用的汇率记录，带了才另算按人民币的统计（feat#338 补充）。
- * @returns {object} 样稿字段、分组可用性、缺价模型与异常标记；`holidayTableLastYear` 是内置假日表覆盖到的末年；
+ * @param {{now?:number,group?:string,rmb?:{rate:number,date:string,day:string}|null}} [options] 固定观察时间与范围；`rmb` 是可用的汇率记录，带了才另算按人民币的统计。
+ * @returns {object} 用量主页的字段、分组可用性、缺价模型与异常标记；`holidayTableLastYear` 是内置假日表覆盖到的末年；
  * `afterTools` 是近 N 天里工具比上一次主请求多了的主请求的缓存命中（`{ n, p50 }`，门槛同 `gaps`）；
- * `apiCost` 是近 N 天等价 API 费用的按提供商分组（`equivalentApiCost` 的结果）；无界面文字。
+ * `apiCost` 是近 N 天等价 API 费用的按提供商分组（`groupPricedApiCost` 的结果）；无界面文字。
  */
 export function buildOverview(digests, config, { now = Date.now(), group = 'all', capabilities, rmb = null } = {}) {
   const groupOf = assignGroups(digests, config)
@@ -493,8 +493,8 @@ export function buildOverview(digests, config, { now = Date.now(), group = 'all'
   const comparisonRows = rows.filter(r => r.day >= shiftDay(today, -13) && r.day <= today)
   const cmp = compareWeeks(comparisonRows, turnsOf(comparisonRows), today, rmb)
   const breakdown = usageBreakdown({ rows, tools: toolsTimed, sessions, retryLog, turnEnds, today, hour: clock.hour, config })
-  const details = windowStats(win, winMain, winRetry, turns, bySes, groupOf, first, today, config, rmb)
-  const apiCost = equivalentApiCost(win, { config, capabilities, explicitPrices: hasExplicitUsagePrices(config) })
+  const details = windowStats(win, winMain, turns, bySes, groupOf, config, rmb)
+  const apiCost = groupPricedApiCost(win)
   return { generated: now, nowH: clock.hour, nowHm: clock.hm, today, period: peakPeriod(now, config), life, ranges, year, timeZone: config.timeZone, ...history, baselineDays: config.baselineDays, models, workspaces, vitals, todayInfo, last30, series, status, topSes, quant, gaps, afterTools, toolTab, toolN: tb.size, months, sesN: bySes.size, modelN: models.length, provN: provs.length, ...details, apiCost, cmp, windowN: last30.length, since30: last30[0], groupsAvailable, priceMissing: priced.priceMissing, holidayTableLastYear: HOLIDAY_TABLE_LAST_YEAR, breakdown, rmb }
 }
 
@@ -532,15 +532,15 @@ function rangeSummaries({ workspaceOf, rows, tools, retryLog, turnEnds, today, h
   }))
 }
 
-function windowStats(rows, main, retries, turns, bySes, groupOf, first, today, config, rmb) {
-  // 这一块的金额都是各币种自己的数（feat#338 补充）；带了当天的汇率（rmb）时，会话集中度另算一份人民币的。
+function windowStats(rows, main, turns, bySes, groupOf, config, rmb) {
+  // 这一块的金额都是各币种自己的数；带了当天的汇率（rmb）时，会话集中度另算一份人民币的。
   const T = { n: rows.length, main: main.length, input: sum(rows, r => r.input), rd: sum(rows, r => r.rd), wr: sum(rows, r => r.wr), out: sum(rows, r => r.out), money: moneyOf(rows, r => r.c), savedMoney: moneyOf(rows.filter(r => r.saved), r => r.saved), compN: rows.filter(r => r.kind === 'compaction').length, attempts: rows.filter(r => r.kind === 'attempt').length, turns: turns.length, sessions: bySes.size }
   T.hit = mainHit(main)
   const misses = main.filter(r => r.prompt > config.missPromptAbove && r.hit < config.missHitBelow), missBy = new Map()
   for (const r of misses) {
     const why = missWhy(r)
-    if (!missBy.has(why)) missBy.set(why, { why, n: 0, money: {}, rows: [] })
-    const v = missBy.get(why); v.n++; moneyAdd(v.money, r.cur, r.missX); v.rows.push(r)
+    if (!missBy.has(why)) missBy.set(why, { why, n: 0, money: {} })
+    const v = missBy.get(why); v.n++; moneyAdd(v.money, r.cur, r.missX)
   }
   const wakes = main.filter(r => groupOf.get(r.s) === config.wakeGroup && r.gap !== null && r.gap > 3600e3 && r.prompt > config.missPromptAbove)
   const wakeMisses = wakes.filter(r => r.hit < config.missHitBelow)
@@ -548,18 +548,14 @@ function windowStats(rows, main, retries, turns, bySes, groupOf, first, today, c
   const warm = main.filter(r => groupOf.get(r.s) === config.wakeGroup && r.gap !== null && r.gap > 600e3 && r.gap < 3000e3 && r.hit > .9)
   const warmInfo = { n: warm.length, avgMoney: moneyAvg(warm, rmb) }
   const compT = blankParts(); for (const r of main) addParts(compT, r)
-  const stall = main.filter(r => r.retries > 0 && r.ttft > 0)
-  const stallInfo = { n: stall.length, hours: sum(stall, r => r.ttft) / 3600e3, by: [...new Set(stall.map(r => groupOf.get(r.s)))].map(k => { const rs = stall.filter(r => groupOf.get(r.s) === k); return { k, n: rs.length, ms: sum(rs, r => r.ttft) } }) }
-  const slow = main.filter(r => r.ttft > 30000), noRetry = main.filter(r => !r.retries && r.ttft > 0)
-  const rel = { retries: retries.length, codes: counts(retries, r => r.code), stepsWithRetry: stall.length, retryTtftP50: q(ttftOf(stall), .5), noRetryP50: q(ttftOf(noRetry), .5), noRetryP99: q(ttftOf(noRetry), .99), slow: slow.length, slowMax: slow.length ? Math.max(...ttftOf(slow)) : null, compStarted: null }
   // 原因从大到小：有汇率按人民币，没有汇率按各币种里占那个币种额外费用合计最大的比例（分币种的数没法直接比）。
   const missXMoney = moneyOf(misses, r => r.missX)
   const rank = money => moneyRank(money, rmb ? { rate: rmb.rate } : { totals: missXMoney })
-  const missRows = [...missBy.values()].map(({ rows: own, ...item }) => item).sort((a, b) => rank(b.money) - rank(a.money) || b.n - a.n)
+  const missRows = [...missBy.values()].sort((a, b) => rank(b.money) - rank(a.money) || b.n - a.n)
   const sessionCosts = [...bySes.values()].filter(v => v.pricedRequests > 0)
   const giniOf = values => values.length ? gini(values) : null
   const giniBy = Object.fromEntries([...new Set(sessionCosts.flatMap(v => Object.keys(v.money)))].sort().map(cur => [cur, giniOf(sessionCosts.map(v => v.money[cur]).filter(value => value != null))]))
-  return { T, missBy: missRows, missN: misses.length, missXMoney, wakeInfo, warmInfo, compT, gini: { by: giniBy, ...rmb ? { cny: giniOf(sessionCosts.map(v => moneyToCny(v.money, rmb.rate))) } : {} }, stallInfo, rel }
+  return { T, missBy: missRows, missN: misses.length, missXMoney, wakeInfo, warmInfo, compT, gini: { by: giniBy, ...rmb ? { cny: giniOf(sessionCosts.map(v => moneyToCny(v.money, rmb.rate))) } : {} } }
 }
 
 /**

@@ -1,5 +1,5 @@
 /**
- * 切换模型提示（feat#325）的测试：出现规则的纯函数各组合、压缩回答的四种情况、模型显示名、「不再提示」的读写，
+ * 切换模型提示的测试：出现规则的纯函数各组合、压缩回答的四种情况、模型显示名、「不再提示」的读写，
  * 以及 dock 条目的注册参数（有 id、没有 key）、抽屉的三个操作、换了一对就清掉红字、
  * 抽屉的外壳和面板照 DSH 原生排队抽屉的变量和尺寸、
  * 模型页开关的可见文字、要重新读入的量与门槛、正文和数字格式、压缩不了时只显示一句说明然后收起、
@@ -18,7 +18,6 @@ import {
   modelSwitchRunCompact, modelSwitchSameRoute, modelSwitchShouldShow, modelSwitchWriteHintOff,
 } from '../src/client/model-switch-model.js'
 import { Config as modelSwitchRowConfig, apply as applyModelSwitchRow } from '../lib/model-switch.js'
-import { enabledFeatures } from '../lib/features.js'
 import { createMemoryStorage, createWindow, loadClient, textOf } from './react-harness.mjs'
 
 const CLIENT = new URL('../lib/client.js', import.meta.url)
@@ -357,7 +356,34 @@ test('抽屉打开期间移除和恢复旧模型，目录更新后「换回」�
   assert.doesNotMatch(h.text(), /换回/)
   h.react.unmount()
   assert.equal(h.remote.emit('llm/models-updated'), false, '卸载后不再监听目录')
-  assert.equal(h.local.emit('connection/reset'), false, '卸载后不再监听重连')
+  assert.equal(h.local.listenerCount('connection/reset'), 1, '抽屉卸载后只有行配置仍监听重连')
+  h.dispose()
+  assert.equal(h.local.emit('connection/reset'), false, '停用行后不再监听重连')
+  assert.equal(h.remote.emit('plugin-manager/changed'), false)
+})
+
+test('切换提示在首次读取失败后重连和修改行配置时重读门槛，忽略迟到的响应', async () => {
+  const pending = Promise.withResolvers()
+  let answer = async () => { throw new Error('offline') }
+  const h = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX }, pressure: { projectedTokens: 30000 },
+    fetch: path => answer(path) })
+  await h.react.settle()
+  assert.ok(h.drawer())
+  answer = configFetch(50000)
+  h.local.emit('connection/reset')
+  await h.react.settle()
+  assert.equal(h.drawer(), undefined)
+  answer = () => pending.promise
+  h.local.emit('connection/reset')
+  answer = configFetch(20000)
+  h.remote.emit('plugin-manager/changed')
+  await h.react.settle()
+  assert.ok(h.drawer())
+  pending.resolve(Response.json({ minReloadTokens: 60000 }))
+  await h.react.settle()
+  assert.ok(h.drawer())
+  h.react.unmount()
+  h.dispose()
 })
 
 test('抽屉：连续更新和重连时，迟到的旧目录和旧错误都不能盖掉新结果', async () => {
@@ -649,34 +675,11 @@ test('要重新读入的量：读 contextPressure 投影的 projectedTokens；�
   assert.equal(modelSwitchReloadTokens({ projectedTokens: '2500' }), undefined)
 })
 
-test('抽屉读 contextPressure 投影：条目带 useProjection 时按名字读', async () => {
+test('抽屉通过 useProjection 按名字读模型和上下文投影', async () => {
   const asked = []
   const harness = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX }, pressure: { projectedTokens: 290000 }, asked })
   await harness.react.settle()
   // 每次渲染各读一次；按第一次读到的先后去重。
-  assert.deepEqual([...new Set(asked)], ['modelSelection', 'contextPressure', 'contextBreakdown'])
-  assert.ok(harness.drawer(), '换了模型应当出现抽屉')
-})
-
-test('抽屉读 contextPressure 投影：条目没带 useProjection 时从会话的 projections 读', async () => {
-  const asked = []
-  const snapshots = {
-    modelSelection: { lastUsed: DEEPSEEK, next: MINIMAX },
-    contextPressure: { projectedTokens: 290000 },
-  }
-  const binding = {
-    session: {
-      projections: {
-        faceOf: (key) => {
-          asked.push(key)
-          return { getSnapshot: () => snapshots[key], subscribe: () => () => {} }
-        },
-      },
-    },
-  }
-  const harness = mountDock({ binding })
-  harness.react.update(harness.dock.render({ sessionId: 's1' }))
-  await harness.react.settle()
   assert.deepEqual([...new Set(asked)], ['modelSelection', 'contextPressure', 'contextBreakdown'])
   assert.ok(harness.drawer(), '换了模型应当出现抽屉')
 })
@@ -756,8 +759,6 @@ test('门槛配置：行挂上后注册 GET /api/dsh-workbench.model-switch.conf
   const host = fakeHost()
   t.after(() => host.dispose())
   applyModelSwitchRow(host.ctx, { minReloadTokens: 5000 })
-  // 这一行照旧向功能登记处报到。
-  assert.ok(enabledFeatures().some(feature => feature.id === 'model-switch'))
   const route = host.routes.find(candidate => candidate.path === '/api/dsh-workbench.model-switch.config')
   assert.ok(route, '应当注册配置路由')
   assert.deepEqual(route.methods, ['GET'])
@@ -775,10 +776,9 @@ test('门槛配置：行挂上后注册 GET /api/dsh-workbench.model-switch.conf
   for (const bad of [{ minReloadTokens: -1 }, { minReloadTokens: 1.5 }, { minReloadTokens: '20000' }, null]) {
     assert.throws(() => applyModelSwitchRow(fakeHost().ctx, bad), TypeError, JSON.stringify(bad))
   }
-  // 撤下后路由和报到都没了。
+  // 撤下后路由没了。
   host.dispose()
   assert.equal(host.routes.length, 0)
-  assert.ok(!enabledFeatures().some(feature => feature.id === 'model-switch'))
 })
 
 test('抽屉：估算量低于门槛不出现；等于门槛出现', async () => {
@@ -894,7 +894,7 @@ test('界面语言：读 DSH 的 locale 快照（zh 开头算中文）；读不�
   assert.equal(modelSwitchLang(app({}, 'Compact')), 'en')
 })
 
-test('正文：中英两份词典和 locale/model-switch/{zh,en}.json 逐字一致；定稿文字不改字', () => {
+test('正文：中英两份词典和 locale/model-switch/{zh,en}.json 逐字一致', () => {
   const client = loadClient(CLIENT, { window: quietWindow() })
   const zh = client.get('MODEL_SWITCH_ZH')
   const en = client.get('MODEL_SWITCH_EN')
@@ -907,12 +907,11 @@ test('正文：中英两份词典和 locale/model-switch/{zh,en}.json 逐字一�
     }
     assert.ok(file['modelSwitch.body'] !== undefined && file['modelSwitch.bodyBare'] !== undefined && file['modelSwitch.compactableTooShort'] !== undefined, `${lang} 语言文件里要有两份正文和压缩不了的说明`)
   }
-  // 12-10 定稿。
   assert.equal(zh['modelSwitch.body'], '{model} 没有这段对话的缓存，需要重新读取前面约 {N} Token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。')
   assert.equal(zh['modelSwitch.bodyBare'], '{model} 没有这段对话的缓存，需要重新读取前面的全部内容，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。')
   assert.equal(en['modelSwitch.body'], '{model} has no cache for this conversation and must re-read the earlier ~{N} tokens, which raises the usage of the first message after switching. Compacting reduces that usage.')
   assert.equal(en['modelSwitch.bodyBare'], '{model} has no cache for this conversation and must re-read all earlier content, which raises the usage of the first message after switching. Compacting reduces that usage.')
-  // 12-10 定稿的说明：压缩不了时只显示这一句。
+  // 压缩不了时只显示这一句。
   assert.equal(zh['modelSwitch.compactableTooShort'], '前面可压缩的内容短于压缩所需长度，无需压缩。')
   assert.equal(en['modelSwitch.compactableTooShort'], 'The compactable part of the conversation is shorter than compaction needs, so there is no need to compact.')
   // 「正文 + 中性一行 + 去掉压缩按钮」那一版取消。
@@ -977,7 +976,7 @@ const NOT_SMALLER = 'summary is not smaller than the shadowed content (1241 esti
 /** /compact 在「压不出有用的摘要」时回给界面的回答。 */
 const SUMMARY_REFUSED = { ok: true, value: { result: { kind: 'error', text: 'Compaction could not produce a useful summary. The attempt is recorded in the session log.' } } }
 const REFUSED_TEXT = '压缩失败：Compaction could not produce a useful summary. The attempt is recorded in the session log.'
-/** 12-10 定稿的说明：压缩不了时抽屉只显示这一句。 */
+/** 压缩不了时抽屉只显示这一句。 */
 const TOO_SHORT = '前面可压缩的内容短于压缩所需长度，无需压缩。'
 const TOO_SHORT_EN = 'The compactable part of the conversation is shorter than compaction needs, so there is no need to compact.'
 
@@ -1307,7 +1306,7 @@ for (const initial of ['旧目录', '同步失败', '异步失败']) {
   })
 }
 
-test('FW3-33 抽屉收起再出现不解除同一会话的在途压缩', async () => {
+test('抽屉收起再出现不解除同一会话的在途压缩', async () => {
   const first = Promise.withResolvers()
   const h = mountDock({ view: { lastUsed: DEEPSEEK, next: MINIMAX }, execute: () => first.promise })
   await h.react.settle()
@@ -1322,7 +1321,7 @@ test('FW3-33 抽屉收起再出现不解除同一会话的在途压缩', async (
   assert.equal(h.buttons()[0].props.disabled, false)
 })
 
-test('FW3-47 功能重挂重新读取门槛，迟到的旧值无效', async () => {
+test('功能重挂重新读取门槛，迟到的旧值无效', async () => {
   const first = Promise.withResolvers()
   let calls = 0
   const client = loadClient(CLIENT, { fetch: () => ++calls === 1 ? first.promise : configFetch(50000)('api/dsh-workbench.model-switch.config') })
@@ -1336,7 +1335,7 @@ test('FW3-47 功能重挂重新读取门槛，迟到的旧值无效', async () =
   dispose()
 })
 
-test('FW3-48 取得存储对象失败或缺失时仍能在当前窗口关闭提示', t => {
+test('取得存储对象失败或缺失时仍能在当前窗口关闭提示', t => {
   const saved = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   t.after(() => {
     if (saved) Object.defineProperty(globalThis, 'localStorage', saved)

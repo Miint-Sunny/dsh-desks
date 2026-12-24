@@ -4,11 +4,11 @@
  * unexpected 报）；可选的 `refusal` 认出 HTTP 200 里的错误码，答 state 代码；可选的
  * `accepts` 只放行这一家能查的密钥，不放行的当没配密钥。
  * 按 DSH 路由 id 认的（QUOTA_ADAPTERS）：第一批三家，加上 DSH 自带的两条 MiniMax 路由
- * （feat#277，只查 M Plan 的订阅 Key）。用 feat#274 的卡片建的 MiniMax M Plan 是自定义的
+ * （只查 M Plan 的订阅 Key）。用 MiniMax 卡片建的 M Plan 是自定义的
  * 提供商，id 是用户起的，按配置里的 API 地址认（mPlanAdapters）。三家的写法改写自
  * @linxin666/dsh-usage 0.4.15 的 src/core/adapters.ts（Apache-2.0，声明见 NOTICE），
  * 改动：只留第一批三家；DeepSeek 读 balance_infos 的全部币种（dsh-usage 只取第一项，
- * 读数会在 CNY 和 USD 之间跳，调研 06 第 7.3 节）；窗口/余额的输出字段换成余额与额度一行
+ * 读数会在 CNY 和 USD 之间跳）；窗口/余额的输出字段换成余额与额度一行
  * 的响应字段（total、key、percent、resetsAt）。本模块不 import 任何 @deepseek-ai 包，
  * `node --test` 直接可跑。
  */
@@ -203,7 +203,7 @@ function mPlanAdapter(id, name, site) {
 }
 
 /**
- * 按 DSH 路由 id 认的几家：第一批三家，加上 DSH 自带的两条 MiniMax 路由（M Plan 的订阅 Key 也填在这两条路由上，feat#277）。
+ * 按 DSH 路由 id 认的几家：第一批三家，加上 DSH 自带的两条 MiniMax 路由（M Plan 的订阅 Key 也填在这两条路由上）。
  * id 是 DSH 的 LLM 路由 id（凭据按它解析）；url 都指向各家自己的地址，查询只发给这里写的域名。
  */
 export const QUOTA_ADAPTERS = [
@@ -228,7 +228,7 @@ export const QUOTA_ADAPTERS = [
     name: 'GLM Coding Plan',
     kind: 'plan',
     url: 'https://open.bigmodel.cn/api/monitor/usage/quota/limit',
-    // GLM 的认证头是裸 key，不带 Bearer（照 dsh-usage 的写法；调研 L：官方没写，社区两说，真实验证由 Claude 做）
+    // GLM 的认证头是裸 key，不带 Bearer（照 dsh-usage 的写法，官方文档没有写明）
     headers: key => ({ authorization: key, 'accept-language': 'en-US,en' }),
     parse: parseGlm,
   },
@@ -237,7 +237,7 @@ export const QUOTA_ADAPTERS = [
 ]
 
 /**
- * 按 API 地址认出的 MiniMax M Plan 提供商（用 feat#274 的卡片建的自定义提供商），一家一个适配器，地址按 mPlanSiteOf 比。
+ * 按 API 地址认出的 MiniMax M Plan 提供商（用 MiniMax 卡片建的自定义提供商），一家一个适配器，地址按 mPlanSiteOf 比。
  * id 是这一家的路由 id，凭据照 QUOTA_ADAPTERS 按它解析；名字用它的显示名称，没写时是 MiniMax M Plan。
  * 和 QUOTA_ADAPTERS 一样只查订阅 Key。配置里 DSH 自带的 MiniMax 路由写了同一个地址时也会在这里出现，
  * 查询服务按路由 id 去重，只查 QUOTA_ADAPTERS 里的那一个。

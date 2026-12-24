@@ -1,6 +1,10 @@
 /** “审批规则”页：审批说明的程度、当前会话内的允许、已保存的审批规则；审批卡本身在 approval-card.js。 */
+import { RULES_EN, RULES_ZH } from './approval-rules-copy.js'
+import { APCARD_EN, APCARD_ZH } from './approval-card-copy.js'
+import { defineFeature } from './features.js'
+import { PACKAGE_NAME } from './package.js'
 import { mountModuleStyle } from './style.js'
-import { approvalCommandScope, approvalFileName, approvalPromoteIssue, approvalSessionRows } from './approval-card-model.js'
+import { approvalCommandScope, approvalPromoteIssue, approvalSessionRows } from './approval-card-model.js'
 import { apScopeText } from './approval-card.js'
 const RULES_INJECT = ['uiSession', 'contextMenus', 'sidebarRight'],
   RULES_PAGE = 'dsh-workbench-approval-rules',
@@ -85,9 +89,10 @@ function rulesSessionScope(t, scope) {
     const { kind, ...params } = approvalCommandScope(target)
     return apScopeText(t, { key: 'rules.session.' + kind, ...params })
   }
-  return target.paths.length === 1
-    ? h('code', null, approvalFileName(target.paths[0]))
-    : t('rules.session.files', { n: String(target.paths.length) })
+  return h(Fragment, null,
+    target.paths.length > 1 ? t('rules.session.files', { n: String(target.paths.length) }) : null,
+    ...target.paths.map((path, i) => h('span', { key: i, style: { display: 'block' } },
+      t('apcard.op.' + target.operations[i]), ' ', h('code', null, path))))
 }
 /** 把一条会话内允许存成审批规则：确认参数后走宿主 promote，校验和建规则时一样。 */
 function RulesPromoteDialog({ app, entry, revision, ruleRevision, onClose, onSaved }) {
@@ -120,6 +125,8 @@ function RulesPromoteDialog({ app, entry, revision, ruleRevision, onClose, onSav
   h('h3', null, t('rules.promote.title')),
   h('pre', null, proposal.command),
   h('dl', null,
+    h('dt', null, t('rules.cwd')), h('dd', null, h('code', null, entry.scope.cwd)),
+    h('dt', null, t('rules.sandbox')), h('dd', null, t('rules.mode.' + entry.scope.sandboxMode)),
     h('dt', null, t('rules.fixed')), h('dd', null, proposal.pattern.fixed.join(' '))),
   h('fieldset', null,
     h('legend', null, t('rules.optional')),
@@ -148,7 +155,7 @@ function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
     const abort = new AbortController()
     setError('')
     void rulesRequest('sessions', {}, abort.signal)
-      .then(value => { if (!abort.signal.aborted) setData(value) })
+      .then(value => { if (!abort.signal.aborted) setData({ ...value, outer }) })
       .catch(e => { if (!abort.signal.aborted) setError(rulesError(t, e.message)) })
     return () => abort.abort()
   }, [revision, outer])
@@ -182,14 +189,19 @@ function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
             h('header', null,
               h('span', { className: 'dwb-rules-allow-scope' }, rulesSessionScope(t, entry.scope)),
               h('span', { className: 'dwb-rules-allow-actions' },
-                issue === null ? h('button', { type: 'button', disabled: busy, onClick: () => setPromoting(entry) }, t('rules.promote.open')) : null,
+                issue === null ? h('button', { type: 'button', disabled: busy || data.outer !== outer, onClick: () => {
+                  // 只确认打开对话框时看见的许可和规则版本，刷新后也不替换。
+                  setPromoting({ entry, revision: data.revision, ruleRevision: data.ruleRevision })
+                } }, t('rules.promote.open')) : null,
                 h('button', { type: 'button', disabled: busy, onClick: () => { void forget(entry) } }, t('rules.session.forget')))),
+            entry.scope.cwd ? h('p', { className: 'dwb-rules-note' },
+              h('code', null, entry.scope.cwd), ' · ', t('rules.mode.' + entry.scope.sandboxMode)) : null,
             h('p', { className: 'dwb-rules-note' }, [entry.scope.toolName, title, t('rules.session.allowedAt', { time: workbenchClock(entry.createdAt, app.clock) })].join(' · ')))
         }),
-    promoting && data ? h(RulesPromoteDialog, {
-      app, entry: promoting, revision: data.revision, ruleRevision: data.ruleRevision,
+    promoting ? h(RulesPromoteDialog, {
+      app, ...promoting,
       onClose: () => setPromoting(null),
-      onSaved: () => { setPromoting(null); reload(n => n + 1); onPromoted() },
+      onSaved: () => { setPromoting(null); onPromoted() },
     }) : null)
 }
 function ApprovalRulesPanel({ app, close }) {
@@ -198,7 +210,8 @@ function ApprovalRulesPanel({ app, close }) {
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
     [query, setQuery] = useState(''),
-    [revision, reload] = useState(0)
+    [revision, reload] = useState(0),
+    [changes, refreshSessions] = useState(0)
   const reading = useRef(null)
   // 同一页会同时挂多份（插件页的配置页和设置页），菜单登记和打开菜单按份区分。
   const owner = RULES_PAGE + '-' + React.useId()
@@ -221,6 +234,7 @@ function ApprovalRulesPanel({ app, close }) {
     setError('')
     try {
       setData(await rulesRequest('change', { id, action, revision: data.revision }))
+      refreshSessions(n => n + 1)
     } catch (e) {
       setError(rulesError(t, e.message))
     } finally {
@@ -296,7 +310,7 @@ function ApprovalRulesPanel({ app, close }) {
       h('button', { disabled: busy, onClick: () => reload((n) => n + 1) }, t('rules.refresh')),
     ),
     h(ApprovalExplainSetting, { app }),
-    h(ApprovalSessionAllows, { app, revision, onPromoted: () => reload((n) => n + 1) }),
+    h(ApprovalSessionAllows, { app, revision: revision + changes, onPromoted: () => reload((n) => n + 1) }),
     h('h3', { className: 'dwb-rules-saved' }, t('rules.saved')),
     h('p', { className: 'dwb-rules-note' }, t('rules.limit')),
     error || data?.error ? h('p', { role: 'status' }, error || rulesError(t, data.error)) : null,
@@ -367,7 +381,7 @@ function applyApprovalRules(app) {
           id: RULES_PAGE,
           order: 40,
           label: () => t('rules.title'),
-          locale: '@miint-sunny/dsh-workbench',
+          locale: PACKAGE_NAME,
         },
         (props) => h(ApprovalRulesPanel, { ...props, app }),
       ),
@@ -412,7 +426,7 @@ function applyApprovalRules(app) {
   keep(
     ctx.slots.inject('sidebar.right.pane.tab', () =>
       ctx.slots.register(
-        { name: 'sidebar.right.pane.tab', key: RULES_PAGE, locale: '@miint-sunny/dsh-workbench' },
+        { name: 'sidebar.right.pane.tab', key: RULES_PAGE, locale: PACKAGE_NAME },
         (props) => h(ApprovalRulesPanel, { ...props, app }),
       ),
     ),
@@ -421,3 +435,5 @@ function applyApprovalRules(app) {
     for (const dispose of disposers.reverse()) dispose()
   }
 }
+
+defineFeature('approval-rules', { inject: RULES_INJECT, zh: { ...RULES_ZH, ...APCARD_ZH }, en: { ...RULES_EN, ...APCARD_EN }, mount: applyApprovalRules })

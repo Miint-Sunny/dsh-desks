@@ -1,4 +1,4 @@
-/** 模型设置（从 dsh-model-settings 的 test/feat190-client.test.mjs 搬来，feat#217）。 feat#190 的页面行为：打开「模型」就是两栏（左边分类、右边提供商），点一次进详情或填写页。在替身 React 里跑构建好的 lib/client.js，DSH 的接口全是假的。 */
+/** 模型设置。 页面行为：打开「模型」就是两栏（左边分类、右边提供商），点一次进详情或填写页。在替身 React 里跑构建好的 lib/client.js，DSH 的接口全是假的。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { loadClient, textOf } from './react-harness.mjs'
@@ -102,6 +102,21 @@ test('常用：自定义模型 API 第一，之后照定好的顺序；名字照
   assert.deepEqual(rows(react).map(node => node.props['data-entry']), ['custom', 'deepseek-account', 'deepseek-official', 'opencode', 'kimi', 'zhipu', 'minimax', 'ark', 'openai', 'google', 'anthropic', 'xai'])
   const name = id => textOf(react.one(node => node.props.className === 'dms-name' && rowOf(react, id).contains(node), `${id} 的名字`))
   assert.deepEqual(['kimi', 'anthropic', 'opencode', 'deepseek-official'].map(name), ['Kimi', 'Anthropic', 'OpenCode Go', 'DeepSeekAPI 密钥'])
+})
+
+test('自定义提供商与 Kimi 同名时，常用保留原厂线路，全部和搜索能分别打开两家', async t => {
+  const relay = piRow('kimi', { configured: true, declared: true, displayName: 'Kimi', baseURL: 'https://relay.example/v1' })
+  const { react, goes } = openList(t, snapshotOf(directory([relay])))
+  await react.settle()
+  assert.equal(chips(react, 'kimi').length, 3)
+  react.fire(category(react, 'all'), 'onClick')
+  await react.settle()
+  const kimiRows = () => rows(react).filter(node => node.props['data-entry'] === 'kimi')
+  assert.equal(new Set(kimiRows()).size, 2)
+  await search(react, 'kimi')
+  assert.equal(new Set(kimiRows()).size, 2)
+  for (const card of kimiRows()) react.fire(react.one(node => node.props.className === 'dms-pv-hit' && card.contains(node)), 'onClick')
+  assert.deepEqual(goes, [{ page: 'detail', provider: 'moonshotai-cn' }, { page: 'detail', provider: 'kimi' }])
 })
 
 test('同一次打开 DSH 里记住上次选的分类；换一个新的页面对象从常用开始', async (t0) => {
@@ -439,7 +454,7 @@ test('火山方舟 Agent Plan：密钥框下写明要用专属 API 密钥', asyn
   assert.ok(react.all(node => node.props?.className === 'dms-hint' && textOf(node).includes('专属 API 密钥')).length === 1)
 })
 
-test('火山方舟预设的凭据名已经有别的提供商在读：先选共用还是单独（feat#174），专属密钥的说明和获取链接照样写；选单独时存到新凭据名下', async (t0) => {
+test('火山方舟预设的凭据名已经有别的提供商在读：先选共用还是单独，专属密钥的说明和获取链接照样写；选单独时存到新凭据名下', async (t0) => {
   // my-ark 点名了 Agent Plan 预设的凭据名；它的 API 地址是 Coding Plan 的，所以 Agent Plan 不算已添加，还是打开预设。
   const sharer = {
     ...piRow('my-ark', { configured: true, declared: true, baseURL: 'https://ark.cn-beijing.volces.com/api/coding/v3' }),
@@ -742,6 +757,7 @@ test('applyClient：账号服务按需注入，卸载时 unbind 并清理监听�
   class FakeMutationObserver { observe() {} disconnect() {} }
   const client = loadClient(CLIENT, {
     document: doc,
+    fetch: async () => Response.json({ ok: true, saved: [] }),
     MutationObserver: FakeMutationObserver,
     requestAnimationFrame: () => 1,
     cancelAnimationFrame() {},
@@ -1019,4 +1035,25 @@ test('提供商名跟着界面语言切换；预设只在英文界面预填英�
     else assert.doesNotMatch(value, CHINESE)
     assert.equal(client.react.one(node => node.type === 'input' && node.props.id === 'dms-custom-route', 'Provider ID').props.value, preset.route)
   }
+})
+
+test('停用线路留在原来分类，计入已添加，线路按钮标明停用且没有额外的问题行', async t0 => {
+  const list = directory().map(entry => entry.entry.provider === 'zai-coding-cn'
+    ? { ...entry, configured: true, removable: true, disabled: true } : entry)
+  const { react, goes } = openList(t0, snapshotOf(list))
+  await react.settle()
+  const chip = chips(react, 'zhipu')[0]
+  assert.match(textOf(chip), /^variantDisabled/)
+  assert.equal(react.all(n => n.props.className === 'dms-states' && rowOf(react, 'zhipu').contains(n)).length, 0)
+  assert.equal(textOf(category(react, 'added')), 'catadded6')
+  react.fire(category(react, 'added'), 'onClick')
+  await react.settle()
+  const target = rowOf(react, 'zai-coding-cn')
+  const state = react.one(n => n.props.className === 'dms-state' && target.contains(n))
+  assert.equal(state.props['data-tone'], 'idle')
+  assert.equal(textOf(state), 'statusDisabled')
+  assert.match(hit(react, 'zai-coding-cn').props['aria-label'], /statusDisabled/)
+  assert.equal(react.all(n => (n.props.className === 'dms-dot' || n.type === 'ui.Switch') && target.contains(n)).length, 0)
+  react.fire(hit(react, 'zai-coding-cn'), 'onClick')
+  assert.deepEqual(goes, [{ page: 'detail', provider: 'zai-coding-cn' }])
 })

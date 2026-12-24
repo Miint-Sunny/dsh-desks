@@ -7,34 +7,35 @@ window.__ModuleLoader__.load({
   const ReactDOM = require('react-dom')
   const ui = require('@deepseek-ai/dsh-client-ui-primitives')
   const { createElement: h, Fragment, useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore } = React
-  // ---- shared helpers ----
+  // ---- src/client/package.js ----
+  /** 网页端用到的包名。整包用这里的值；四个台打包时，scripts/build-packs.mjs 把 PACKAGE_NAME 换成各自的包名。 */
+
+  /** 本包的包名：词典的命名空间，也是 DSH 登记插槽时记下的模块名。 */
+  const PACKAGE_NAME = 'dsh-guard-desk'
+
+  /** 包名的最后一段，用在接口路径和 style 标记里。 */
+  const PACKAGE_ID = PACKAGE_NAME.split('/').at(-1)
+
+  /** 可能装着某一行的包：本包和合集。装合集时四个台是它的依赖，插件页只列合集。 */
+  const ROW_PACKAGES = [PACKAGE_NAME, 'dsh-desks']
+
   /**
-   * 输入框是不是空的：普通状态（不在发送、不在跑命令），没有文字、附件和引用。只有空格也算有字。
-   * @param {{phase: string, draft: string, attachmentIds: unknown[], occurrences: unknown[]} | undefined} snapshot DSH 输入框的状态。
-   * @returns {boolean} 是空的。
+   * 登记一行在插件页上的配置页。插件页按装上的包名加行 id 找，所以每个可能装着它的包名各登记一次。
+   * @param {object} ctx 客户端上下文。
+   * @param {string} row 行 id，不带 dsh-workbench- 前缀。
+   * @param {Function} component 配置页组件。
+   * @returns {(() => void)[]} 每次登记的撤销函数。
    */
-  function composerIsEmpty(snapshot) {
-    if (snapshot === undefined || snapshot === null) return false
-    return snapshot.phase === 'plain' && snapshot.draft === ''
-      && (snapshot.attachmentIds?.length ?? 0) === 0 && (snapshot.occurrences?.length ?? 0) === 0
+  function registerRowConfig(ctx, row, component) {
+    return ROW_PACKAGES.map(name => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+      { name: 'plugins.row.config', key: `${name}#dsh-workbench-${row}`, locale: PACKAGE_NAME }, component)))
   }
 
-  /** 带登录 cookie 读一个 JSON 路由；回答状态码和解析好的内容。 */
-  async function fetchJson(path) {
-    const response = await fetch(path, { credentials: 'same-origin' })
-    let body
-    try {
-      body = await response.json()
-    } catch {
-      body = undefined
-    }
-    return { status: response.status, ok: response.ok, body }
-  }
   // ---- src/client/features.js ----
-  /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-guard-desk.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
+  /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-workbench.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
 
   /** 功能清单接口的文档相对路径（和 DSH 网页端同源，带登录 cookie）。 */
-  const FEATURES_PATH = 'api/dsh-guard-desk.features'
+  const FEATURES_PATH = `api/${PACKAGE_ID}.features`
 
   /** 用量主页挂载时发布给命令面板的入口。整包和小包共用这个槽位名。 */
   const USAGE_PALETTE_SLOT = 'dsh-workbench.usage.palette'
@@ -321,6 +322,25 @@ window.__ModuleLoader__.load({
     }
   }
 
+  /** 各功能行的挂载函数，按登记顺序挂上：行 id → 挂载函数。 */
+  const FEATURE_UI = {}
+  /** 各功能要的 DSH 服务和中英文词典，登记时并进来，由入口（main.js）一次注入和注册。 */
+  const FEATURE_INJECT = new Set()
+  const FEATURE_COPY = { zh: {}, en: {} }
+
+  /**
+   * 登记一个功能行的网页部分，写在这个功能最后一个模块的末尾。
+   * @param {string} id 行 id，不带 dsh-workbench- 前缀。
+   * @param {{ mount: (app: object) => () => void, inject?: string[], zh?: Record<string, string>, en?: Record<string, string> }} feature
+   *   挂载函数（返回撤销函数）、要的 DSH 服务、词典。
+   */
+  function defineFeature(id, { mount, inject = [], zh = {}, en = {} }) {
+    FEATURE_UI[id] = mount
+    for (const service of inject) FEATURE_INJECT.add(service)
+    Object.assign(FEATURE_COPY.zh, zh)
+    Object.assign(FEATURE_COPY.en, en)
+  }
+
   /** 仅协调工作台内部的 Esc 处理，保留宿主停止快捷键。 */
   const dismissedPreviewEvents = new WeakSet()
 
@@ -340,8 +360,6 @@ window.__ModuleLoader__.load({
   .dwb-row-summary{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(24px + var(--dsh-content-font-delta,0px))}
   .dwb-row-summary[data-error]{color:var(--dsw-alias-state-error-primary)}
   .dwb-row-suffix{flex:none;display:inline-flex;align-items:center;margin-left:8px}
-  .dwb-row-link{margin:0;padding:0;border:none;background:none;font:inherit;color:inherit;cursor:pointer;text-decoration:underline dotted;text-decoration-thickness:1px;text-underline-offset:3px}
-  .dwb-row-link:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 
   .dwb-wrapup-close{flex:none;margin:-3px -3px -3px 0}
   .dwb-wrapup-other{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;min-width:0;border-radius:var(--dsw-radius-md);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
@@ -386,7 +404,7 @@ window.__ModuleLoader__.load({
   function mountStyle(ctx) {
     ctx.effect(() => {
       const style = document.createElement('style')
-      style.dataset.plugin = 'dsh-guard-desk-shared'
+      style.dataset.plugin = PACKAGE_ID + '-shared'
       style.textContent = CSS + ICON_ROW_CSS
       document.head.appendChild(style)
       return () => { style.remove() }
@@ -409,134 +427,27 @@ window.__ModuleLoader__.load({
   }
 
   // ---- src/client/copy.js ----
-  /** 网页端的全部界面文字。中文先写，英文对照；状态词照 DSH 的词典（已完成、进行中、待处理、等待审批、等待回答、计划待审）。 */
-
-  const zh = {
-    'wrap.summary': '这一轮的总结',
-    'wrap.disconnected': '和 DSH 的连接已断开',
-    'wrap.openFailed': '打开失败：{reason}',
-    'wrap.openFailed.unknown': '未知原因',
-    'wrap.toolRow': '收尾',
-    'wrap.close': '关闭',
-    'wrap.other': '输入其他答案',
-    'wrap.send': '发送消息',
-    'next.shortcut': '执行推荐的下一步（输入框为空时）',
-    'notify.state.completed': '已完成',
-    'notify.state.approval': '等待审批',
-    'notify.state.question': '等待回答',
-    'notify.state.planReview': '计划待审',
-    'notify.stateLine': '{state}：{line}',
-    'notify.page.summary': 'DSH 不在前台时发送 macOS 通知；点击通知打开对应会话。',
-    'notify.page.summaryWindows': 'DSH 不在前台时发送系统通知；点击通知打开对应会话。',
-    'notify.page.events': '会话进入这些状态时通知',
-    'notify.page.event.completed': '已完成',
-    'notify.page.event.approval': '等待审批',
-    'notify.page.event.question': '等待回答',
-    'notify.page.event.planReview': '计划待审',
-    'notify.page.presets': '不通知这些预设的会话',
-    'notify.page.other': '其他',
-    'notify.page.notifyForeground': 'DSH 在前台时也发送通知',
-    'notify.page.showFirstLine': '在通知里显示回复的第一句',
-    'notify.page.showFirstLineHint': 'macOS 通知中心会保留通知里的文字。',
-    'notify.page.showFirstLineHintWindows': 'Windows 通知中心会保留通知里的文字。',
-    'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在「系统设置 → 通知 → DeepSeek Harness」中修改。',
-    'notify.page.permissionInfoWindows': '可在「设置 → 系统 → 通知」中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启「请勿打扰」时，通知只进入通知中心，不弹出。',
+  /** 几个功能共用的界面文字：设置表单和会话状态。状态词照 DSH 的词典；各功能自己的文字写在各自的模块里。 */
+  const SHARED_ZH = {
     'form.save': '保存',
     'form.saving': '正在保存…',
     'form.saveFailed': '保存失败：{message}',
     'form.readOnly': '本部署的设置为只读。',
-    'notify.page.retry': '重试',
-    'notify.form.unavailable': '通知设置暂不可用',
-    'review.running': '会话进行中，结束后才能回退。仍可添加评论，发送的消息排在本轮之后。',
-    'review.loading': '正在读取本轮改动…',
-    'review.missingTitle': '本轮改动已不可用',
-    'review.missingBody': 'DSH 重启或会话卸载后，无法再查看或回退本轮改动。',
-    'review.revertedStrip': '已回退：{what}',
-    'review.commentAt': '评论 · 第 {line} 行',
-    'review.commentPlaceholder': '例如：这里改成只在提交时校验',
-    'review.commentAdd': '添加评论',
-    'review.commentSave': '保存',
-    'review.commentCancel': '取消',
-    'review.commentEdit': '编辑',
-    'review.commentDelete': '删除',
-    'review.selectLine': '选择第 {line} 行',
-    'review.commentAria': '在第 {line} 行添加评论',
-    'review.footerComments': '{n} 条评论',
-    'review.toDraft': '添加到输入框',
-    'review.toDraftFailed': '未能添加到输入框：输入框正在发送消息，请稍后重试。',
-    'review.send': '发送消息',
-    'review.queueSend': '排队发送',
-    'review.sendFailed': '发送失败：{reason}',
-    'review.disconnected': '和 DSH 的连接已断开',
     'session.status.running': '进行中',
     'session.status.approval': '等待审批',
     'session.status.planReview': '计划待审',
     'session.status.question': '等待回答',
-    'sessionTitle.retitle': '重新生成标题',
   }
 
-  const en = {
-    'wrap.summary': 'This turn’s summary',
-    'wrap.disconnected': 'the connection to DSH is down',
-    'wrap.openFailed': 'Open failed: {reason}',
-    'wrap.openFailed.unknown': 'unknown reason',
-    'wrap.toolRow': 'Wrap-up',
-    'wrap.close': 'Close',
-    'wrap.other': 'Enter another answer',
-    'wrap.send': 'Send message',
-    'next.shortcut': 'Run the recommended next step (when the composer is empty)',
-    'notify.state.completed': 'Completed',
-    'notify.state.approval': 'Waiting for approval',
-    'notify.state.question': 'Waiting for an answer',
-    'notify.state.planReview': 'Plan review',
-    'notify.stateLine': '{state}: {line}',
-    'notify.page.summary': 'Sends macOS notifications while DSH is not in the foreground. Clicking a notification opens its session.',
-    'notify.page.summaryWindows': 'Sends system notifications while DSH is not in the foreground. Clicking a notification opens its session.',
-    'notify.page.events': 'Notify when a session enters these states',
-    'notify.page.event.completed': 'Completed',
-    'notify.page.event.approval': 'Waiting for approval',
-    'notify.page.event.question': 'Waiting for an answer',
-    'notify.page.event.planReview': 'Plan review',
-    'notify.page.presets': 'Skip sessions on these agent presets',
-    'notify.page.other': 'Other',
-    'notify.page.notifyForeground': 'Also notify while DSH is in the foreground',
-    'notify.page.showFirstLine': 'Show the first line of the reply in the notification',
-    'notify.page.showFirstLineHint': 'macOS Notification Center keeps the text of notifications.',
-    'notify.page.showFirstLineHintWindows': 'Windows keeps the text of notifications in notification center.',
-    'notify.page.permissionInfo': 'macOS asks for notification permission the first time. Change it in System Settings → Notifications → DeepSeek Harness.',
-    'notify.page.permissionInfoWindows': 'Change notification permission in Settings → System → Notifications. DeepSeek Harness is listed there only after it sends its first notification. With Do not disturb on, notifications go to notification center without popping up.',
+  const SHARED_EN = {
     'form.save': 'Save',
     'form.saving': 'Saving…',
     'form.saveFailed': 'Save failed: {message}',
     'form.readOnly': 'This deployment stores settings read-only.',
-    'notify.page.retry': 'Retry',
-    'notify.form.unavailable': 'Notification settings are unavailable',
-    'review.running': 'The session is running; roll back after it finishes. Comments can still be added; sent messages queue after this turn.',
-    'review.loading': 'Reading this turn’s changes…',
-    'review.missingTitle': "This turn's changes are no longer available",
-    'review.missingBody': "After DSH restarts or the session is unloaded, this turn's changes cannot be viewed or rolled back.",
-    'review.revertedStrip': 'Rolled back {what}',
-    'review.commentAt': 'Comment · line {line}',
-    'review.commentPlaceholder': 'e.g. validate on submit instead',
-    'review.commentAdd': 'Add comment',
-    'review.commentSave': 'Save',
-    'review.commentCancel': 'Cancel',
-    'review.commentEdit': 'Edit',
-    'review.commentDelete': 'Delete',
-    'review.selectLine': 'Select line {line}',
-    'review.commentAria': 'Add comment on line {line}',
-    'review.footerComments': '{n} comments',
-    'review.toDraft': 'Add to input',
-    'review.toDraftFailed': 'Could not add it to the input: a message is being sent. Try again shortly.',
-    'review.send': 'Send message',
-    'review.queueSend': 'Queue send',
-    'review.sendFailed': 'Send failed: {reason}',
-    'review.disconnected': 'the connection to DSH is down',
     'session.status.running': 'Running',
     'session.status.approval': 'Waiting for approval',
     'session.status.planReview': 'Plan awaiting review',
     'session.status.question': 'Waiting for answer',
-    'sessionTitle.retitle': 'Regenerate title',
   }
 
   // 占位符后面的数量词组。动词和代词要跟着数量一起变，长词组优先。
@@ -608,50 +519,6 @@ window.__ModuleLoader__.load({
       saveFailed: failed === undefined ? '' : t('form.saveFailed', { message: failed }),
       readOnly: t('form.readOnly'), unavailable: t(unavailableKey),
     }
-  }
-
-  // ---- src/client/memory.js ----
-  /** 项目记忆工具行：原生 DisclosureRow，展开查看日志里的正文和版本。 */
-  const MEMORY_ZH = {
-    'memory.read': '读取项目记忆', 'memory.write': '写入项目记忆',
-    'memory.empty': '还没有项目记忆', 'memory.size': '{bytes} 字节', 'memory.failed': '无法完成项目记忆操作',
-  }
-  const MEMORY_EN = {
-    'memory.read': 'Read project memory', 'memory.write': 'Write project memory',
-    'memory.empty': 'No project memory yet', 'memory.size': '{bytes} bytes', 'memory.failed': 'Could not complete the project memory operation',
-  }
-
-  /** 两个工具共用一行结构，正文按纯文本显示，不执行记忆里的 HTML。 */
-  function MemoryToolRow({ phase, block, writing, t }) {
-    const [open, setOpen] = useState(false)
-    const preparing = phase === 'preparing' || block === undefined || !('kind' in block)
-    const meta = block?.meta
-    const details = (block?.content ?? []).map(item => item.type === 'text' ? item.text : JSON.stringify(item)).join('\n')
-    const failed = block?.isError === true
-    let memoryText = details
-    if (!failed && details) {
-      // 旧日志或工具失败可能不是本行的 JSON 结果；这种情况下保留原文。
-      try { const result = JSON.parse(details); if (typeof result.content === 'string') memoryText = result.content } catch { /* 保留非 JSON 的日志结果。 */ }
-    }
-    const title = t(writing ? 'memory.write' : 'memory.read')
-    const summary = failed ? t('memory.failed') : meta?.exists === false ? t('memory.empty') : meta ? t('memory.size', { bytes: meta.bytes }) : ''
-    return h('div', { 'data-tool': writing ? 'memory_write' : 'memory_view', 'data-state': preparing ? 'running' : failed ? 'error' : 'ok' },
-      h(ui.DisclosureRow, {
-        title, icon: h(failed ? ui.IconWarningOutlineRegular : writing ? ui.IconSaveOutlineRegular : ui.IconSearchOutlineRegular, { size: 14 }),
-        open, expandable: !preparing && details !== '', expandOnRowClick: true,
-        running: preparing, onToggle: () => setOpen(value => !value),
-        collapsedContent: toolRowSummary(summary, { error: failed }),
-      }, h('div', null,
-        meta?.project ? h('p', { style: { overflowWrap: 'anywhere', fontSize: 12 } }, meta.project) : null,
-        h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 12 } }, memoryText || t('memory.empty')))))
-  }
-
-  /** 注册两个工具名的呈现；关闭功能行撤销两个槽位。 */
-  function applyMemory({ ctx, t }) {
-    const disposers = [false, true].map(writing => ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
-      name: 'tool.call.toolview', key: writing ? 'memory_write' : 'memory_view', locale: 'dsh-guard-desk',
-    }, props => h(MemoryToolRow, { ...props, writing, t }))), 'workbench memory tool row'))
-    return () => { for (const dispose of disposers.reverse()) dispose() }
   }
 
   // ---- src/client/controls.js ----
@@ -754,6 +621,1551 @@ window.__ModuleLoader__.load({
       h('span', { className: 'dwb-row-summary', 'data-error': error ? '' : undefined }, summary),
       suffix === undefined ? null : h('span', { className: 'dwb-row-suffix' }, suffix))
   }
+
+  // ---- lib/approval-call.js ----
+  /** 宿主审批与网页端读卡前的详情从同一份工具参数提取。仅展示本次调用的实际输入。 */
+  function approvalCommandOf({ name, args }) {
+    const text = name === 'terminal_send' ? args.text : name === 'run_code' ? args.code
+      : name === 'bash' || name === 'pwsh' ? args.command : null
+    return typeof text === 'string' ? text : null
+  }
+
+  const approvalLines = text => typeof text !== 'string' ? null : text ? text.replace(/\n$/, '').split('\n').length : 0
+
+  // 统计参数中实际给出的增删行。没有旧内容时不读取目标文件，也不推测删了几行。
+  function fileChanges({ name, args }) {
+    const file = (path, operation, added = null, removed = null) => ({ path, operation, added, removed })
+    switch (name) {
+      case 'read':
+      case 'read_image':
+        return [file(args.file_path, 'read')]
+      case 'write':
+        return [file(args.file_path, 'write', approvalLines(args.content))]
+      case 'edit':
+        return [{ ...file(args.file_path, 'edit', approvalLines(args.new_string), approvalLines(args.old_string)), perMatch: args.replace_all === true }]
+      case 'str_replace_editor':
+        switch (args.command) {
+          case 'view': return [file(args.path, 'read')]
+          case 'create': return [file(args.path, 'add', approvalLines(args.file_text), 0)]
+          case 'insert': return [file(args.path, 'edit', approvalLines(args.new_str), 0)]
+          case 'str_replace': return [file(args.path, 'edit', approvalLines(args.new_str ?? ''), approvalLines(args.old_str))]
+          default: return []
+        }
+      case 'apply_patch': return patchChanges(args.input)
+      default: return []
+    }
+  }
+
+  /** 保护检查和审批卡共用补丁中的路径与行数。补丁语法校验和实际应用仍由宿主负责。 */
+  function patchChanges(input) {
+    if (typeof input !== 'string') return []
+    const files = []
+    let current, canMove = false
+    for (const line of input.split(/\r?\n/)) {
+      // 更新段行首的空格标记上下文，里面即使写着补丁头也属于原文件。
+      const editing = current?.operation === 'edit'
+      const header = editing ? line : line.replace(/^\p{White_Space}+/u, '')
+      const match = /^\*\*\* (Add File|Update File|Delete File|Move to): /.exec(header)
+      if (match) {
+        let end = header.length
+        while (end > match[0].length && /\p{White_Space}/u.test(header[end - 1])) end--
+        const path = header.slice(match[0].length, end)
+        if (!path) continue
+        if (match[1] === 'Move to') {
+          // 移动只给出目标，后面的增删行仍属于这次更新。
+          if (canMove) files.push({ path, operation: 'move', added: null, removed: null })
+          canMove = false
+          continue
+        }
+        const operation = { 'Add File': 'add', 'Update File': 'edit', 'Delete File': 'delete' }[match[1]]
+        const count = operation === 'delete' ? null : 0
+        current = { path, operation, added: count, removed: count }
+        files.push(current)
+        canMove = operation === 'edit'
+      } else if (current && current.operation !== 'delete') {
+        if (header.startsWith('*** End Patch')) break
+        if (!header.startsWith('*** End of File')) canMove = false
+        if (line.startsWith('+')) current.added++
+        if (editing && line.startsWith('-')) current.removed++
+      }
+    }
+    return files
+  }
+
+  // ---- src/client/approval-card-copy.js ----
+  /** 审批卡和“审批规则”页新增部分的界面文字。官方已有的词（等待审批、拒绝、允许一次、标题模板）取官方 approval 词典，不在这里重复。 */
+  const APCARD_ZH = {
+    'apcard.more': '另有 {n} 条审批',
+    'apcard.allowSession': '当前会话内允许',
+    'apcard.scope.exact': '选择“{action}”后，执行完全相同的命令时不再询问。',
+    'apcard.scope.safe': '选择“{action}”后，执行 {prefix} 时不再询问。可不带参数，也可仅使用 {args}。',
+    'apcard.scope.script': '选择“{action}”后，执行 {prefix} 时不再询问。脚本内容更改后仍然有效。',
+    'apcard.scope.file': '选择“{action}”后，对文件 {name} 重复相同操作时不再询问。',
+    'apcard.scope.files': '选择“{action}”后，对以上 {n} 个文件重复相同操作时不再询问。',
+    'apcard.only.protected-target': '受保护的位置只能逐次允许',
+    'apcard.only.destructive': '删除或强制覆盖的命令只能逐次允许',
+    'apcard.only.elevated-command': '完全权限请求只有清单中的 gh 查看类命令可以在本会话内允许。',
+    'apcard.only.review-denied': '官方自动审核已拒绝此请求，只能逐次处理',
+    'apcard.note': '补充说明',
+    'apcard.note.placeholder': '补充说明（可选）',
+    'apcard.perm': '请求的权限：{mode}',
+    'apcard.perm.danger-full-access': '完全权限，不受沙箱限制',
+    'apcard.perm.workspace-write': '工作区内修改',
+    'apcard.perm.read-only': '仅可查看',
+    'apcard.cmdMore': '命令未完全显示，可滚动查看',
+    'apcard.modelDescription': '模型说明：{description}',
+    'apcard.byModel': '说明由模型填写，实际执行的是以上命令。',
+    'apcard.fact.changes': '改动范围',
+    'apcard.fact.undo': '能否撤销',
+    'apcard.fact.ifRejected': '拒绝以后',
+    'apcard.files': '文件清单',
+    'apcard.op.read': '读取',
+    'apcard.op.write': '写入',
+    'apcard.op.add': '创建',
+    'apcard.op.edit': '编辑',
+    'apcard.op.delete': '删除',
+    'apcard.op.move': '移动',
+    'apcard.perMatch': '每处替换',
+    'apcard.added': '新增 {n} 行',
+    'apcard.removed': '删除 {n} 行',
+    'apcard.countSeparator': '，',
+    'apcard.fail.note': '补充说明未送达，本次未应答。请重试，或清空补充说明后再选择。',
+    'apcard.fail.session': '未能登记当前会话内允许，本次未应答。可以重试，或改选“允许一次”。',
+    'apcard.fail.noteLimit': '补充说明超过 {n} 个字符，请缩短后重试。',
+    'apcard.fail.changed': '审批请求已变化，本次未应答。',
+    'apcard.fail.answer': '应答未送达，请重试。',
+    'rules.saved': '已保存的审批规则',
+    'rules.explain.title': '审批说明',
+    'rules.explain.description': '请求审批时，由模型用日常语言说明要做什么和原因。对所有会话生效。',
+    'rules.explain.off': '关闭',
+    'rules.explain.brief': '简短',
+    'rules.explain.detailed': '详细',
+    'rules.session.title': '当前会话内的允许',
+    'rules.session.empty': '还没有当前会话内的允许',
+    'rules.session.current': '当前会话',
+    'rules.session.exact': '{prefix}（仅限完全相同的命令）',
+    'rules.session.safe': '{prefix}（可选参数仅限 {args}）',
+    'rules.session.script': '{prefix}（仅限完全相同的命令，脚本内容更改后仍然有效）',
+    'rules.session.files': '{n} 个文件',
+    'rules.session.allowedAt': '{time} 允许',
+    'rules.session.forget': '删除',
+    'rules.promote.open': '存为审批规则',
+    'rules.promote.title': '存为审批规则',
+    'rules.promote.confirm': '保存',
+    'rules.promoteIssue.lead': '以下几类不能存为审批规则：{list}。',
+    'rules.promoteIssue.separator': '、',
+    'rules.promoteIssue.files': '文件操作',
+    'rules.promoteIssue.sandbox': '指定了沙箱权限的命令',
+    'rules.promoteIssue.session-inactive': '原会话未运行时的命令',
+    'rules.promoteIssue.other': '其他无法核验的命令',
+  }
+
+  /** 英文界面文字，键和 APCARD_ZH 一一对应。 */
+  const APCARD_EN = {
+    'apcard.more': '{n} more approvals waiting',
+    'apcard.allowSession': 'Allow in this session',
+    'apcard.scope.exact': 'If you select “{action}”, DSH won’t ask again for this exact command.',
+    'apcard.scope.safe': 'If you select “{action}”, DSH won’t ask again for {prefix} with no arguments or any combination of {args}.',
+    'apcard.scope.script': 'If you select “{action}”, DSH won’t ask again for {prefix}, even if the script contents change.',
+    'apcard.scope.file': 'If you select “{action}”, DSH won’t ask again for the same operation on {name}.',
+    'apcard.scope.files': 'If you select “{action}”, DSH won’t ask again for the same operations on the {n} files above.',
+    'apcard.only.protected-target': 'Protected locations can only be allowed one call at a time',
+    'apcard.only.destructive': 'Commands that delete or force-overwrite can only be allowed one call at a time',
+    'apcard.only.elevated-command': 'With full access, only listed gh read-only commands can be allowed in this session.',
+    'apcard.only.review-denied': 'Official automatic review rejected this request. It can only be handled one call at a time',
+    'apcard.note': 'Note',
+    'apcard.note.placeholder': 'Add a note (optional)',
+    'apcard.perm': 'Requested permission: {mode}',
+    'apcard.perm.danger-full-access': 'Full access, not limited by the sandbox',
+    'apcard.perm.workspace-write': 'Workspace Write',
+    'apcard.perm.read-only': 'Read Only',
+    'apcard.cmdMore': 'The command is not fully shown. Scroll to see the rest.',
+    'apcard.modelDescription': 'Model explanation: {description}',
+    'apcard.byModel': 'The model wrote this explanation. The command above is what runs.',
+    'apcard.fact.changes': 'Affects',
+    'apcard.fact.undo': 'Reversible',
+    'apcard.fact.ifRejected': 'If rejected',
+    'apcard.files': 'File list',
+    'apcard.op.read': 'Read',
+    'apcard.op.write': 'Write',
+    'apcard.op.add': 'Create',
+    'apcard.op.edit': 'Edit',
+    'apcard.op.delete': 'Delete',
+    'apcard.op.move': 'Move',
+    'apcard.perMatch': 'Per replacement',
+    'apcard.added': '{n} lines added',
+    'apcard.removed': '{n} lines removed',
+    'apcard.countSeparator': ', ',
+    'apcard.fail.note': 'The note was not delivered and this request was not answered. Retry, or clear the note and choose again.',
+    'apcard.fail.session': 'Allow in this session could not be registered and this request was not answered. Retry, or choose Allow once.',
+    'apcard.fail.noteLimit': 'The note is longer than {n} characters. Shorten it and retry.',
+    'apcard.fail.changed': 'The approval request changed. This request was not answered.',
+    'apcard.fail.answer': 'The answer was not delivered. Retry.',
+    'rules.saved': 'Saved approval rules',
+    'rules.explain.title': 'Approval explanations',
+    'rules.explain.description': 'When asking for approval, the model explains in everyday language what it will do and why. Applies to all sessions.',
+    'rules.explain.off': 'Off',
+    'rules.explain.brief': 'Brief',
+    'rules.explain.detailed': 'Detailed',
+    'rules.session.title': 'Allowed in sessions',
+    'rules.session.empty': 'Nothing is allowed for a session yet',
+    'rules.session.current': 'Current session',
+    'rules.session.exact': '{prefix} (this exact command only)',
+    'rules.session.safe': '{prefix} with no arguments or any combination of {args}',
+    'rules.session.script': '{prefix} (this exact command only, even if the script contents change)',
+    'rules.session.files': '{n} files',
+    'rules.session.allowedAt': 'allowed {time}',
+    'rules.session.forget': 'Delete',
+    'rules.promote.open': 'Save as approval rule',
+    'rules.promote.title': 'Save as approval rule',
+    'rules.promote.confirm': 'Save',
+    'rules.promoteIssue.lead': 'These cannot be saved as approval rules: {list}.',
+    'rules.promoteIssue.separator': ', ',
+    'rules.promoteIssue.files': 'file operations',
+    'rules.promoteIssue.sandbox': 'commands that request sandbox permissions',
+    'rules.promoteIssue.session-inactive': 'commands whose session is not running',
+    'rules.promoteIssue.other': 'other commands that cannot be verified',
+  }
+
+  // ---- src/client/approval-card-model.js ----
+  /**
+   * 审批卡的纯函数：认读宿主 approval-rules.card 的返回、算范围文字和说明行、判断按键、拼登记意图的请求体，
+   * 以及“审批规则”页里会话内允许的排序和不能转存的原因。字段认不出就返回 null，调用方保留逐次应答。
+   * 顶层名字都带 approval 前缀：客户端各模块拼进同一个作用域。
+   */
+
+  const APPROVAL_FILE_OPERATIONS = new Set(['read', 'write', 'add', 'edit', 'delete', 'move'])
+  const APPROVAL_GUARD_KINDS = new Set(['dsh-data', 'workspace-root', 'unverified', 'protected'])
+  const APPROVAL_LEVELS = new Set(['off', 'brief', 'detailed'])
+
+  const approvalIsText = value => typeof value === 'string'
+  const approvalIsTextOrNull = value => value === null || typeof value === 'string'
+  const approvalIsCount = value => Number.isSafeInteger(value) && value >= 0
+  const approvalIsObject = value => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+  /** 官方的语言字典（`{ en, zh, … }`，值都是字符串，至少有 en）。 */
+  function approvalIsLocalized(value) {
+    return approvalIsObject(value) && approvalIsText(value.en) && Object.values(value).every(approvalIsText)
+  }
+
+  /**
+   * 会话内允许的范围（宿主 Scope.target）。
+   * @param {unknown} target 宿主给的 target。
+   * @returns {boolean} 三种形状之一且字段齐全。
+   */
+  function approvalTargetKnown(target) {
+    if (!approvalIsObject(target)) return false
+    if (target.kind === 'subcommand') {
+      return Array.isArray(target.prefix) && target.prefix.length > 0 && target.prefix.every(part => approvalIsText(part) && part !== '') &&
+        (target.safeArgs === undefined || (Array.isArray(target.safeArgs) &&
+          target.safeArgs.every(approvalIsText) && new Set(target.safeArgs).size === target.safeArgs.length))
+    }
+    if (target.kind === 'exact') return approvalIsText(target.command) && target.command !== ''
+    if (target.kind === 'files') {
+      return Array.isArray(target.paths) && target.paths.length > 0 && target.paths.every(approvalIsText) &&
+        Array.isArray(target.operations) && target.operations.length === target.paths.length
+    }
+    return false
+  }
+
+  function approvalFileKnown(file) {
+    return approvalIsObject(file) && approvalIsText(file.path) && APPROVAL_FILE_OPERATIONS.has(file.operation) &&
+      (file.added === null || approvalIsCount(file.added)) && (file.removed === null || approvalIsCount(file.removed)) &&
+      (file.perMatch === undefined || typeof file.perMatch === 'boolean')
+  }
+
+  function approvalExplanationKnown(value) {
+    if (value === null) return true
+    if (!approvalIsObject(value) || !approvalIsTextOrNull(value.description) || !approvalIsTextOrNull(value.reason)) return false
+    return ['changes', 'undo', 'ifRejected'].every(key => value[key] === undefined || approvalIsText(value[key]))
+  }
+
+  /**
+   * 认读 GET approval-rules.card 的返回。只认宿主接口清单里的字段；多出的字段不看，缺的或类型不对就整张不认。
+   * @param {unknown} data 响应体。
+   * @param {{ sessionId: string, callId: string }} ids 这张卡所属的会话和调用；宿主回的编号对不上也不认。
+   * @returns {object | null} 原样的卡片数据；认不出时 null。
+   */
+  function approvalCardOf(data, ids) {
+    if (!approvalIsObject(data)) return null
+    if (data.sessionId !== ids.sessionId || data.callId !== ids.callId) return null
+    if (!approvalIsText(data.approvalId) || data.approvalId === '' || !approvalIsText(data.toolName)) return null
+    if (!approvalIsCount(data.otherPending) || !Number.isSafeInteger(data.maxNoteChars) || data.maxNoteChars <= 0) return null
+    if (!(data.title === null || approvalIsText(data.title) || approvalIsLocalized(data.title))) return null
+    if (!approvalIsTextOrNull(data.command) || !Array.isArray(data.files) || !data.files.every(approvalFileKnown)) return null
+    if (!(data.guard === null || (approvalIsObject(data.guard) && APPROVAL_GUARD_KINDS.has(data.guard.kind)))) return null
+    if (!APPROVAL_LEVELS.has(data.level)) return null
+    if (typeof data.intentRegistered !== 'boolean' || !approvalIsCount(data.intentSeq)) return null
+    if (!approvalExplanationKnown(data.explanation)) return null
+    const allow = data.sessionAllow
+    if (!approvalIsObject(allow) || typeof allow.eligible !== 'boolean' || !approvalIsTextOrNull(allow.reason)) return null
+    if (allow.eligible && !(approvalIsObject(allow.scope) && approvalTargetKnown(allow.scope.target))) return null
+    return data
+  }
+
+  /**
+   * 路径的最后一段，用于范围文字里的文件名。
+   * @param {string} path 路径。
+   * @returns {string} 文件名；路径以分隔符结尾时取前一段。
+   */
+  function approvalFileName(path) {
+    const trimmed = path.replace(/[/\\]+$/, '')
+    return trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1) || path
+  }
+
+  /** 审批卡和规则页用同一份命令范围。只有宿主明确列出的参数可以增减。 */
+  function approvalCommandScope(target) {
+    if (target.kind === 'exact') return { kind: 'exact', prefix: target.command }
+    const prefix = target.prefix.join(' ')
+    if (target.safeArgs?.length) return { kind: 'safe', prefix, args: target.safeArgs }
+    const script = ['npm', 'pnpm', 'yarn'].includes(target.prefix[0]) && ['test', 'run'].includes(target.prefix[1])
+    return { kind: script ? 'script' : 'exact', prefix }
+  }
+
+  /**
+   * 范围文字要写什么（不含措辞）。
+   * @param {object} card approvalCardOf 认过的卡片。
+   * @returns {{ key: string, prefix?: string, args?: string[], name?: string, n?: number } | null} 词典键和要填的值；不写字时 null。
+   */
+  function approvalScopeLine(card) {
+    const { eligible, reason, scope } = card.sessionAllow
+    if (!eligible) {
+      return ['protected-target', 'destructive', 'elevated-command', 'review-denied'].includes(reason)
+        ? { key: 'apcard.only.' + reason } : null
+    }
+    const target = scope.target
+    if (target.kind !== 'files') {
+      const { kind, ...params } = approvalCommandScope(target)
+      return kind === 'exact' ? { key: 'apcard.scope.exact' } : { key: 'apcard.scope.' + kind, ...params }
+    }
+    return target.paths.length === 1
+      ? { key: 'apcard.scope.file', name: approvalFileName(target.paths[0]) }
+      : { key: 'apcard.scope.files', n: target.paths.length }
+  }
+
+  /**
+   * 卡片正文里说明的部分。关闭时什么都不加；简短加原因一行；详细再加三行事实，缺了的不占位。
+   * @param {object} card approvalCardOf 认过的卡片。
+   * @returns {{ titleFromModel: boolean, description?: string, reason: string | null, facts: Array<[string, string]>, byModel: boolean }}
+   *   titleFromModel 表示标题取的是模型写的 description；byModel 表示卡片上出现了模型写的文字。
+   */
+  function approvalExplainLines(card) {
+    const explanation = card.level === 'off' ? null : card.explanation
+    if (explanation === null) return { titleFromModel: false, reason: null, facts: [], byModel: false }
+    const filled = value => approvalIsText(value) && value.trim() !== ''
+    const denied = card.sessionAllow?.reason === 'review-denied'
+    const titleFromModel = !denied && card.guard === null && filled(explanation.description) && card.title === explanation.description
+    const reason = filled(explanation.reason) ? explanation.reason : null
+    // 标题退回官方取值时，里面已经带着模型写的全部理由，不再重复。
+    const titles = approvalIsObject(card.title) ? Object.values(card.title) : [card.title]
+    if (!denied && !titleFromModel && card.guard === null && reason !== null && titles.some(text => approvalIsText(text) && text.includes(reason)))
+      return { titleFromModel, reason: null, facts: [], byModel: true }
+    const facts = card.level === 'detailed'
+      ? ['changes', 'undo', 'ifRejected'].filter(key => filled(explanation[key])).map(key => [key, explanation[key]])
+      : []
+    if (denied && filled(explanation.description)) {
+      return { titleFromModel, description: explanation.description, reason, facts, byModel: true }
+    }
+    return { titleFromModel, reason, facts, byModel: titleFromModel || reason !== null || facts.length > 0 }
+  }
+
+  const APPROVAL_PERMISSION_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access'])
+
+  /**
+   * 说明打开时由工作台写的“请求的权限”。说明会替换官方标题，官方标题里写着的权限就看不到了，所以另写一行。
+   * 关闭档、没有请求权限、请求的和当前模式相同（没有放宽）时不写；认不出的值写原文。
+   * @param {object} card approvalCardOf 认过的卡片。
+   * @returns {{ key: string } | { raw: string } | null} 档位名的词典键，或原文；不写时 null。
+   */
+  function approvalPermissionLine(card) {
+    const requested = card.sandboxPermissions
+    if (card.level === 'off' || typeof requested !== 'string' || requested === '') return null
+    if (requested === card.sessionAllow.scope?.sandboxMode) return null
+    return APPROVAL_PERMISSION_MODES.has(requested) ? { key: 'apcard.perm.' + requested } : { raw: requested }
+  }
+
+  /**
+   * 卡片上的按键对应哪个选择。照官方审批卡：焦点在输入框、按钮上的 Enter、带 Ctrl/⌘/⌥ 的组合、按住重复、输入法正在选字都不算。
+   * Shift+Enter 不归审批卡处理，保留输入框的换行行为。
+   * @param {{ key: string, shiftKey?: boolean, ctrlKey?: boolean, metaKey?: boolean, altKey?: boolean, repeat?: boolean,
+   *   composing?: boolean, keyCode?: number, inField?: boolean, onButton?: boolean }} key 按键和焦点所在。
+   * @returns {'once' | 'reject' | 'ignore' | null} null 表示不归卡片处理（不拦截）；ignore 表示归卡片但这次不应答。
+   */
+  function approvalKeyChoice(key) {
+    if (key.inField) return null
+    if (key.key !== 'Enter' && key.key !== 'Escape') return null
+    if (key.key === 'Enter' && key.onButton) return null
+    if (key.ctrlKey || key.metaKey || key.altKey) return null
+    if (key.shiftKey) return null
+    if (key.repeat || key.composing || key.keyCode === 229) return 'ignore'
+    if (key.key === 'Escape') return 'reject'
+    return 'once'
+  }
+
+  /**
+   * 应答前要不要先登记意图：选了会话内允许、填了补充说明，或者这张卡登记过（要用 false 加空串覆盖）。
+   * @param {{ choice: 'once' | 'session' | 'reject', note: string, registered: boolean }} input 选择、补充说明和是否登记过。
+   * @returns {boolean} 要先调 intent。
+   */
+  function approvalNeedsIntent({ choice, note, registered }) {
+    return choice === 'session' || note.trim() !== '' || registered
+  }
+
+  /**
+   * POST approval-rules.intent 的请求体。补充说明只有空白时按没填写，发空串；有正文时原样发。
+   * @param {object} card approvalCardOf 认过的卡片。
+   * @param {'once' | 'session' | 'reject'} choice 选择。
+   * @param {string} note 补充说明原文。
+   * @param {number} intentSeq 这次登记的序号，比这条请求发出过的和宿主见过的都大。
+   * @returns {{ sessionId: string, callId: string, approvalId: string, intentSeq: number, allowSession: boolean, note: string }} 请求体。
+   */
+  function approvalIntentBody(card, choice, note, intentSeq) {
+    return {
+      sessionId: card.sessionId, callId: card.callId, approvalId: card.approvalId, intentSeq,
+      allowSession: choice === 'session', note: note.trim() === '' ? '' : note,
+    }
+  }
+
+  /**
+   * 登记失败时卡片上写哪句。
+   * @param {'once' | 'session' | 'reject'} choice 选择。
+   * @param {string | undefined} code 宿主的错误代码。
+   * @returns {string} 词典键。
+   */
+  function approvalIntentFailure(choice, code) {
+    if (code === 'note-limit') return 'apcard.fail.noteLimit'
+    if (code === 'request-ended' || code === 'request-changed') return 'apcard.fail.changed'
+    return choice === 'session' ? 'apcard.fail.session' : 'apcard.fail.note'
+  }
+
+  /**
+   * “审批规则”页的会话内允许：当前会话排最前，同一会话里新的在前。
+   * @param {Array<{ sessionId: string, createdAt: number }>} entries 宿主 sessions 列表的 entries。
+   * @param {string | undefined} currentId 当前打开的会话。
+   * @returns {Array<object>} 排好的新数组。
+   */
+  function approvalSessionRows(entries, currentId) {
+    return [...entries].sort((a, b) => {
+      const ac = a.sessionId === currentId, bc = b.sessionId === currentId
+      if (ac !== bc) return ac ? -1 : 1
+      return b.createdAt - a.createdAt
+    })
+  }
+
+  /**
+   * 一条会话内允许不能存为审批规则的原因。宿主的 promotionIssue 对文件操作和放宽沙箱权限都给 unsupported-call，
+   * 这里按范围分开写，用户看得懂为什么。
+   * @param {{ proposal: object | null, promotionIssue: string | null, scope: object }} entry 会话内允许的一条。
+   * @returns {string | null} 原因代码；能存时 null。
+   */
+  function approvalPromoteIssue(entry) {
+    if (entry.proposal) return null
+    if (entry.scope?.target?.kind === 'files') return 'files'
+    if (entry.scope?.sandboxPermissions != null) return 'sandbox'
+    return entry.promotionIssue ?? 'unsupported-call'
+  }
+
+  // ---- src/client/approval-card.js ----
+  /**
+   * 审批卡：在 conversation.composer 链上以优先级 0 接管官方的工具审批（官方在 1，电脑操控授权在 -1 先走）。
+   * 卡片的边框、状态条、标题、按钮照官方 ApprovalCard，另加“当前会话内允许”、补充说明一行、等待数量和审批说明。
+   *
+   * 每条审批从请求出现起只画一张工作台卡。先按聊天节点显示对应命令或文件目标；数据到达后在固定内容区
+   * 补充说明、范围和按钮资格，底部按钮槽的位置保持不变。官方详情 slot 可用时优先显示，读卡失败、超时或 409 时仍可逐次应答。
+   * 没有 callId 的请求不接管。
+   *
+   * 应答照宿主回报的接入顺序：选会话内允许、填了补充说明、或这张卡登记过意图时，先 POST intent，成功后核对
+   * 官方待审批对象仍是这一个且还能应答，再用它的 answer 应答；登记失败只在卡片上写明，不替用户改选。
+   * 其余情况直接走官方应答。正式决定由官方产生，宿主只在官方结果和登记一致时保存会话内允许。
+   *
+   * 顶层名字都带 ap 前缀：客户端各模块拼进同一个作用域。
+   */
+
+  const AP_CARD_STYLE_ID = 'dsh-workbench-approval-card'
+  /** 读卡接口的等待上限；超过后继续显示工作台卡的逐次应答内容。 */
+  const AP_CARD_READ_TIMEOUT_MS = 5000
+  /** 登记意图的等待上限；超过就按登记失败处理，按钮恢复可用。 */
+  const AP_CARD_INTENT_TIMEOUT_MS = 10000
+
+  /** 照官方 ApprovalPanel.module.css 的取值；类名用 dwb-ap- 前缀。 */
+  const AP_CARD_STYLE = `
+  .dwb-ap-root{display:flex;flex-direction:column;align-items:center;padding:8px calc(var(--dsh-composer-side-clearance, 0px) + 16px) 12px}
+  .dwb-ap-card{container-type:inline-size;display:flex;flex-direction:column;max-height:60vh;overflow:hidden;width:100%;max-width:var(--dsh-chat-content-width);border:1px solid var(--dsw-alias-state-warn-secondary);border-radius:var(--dsw-radius-xl);background:var(--dsw-specific-input-major);box-shadow:var(--dsw-shadow-lv2);box-sizing:border-box;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}
+  .dwb-ap-card *{box-sizing:border-box;min-width:0}
+  .dwb-ap-strip{display:flex;flex:none;align-items:center;gap:8px;min-height:38px;padding:10px 16px;background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-state-warn-primary);font-size:13px;line-height:18px}
+  .dwb-ap-more{margin-left:auto;font-variant-numeric:tabular-nums}
+  .dwb-ap-body{display:flex;flex:0 1 auto;min-height:0;max-height:calc(60vh - 108px);flex-direction:column;gap:6px;overflow-y:auto;padding:12px 16px 0;overscroll-behavior:contain}
+  .dwb-ap-explain{display:flex;flex-direction:column;gap:6px;flex:none}
+  .dwb-ap-perm{margin:0;color:var(--dsw-alias-state-warn-primary);font-size:13px;line-height:20px;overflow-wrap:anywhere}
+  .dwb-ap-title{color:var(--dsw-alias-label-primary);font-size:15px;font-weight:500;line-height:24px;overflow-wrap:anywhere;white-space:pre-wrap}
+  .dwb-ap-reason{margin:0;color:var(--dsw-alias-label-secondary);font-size:14px;line-height:22px;overflow-wrap:anywhere;white-space:pre-wrap}
+  .dwb-ap-facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;margin:4px 0 2px;font-size:13px;line-height:20px}
+  .dwb-ap-facts dt{color:var(--dsw-alias-label-tertiary);white-space:nowrap}
+  .dwb-ap-facts dd{margin:0;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;white-space:pre-wrap}
+  .dwb-ap-cmd{flex:none;color:var(--dsw-alias-label-tertiary);font-family:var(--ds-font-family-code);font-size:13px;line-height:20px;word-break:break-all;white-space:pre-wrap;direction:ltr;unicode-bidi:isolate}
+  .dwb-ap-command-fallback{display:block;direction:ltr;unicode-bidi:isolate}
+  .dwb-ap-cmd:has(.dwb-ap-official-detail:not(:empty)) .dwb-ap-command-fallback{display:none}
+  .dwb-ap-files{flex:none;list-style:none;margin:0;padding:0;display:grid;gap:2px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary)}
+  .dwb-ap-files li{display:flex;flex-wrap:wrap;gap:0 8px}
+  .dwb-ap-files code{font-family:var(--ds-font-family-code);word-break:break-all;color:var(--dsw-alias-label-secondary)}
+  .dwb-ap-files .dwb-ap-count{font-variant-numeric:tabular-nums}
+  .dwb-ap-cmd-more{overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}
+  .dwb-ap-by{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
+  .dwb-ap-note{display:flex;flex:none;align-items:flex-start;gap:8px;margin:8px 8px 0;min-height:40px;padding:8px 12px 8px 8px;border:.5px solid transparent;border-radius:var(--dsw-radius-md)}
+  .dwb-ap-note[data-filled=true],.dwb-ap-note:focus-within{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l2)}
+  .dwb-ap-note-icon{display:grid;flex:0 0 20px;place-items:center;width:20px;height:20px;margin-top:2px;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}
+  .dwb-ap-note input{flex:1;min-width:0;padding:0;border:0;outline:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:24px}
+  .dwb-ap-note input::placeholder{color:var(--dsw-alias-label-caption)}
+  .dwb-ap-error{margin:8px 16px 0;color:var(--dsw-alias-state-error-primary);font-size:13px;line-height:20px;overflow-wrap:anywhere}
+  .dwb-ap-row{display:grid;flex:none;grid-template-columns:minmax(0,1fr);align-items:center;gap:8px;min-height:68px;padding:8px 16px}
+  .dwb-ap-scope{margin:0;color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:20px;overflow-wrap:anywhere}
+  .dwb-ap-scope code{font-family:var(--ds-font-family-code);color:var(--dsw-alias-label-secondary)}
+  .dwb-ap-arg{display:inline-block;max-width:100%}
+  .dwb-ap-actions{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:8px;width:100%}
+  .dwb-ap-actions>button{flex:none;white-space:nowrap;width:max-content}
+  .dwb-ap-actions[data-centered]{display:grid;grid-template-columns:minmax(0,1fr) max-content minmax(0,1fr)}
+  .dwb-ap-reject{justify-self:end}
+  .dwb-ap-session{justify-self:center}
+  .dwb-ap-session-placeholder{visibility:hidden;pointer-events:none}
+  .dwb-ap-allow-once{justify-self:start}
+  .dwb-ap-reject{font-variant-numeric:tabular-nums}
+  @media (hover:hover){.dwb-ap-reject:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger);color:var(--dsw-alias-state-error-primary);--dsh-button-outline-color:transparent}}
+  @container (max-width:320px){.dwb-ap-row{padding-inline:4px}.dwb-ap-actions{column-gap:2px}.dwb-ap-actions .dwb-ap-reject,.dwb-ap-actions .dwb-ap-session,.dwb-ap-actions .dwb-ap-allow-once{padding-inline:4px;font-size:11px}}
+  `
+
+  /** 两侧都留得下较宽的按钮时，保持会话许可按钮居中。空间不足时按按钮原宽排版、换行。 */
+  function ApprovalActions({ children }) {
+    const ref = useRef(null)
+    React.useLayoutEffect(() => {
+      if (!window.ResizeObserver) return
+      const row = ref.current
+      const buttons = [...row.children]
+      const align = () => {
+        const [left, middle, right] = buttons.map(button => button.getBoundingClientRect().width)
+        const gap = parseFloat(getComputedStyle(row).columnGap)
+        row.toggleAttribute('data-centered', middle + 2 * (Math.max(left, right) + gap) <= row.getBoundingClientRect().width)
+      }
+      align()
+      const observer = new ResizeObserver(align)
+      observer.observe(row)
+      for (const button of buttons) observer.observe(button)
+      return () => observer.disconnect()
+    }, [])
+    return h('div', { className: 'dwb-ap-actions', ref }, children)
+  }
+
+  /** 各官方待审批对象的读卡状态：pending → { status: 'loading' | 'ready' | 'fallback', card?, promise? }。 */
+  const apCardStates = new WeakMap()
+  /**
+   * 各条审批请求的登记状态：`会话\0调用\0审批编号` → { registered, seq }。放在模块级，卡片卸载再挂载（切换会话）
+   * 也不丢；读卡时和宿主的 intentRegistered、intentSeq 合并（取或、取大），迟到的读卡结果不会把它调低。
+   * 应答以后删除。页面刷新后靠宿主的读卡结果。
+   */
+  const apIntents = new Map()
+  let apBoundaryClass = null
+
+  /**
+   * 给请求加等待上限。页面里的 fetch 不一定响应 AbortSignal，所以另用计时器结束等待，同时尽量中止请求。
+   * @param {(signal: AbortSignal) => Promise<T>} run 发请求。
+   * @param {number} ms 上限。
+   * @param {string} code 超时时错误的 code。
+   * @returns {Promise<T>} 请求的结果。
+   * @template T
+   */
+  function apWithTimeout(run, ms, code) {
+    const abort = new AbortController()
+    let timer
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(code)
+        error.code = code
+        reject(error)
+        abort.abort()
+      }, ms)
+    })
+    return Promise.race([run(abort.signal), expired]).finally(() => clearTimeout(timer))
+  }
+
+  /**
+   * 读一张卡。超时、非 200、字段认不出都算失败。
+   * @param {{ sessionId: string, callId: string }} ids 会话和调用编号。
+   * @returns {Promise<object>} approvalCardOf 认过的卡片。
+   */
+  function apReadCard(ids) {
+    return apWithTimeout(async signal => {
+      const response = await fetch('/api/dsh-workbench.approval-rules.card?' + new URLSearchParams(ids), { signal })
+      if (!response.ok) throw new Error('card-' + response.status)
+      const card = approvalCardOf(await response.json(), ids)
+      if (card === null) throw new Error('card-shape')
+      return card
+    }, AP_CARD_READ_TIMEOUT_MS, 'card-timeout')
+  }
+
+  /**
+   * 登记补充说明和会话内允许的意图。
+   * @param {object} body approvalIntentBody 拼好的请求体。
+   * @returns {Promise<void>} 宿主回 registered: true 才算成功；失败时 error.code 是宿主的错误代码。
+   */
+  function apPostIntent(body) {
+    return apWithTimeout(async signal => {
+      const response = await fetch('/api/dsh-workbench.approval-rules.intent', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
+      })
+      let value = null
+      try { value = await response.json() } catch { value = null }
+      if (!response.ok || value?.registered !== true) {
+        const error = new Error('intent')
+        error.code = value?.error?.code
+        throw error
+      }
+    }, AP_CARD_INTENT_TIMEOUT_MS, 'intent-timeout')
+  }
+
+  /**
+   * 这张卡的读卡状态；第一次问到时开始读，读完通知 onChange。
+   * @param {object} pending 官方待审批对象。
+   * @param {() => void} onChange 状态变了时调用。
+   * @returns {{ status: string, card?: object }} 当前状态。
+   */
+  function apCardState(pending, onChange) {
+    let state = apCardStates.get(pending)
+    if (state === undefined) {
+      state = { status: 'loading' }
+      apCardStates.set(pending, state)
+      state.promise = apReadCard({ sessionId: pending.sessionId, callId: pending.callId }).then(card => {
+        apCardStates.set(pending, { status: 'ready', card })
+      }, () => {
+        apCardStates.set(pending, { status: 'fallback' })
+      })
+    }
+    if (state.status === 'loading') void state.promise.then(onChange)
+    return state
+  }
+
+  /** 官方词典里的文字；语言字典按当前界面语言取，缺项用 en。 */
+  function apResolveText(app, value) {
+    if (typeof value === 'string') return value
+    const resolve = app.ctx.locale?.resolveText
+    if (typeof resolve === 'function') return resolve.call(app.ctx.locale, value)
+    const active = String(app.ctx.locale?.getSnapshot?.()?.active ?? 'en').slice(0, 2)
+    return value[active] ?? value.en
+  }
+
+  /** DSH 已在权限提示后加了冒号。只在显示首行时省去紧跟的原因标签，四行说明仍用原文解析。 */
+  function apPermissionTitle(title) {
+    return title.replace(/^([^\r\n]*?(?:权限：|permissions: ))(?:原因：|Reason:)[ \t]*(?=\S)/, '$1')
+  }
+
+  // PTC 子调用挂在聊天节点的 subCalls 中。审批只对应一个仍在执行的调用。
+  function apChatRequest(snapshot, callId, toolName) {
+    if (typeof callId !== 'string' || !snapshot?.nodes) return null
+    function find(call) {
+      if (!call || call.phase !== 'start') return
+      if (call.callId === callId && call.name === toolName) return call
+      for (const child of call.subCalls ?? []) {
+        const match = find(child)
+        if (match) return match
+      }
+    }
+    for (const node of snapshot.nodes.values()) {
+      if (node.kind !== 'tool-call') continue
+      const call = find(node.data?.root)
+      if (!call) continue
+      try {
+        const args = JSON.parse(call.argsRaw)
+        if (!args || typeof args !== 'object' || Array.isArray(args)) return null
+        const input = { name: call.name, args }
+        const command = approvalCommandOf(input)
+        const files = fileChanges(input).map(item => item.path).filter(path => typeof path === 'string')
+        return { command, files }
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+
+  function apFileList(t, files) {
+    if (files.length === 0) return null
+    return h('ul', { className: 'dwb-ap-files', 'aria-label': t('apcard.files') },
+      files.map((path, index) => h('li', { key: index }, h('code', null, path))))
+  }
+
+  /** 卡片组件自身渲染失败时的兜底卡；保留官方详情和聊天节点的命令或文件信息。 */
+  function apBoundaryCard(props, pending, officialT) {
+    const reason = pending.displayReason === undefined ? pending.reason : apResolveText(props.app, pending.displayReason)
+    const detail = typeof props.renderSlot === 'function' && typeof pending.callId === 'string'
+      ? props.renderSlot('conversation.approval.detail', { callId: pending.callId }) : null
+    const command = props.chatRequest?.command ?? null
+    const files = apFileList(props.app.t, props.chatRequest?.files ?? [])
+    return h('div', { className: 'dwb-ap-root', 'data-approval-key': pending.key },
+      h('div', { className: 'dwb-ap-card' },
+        h('div', { className: 'dwb-ap-strip' }, h(ui.StateDot, { state: 'warning' }), officialT('waiting')),
+        h('div', { className: 'dwb-ap-body', 'data-approval-scroll': '', tabIndex: 0, role: 'group', 'aria-label': officialT('detail.aria') },
+          h('div', { className: 'dwb-ap-explain' }, h('div', { className: 'dwb-ap-title' },
+            apPermissionTitle(reason ?? officialT('escalation', { toolName: pending.toolName })))),
+          detail === null && command === null ? files : h('div', { className: 'dwb-ap-cmd' },
+            detail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, detail),
+            command === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, command), files)),
+        h('div', { className: 'dwb-ap-row' },
+          h(ApprovalActions, null,
+            h(ui.Button, { variant: 'outline', className: 'dwb-ap-reject', onClick: () => pending.answer('rejected') }, officialT('reject')),
+            h(ui.Button, { variant: 'outline', className: 'dwb-ap-session-placeholder', disabled: true, 'aria-hidden': true, tabIndex: -1 }, props.app.t('apcard.allowSession')),
+            h(ui.Button, { variant: 'primary', className: 'dwb-ap-allow-once', onClick: () => pending.answer('allowed-once') }, officialT('allowOnce'))))))
+  }
+
+  /** 这张卡对应请求的登记状态，并和宿主的读卡结果合并。 */
+  function apIntentState(card) {
+    const key = [card.sessionId, card.callId, card.approvalId].join('\u0000')
+    let state = apIntents.get(key)
+    if (state === undefined) {
+      state = { key, registered: false, seq: 0 }
+      apIntents.set(key, state)
+    }
+    state.registered ||= card.intentRegistered
+    state.seq = Math.max(state.seq, card.intentSeq)
+    return state
+  }
+
+  /** 官方待审批对象仍是这个会话当前的那一个，并且还能应答。 */
+  function apStillCurrent(app, pending) {
+    if (!pending.answerable) return false
+    const map = app.ctx.uiSession?.pendingInteractions?.getSnapshot?.()
+    if (map instanceof Map) return map.get(pending.sessionId) === pending
+    return app.ctx.uiSession?.sessionStatus?.getSnapshot?.()?.get?.(pending.sessionId)?.pendingInteraction === pending
+  }
+
+  /** 范围文字：命令前缀、安全参数和文件名用等宽字，其余照词典。 */
+  function apScopeText(t, line) {
+    const slots = ['prefix', 'args', 'name'].filter(slot => line[slot] !== undefined)
+    const params = line.n === undefined ? {} : { n: String(line.n) }
+    if (line.key.startsWith('apcard.scope.')) params.action = t('apcard.allowSession')
+    const markers = slots.map((slot, index) => {
+      const marker = `\u0000${index}\u0000`
+      params[slot] = marker
+      return { marker, value: line[slot] }
+    })
+    if (markers.length === 0) return t(line.key, Object.keys(params).length ? params : undefined)
+    const message = t(line.key, params)
+    const parts = []
+    let cursor = 0
+    for (const { marker, value } of markers) {
+      const at = message.indexOf(marker, cursor)
+      if (at < 0) continue
+      parts.push(message.slice(cursor, at))
+      if (Array.isArray(value)) {
+        // 优先在参数之间换行，保留每个选项开头的连字符。
+        value.forEach((arg, index) => {
+          if (index) parts.push(', ')
+          parts.push(h('code', { className: 'dwb-ap-arg' }, arg))
+        })
+      } else parts.push(h('code', null, value))
+      cursor = at + marker.length
+    }
+    parts.push(message.slice(cursor))
+    return h(Fragment, null, ...parts)
+  }
+
+  /** 文件清单的一行：操作、路径、增删行数（未知的不写）。 */
+  function apFileRow(t, file, index) {
+    const parts = [
+      file.added === null ? null : t('apcard.added', { n: String(file.added) }),
+      file.removed === null ? null : t('apcard.removed', { n: String(file.removed) }),
+    ].filter(Boolean)
+    const counts = parts.length === 0 ? null : parts.join(t('apcard.countSeparator'))
+    return h('li', { key: index },
+      h('span', null, t('apcard.op.' + file.operation)),
+      h('code', null, file.path),
+      counts === null ? null : h('span', { className: 'dwb-ap-count' }, (file.perMatch ? t('apcard.perMatch') + t('apcard.countSeparator') : '') + counts))
+  }
+
+  /**
+   * 接管后的审批卡。
+   * @param {{ app: object, pending: object, card: object, officialT: Function }} props 工作台上下文、官方待审批对象、卡片数据、官方词典。
+   * @returns {*} 卡片。
+   */
+  function ApprovalCardView({ app, pending, card, officialT, renderSlot, readState, chatRequest }) {
+    const t = app.t
+    const ready = card !== undefined && card !== null
+    const officialTitle = pending.displayReason === undefined ? pending.reason : apResolveText(app, pending.displayReason)
+    const requestCommand = card?.command ?? chatRequest?.command ?? null
+    const [note, setNote] = useState('')
+    const [busy, setBusy] = useState(false)
+    const [error, setError] = useState('')
+    const lock = useRef(false)
+    const active = useRef(true)
+    const composing = useRef(false)
+    const compositionEnded = useRef(false)
+    useEffect(() => {
+      active.current = true
+      return () => { active.current = false }
+    }, [])
+    const canSession = ready && card.sessionAllow.eligible === true
+    // 命令框随内容长高。看它相对正文滚动区的位置，提示本身放在滚动区外。
+    const commandBox = useRef(null)
+    const scrollBox = useRef(null)
+    const [commandClipped, setCommandClipped] = useState(false)
+    const checkCommand = useCallback(() => {
+      const command = commandBox.current?.getBoundingClientRect()
+      const body = scrollBox.current?.getBoundingClientRect()
+      setCommandClipped(!!(requestCommand && command && body &&
+        (command.top < body.top - 1 || command.bottom > body.bottom + 1)))
+    }, [requestCommand])
+    React.useLayoutEffect(() => {
+      checkCommand()
+      if (!requestCommand || !commandBox.current || typeof ResizeObserver !== 'function') return
+      const observer = new ResizeObserver(checkCommand)
+      observer.observe(scrollBox.current)
+      observer.observe(commandBox.current)
+      return () => observer.disconnect()
+    }, [checkCommand, card])
+    const choose = async choice => {
+      if (lock.current || !pending.answerable || (choice === 'session' && !canSession)) return
+      lock.current = true
+      setBusy(true)
+      setError('')
+      const outcome = choice === 'reject' ? 'rejected' : 'allowed-once'
+      const intent = ready ? apIntentState(card) : { key: undefined, registered: false, seq: 0 }
+      let failure = 'apcard.fail.answer', params
+      try {
+        if (approvalNeedsIntent({ choice, note, registered: intent.registered })) {
+          // 发送前就占用序号、记下登记过：超时、失败、卸载都不回退，之后的选择都要用更大的序号覆盖。
+          const seq = intent.seq + 1
+          intent.seq = seq
+          intent.registered = true
+          try {
+            await apPostIntent(approvalIntentBody(card, choice, note, seq))
+          } catch (e) {
+            if (intent.seq !== seq) return
+            failure = approvalIntentFailure(choice, e.code)
+            if (e.code === 'note-limit') params = { n: String(card.maxNoteChars) }
+            throw e
+          }
+          // 期间有了更新的选择（卡片重新挂载后又选了一次），这次的回包作废，不应答。
+          if (intent.seq !== seq) return
+          if (!apStillCurrent(app, pending)) {
+            failure = 'apcard.fail.changed'
+            throw new Error('changed')
+          }
+        }
+        await pending.answer(outcome)
+        apIntents.delete(intent.key)
+      } catch {
+        if (!active.current) return
+        setError(t(failure, params))
+        if (pending.answerable) {
+          lock.current = false
+          setBusy(false)
+        }
+      }
+    }
+    const keydown = event => {
+      if (event.defaultPrevented || !event.currentTarget.contains(document.activeElement)) return
+      const target = event.target
+      const choice = approvalKeyChoice({
+        key: event.key, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey,
+        repeat: event.repeat, keyCode: event.keyCode,
+        composing: composing.current || compositionEnded.current || event.nativeEvent?.isComposing === true,
+        inField: target.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]') != null,
+        onButton: target.closest?.('button, a[href], [role="button"]') != null,
+      })
+      if (choice === null) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (choice !== 'ignore') void choose(choice)
+    }
+    const title = !ready || card.title === null
+      ? officialTitle ?? officialT('escalation', { toolName: pending.toolName })
+      : apResolveText(app, card.title)
+    const explain = ready
+      ? approvalExplainLines(card)
+      : { titleFromModel: false, reason: null, facts: [], byModel: false }
+    const scope = ready ? approvalScopeLine(card) : null
+    const permission = ready ? approvalPermissionLine(card) : null
+    const officialDetail = typeof renderSlot === 'function' && typeof pending.callId === 'string'
+      ? renderSlot('conversation.approval.detail', { callId: pending.callId })
+      : null
+    const requestFiles = ready && card.files.length > 0
+      ? h('ul', { className: 'dwb-ap-files', 'aria-label': t('apcard.files') },
+        card.files.map((file, index) => apFileRow(t, file, index)))
+      : apFileList(t, chatRequest?.files ?? [])
+    const commandDetail = requestCommand !== null || officialDetail !== null
+      ? h(Fragment, null,
+        officialDetail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, officialDetail),
+        requestCommand === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, requestCommand),
+        requestFiles)
+      : requestFiles
+    const otherPending = ready ? card.otherPending : 0
+    return h('div', {
+      className: 'dwb-ap-root', 'data-approval-key': pending.key, 'data-read-state': readState, 'aria-busy': busy, onKeyDown: keydown,
+      onKeyUpCapture: () => { compositionEnded.current = false },
+      onCompositionStartCapture: () => { composing.current = true },
+      onCompositionEndCapture: () => { composing.current = false; compositionEnded.current = true },
+    },
+    h('div', { className: 'dwb-ap-card' },
+      h('div', { className: 'dwb-ap-strip' },
+        h(ui.StateDot, { state: busy ? 'ongoing' : 'warning' }),
+        officialT('waiting'),
+        commandClipped ? h('span', { className: 'dwb-ap-cmd-more' }, t('apcard.cmdMore')) : null,
+        otherPending > 0 ? h('span', { className: 'dwb-ap-more' }, t('apcard.more', { n: String(otherPending) })) : null),
+      h('div', { className: 'dwb-ap-body', ref: scrollBox, onScroll: checkCommand, 'data-approval-scroll': '', tabIndex: 0, role: 'group', 'aria-label': officialT('detail.aria') },
+        h('div', { className: 'dwb-ap-explain' },
+          h('div', { className: 'dwb-ap-title' }, explain.titleFromModel ? title : apPermissionTitle(title)),
+          explain.description ? h('p', { className: 'dwb-ap-reason' }, t('apcard.modelDescription', { description: explain.description })) : null,
+          explain.reason === null ? null : h('p', { className: 'dwb-ap-reason' }, explain.reason),
+          explain.facts.length === 0 ? null : h('dl', { className: 'dwb-ap-facts' },
+            ...explain.facts.flatMap(([key, value]) => [
+              h('dt', { key: key + '-k' }, t('apcard.fact.' + key)),
+              h('dd', { key: key + '-v' }, value),
+            ]))),
+        permission === null ? null : h('p', { className: 'dwb-ap-perm' },
+          t('apcard.perm', { mode: 'key' in permission ? t(permission.key) : permission.raw })),
+        commandDetail !== null ? h('div', { className: 'dwb-ap-cmd', ref: commandBox }, commandDetail) : null,
+        explain.byModel ? h('p', { className: 'dwb-ap-by' }, t('apcard.byModel')) : null,
+        ready ? h('label', { className: 'dwb-ap-note', 'data-filled': note.trim() !== '' },
+          h('span', { className: 'dwb-ap-note-icon', 'aria-hidden': true }, h(ui.IconEditOutlineRegular, { size: 12 })),
+          h('input', {
+            type: 'text', value: note, maxLength: card.maxNoteChars, disabled: busy,
+            placeholder: t('apcard.note.placeholder'), 'aria-label': t('apcard.note'),
+            onChange: event => setNote(event.target.value),
+          })) : null,
+        error ? h('p', { className: 'dwb-ap-error', role: 'alert' }, error) : null,
+        scope === null ? null : h('p', { className: 'dwb-ap-scope' }, apScopeText(t, scope))),
+      h('div', { className: 'dwb-ap-row' },
+        h(ApprovalActions, null,
+          h(ui.Button, { variant: 'outline', className: 'dwb-ap-reject', disabled: busy, onClick: () => { void choose('reject') } }, officialT('reject')),
+          canSession
+            ? h(ui.Button, { variant: 'outline', className: 'dwb-ap-session', disabled: busy, onClick: () => { void choose('session') } }, t('apcard.allowSession'))
+            : h(ui.Button, { variant: 'outline', className: 'dwb-ap-session dwb-ap-session-placeholder', disabled: true, 'aria-hidden': true, tabIndex: -1 }, t('apcard.allowSession')),
+          h(ui.Button, { variant: 'primary', className: 'dwb-ap-allow-once', disabled: busy, onClick: () => { void choose('once') } }, officialT('allowOnce'))))))
+  }
+
+  /**
+   * 读卡状态只填充内容；外层卡片和底部操作槽不随状态卸载。
+   * @param {object} props 链条目属性加 app、officialT。
+   * @returns {*} 卡片或 null。
+   */
+  function ApprovalTakeoverBody(props) {
+    const [, rerender] = useState(0)
+    const state = apCardState(props.matched, () => rerender(count => count + 1))
+    return h(ApprovalCardView, {
+      app: props.app,
+      pending: props.matched,
+      card: state.status === 'ready' ? state.card : undefined,
+      officialT: props.officialT,
+      renderSlot: props.renderSlot,
+      readState: state.status,
+      chatRequest: props.chatRequest,
+    })
+  }
+
+  /** 每次请求独立处理渲染错误，失败时仍能逐次应答。 */
+  function apBoundary() {
+    apBoundaryClass ??= class ApprovalCardBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { failed: false }
+      }
+      static getDerivedStateFromError() { return { failed: true } }
+      componentDidCatch(error) {
+        console.warn('[dsh-workbench]', error)
+      }
+      render() { return this.state.failed ? this.props.fallback() : this.props.children }
+    }
+    return apBoundaryClass
+  }
+
+  /**
+   * 链条目的组件：每条请求一个错误边界。
+   * @param {object} props 链条目属性（matched 是官方待审批对象）加 app。
+   * @returns {*} 卡片。
+   */
+  function ApprovalTakeover(props) {
+    const pending = props.matched
+    const officialT = props.app.ctx.locale.bind('approval')
+    const chatRequest = props.useChat(snapshot => apChatRequest(snapshot, pending.callId, pending.toolName))
+    const cardProps = { ...props, chatRequest }
+    const Boundary = apBoundary()
+    return h(Boundary, { key: pending.key, fallback: () => apBoundaryCard(cardProps, pending, officialT) },
+      h(ApprovalTakeoverBody, { ...cardProps, officialT }))
+  }
+
+  /**
+   * 链选择器：只接有 callId、能应答的官方工具审批。
+   * @param {{ pendingInteraction?: object }} owner 链的属性。
+   * @returns {object | null} 官方待审批对象；不接时 null。
+   */
+  function apSelect({ pendingInteraction: pending }) {
+    if (pending?.kind !== 'approval' || typeof pending.callId !== 'string' || pending.callId === '') return null
+    if (typeof pending.answer !== 'function' || typeof pending.sessionId !== 'string') return null
+    return pending
+  }
+
+  /**
+   * 挂上审批卡的接管。链不是预期的结构或缺少语言服务时不接管。
+   * @param {object} app 工作台客户端上下文。
+   * @returns {() => void} 撤销。
+   */
+  function applyApprovalCard(app) {
+    const { ctx } = app
+    const disposers = [mountModuleStyle(AP_CARD_STYLE_ID, AP_CARD_STYLE)]
+    const chain = ctx.slots.spec?.('conversation.composer')
+    if ((chain === undefined || chain?.kind === 'chain') && typeof ctx.locale?.bind === 'function') {
+      disposers.push(ctx.slots.inject('conversation.composer', () => ctx.slots.register(
+        { name: 'conversation.composer', priority: 0, select: apSelect },
+        props => h(ApprovalTakeover, { ...props, app }),
+      )))
+    }
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+
+  // ---- src/client/approval-rules-copy.js ----
+  /** 审批规则：人工应答与官方自动审查的边界保持明确。 */
+  const RULES_ZH = {
+    'rules.sandbox': '沙箱模式',
+    'rules.mode.read-only': '仅可查看',
+    'rules.mode.workspace-write': '工作区内修改',
+    'rules.mode.danger-full-access': '完全权限',
+    'rules.title': '审批规则',
+    'rules.guide': '管理同项目命令的人工询问规则',
+    'rules.limit': '符合规则的命令不再询问；已启用的自动审查照常进行。',
+    'rules.cancel': '取消',
+    'rules.refresh': '刷新',
+    'rules.cwd': '工作目录',
+    'rules.fixed': '固定参数',
+    'rules.optional': '允许的末尾参数',
+    'rules.noOptional': '不允许其他参数',
+    'rules.scope': '规则仅适用于此工作目录及其所属项目。程序、PATH 或沙箱模式改变后，需要重新审批。',
+    'rules.enabled': '已启用',
+    'rules.disabled': '已停用',
+    'rules.enable': '启用',
+    'rules.disable': '停用',
+    'rules.remove': '移除',
+    'rules.search': '搜索项目或命令',
+    'rules.empty': '还没有审批规则',
+    'rules.noMatch': '没有匹配的规则',
+    'rules.matches': '本次启动后已按规则允许 {n} 次',
+    'rules.loadingList': '正在读取审批规则…',
+    'rules.fail': '无法读取规则，请刷新重试。',
+    'rules.not-simple': '命令含复合语法、引号、展开或转义，继续使用普通审批。',
+    'rules.sensitive-arguments': '命令包含敏感参数，不保存为规则。',
+    'rules.unverified-executable':
+      '无法核实程序身份，或程序是脚本、内建命令或解释器，请使用普通审批。',
+    'rules.unverified-environment': '执行环境或 PATH 无法核实，请使用普通审批。',
+    'rules.unsupported-provider': '当前执行器不支持身份核验，请使用普通审批。',
+    'rules.unsupported-request': '后台或提权请求不使用审批规则。',
+    'rules.unsupported-call': '此调用不是独立的 bash 请求，不使用审批规则。',
+    'rules.check-busy': '正在核对其他命令，请刷新后重试。',
+    'rules.review-denied': '自动审查未放行，本次需要人工审批。',
+    'rules.protected-target': '涉及受保护的 DSH 数据或工作区文件夹，必须人工审批，不使用审批规则。',
+    'rules.never-policy': '当前审批策略不允许代答。',
+    'rules.request-ended': '原审批请求已结束。',
+    'rules.request-changed': '待审批请求已变化，请刷新后核对。',
+    'rules.source-changed': '程序、环境或工作目录已变化，请刷新后核对。',
+    'rules.state-changed': '规则已在其他位置更新，请刷新后重试。',
+    'rules.invalid-state': '规则文件损坏，已退回普通审批；请修复后刷新。',
+    'rules.state-limit': '规则超过配置限额，请先移除不用的规则。',
+    'rules.busy': '规则文件正在被写入，请稍后重试。',
+    'rules.audit-unavailable': '无法保存审计记录，已退回普通审批。',
+    'rules.write-failed': '保存失败，已保留填写的内容；本次未自动答复。',
+    'rules.invalid-options': '可选参数不符合当前请求，请刷新后核对。',
+    'rules.invalid-input': '请求参数无效，请刷新后重试。',
+  }
+  const RULES_EN = {
+    'rules.sandbox': 'Sandbox mode',
+    'rules.mode.read-only': 'Read only',
+    'rules.mode.workspace-write': 'Workspace write',
+    'rules.mode.danger-full-access': 'Full access',
+    'rules.title': 'Approval rules',
+    'rules.guide': 'Manage project command rules for human approval requests',
+    'rules.limit': 'Commands that match a rule are no longer asked about; enabled automatic review still runs.',
+    'rules.cancel': 'Cancel',
+    'rules.refresh': 'Refresh',
+    'rules.cwd': 'Working directory',
+    'rules.fixed': 'Fixed arguments',
+    'rules.optional': 'Allowed trailing options',
+    'rules.noOptional': 'No other arguments are allowed',
+    'rules.scope':
+      'This rule applies only in this working directory within its current project. Changes to the program, PATH or sandbox mode require new approval.',
+    'rules.enabled': 'Enabled',
+    'rules.disabled': 'Disabled',
+    'rules.enable': 'Enable',
+    'rules.disable': 'Turn off',
+    'rules.remove': 'Remove',
+    'rules.search': 'Search projects or commands',
+    'rules.empty': 'No approval rules yet',
+    'rules.noMatch': 'No matching rules',
+    'rules.matches': 'Allowed {n} times by rules since startup',
+    'rules.loadingList': 'Loading approval rules…',
+    'rules.fail': 'Unable to read rules. Refresh and try again.',
+    'rules.not-simple': 'Compound syntax, quotes, expansion or escapes require ordinary approval.',
+    'rules.sensitive-arguments': 'Commands with sensitive arguments are not saved as rules.',
+    'rules.unverified-executable':
+      'The program identity cannot be verified, or it is a script, builtin or interpreter. Use ordinary approval.',
+    'rules.unverified-environment':
+      'The environment or PATH cannot be verified. Use ordinary approval.',
+    'rules.unsupported-provider':
+      'This executor does not support identity verification. Use ordinary approval.',
+    'rules.unsupported-request': 'Background and privilege-escalation requests do not use rules.',
+    'rules.unsupported-call': 'This is not an independent bash call and does not use rules.',
+    'rules.check-busy': 'Other commands are being verified. Refresh and try again.',
+    'rules.review-denied':
+      'Automatic review did not allow this call. Manual approval is required.',
+    'rules.protected-target':
+      'This action affects protected DSH data or a workspace folder and requires manual approval; rules do not apply.',
+    'rules.never-policy': 'The current approval policy does not allow a rule answer.',
+    'rules.request-ended': 'The original approval request ended.',
+    'rules.request-changed': 'The pending request changed. Refresh and review it.',
+    'rules.source-changed':
+      'The program, environment or working directory changed. Refresh and review it.',
+    'rules.state-changed': 'Rules changed elsewhere. Refresh and try again.',
+    'rules.invalid-state':
+      'The rules file is invalid. Ordinary approval is used until it is repaired.',
+    'rules.state-limit': 'The configured rule limit was reached. Remove unused rules first.',
+    'rules.busy': 'Another writer is updating the rules. Try again shortly.',
+    'rules.audit-unavailable': 'The audit record could not be saved. Ordinary approval is used.',
+    'rules.write-failed':
+      'Save failed. The entered values are kept; this request was not answered automatically.',
+    'rules.invalid-options':
+      'The optional arguments do not match this request. Refresh and review them.',
+    'rules.invalid-input': 'Invalid request. Refresh and try again.',
+  }
+
+  // ---- src/client/approval-rules.js ----
+  /** “审批规则”页：审批说明的程度、当前会话内的允许、已保存的审批规则；审批卡本身在 approval-card.js。 */
+  const RULES_INJECT = ['uiSession', 'contextMenus', 'sidebarRight'],
+    RULES_PAGE = 'dsh-workbench-approval-rules',
+    RULES_KIND = 'wbrules'
+  const RULES_STYLE = `
+  .dwb-rules,.dwb-rules-dialog{color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5}.dwb-rules{height:100%;overflow:auto;padding:16px;box-sizing:border-box;container:rules/inline-size}.dwb-rules *,.dwb-rules-dialog *{box-sizing:border-box;min-width:0}.dwb-rules h2,.dwb-rules h3,.dwb-rules-dialog h3,.dwb-rules p,.dwb-rules-dialog p{margin:0}.dwb-rules h2,.dwb-rules h3,.dwb-rules-dialog h3{font-size:14px;font-weight:500}:where(.dwb-rules) button,:where(.dwb-rules) input:not([type=checkbox]),:where(.dwb-rules-dialog) button{font:inherit;color:inherit;background:var(--dsw-alias-settings-card-fill);border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);padding:4px 8px;min-height:28px}:where(.dwb-rules) button,:where(.dwb-rules-dialog) button{cursor:pointer}:where(.dwb-rules) button:disabled,:where(.dwb-rules-dialog) button:disabled{opacity:.5;cursor:default}.dwb-rules :focus-visible,.dwb-rules-dialog :focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}.dwb-rules-head{display:flex;align-items:center;gap:8px;margin-bottom:12px}.dwb-rules-head h2{flex:1}.dwb-rules-note{font-size:12px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;margin-block:10px!important}.dwb-rules-search{width:100%;margin:14px 0}.dwb-rules-row{padding:12px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);overflow-wrap:anywhere;cursor:context-menu}.dwb-rules-row[data-enabled=false]{color:var(--dsw-alias-label-secondary)}.dwb-rules-row header{display:flex;align-items:start;gap:12px;justify-content:space-between}.dwb-rules-row code,.dwb-rules-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;font-family:var(--ds-font-family-code)}
+  .dwb-rules-section{display:grid;gap:4px;padding-bottom:16px;margin-bottom:16px;border-bottom:.5px solid var(--dsw-alias-border-l2)}.dwb-rules-explain{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:16px}.dwb-rules-explain .dwb-rules-note{margin-block:2px 0!important}.dwb-rules-explain>[role=status]{grid-column:1/-1}.dwb-rules-allow{cursor:default}.dwb-rules-allow:last-of-type{border-bottom:0;padding-bottom:0}.dwb-rules-allow .dwb-rules-note{margin-block:4px 0!important}.dwb-rules-allow-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;flex:none}.dwb-rules-saved{margin-bottom:2px!important}
+  @container rules (max-width:420px){.dwb-rules-explain{grid-template-columns:1fr}.dwb-rules-row header{flex-wrap:wrap}}
+  .dwb-rules-dialog{display:grid;gap:8px;color:inherit;background:var(--dsw-alias-settings-card-fill);border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-xl);padding:18px;width:min(620px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto}.dwb-rules-dialog:not([open]){display:none}.dwb-rules-dialog::backdrop{background:var(--dsw-alias-bg-mask-1)}.dwb-rules-dialog pre{margin:0;max-height:160px;overflow:auto}.dwb-rules-dialog dl{display:grid;grid-template-columns:100px minmax(0,1fr);gap:8px;margin-block:8px}.dwb-rules-dialog dt{color:var(--dsw-alias-label-secondary)}.dwb-rules-dialog dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}.dwb-rules-actions{display:flex;justify-content:end;gap:8px;margin-top:8px;flex-wrap:wrap}.dwb-rules-dialog fieldset{border:0;padding:0;margin:4px 0}.dwb-rules-dialog label{display:flex;align-items:center;gap:8px;min-height:32px}
+  @media(max-width:500px){.dwb-rules-dialog dl{grid-template-columns:1fr;gap:4px}.dwb-rules-dialog dd{margin-bottom:8px}:where(.dwb-rules) input:not([type=checkbox]){font-size:16px}}
+  `
+  async function rulesRequest(action, body = {}, signal, method) {
+    const get = method === undefined ? ['list', 'sessions'].includes(action) : method === 'GET'
+    const query = get ? new URLSearchParams(Object.entries(body).filter(([, value]) => value !== undefined)) : null
+    const response = await fetch(
+      '/api/dsh-workbench.approval-rules.' + action + (query?.size ? '?' + query : ''),
+      {
+        method: get ? 'GET' : 'POST',
+        ...(get
+          ? {}
+          : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+        signal,
+      },
+    )
+    const value = await response.json()
+    if (!response.ok) throw new Error(value.error?.code ?? 'write-failed')
+    return value
+  }
+  function rulesError(t, code) {
+    return t(Object.hasOwn(RULES_ZH, 'rules.' + code) ? 'rules.' + code : 'rules.fail')
+  }
+  /** “审批说明”三档。保存时带上当前界面语言，宿主按它规定详细说明的行首。 */
+  function ApprovalExplainSetting({ app }) {
+    const { ctx, t } = app
+    const [level, setLevel] = useState(null)
+    const [busy, setBusy] = useState(false)
+    const [error, setError] = useState('')
+    useEffect(() => {
+      const abort = new AbortController()
+      void rulesRequest('explanation', {}, abort.signal, 'GET')
+        .then(value => { if (!abort.signal.aborted) setLevel(value.level) })
+        .catch(e => { if (!abort.signal.aborted) setError(rulesError(t, e.message)) })
+      return () => abort.abort()
+    }, [])
+    const change = async next => {
+      const before = level
+      setLevel(next)
+      setBusy(true)
+      setError('')
+      try {
+        const locale = String(ctx.locale?.getSnapshot?.()?.active ?? '').startsWith('zh') ? 'zh' : 'en'
+        setLevel((await rulesRequest('explanation', { level: next, locale }, undefined, 'POST')).level)
+      } catch (e) {
+        setLevel(before)
+        setError(rulesError(t, e.message))
+      } finally { setBusy(false) }
+    }
+    return h('section', { className: 'dwb-rules-section dwb-rules-explain' },
+      h('div', { className: 'dwb-rules-explain-text' },
+        h('h3', null, t('rules.explain.title')),
+        h('p', { className: 'dwb-rules-note' }, t('rules.explain.description'))),
+      level === null && !error ? h('p', { role: 'status', className: 'dwb-rules-note' }, t('rules.loadingList')) : null,
+      level === null ? null : h(ui.SegmentedControl, {
+        label: t('rules.explain.title'), value: level, disabled: busy,
+        options: ['off', 'brief', 'detailed'].map(value => ({ value, label: t('rules.explain.' + value) })),
+        onChange: value => { void change(value) },
+      }),
+      error ? h('p', { role: 'status', className: 'dwb-rules-note' }, error) : null)
+  }
+  /** 不能存为审批规则的几类，按固定顺序列一次；规则的其他原因归为“其他”。 */
+  function rulesPromoteIssueNote(t, rows) {
+    const kinds = new Set(rows.map(approvalPromoteIssue).filter(issue => issue !== null)
+      .map(issue => ['files', 'sandbox', 'session-inactive'].includes(issue) ? issue : 'other'))
+    const list = ['files', 'sandbox', 'session-inactive', 'other'].filter(kind => kinds.has(kind))
+    if (list.length === 0) return null
+    return t('rules.promoteIssue.lead', { list: list.map(kind => t('rules.promoteIssue.' + kind)).join(t('rules.promoteIssue.separator')) })
+  }
+  /** 会话内允许的一条：范围用等宽字写出来。 */
+  function rulesSessionScope(t, scope) {
+    const target = scope.target
+    if (target.kind === 'subcommand' || target.kind === 'exact') {
+      const { kind, ...params } = approvalCommandScope(target)
+      return apScopeText(t, { key: 'rules.session.' + kind, ...params })
+    }
+    return h(Fragment, null,
+      target.paths.length > 1 ? t('rules.session.files', { n: String(target.paths.length) }) : null,
+      ...target.paths.map((path, i) => h('span', { key: i, style: { display: 'block' } },
+        t('apcard.op.' + target.operations[i]), ' ', h('code', null, path))))
+  }
+  /** 把一条会话内允许存成审批规则：确认参数后走宿主 promote，校验和建规则时一样。 */
+  function RulesPromoteDialog({ app, entry, revision, ruleRevision, onClose, onSaved }) {
+    const t = app.t
+    const proposal = entry.proposal
+    const [options, setOptions] = useState(proposal.pattern.required)
+    const [busy, setBusy] = useState(false)
+    const [error, setError] = useState('')
+    const dialog = useRef(null)
+    useEffect(() => {
+      dialog.current?.showModal?.()
+      return () => { if (dialog.current?.open) dialog.current.close() }
+    }, [])
+    const save = async () => {
+      setBusy(true)
+      setError('')
+      try {
+        await rulesRequest('promote', { sessionId: entry.sessionId, id: entry.id, revision, ruleRevision, options })
+        onSaved()
+      } catch (e) {
+        setError(rulesError(t, e.message))
+        setBusy(false)
+      }
+    }
+    return h('dialog', {
+      ref: dialog, className: 'dwb-rules-dialog', 'aria-label': t('rules.promote.title'),
+      onKeyDown: e => e.stopPropagation(),
+      onCancel: e => { e.preventDefault(); onClose() },
+    },
+    h('h3', null, t('rules.promote.title')),
+    h('pre', null, proposal.command),
+    h('dl', null,
+      h('dt', null, t('rules.cwd')), h('dd', null, h('code', null, entry.scope.cwd)),
+      h('dt', null, t('rules.sandbox')), h('dd', null, t('rules.mode.' + entry.scope.sandboxMode)),
+      h('dt', null, t('rules.fixed')), h('dd', null, proposal.pattern.fixed.join(' '))),
+    h('fieldset', null,
+      h('legend', null, t('rules.optional')),
+      proposal.pattern.offered.length
+        ? proposal.pattern.offered.map(value => h(ui.Checkbox, {
+          key: value, label: value, checked: options.includes(value),
+          disabled: busy || proposal.pattern.required.includes(value),
+          onChange: checked => setOptions(old => checked ? [...old, value] : old.filter(v => v !== value)),
+        }))
+        : h('p', null, t('rules.noOptional'))),
+    h('p', { className: 'dwb-rules-note' }, t('rules.scope')),
+    error ? h('p', { role: 'status' }, error) : null,
+    h('div', { className: 'dwb-rules-actions' },
+      h('button', { type: 'button', onClick: onClose }, t('rules.cancel')),
+      h('button', { type: 'button', disabled: busy, onClick: () => { void save() } }, t('rules.promote.confirm'))))
+  }
+  /** 会话内允许的列表：当前会话排最前；能删除，能存为审批规则的给按钮，不能的写原因。 */
+  function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
+    const { ctx, t } = app
+    const [data, setData] = useState(null)
+    const [error, setError] = useState('')
+    const [busy, setBusy] = useState(false)
+    const [promoting, setPromoting] = useState(null)
+    const [revision, reload] = useState(0)
+    useEffect(() => {
+      const abort = new AbortController()
+      setError('')
+      void rulesRequest('sessions', {}, abort.signal)
+        .then(value => { if (!abort.signal.aborted) setData({ ...value, outer }) })
+        .catch(e => { if (!abort.signal.aborted) setError(rulesError(t, e.message)) })
+      return () => abort.abort()
+    }, [revision, outer])
+    const list = ctx.sessions?.list?.getSnapshot?.()
+    const currentId = mainViewSessionId(list?.byId)
+    const forget = async entry => {
+      setBusy(true)
+      setError('')
+      try {
+        await rulesRequest('forget', { sessionId: entry.sessionId, id: entry.id, revision: data.revision })
+      } catch (e) {
+        setError(rulesError(t, e.message))
+      } finally {
+        setBusy(false)
+        reload(n => n + 1)
+      }
+    }
+    const rows = data ? approvalSessionRows(data.entries, currentId) : []
+    const issueNote = rulesPromoteIssueNote(t, rows)
+    return h('section', { className: 'dwb-rules-section' },
+      h('h3', null, t('rules.session.title')),
+      issueNote === null ? null : h('p', { className: 'dwb-rules-note dwb-rules-issues' }, issueNote),
+      error ? h('p', { role: 'status', className: 'dwb-rules-note' }, error) : null,
+      !data ? (error ? null : h('p', { role: 'status', className: 'dwb-rules-note' }, t('rules.loadingList')))
+        : rows.length === 0 ? h('p', { className: 'dwb-rules-note' }, t('rules.session.empty'))
+          : rows.map(entry => {
+            const issue = approvalPromoteIssue(entry)
+            const title = entry.sessionId === currentId ? t('rules.session.current')
+              : list?.byId?.[entry.sessionId]?.displayTitle || entry.sessionId
+            return h('article', { key: entry.sessionId + '/' + entry.id, className: 'dwb-rules-row dwb-rules-allow' },
+              h('header', null,
+                h('span', { className: 'dwb-rules-allow-scope' }, rulesSessionScope(t, entry.scope)),
+                h('span', { className: 'dwb-rules-allow-actions' },
+                  issue === null ? h('button', { type: 'button', disabled: busy || data.outer !== outer, onClick: () => {
+                    // 只确认打开对话框时看见的许可和规则版本，刷新后也不替换。
+                    setPromoting({ entry, revision: data.revision, ruleRevision: data.ruleRevision })
+                  } }, t('rules.promote.open')) : null,
+                  h('button', { type: 'button', disabled: busy, onClick: () => { void forget(entry) } }, t('rules.session.forget')))),
+              entry.scope.cwd ? h('p', { className: 'dwb-rules-note' },
+                h('code', null, entry.scope.cwd), ' · ', t('rules.mode.' + entry.scope.sandboxMode)) : null,
+              h('p', { className: 'dwb-rules-note' }, [entry.scope.toolName, title, t('rules.session.allowedAt', { time: workbenchClock(entry.createdAt, app.clock) })].join(' · ')))
+          }),
+      promoting ? h(RulesPromoteDialog, {
+        app, ...promoting,
+        onClose: () => setPromoting(null),
+        onSaved: () => { setPromoting(null); onPromoted() },
+      }) : null)
+  }
+  function ApprovalRulesPanel({ app, close }) {
+    const { ctx, t } = app,
+      [data, setData] = useState(null),
+      [error, setError] = useState(''),
+      [busy, setBusy] = useState(false),
+      [query, setQuery] = useState(''),
+      [revision, reload] = useState(0),
+      [changes, refreshSessions] = useState(0)
+    const reading = useRef(null)
+    // 同一页会同时挂多份（插件页的配置页和设置页），菜单登记和打开菜单按份区分。
+    const owner = RULES_PAGE + '-' + React.useId()
+    useEffect(() => {
+      const abort = new AbortController()
+      reading.current = abort
+      setError('')
+      void rulesRequest('list', {}, abort.signal)
+        .then((value) => {
+          if (!abort.signal.aborted) setData(value)
+        })
+        .catch((e) => {
+          if (!abort.signal.aborted) setError(rulesError(t, e.message))
+        })
+      return () => abort.abort()
+    }, [revision])
+    const change = async (id, action) => {
+      reading.current?.abort()
+      setBusy(true)
+      setError('')
+      try {
+        setData(await rulesRequest('change', { id, action, revision: data.revision }))
+        refreshSessions(n => n + 1)
+      } catch (e) {
+        setError(rulesError(t, e.message))
+      } finally {
+        setBusy(false)
+      }
+    }
+    useEffect(
+      () =>
+        ctx.contextMenus.register({
+          id: owner,
+          target: 'workbench-approval-rule',
+          order: 100,
+          resolve: (target) => {
+            if (target.owner !== owner) return []
+            const { id } = target
+            const rule = data?.rules.find((r) => r.id === id)
+            return rule
+              ? [
+                  {
+                    id: 'toggle',
+                    label: t(rule.enabled ? 'rules.disable' : 'rules.enable'),
+                    icon: { key: rule.enabled ? 'dwb-rules-disable' : 'dwb-rules-enable' },
+                    disabled: busy,
+                    run: () => change(id, rule.enabled ? 'disable' : 'enable'),
+                  },
+                  {
+                    id: 'remove',
+                    label: t('rules.remove'),
+                    icon: { key: 'dwb-rules-remove' },
+                    disabled: busy,
+                    run: () => change(id, 'remove'),
+                  },
+                ]
+              : []
+          },
+        }),
+      [data, busy, owner],
+    )
+    const menu = (event, id) => {
+      if (
+        event.type === 'keydown' &&
+        event.key !== 'ContextMenu' &&
+        !(event.shiftKey && event.key === 'F10')
+      )
+        return
+      event.preventDefault()
+      event.stopPropagation()
+      event.currentTarget.focus({ preventScroll: true })
+      const r = event.currentTarget.getBoundingClientRect()
+      ctx.contextMenus.open(
+        { kind: 'workbench-approval-rule', value: { id, owner } },
+        {
+          x: event.type === 'keydown' ? r.left : event.clientX,
+          y: event.type === 'keydown' ? r.bottom : event.clientY,
+        },
+      )
+    }
+    const rows =
+      data?.rules.filter((r) =>
+        [r.projectPath, r.cwd, r.executable, ...r.pattern.fixed, ...r.pattern.optional]
+          .join(' ')
+          .toLowerCase()
+          .includes(query.trim().toLowerCase()),
+      ) ?? []
+    return h(
+      'div',
+      { className: 'dwb-rules' },
+      h(
+        'header',
+        { className: 'dwb-rules-head' },
+        h(ui.IconShieldOutlineRegular, { size: 16 }),
+        h('h2', null, t('rules.title')),
+        h('button', { disabled: busy, onClick: () => reload((n) => n + 1) }, t('rules.refresh')),
+      ),
+      h(ApprovalExplainSetting, { app }),
+      h(ApprovalSessionAllows, { app, revision: revision + changes, onPromoted: () => reload((n) => n + 1) }),
+      h('h3', { className: 'dwb-rules-saved' }, t('rules.saved')),
+      h('p', { className: 'dwb-rules-note' }, t('rules.limit')),
+      error || data?.error ? h('p', { role: 'status' }, error || rulesError(t, data.error)) : null,
+      data?.lastIssue ? h('p', { role: 'status' }, rulesError(t, data.lastIssue)) : null,
+      h('input', {
+        className: 'dwb-rules-search',
+        type: 'search',
+        value: query,
+        onChange: (e) => setQuery(e.target.value),
+        placeholder: t('rules.search'),
+        'aria-label': t('rules.search'),
+      }),
+      !data
+        ? h('p', { role: 'status' }, t('rules.loadingList'))
+        : h(
+            Fragment,
+            null,
+            h('p', { className: 'dwb-rules-note' }, t('rules.matches', { n: data.matches })),
+            rows.length
+              ? rows.map((r) =>
+                  h(
+                    'article',
+                    {
+                      key: r.id,
+                      className: 'dwb-rules-row',
+                      tabIndex: 0,
+                      'data-enabled': r.enabled,
+                      onContextMenu: (e) => menu(e, r.id),
+                      onKeyDown: (e) => menu(e, r.id),
+                    },
+                    h(
+                      'header',
+                      null,
+                      h('code', null, [r.executable, ...r.pattern.fixed].join(' ')),
+                      h('span', null, t(r.enabled ? 'rules.enabled' : 'rules.disabled')),
+                    ),
+                    h('p', { className: 'dwb-rules-note' }, r.projectPath),
+                    h(
+                      'p',
+                      { className: 'dwb-rules-note' },
+                      t('rules.sandbox') + ' · ' + t('rules.mode.' + r.sandboxMode),
+                    ),
+                    h('p', { className: 'dwb-rules-note' }, t('rules.cwd') + ' · ' + r.cwd),
+                    h(
+                      'p',
+                      { className: 'dwb-rules-note' },
+                      r.pattern.optional.length
+                        ? t('rules.optional') + ' · ' + r.pattern.optional.join(' ')
+                        : t('rules.noOptional'),
+                    ),
+                  ),
+                )
+              : h('p', null, t(query ? 'rules.noMatch' : 'rules.empty')),
+          ),
+    )
+  }
+  function applyApprovalRules(app) {
+    const { ctx, t } = app,
+      disposers = [],
+      keep = (d) => disposers.push(d)
+    keep(mountModuleStyle(RULES_PAGE, RULES_STYLE))
+    keep(applyApprovalCard(app))
+    keep(
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          {
+            name: 'settings.section',
+            id: RULES_PAGE,
+            order: 40,
+            label: () => t('rules.title'),
+            locale: PACKAGE_NAME,
+          },
+          (props) => h(ApprovalRulesPanel, { ...props, app }),
+        ),
+      ),
+    )
+    keep(
+      ctx.slots.inject('settings.section.icon', () =>
+        ctx.slots.register({ name: 'settings.section.icon', id: RULES_PAGE }, (props) =>
+          h(ui.IconShieldOutlineRegular, props),
+        ),
+      ),
+    )
+    keep(
+      ctx.slots.inject('contextMenu.icon', function* () {
+        yield ctx.slots.register({ name: 'contextMenu.icon', key: 'dwb-rules-enable' }, (props) =>
+          h(ui.IconCheckOutlineRegular, props),
+        )
+        yield ctx.slots.register({ name: 'contextMenu.icon', key: 'dwb-rules-disable' }, (props) =>
+          h(ui.IconCloseOutlineRegular, props),
+        )
+        yield ctx.slots.register({ name: 'contextMenu.icon', key: 'dwb-rules-remove' }, (props) =>
+          h(ui.IconTrashOutlineRegular, props),
+        )
+      }),
+    )
+    keep(
+      ctx.sidebarRightTabs.register({
+        id: RULES_PAGE,
+        kind: RULES_KIND,
+        title: () => t('rules.title'),
+        guide: [
+          {
+            id: 'approval-rules',
+            order: 59,
+            title: () => t('rules.title'),
+            description: () => t('rules.guide'),
+            icon: (props) => h(ui.IconShieldOutlineRegular, props),
+          },
+        ],
+      }),
+    )
+    keep(
+      ctx.slots.inject('sidebar.right.pane.tab', () =>
+        ctx.slots.register(
+          { name: 'sidebar.right.pane.tab', key: RULES_PAGE, locale: PACKAGE_NAME },
+          (props) => h(ApprovalRulesPanel, { ...props, app }),
+        ),
+      ),
+    )
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+
+  defineFeature('approval-rules', { inject: RULES_INJECT, zh: { ...RULES_ZH, ...APCARD_ZH }, en: { ...RULES_EN, ...APCARD_EN }, mount: applyApprovalRules })
 
   // ---- src/client/mcp-copy.js ----
   /** MCP 可见性和观测区间文案，不给插件状态冒充连接状态。 */
@@ -1468,7 +2880,7 @@ window.__ModuleLoader__.load({
             id: MCP_PAGE,
             order: 30,
             label: () => t('mcp.title'),
-            locale: 'dsh-guard-desk',
+            locale: PACKAGE_NAME,
           },
           (props) => h(McpPanel, { ...props, app }),
         ),
@@ -1516,7 +2928,7 @@ window.__ModuleLoader__.load({
     keep(
       ctx.slots.inject('sidebar.right.pane.tab', () =>
         ctx.slots.register(
-          { name: 'sidebar.right.pane.tab', key: MCP_PAGE, locale: 'dsh-guard-desk' },
+          { name: 'sidebar.right.pane.tab', key: MCP_PAGE, locale: PACKAGE_NAME },
           (props) => h(McpPanel, { ...props, app }),
         ),
       ),
@@ -1526,1504 +2938,54 @@ window.__ModuleLoader__.load({
     }
   }
 
-  // ---- src/client/approval-card-copy.js ----
-  /** 审批卡（feat#364）和“审批规则”页新增部分的界面文字。官方已有的词（等待审批、拒绝、允许一次、标题模板）取官方 approval 词典，不在这里重复。 */
-  const APCARD_ZH = {
-    'apcard.more': '另有 {n} 条审批',
-    'apcard.allowSession': '当前会话内允许',
-    'apcard.scope.exact': '选择“{action}”后，执行完全相同的命令时不再询问。',
-    'apcard.scope.safe': '选择“{action}”后，执行 {prefix} 时不再询问。可不带参数，也可仅使用 {args}。',
-    'apcard.scope.script': '选择“{action}”后，执行 {prefix} 时不再询问。脚本内容更改后仍然有效。',
-    'apcard.scope.file': '选择“{action}”后，对文件 {name} 重复相同操作时不再询问。',
-    'apcard.scope.files': '选择“{action}”后，对以上 {n} 个文件重复相同操作时不再询问。',
-    'apcard.only.protected-target': '受保护的位置只能逐次允许',
-    'apcard.only.destructive': '删除或强制覆盖的命令只能逐次允许',
-    'apcard.only.elevated-command': '完全权限请求只有清单中的 gh 查看类命令可以在本会话内允许。',
-    'apcard.only.review-denied': '官方自动审核已拒绝此请求，只能逐次处理',
-    'apcard.note': '补充说明',
-    'apcard.note.placeholder': '补充说明（可选）',
-    'apcard.perm': '请求的权限：{mode}',
-    'apcard.perm.danger-full-access': '完全权限，不受沙箱限制',
-    'apcard.perm.workspace-write': '工作区内修改',
-    'apcard.perm.read-only': '仅可查看',
-    'apcard.cmdMore': '命令未完全显示，可滚动查看',
-    'apcard.byModel': '说明由模型填写，实际执行的是以上命令。',
-    'apcard.fact.changes': '改动范围',
-    'apcard.fact.undo': '能否撤销',
-    'apcard.fact.ifRejected': '拒绝以后',
-    'apcard.files': '文件清单',
-    'apcard.op.read': '读取',
-    'apcard.op.write': '写入',
-    'apcard.op.add': '创建',
-    'apcard.op.edit': '编辑',
-    'apcard.op.delete': '删除',
-    'apcard.op.move': '移动',
-    'apcard.perMatch': '每处替换',
-    'apcard.added': '新增 {n} 行',
-    'apcard.removed': '删除 {n} 行',
-    'apcard.countSeparator': '，',
-    'apcard.fail.note': '补充说明未送达，本次未应答。请重试，或清空补充说明后再选择。',
-    'apcard.fail.session': '未能登记当前会话内允许，本次未应答。可以重试，或改选“允许一次”。',
-    'apcard.fail.noteLimit': '补充说明超过 {n} 个字符，请缩短后重试。',
-    'apcard.fail.changed': '审批请求已变化，本次未应答。',
-    'apcard.fail.answer': '应答未送达，请重试。',
-    'rules.saved': '已保存的审批规则',
-    'rules.explain.title': '审批说明',
-    'rules.explain.description': '请求审批时，由模型用日常语言说明要做什么和原因。对所有会话生效。',
-    'rules.explain.off': '关闭',
-    'rules.explain.brief': '简短',
-    'rules.explain.detailed': '详细',
-    'rules.session.title': '当前会话内的允许',
-    'rules.session.empty': '还没有当前会话内的允许',
-    'rules.session.current': '当前会话',
-    'rules.session.exact': '{prefix}（仅限完全相同的命令）',
-    'rules.session.safe': '{prefix}（可选参数仅限 {args}）',
-    'rules.session.script': '{prefix}（仅限完全相同的命令，脚本内容更改后仍然有效）',
-    'rules.session.files': '{n} 个文件',
-    'rules.session.allowedAt': '{time} 允许',
-    'rules.session.forget': '删除',
-    'rules.promote.open': '存为审批规则',
-    'rules.promote.title': '存为审批规则',
-    'rules.promote.confirm': '保存',
-    'rules.promoteIssue.lead': '以下几类不能存为审批规则：{list}。',
-    'rules.promoteIssue.separator': '、',
-    'rules.promoteIssue.files': '文件操作',
-    'rules.promoteIssue.sandbox': '指定了沙箱权限的命令',
-    'rules.promoteIssue.session-inactive': '原会话未运行时的命令',
-    'rules.promoteIssue.other': '其他无法核验的命令',
+  defineFeature('mcp', { inject: MCP_INJECT, zh: MCP_ZH, en: MCP_EN, mount: applyMcp })
+
+  // ---- src/client/memory.js ----
+  /** 项目记忆工具行使用原生 DisclosureRow，展开查看项目路径和记忆正文或失败原因。 */
+
+  const MEMORY_ZH = {
+    'memory.read': '读取项目记忆', 'memory.write': '写入项目记忆',
+    'memory.empty': '还没有项目记忆', 'memory.size': '{bytes} 字节', 'memory.failed': '无法完成项目记忆操作',
+  }
+  const MEMORY_EN = {
+    'memory.read': 'Read project memory', 'memory.write': 'Write project memory',
+    'memory.empty': 'No project memory yet', 'memory.size': '{bytes} bytes', 'memory.failed': 'Could not complete the project memory operation',
   }
 
-  /** 英文界面文字，键和 APCARD_ZH 一一对应。 */
-  const APCARD_EN = {
-    'apcard.more': '{n} more approvals waiting',
-    'apcard.allowSession': 'Allow in this session',
-    'apcard.scope.exact': 'If you select “{action}”, DSH won’t ask again for this exact command.',
-    'apcard.scope.safe': 'If you select “{action}”, DSH won’t ask again for {prefix} with no arguments or any combination of {args}.',
-    'apcard.scope.script': 'If you select “{action}”, DSH won’t ask again for {prefix}, even if the script contents change.',
-    'apcard.scope.file': 'If you select “{action}”, DSH won’t ask again for the same operation on {name}.',
-    'apcard.scope.files': 'If you select “{action}”, DSH won’t ask again for the same operations on the {n} files above.',
-    'apcard.only.protected-target': 'Protected locations can only be allowed one call at a time',
-    'apcard.only.destructive': 'Commands that delete or force-overwrite can only be allowed one call at a time',
-    'apcard.only.elevated-command': 'With full access, only listed gh read-only commands can be allowed in this session.',
-    'apcard.only.review-denied': 'Official automatic review rejected this request. It can only be handled one call at a time',
-    'apcard.note': 'Note',
-    'apcard.note.placeholder': 'Add a note (optional)',
-    'apcard.perm': 'Requested permission: {mode}',
-    'apcard.perm.danger-full-access': 'Full access, not limited by the sandbox',
-    'apcard.perm.workspace-write': 'Workspace Write',
-    'apcard.perm.read-only': 'Read Only',
-    'apcard.cmdMore': 'The command is not fully shown. Scroll to see the rest.',
-    'apcard.byModel': 'The model wrote this explanation. The command above is what runs.',
-    'apcard.fact.changes': 'Affects',
-    'apcard.fact.undo': 'Reversible',
-    'apcard.fact.ifRejected': 'If rejected',
-    'apcard.files': 'File list',
-    'apcard.op.read': 'Read',
-    'apcard.op.write': 'Write',
-    'apcard.op.add': 'Create',
-    'apcard.op.edit': 'Edit',
-    'apcard.op.delete': 'Delete',
-    'apcard.op.move': 'Move',
-    'apcard.perMatch': 'Per replacement',
-    'apcard.added': '{n} lines added',
-    'apcard.removed': '{n} lines removed',
-    'apcard.countSeparator': ', ',
-    'apcard.fail.note': 'The note was not delivered and this request was not answered. Retry, or clear the note and choose again.',
-    'apcard.fail.session': 'Allow in this session could not be registered and this request was not answered. Retry, or choose Allow once.',
-    'apcard.fail.noteLimit': 'The note is longer than {n} characters. Shorten it and retry.',
-    'apcard.fail.changed': 'The approval request changed. This request was not answered.',
-    'apcard.fail.answer': 'The answer was not delivered. Retry.',
-    'rules.saved': 'Saved approval rules',
-    'rules.explain.title': 'Approval explanations',
-    'rules.explain.description': 'When asking for approval, the model explains in everyday language what it will do and why. Applies to all sessions.',
-    'rules.explain.off': 'Off',
-    'rules.explain.brief': 'Brief',
-    'rules.explain.detailed': 'Detailed',
-    'rules.session.title': 'Allowed in sessions',
-    'rules.session.empty': 'Nothing is allowed for a session yet',
-    'rules.session.current': 'Current session',
-    'rules.session.exact': '{prefix} (this exact command only)',
-    'rules.session.safe': '{prefix} with no arguments or any combination of {args}',
-    'rules.session.script': '{prefix} (this exact command only, even if the script contents change)',
-    'rules.session.files': '{n} files',
-    'rules.session.allowedAt': 'allowed {time}',
-    'rules.session.forget': 'Delete',
-    'rules.promote.open': 'Save as approval rule',
-    'rules.promote.title': 'Save as approval rule',
-    'rules.promote.confirm': 'Save',
-    'rules.promoteIssue.lead': 'These cannot be saved as approval rules: {list}.',
-    'rules.promoteIssue.separator': ', ',
-    'rules.promoteIssue.files': 'file operations',
-    'rules.promoteIssue.sandbox': 'commands that request sandbox permissions',
-    'rules.promoteIssue.session-inactive': 'commands whose session is not running',
-    'rules.promoteIssue.other': 'other commands that cannot be verified',
-  }
-
-  // ---- src/client/approval-card-model.js ----
-  /**
-   * 审批卡（feat#364）的纯函数：认读宿主 approval-rules.card 的返回、算范围文字和说明行、判断按键、拼登记意图的请求体，
-   * 以及“审批规则”页里会话内允许的排序和不能转存的原因。字段认不出就返回 null，由调用方退回官方卡片。
-   * 顶层名字都带 approval 前缀：客户端各模块拼进同一个作用域。
-   */
-
-  const APPROVAL_FILE_OPERATIONS = new Set(['read', 'write', 'add', 'edit', 'delete', 'move'])
-  const APPROVAL_GUARD_KINDS = new Set(['dsh-data', 'workspace-root', 'unverified', 'protected'])
-  const APPROVAL_LEVELS = new Set(['off', 'brief', 'detailed'])
-
-  const approvalIsText = value => typeof value === 'string'
-  const approvalIsTextOrNull = value => value === null || typeof value === 'string'
-  const approvalIsCount = value => Number.isSafeInteger(value) && value >= 0
-  const approvalIsObject = value => typeof value === 'object' && value !== null && !Array.isArray(value)
-
-  /** 官方的语言字典（`{ en, zh, … }`，值都是字符串，至少有 en）。 */
-  function approvalIsLocalized(value) {
-    return approvalIsObject(value) && approvalIsText(value.en) && Object.values(value).every(approvalIsText)
-  }
-
-  /**
-   * 会话内允许的范围（宿主 Scope.target）。
-   * @param {unknown} target 宿主给的 target。
-   * @returns {boolean} 三种形状之一且字段齐全。
-   */
-  function approvalTargetKnown(target) {
-    if (!approvalIsObject(target)) return false
-    if (target.kind === 'subcommand') {
-      return Array.isArray(target.prefix) && target.prefix.length > 0 && target.prefix.every(part => approvalIsText(part) && part !== '') &&
-        (target.safeArgs === undefined || (Array.isArray(target.safeArgs) &&
-          target.safeArgs.every(approvalIsText) && new Set(target.safeArgs).size === target.safeArgs.length))
+  /** 两个工具共用一行结构，正文按纯文本显示，不执行记忆里的 HTML。 */
+  function MemoryToolRow({ phase, block, writing, t }) {
+    const [open, setOpen] = useState(false)
+    const preparing = phase === 'preparing' || block === undefined || !('kind' in block)
+    const meta = block?.meta
+    const details = (block?.content ?? []).map(item => item.type === 'text' ? item.text : JSON.stringify(item)).join('\n')
+    const failed = block?.isError === true
+    let memoryText = details
+    if (!failed && details) {
+      // 旧日志或工具失败可能不是本行的 JSON 结果；这种情况下保留原文。
+      try { const result = JSON.parse(details); if (typeof result.content === 'string') memoryText = result.content } catch { /* 保留非 JSON 的日志结果。 */ }
     }
-    if (target.kind === 'exact') return approvalIsText(target.command) && target.command !== ''
-    if (target.kind === 'files') {
-      return Array.isArray(target.paths) && target.paths.length > 0 && target.paths.every(approvalIsText) &&
-        Array.isArray(target.operations) && target.operations.length === target.paths.length
-    }
-    return false
+    const title = t(writing ? 'memory.write' : 'memory.read')
+    const summary = failed ? t('memory.failed') : meta?.exists === false ? t('memory.empty') : meta ? t('memory.size', { bytes: meta.bytes }) : ''
+    return h('div', { 'data-tool': writing ? 'memory_write' : 'memory_view', 'data-state': preparing ? 'running' : failed ? 'error' : 'ok' },
+      h(ui.DisclosureRow, {
+        title, icon: h(failed ? ui.IconWarningOutlineRegular : writing ? ui.IconSaveOutlineRegular : ui.IconSearchOutlineRegular, { size: 14 }),
+        open, expandable: !preparing && details !== '', expandOnRowClick: true,
+        running: preparing, onToggle: () => setOpen(value => !value),
+        collapsedContent: toolRowSummary(summary, { error: failed }),
+      }, h('div', null,
+        meta?.project ? h('p', { style: { overflowWrap: 'anywhere', fontSize: 12 } }, meta.project) : null,
+        h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 12 } }, memoryText || t('memory.empty')))))
   }
 
-  function approvalFileKnown(file) {
-    return approvalIsObject(file) && approvalIsText(file.path) && APPROVAL_FILE_OPERATIONS.has(file.operation) &&
-      (file.added === null || approvalIsCount(file.added)) && (file.removed === null || approvalIsCount(file.removed)) &&
-      (file.perMatch === undefined || typeof file.perMatch === 'boolean')
+  /** 注册两个工具名的呈现；关闭功能行撤销两个槽位。 */
+  function applyMemory({ ctx, t }) {
+    const disposers = [false, true].map(writing => ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+      name: 'tool.call.toolview', key: writing ? 'memory_write' : 'memory_view', locale: PACKAGE_NAME,
+    }, props => h(MemoryToolRow, { ...props, writing, t }))), 'workbench memory tool row'))
+    return () => { for (const dispose of disposers.reverse()) dispose() }
   }
 
-  function approvalExplanationKnown(value) {
-    if (value === null) return true
-    if (!approvalIsObject(value) || !approvalIsTextOrNull(value.description) || !approvalIsTextOrNull(value.reason)) return false
-    return ['changes', 'undo', 'ifRejected'].every(key => value[key] === undefined || approvalIsText(value[key]))
-  }
-
-  /**
-   * 认读 GET approval-rules.card 的返回。只认宿主接口清单里的字段；多出的字段不看，缺的或类型不对就整张不认。
-   * @param {unknown} data 响应体。
-   * @param {{ sessionId: string, callId: string }} ids 这张卡所属的会话和调用；宿主回的编号对不上也不认。
-   * @returns {object | null} 原样的卡片数据；认不出时 null。
-   */
-  function approvalCardOf(data, ids) {
-    if (!approvalIsObject(data)) return null
-    if (data.sessionId !== ids.sessionId || data.callId !== ids.callId) return null
-    if (!approvalIsText(data.approvalId) || data.approvalId === '' || !approvalIsText(data.toolName)) return null
-    if (!approvalIsCount(data.otherPending) || !Number.isSafeInteger(data.maxNoteChars) || data.maxNoteChars <= 0) return null
-    if (!(data.title === null || approvalIsText(data.title) || approvalIsLocalized(data.title))) return null
-    if (!approvalIsTextOrNull(data.command) || !Array.isArray(data.files) || !data.files.every(approvalFileKnown)) return null
-    if (!(data.guard === null || (approvalIsObject(data.guard) && APPROVAL_GUARD_KINDS.has(data.guard.kind)))) return null
-    if (typeof data.destructive !== 'boolean' || !APPROVAL_LEVELS.has(data.level)) return null
-    if (typeof data.intentRegistered !== 'boolean' || !approvalIsCount(data.intentSeq)) return null
-    if (!approvalExplanationKnown(data.explanation)) return null
-    const allow = data.sessionAllow
-    if (!approvalIsObject(allow) || typeof allow.eligible !== 'boolean' || !approvalIsTextOrNull(allow.reason)) return null
-    if (allow.eligible && !(approvalIsObject(allow.scope) && approvalTargetKnown(allow.scope.target))) return null
-    return data
-  }
-
-  /**
-   * 路径的最后一段，用于范围文字里的文件名。
-   * @param {string} path 路径。
-   * @returns {string} 文件名；路径以分隔符结尾时取前一段。
-   */
-  function approvalFileName(path) {
-    const trimmed = path.replace(/[/\\]+$/, '')
-    return trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1) || path
-  }
-
-  /** 审批卡和规则页用同一份命令范围。只有宿主明确列出的参数可以增减。 */
-  function approvalCommandScope(target) {
-    if (target.kind === 'exact') return { kind: 'exact', prefix: target.command }
-    const prefix = target.prefix.join(' ')
-    if (target.safeArgs?.length) return { kind: 'safe', prefix, args: target.safeArgs }
-    const script = ['npm', 'pnpm', 'yarn'].includes(target.prefix[0]) && ['test', 'run'].includes(target.prefix[1])
-    return { kind: script ? 'script' : 'exact', prefix }
-  }
-
-  /**
-   * 范围文字要写什么（不含措辞）。
-   * @param {object} card approvalCardOf 认过的卡片。
-   * @returns {{ key: string, prefix?: string, args?: string[], name?: string, n?: number } | null} 词典键和要填的值；不写字时 null。
-   */
-  function approvalScopeLine(card) {
-    const { eligible, reason, scope } = card.sessionAllow
-    if (!eligible) {
-      return ['protected-target', 'destructive', 'elevated-command', 'review-denied'].includes(reason)
-        ? { key: 'apcard.only.' + reason } : null
-    }
-    const target = scope.target
-    if (target.kind !== 'files') {
-      const { kind, ...params } = approvalCommandScope(target)
-      return kind === 'exact' ? { key: 'apcard.scope.exact' } : { key: 'apcard.scope.' + kind, ...params }
-    }
-    return target.paths.length === 1
-      ? { key: 'apcard.scope.file', name: approvalFileName(target.paths[0]) }
-      : { key: 'apcard.scope.files', n: target.paths.length }
-  }
-
-  /**
-   * 卡片正文里说明的部分。关闭时什么都不加；简短加原因一行；详细再加三行事实，缺了的不占位。
-   * @param {object} card approvalCardOf 认过的卡片。
-   * @returns {{ titleFromModel: boolean, reason: string | null, facts: Array<[string, string]>, byModel: boolean }}
-   *   titleFromModel 表示标题取的是模型写的 description；byModel 表示卡片上出现了模型写的文字。
-   */
-  function approvalExplainLines(card) {
-    const explanation = card.level === 'off' ? null : card.explanation
-    if (explanation === null) return { titleFromModel: false, reason: null, facts: [], byModel: false }
-    const filled = value => approvalIsText(value) && value.trim() !== ''
-    const titleFromModel = card.guard === null && filled(explanation.description) && card.title === explanation.description
-    const reason = filled(explanation.reason) ? explanation.reason : null
-    // 标题退回官方取值时，里面已经带着模型写的全部理由，不再重复。
-    const titles = approvalIsObject(card.title) ? Object.values(card.title) : [card.title]
-    if (!titleFromModel && card.guard === null && reason !== null && titles.some(text => approvalIsText(text) && text.includes(reason)))
-      return { titleFromModel, reason: null, facts: [], byModel: true }
-    const facts = card.level === 'detailed'
-      ? ['changes', 'undo', 'ifRejected'].filter(key => filled(explanation[key])).map(key => [key, explanation[key]])
-      : []
-    return { titleFromModel, reason, facts, byModel: titleFromModel || reason !== null || facts.length > 0 }
-  }
-
-  const APPROVAL_PERMISSION_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access'])
-
-  /**
-   * 说明打开时由工作台写的“请求的权限”。说明会替换官方标题，官方标题里写着的权限就看不到了，所以另写一行。
-   * 关闭档、没有请求权限、请求的和当前模式相同（没有放宽）时不写；认不出的值写原文。
-   * @param {object} card approvalCardOf 认过的卡片。
-   * @returns {{ key: string } | { raw: string } | null} 档位名的词典键，或原文；不写时 null。
-   */
-  function approvalPermissionLine(card) {
-    const requested = card.sandboxPermissions
-    if (card.level === 'off' || typeof requested !== 'string' || requested === '') return null
-    if (requested === card.sessionAllow.scope?.sandboxMode) return null
-    return APPROVAL_PERMISSION_MODES.has(requested) ? { key: 'apcard.perm.' + requested } : { raw: requested }
-  }
-
-  /**
-   * 卡片上的按键对应哪个选择。照官方审批卡：焦点在输入框、按钮上的 Enter、带 Ctrl/⌘/⌥ 的组合、按住重复、输入法正在选字都不算。
-   * Shift+Enter 不归审批卡处理，保留输入框的换行行为。
-   * @param {{ key: string, shiftKey?: boolean, ctrlKey?: boolean, metaKey?: boolean, altKey?: boolean, repeat?: boolean,
-   *   composing?: boolean, keyCode?: number, inField?: boolean, onButton?: boolean }} key 按键和焦点所在。
-   * @returns {'once' | 'reject' | 'ignore' | null} null 表示不归卡片处理（不拦截）；ignore 表示归卡片但这次不应答。
-   */
-  function approvalKeyChoice(key) {
-    if (key.inField) return null
-    if (key.key !== 'Enter' && key.key !== 'Escape') return null
-    if (key.key === 'Enter' && key.onButton) return null
-    if (key.ctrlKey || key.metaKey || key.altKey) return null
-    if (key.shiftKey) return null
-    if (key.repeat || key.composing || key.keyCode === 229) return 'ignore'
-    if (key.key === 'Escape') return 'reject'
-    return 'once'
-  }
-
-  /**
-   * 应答前要不要先登记意图：选了会话内允许、填了补充说明，或者这张卡登记过（要用 false 加空串覆盖）。
-   * @param {{ choice: 'once' | 'session' | 'reject', note: string, registered: boolean }} input 选择、补充说明和是否登记过。
-   * @returns {boolean} 要先调 intent。
-   */
-  function approvalNeedsIntent({ choice, note, registered }) {
-    return choice === 'session' || note.trim() !== '' || registered
-  }
-
-  /**
-   * POST approval-rules.intent 的请求体。补充说明只有空白时按没填写，发空串；有正文时原样发。
-   * @param {object} card approvalCardOf 认过的卡片。
-   * @param {'once' | 'session' | 'reject'} choice 选择。
-   * @param {string} note 补充说明原文。
-   * @param {number} intentSeq 这次登记的序号，比这条请求发出过的和宿主见过的都大。
-   * @returns {{ sessionId: string, callId: string, approvalId: string, intentSeq: number, allowSession: boolean, note: string }} 请求体。
-   */
-  function approvalIntentBody(card, choice, note, intentSeq) {
-    return {
-      sessionId: card.sessionId, callId: card.callId, approvalId: card.approvalId, intentSeq,
-      allowSession: choice === 'session', note: note.trim() === '' ? '' : note,
-    }
-  }
-
-  /**
-   * 登记失败时卡片上写哪句。
-   * @param {'once' | 'session' | 'reject'} choice 选择。
-   * @param {string | undefined} code 宿主的错误代码。
-   * @returns {string} 词典键。
-   */
-  function approvalIntentFailure(choice, code) {
-    if (code === 'note-limit') return 'apcard.fail.noteLimit'
-    if (code === 'request-ended' || code === 'request-changed') return 'apcard.fail.changed'
-    return choice === 'session' ? 'apcard.fail.session' : 'apcard.fail.note'
-  }
-
-  /**
-   * “审批规则”页的会话内允许：当前会话排最前，同一会话里新的在前。
-   * @param {Array<{ sessionId: string, createdAt: number }>} entries 宿主 sessions 列表的 entries。
-   * @param {string | undefined} currentId 当前打开的会话。
-   * @returns {Array<object>} 排好的新数组。
-   */
-  function approvalSessionRows(entries, currentId) {
-    return [...entries].sort((a, b) => {
-      const ac = a.sessionId === currentId, bc = b.sessionId === currentId
-      if (ac !== bc) return ac ? -1 : 1
-      return b.createdAt - a.createdAt
-    })
-  }
-
-  /**
-   * 一条会话内允许不能存为审批规则的原因。宿主的 promotionIssue 对文件操作和放宽沙箱权限都给 unsupported-call，
-   * 这里按范围分开写，用户看得懂为什么。
-   * @param {{ proposal: object | null, promotionIssue: string | null, scope: object }} entry 会话内允许的一条。
-   * @returns {string | null} 原因代码；能存时 null。
-   */
-  function approvalPromoteIssue(entry) {
-    if (entry.proposal) return null
-    if (entry.scope?.target?.kind === 'files') return 'files'
-    if (entry.scope?.sandboxPermissions != null) return 'sandbox'
-    return entry.promotionIssue ?? 'unsupported-call'
-  }
-
-  // ---- src/client/approval-card.js ----
-  /**
-   * 审批卡（feat#364）：在 conversation.composer 链上以优先级 0 接管官方的工具审批（官方在 1，电脑操控授权在 -1 先走）。
-   * 卡片的边框、状态条、标题、按钮照官方 ApprovalCard，另加“当前会话内允许”、补充说明一行、等待数量和审批说明。
-   *
-   * 每条审批从请求出现起只画一张工作台卡。官方标题和请求对应的命令或文件目标先出现；数据到达后在固定内容区
-   * 补充说明、范围和按钮资格，底部按钮槽的位置保持不变。官方详情 slot 可用时优先显示，读卡失败、超时或 409 时仍可逐次应答。
-   * 没有 callId 的请求不接管。
-   *
-   * 应答照宿主回报的接入顺序：选会话内允许、填了补充说明、或这张卡登记过意图时，先 POST intent，成功后核对
-   * 官方待审批对象仍是这一个且还能应答，再用它的 answer 应答；登记失败只在卡片上写明，不替用户改选。
-   * 其余情况直接走官方应答。正式决定由官方产生，宿主只在官方结果和登记一致时保存会话内允许。
-   *
-   * 顶层名字都带 ap 前缀：客户端各模块拼进同一个作用域。
-   */
-
-  const AP_CARD_STYLE_ID = 'dsh-workbench-approval-card'
-  /** 读卡接口的等待上限；超过后继续显示工作台卡的逐次应答内容。 */
-  const AP_CARD_READ_TIMEOUT_MS = 5000
-  /** 登记意图的等待上限；超过就按登记失败处理，按钮恢复可用。 */
-  const AP_CARD_INTENT_TIMEOUT_MS = 10000
-
-  /** 照官方 ApprovalPanel.module.css 的取值；类名用 dwb-ap- 前缀。 */
-  const AP_CARD_STYLE = `
-  .dwb-ap-root{display:flex;flex-direction:column;align-items:center;padding:8px calc(var(--dsh-composer-side-clearance, 0px) + 16px) 12px}
-  .dwb-ap-card{container-type:inline-size;display:flex;flex-direction:column;max-height:60vh;overflow:hidden;width:100%;max-width:var(--dsh-chat-content-width);border:1px solid var(--dsw-alias-state-warn-secondary);border-radius:var(--dsw-radius-xl);background:var(--dsw-specific-input-major);box-shadow:var(--dsw-shadow-lv2);box-sizing:border-box;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}
-  .dwb-ap-card *{box-sizing:border-box;min-width:0}
-  .dwb-ap-strip{display:flex;flex:none;align-items:center;gap:8px;min-height:38px;padding:10px 16px;background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-state-warn-primary);font-size:13px;line-height:18px}
-  .dwb-ap-more{margin-left:auto;font-variant-numeric:tabular-nums}
-  .dwb-ap-body{display:flex;flex:0 1 auto;min-height:0;max-height:calc(60vh - 108px);flex-direction:column;gap:6px;overflow-y:auto;padding:12px 16px 0;overscroll-behavior:contain}
-  .dwb-ap-explain{display:flex;flex-direction:column;gap:6px;flex:none}
-  .dwb-ap-perm{margin:0;color:var(--dsw-alias-state-warn-primary);font-size:13px;line-height:20px;overflow-wrap:anywhere}
-  .dwb-ap-title{color:var(--dsw-alias-label-primary);font-size:15px;font-weight:500;line-height:24px;overflow-wrap:anywhere;white-space:pre-wrap}
-  .dwb-ap-reason{margin:0;color:var(--dsw-alias-label-secondary);font-size:14px;line-height:22px;overflow-wrap:anywhere;white-space:pre-wrap}
-  .dwb-ap-facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;margin:4px 0 2px;font-size:13px;line-height:20px}
-  .dwb-ap-facts dt{color:var(--dsw-alias-label-tertiary);white-space:nowrap}
-  .dwb-ap-facts dd{margin:0;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;white-space:pre-wrap}
-  .dwb-ap-cmd{flex:none;color:var(--dsw-alias-label-tertiary);font-family:var(--ds-font-family-code);font-size:13px;line-height:20px;word-break:break-all;white-space:pre-wrap;direction:ltr;unicode-bidi:isolate}
-  .dwb-ap-command-fallback{display:block;direction:ltr;unicode-bidi:isolate}
-  .dwb-ap-cmd:has(.dwb-ap-official-detail:not(:empty)) .dwb-ap-command-fallback{display:none}
-  .dwb-ap-files{flex:none;list-style:none;margin:0;padding:0;display:grid;gap:2px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary)}
-  .dwb-ap-files li{display:flex;flex-wrap:wrap;gap:0 8px}
-  .dwb-ap-files code{font-family:var(--ds-font-family-code);word-break:break-all;color:var(--dsw-alias-label-secondary)}
-  .dwb-ap-files .dwb-ap-count{font-variant-numeric:tabular-nums}
-  .dwb-ap-cmd-more{margin:-2px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}
-  .dwb-ap-by{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
-  .dwb-ap-note{display:flex;flex:none;align-items:flex-start;gap:8px;margin:8px 8px 0;min-height:40px;padding:8px 12px 8px 8px;border:.5px solid transparent;border-radius:var(--dsw-radius-md)}
-  .dwb-ap-note[data-filled=true],.dwb-ap-note:focus-within{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l2)}
-  .dwb-ap-note-icon{display:grid;flex:0 0 20px;place-items:center;width:20px;height:20px;margin-top:2px;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}
-  .dwb-ap-note input{flex:1;min-width:0;padding:0;border:0;outline:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:24px}
-  .dwb-ap-note input::placeholder{color:var(--dsw-alias-label-caption)}
-  .dwb-ap-error{margin:8px 16px 0;color:var(--dsw-alias-state-error-primary);font-size:13px;line-height:20px;overflow-wrap:anywhere}
-  .dwb-ap-row{display:grid;flex:none;grid-template-columns:minmax(0,1fr);align-items:center;gap:8px;min-height:68px;padding:8px 16px}
-  .dwb-ap-scope{margin:0;color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:20px;overflow-wrap:anywhere}
-  .dwb-ap-scope code{font-family:var(--ds-font-family-code);color:var(--dsw-alias-label-secondary)}
-  .dwb-ap-arg{display:inline-block;max-width:100%}
-  .dwb-ap-actions{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:8px;width:100%}
-  .dwb-ap-actions>button{flex:none;white-space:nowrap;width:max-content}
-  .dwb-ap-actions[data-centered]{display:grid;grid-template-columns:minmax(0,1fr) max-content minmax(0,1fr)}
-  .dwb-ap-reject{justify-self:end}
-  .dwb-ap-session{justify-self:center}
-  .dwb-ap-session-placeholder{visibility:hidden;pointer-events:none}
-  .dwb-ap-allow-once{justify-self:start}
-  .dwb-ap-reject{font-variant-numeric:tabular-nums}
-  @media (hover:hover){.dwb-ap-reject:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger);color:var(--dsw-alias-state-error-primary);--dsh-button-outline-color:transparent}}
-  @container (max-width:320px){.dwb-ap-row{padding-inline:4px}.dwb-ap-actions{column-gap:2px}.dwb-ap-actions .dwb-ap-reject,.dwb-ap-actions .dwb-ap-session,.dwb-ap-actions .dwb-ap-allow-once{padding-inline:4px;font-size:11px}}
-  `
-
-  /** 两侧都留得下较宽的按钮时，保持会话许可按钮居中。空间不足时按按钮原宽排版、换行。 */
-  function ApprovalActions({ children }) {
-    const ref = useRef(null)
-    React.useLayoutEffect(() => {
-      if (!window.ResizeObserver) return
-      const row = ref.current
-      const buttons = [...row.children]
-      const align = () => {
-        const [left, middle, right] = buttons.map(button => button.getBoundingClientRect().width)
-        const gap = parseFloat(getComputedStyle(row).columnGap)
-        row.toggleAttribute('data-centered', middle + 2 * (Math.max(left, right) + gap) <= row.getBoundingClientRect().width)
-      }
-      align()
-      const observer = new ResizeObserver(align)
-      observer.observe(row)
-      for (const button of buttons) observer.observe(button)
-      return () => observer.disconnect()
-    }, [])
-    return h('div', { className: 'dwb-ap-actions', ref }, children)
-  }
-
-  /** 各官方待审批对象的读卡状态：pending → { status: 'loading' | 'ready' | 'fallback', card?, promise? }。 */
-  const apCardStates = new WeakMap()
-  /**
-   * 各条审批请求的登记状态：`会话\0调用\0审批编号` → { registered, seq }。放在模块级，卡片卸载再挂载（切换会话）
-   * 也不丢；读卡时和宿主的 intentRegistered、intentSeq 合并（取或、取大），迟到的读卡结果不会把它调低。
-   * 应答以后删除。页面刷新后靠宿主的读卡结果。
-   */
-  const apIntents = new Map()
-  /** 最近一次退回官方卡片的原因代码，排查用。 */
-  let apLastFallback = null
-  let apBoundaryClass = null
-
-  /**
-   * 给请求加等待上限。页面里的 fetch 不一定响应 AbortSignal，所以另用计时器结束等待，同时尽量中止请求。
-   * @param {(signal: AbortSignal) => Promise<T>} run 发请求。
-   * @param {number} ms 上限。
-   * @param {string} code 超时时错误的 code。
-   * @returns {Promise<T>} 请求的结果。
-   * @template T
-   */
-  function apWithTimeout(run, ms, code) {
-    const abort = new AbortController()
-    let timer
-    const expired = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        const error = new Error(code)
-        error.code = code
-        reject(error)
-        abort.abort()
-      }, ms)
-    })
-    return Promise.race([run(abort.signal), expired]).finally(() => clearTimeout(timer))
-  }
-
-  /**
-   * 读一张卡。超时、非 200、字段认不出都算失败。
-   * @param {{ sessionId: string, callId: string }} ids 会话和调用编号。
-   * @returns {Promise<object>} approvalCardOf 认过的卡片。
-   */
-  function apReadCard(ids) {
-    return apWithTimeout(async signal => {
-      const response = await fetch('/api/dsh-workbench.approval-rules.card?' + new URLSearchParams(ids), { signal })
-      if (!response.ok) throw new Error('card-' + response.status)
-      const card = approvalCardOf(await response.json(), ids)
-      if (card === null) throw new Error('card-shape')
-      return card
-    }, AP_CARD_READ_TIMEOUT_MS, 'card-timeout')
-  }
-
-  /**
-   * 登记补充说明和会话内允许的意图。
-   * @param {object} body approvalIntentBody 拼好的请求体。
-   * @returns {Promise<void>} 宿主回 registered: true 才算成功；失败时 error.code 是宿主的错误代码。
-   */
-  function apPostIntent(body) {
-    return apWithTimeout(async signal => {
-      const response = await fetch('/api/dsh-workbench.approval-rules.intent', {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
-      })
-      let value = null
-      try { value = await response.json() } catch { value = null }
-      if (!response.ok || value?.registered !== true) {
-        const error = new Error('intent')
-        error.code = value?.error?.code
-        throw error
-      }
-    }, AP_CARD_INTENT_TIMEOUT_MS, 'intent-timeout')
-  }
-
-  /**
-   * 这张卡的读卡状态；第一次问到时开始读，读完通知 onChange。
-   * @param {object} pending 官方待审批对象。
-   * @param {() => void} onChange 状态变了时调用。
-   * @returns {{ status: string, card?: object }} 当前状态。
-   */
-  function apCardState(pending, onChange) {
-    let state = apCardStates.get(pending)
-    if (state === undefined) {
-      state = { status: 'loading' }
-      apCardStates.set(pending, state)
-      state.promise = apReadCard({ sessionId: pending.sessionId, callId: pending.callId }).then(card => {
-        apCardStates.set(pending, { status: 'ready', card })
-      }, error => {
-        apLastFallback = error?.message ?? 'card-read'
-        apCardStates.set(pending, { status: 'fallback' })
-      })
-    }
-    if (state.status === 'loading') void state.promise.then(onChange)
-    return state
-  }
-
-  /** 官方词典里的文字；语言字典按当前界面语言取，缺项用 en。 */
-  function apResolveText(app, value) {
-    if (typeof value === 'string') return value
-    const resolve = app.ctx.locale?.resolveText
-    if (typeof resolve === 'function') return resolve.call(app.ctx.locale, value)
-    const active = String(app.ctx.locale?.getSnapshot?.()?.active ?? 'en').slice(0, 2)
-    return value[active] ?? value.en
-  }
-
-  /** DSH 已在权限提示后加了冒号。只在显示首行时省去紧跟的原因标签，四行说明仍用原文解析。 */
-  function apPermissionTitle(title) {
-    return title.replace(/^([^\r\n]*?(?:权限：|permissions: ))(?:原因：|Reason:)[ \t]*(?=\S)/, '$1')
-  }
-
-  function apRequestArgs(pending) {
-    const raw = pending.toolArgs ?? pending.arguments ?? pending.rawInput
-    if (typeof raw === 'string') {
-      try {
-        const parsed = JSON.parse(raw)
-        return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed : undefined
-      } catch {
-        return undefined
-      }
-    }
-    return typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? raw : undefined
-  }
-
-  function apRequestCommand(pending) {
-    const args = apRequestArgs(pending)
-    for (const value of [pending.commandLine, pending.command, args?.command, args?.cmd, args?.CommandLine, args?.text]) {
-      if (typeof value === 'string' && value.trim() !== '') return value
-    }
-    const argv = args?.argv
-    return Array.isArray(argv) && argv.length > 0 && argv.every(value => typeof value === 'string')
-      ? JSON.stringify(argv) : null
-  }
-
-  function apRequestFiles(pending) {
-    const args = apRequestArgs(pending)
-    const candidates = [
-      ...(Array.isArray(pending.files) ? pending.files : []),
-      ...(Array.isArray(args?.files) ? args.files : []),
-      args?.file_path, args?.path, args?.target_file, args?.TargetFile, args?.AbsolutePath,
-    ]
-    return [...new Set(candidates.map(value => {
-      if (typeof value === 'string') return value
-      if (typeof value?.path === 'string') return value.path
-      if (typeof value?.file_path === 'string') return value.file_path
-      return null
-    }).filter(value => typeof value === 'string' && value.trim() !== ''))]
-  }
-
-  /** 自定义 composer 没有官方详情 slot 的子槽权限时，按相同 callId 找原始工具请求。 */
-  function apChatRequest(snapshot, callId) {
-    if (typeof callId !== 'string' || typeof snapshot?.nodes?.values !== 'function') return null
-    for (const node of snapshot.nodes.values()) {
-      const call = node.kind === 'tool-call' ? node.data?.root : undefined
-      if (call === undefined || call === null || typeof call !== 'object' || call.callId !== callId || 'kind' in call) continue
-      if (typeof call.argsRaw !== 'string') continue
-      try {
-        const args = JSON.parse(call.argsRaw)
-        if (typeof args !== 'object' || args === null || Array.isArray(args)) continue
-        const command = apRequestCommand({ toolArgs: args })
-        const files = apRequestFiles({ files: args.files, toolArgs: args })
-        if (command !== null || files.length > 0) return { command, files }
-      } catch {
-        continue
-      }
-    }
-    return null
-  }
-
-  function apFileList(t, files) {
-    if (files.length === 0) return null
-    return h('ul', { className: 'dwb-ap-files', 'aria-label': t('apcard.files') },
-      files.map((path, index) => h('li', { key: index }, h('code', null, path))))
-  }
-
-  function apRequestFileList(t, pending) {
-    return apFileList(t, apRequestFiles(pending))
-  }
-
-  /** 卡片组件自身渲染失败时的兜底卡；保留官方详情和请求自带的命令或文件信息。 */
-  function apBoundaryCard(props, pending, officialT) {
-    const reason = pending.displayReason === undefined ? pending.reason : apResolveText(props.app, pending.displayReason)
-    const detail = typeof props.renderSlot === 'function' && typeof pending.callId === 'string'
-      ? props.renderSlot('conversation.approval.detail', { callId: pending.callId }) : null
-    const command = apRequestCommand(pending) ?? props.chatRequest?.command ?? null
-    const requestFiles = apRequestFiles(pending)
-    const files = requestFiles.length > 0
-      ? apFileList(props.app.t, requestFiles)
-      : apFileList(props.app.t, props.chatRequest?.files ?? [])
-    return h('div', { className: 'dwb-ap-root', 'data-approval-key': pending.key },
-      h('div', { className: 'dwb-ap-card' },
-        h('div', { className: 'dwb-ap-strip' }, h(ui.StateDot, { state: 'warning' }), officialT('waiting')),
-        h('div', { className: 'dwb-ap-body', 'data-approval-scroll': '', tabIndex: 0, role: 'group', 'aria-label': officialT('detail.aria') },
-          h('div', { className: 'dwb-ap-explain' }, h('div', { className: 'dwb-ap-title' },
-            apPermissionTitle(reason ?? officialT('escalation', { toolName: pending.toolName })))),
-          detail === null && command === null ? files : h('div', { className: 'dwb-ap-cmd' },
-            detail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, detail),
-            command === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, command))),
-        h('div', { className: 'dwb-ap-row' },
-          h(ApprovalActions, null,
-            h(ui.Button, { variant: 'outline', className: 'dwb-ap-reject', onClick: () => pending.answer('rejected') }, officialT('reject')),
-            h(ui.Button, { variant: 'outline', className: 'dwb-ap-session-placeholder', disabled: true, 'aria-hidden': true, tabIndex: -1 }, props.app.t('apcard.allowSession')),
-            h(ui.Button, { variant: 'primary', className: 'dwb-ap-allow-once', onClick: () => pending.answer('allowed-once') }, officialT('allowOnce'))))))
-  }
-
-  /** 这张卡对应请求的登记状态，并和宿主的读卡结果合并。 */
-  function apIntentState(card) {
-    const key = [card.sessionId, card.callId, card.approvalId].join('\u0000')
-    let state = apIntents.get(key)
-    if (state === undefined) {
-      state = { key, registered: false, seq: 0 }
-      apIntents.set(key, state)
-    }
-    state.registered ||= card.intentRegistered
-    state.seq = Math.max(state.seq, card.intentSeq)
-    return state
-  }
-
-  /** 官方待审批对象仍是这个会话当前的那一个，并且还能应答。 */
-  function apStillCurrent(app, pending) {
-    if (!pending.answerable) return false
-    const map = app.ctx.uiSession?.pendingInteractions?.getSnapshot?.()
-    if (map instanceof Map) return map.get(pending.sessionId) === pending
-    return app.ctx.uiSession?.sessionStatus?.getSnapshot?.()?.get?.(pending.sessionId)?.pendingInteraction === pending
-  }
-
-  /** 范围文字：命令前缀、安全参数和文件名用等宽字，其余照词典。 */
-  function apScopeText(t, line) {
-    const slots = ['prefix', 'args', 'name'].filter(slot => line[slot] !== undefined)
-    const params = line.n === undefined ? {} : { n: String(line.n) }
-    if (line.key.startsWith('apcard.scope.')) params.action = t('apcard.allowSession')
-    const markers = slots.map((slot, index) => {
-      const marker = `\u0000${index}\u0000`
-      params[slot] = marker
-      return { marker, value: line[slot] }
-    })
-    if (markers.length === 0) return t(line.key, Object.keys(params).length ? params : undefined)
-    const message = t(line.key, params)
-    const parts = []
-    let cursor = 0
-    for (const { marker, value } of markers) {
-      const at = message.indexOf(marker, cursor)
-      if (at < 0) continue
-      parts.push(message.slice(cursor, at))
-      if (Array.isArray(value)) {
-        // 优先在参数之间换行，保留每个选项开头的连字符。
-        value.forEach((arg, index) => {
-          if (index) parts.push(', ')
-          parts.push(h('code', { className: 'dwb-ap-arg' }, arg))
-        })
-      } else parts.push(h('code', null, value))
-      cursor = at + marker.length
-    }
-    parts.push(message.slice(cursor))
-    return h(Fragment, null, ...parts)
-  }
-
-  /** 文件清单的一行：操作、路径、增删行数（未知的不写）。 */
-  function apFileRow(t, file, index) {
-    const parts = [
-      file.added === null ? null : t('apcard.added', { n: String(file.added) }),
-      file.removed === null ? null : t('apcard.removed', { n: String(file.removed) }),
-    ].filter(Boolean)
-    const counts = parts.length === 0 ? null : parts.join(t('apcard.countSeparator'))
-    return h('li', { key: index },
-      h('span', null, t('apcard.op.' + file.operation)),
-      h('code', null, file.path),
-      counts === null ? null : h('span', { className: 'dwb-ap-count' }, (file.perMatch ? t('apcard.perMatch') + t('apcard.countSeparator') : '') + counts))
-  }
-
-  /**
-   * 接管后的审批卡。
-   * @param {{ app: object, pending: object, card: object, officialT: Function }} props 工作台上下文、官方待审批对象、卡片数据、官方词典。
-   * @returns {*} 卡片。
-   */
-  function ApprovalCardView({ app, pending, card, officialT, renderSlot, readState, chatRequest }) {
-    const t = app.t
-    const ready = card !== undefined && card !== null
-    const officialTitle = pending.displayReason === undefined ? pending.reason : apResolveText(app, pending.displayReason)
-    const requestCommand = apRequestCommand(pending)
-      ?? chatRequest?.command
-      ?? (ready && typeof card.command === 'string' && card.command.length > 0 ? card.command : null)
-    const [note, setNote] = useState('')
-    const [busy, setBusy] = useState(false)
-    const [error, setError] = useState('')
-    const lock = useRef(false)
-    const active = useRef(true)
-    const composing = useRef(false)
-    const compositionEnded = useRef(false)
-    useEffect(() => {
-      active.current = true
-      return () => { active.current = false }
-    }, [])
-    const canSession = ready && card.sessionAllow.eligible === true
-    // 命令和文件完整展开；内容过长时由卡片正文整体滚动。
-    const commandBox = useRef(null)
-    const [commandClipped, setCommandClipped] = useState(false)
-    useEffect(() => {
-      const node = commandBox.current
-      if (!node) { setCommandClipped(false); return }
-      const check = () => setCommandClipped(node.scrollHeight > node.clientHeight + 1)
-      check()
-      if (typeof ResizeObserver !== 'function') return
-      const observer = new ResizeObserver(check)
-      observer.observe(node)
-      return () => observer.disconnect()
-    }, [requestCommand])
-    const choose = async choice => {
-      if (lock.current || !pending.answerable || (choice === 'session' && !canSession)) return
-      lock.current = true
-      setBusy(true)
-      setError('')
-      const outcome = choice === 'reject' ? 'rejected' : 'allowed-once'
-      const intent = ready ? apIntentState(card) : { key: undefined, registered: false, seq: 0 }
-      let failure = 'apcard.fail.answer', params
-      try {
-        if (approvalNeedsIntent({ choice, note, registered: intent.registered })) {
-          // 发送前就占用序号、记下登记过：超时、失败、卸载都不回退，之后的选择都要用更大的序号覆盖。
-          const seq = intent.seq + 1
-          intent.seq = seq
-          intent.registered = true
-          try {
-            await apPostIntent(approvalIntentBody(card, choice, note, seq))
-          } catch (e) {
-            if (intent.seq !== seq) return
-            failure = approvalIntentFailure(choice, e.code)
-            if (e.code === 'note-limit') params = { n: String(card.maxNoteChars) }
-            throw e
-          }
-          // 期间有了更新的选择（卡片重新挂载后又选了一次），这次的回包作废，不应答。
-          if (intent.seq !== seq) return
-          if (!apStillCurrent(app, pending)) {
-            failure = 'apcard.fail.changed'
-            throw new Error('changed')
-          }
-        }
-        await pending.answer(outcome)
-        apIntents.delete(intent.key)
-      } catch {
-        if (!active.current) return
-        setError(t(failure, params))
-        if (pending.answerable) {
-          lock.current = false
-          setBusy(false)
-        }
-      }
-    }
-    const keydown = event => {
-      if (event.defaultPrevented || !event.currentTarget.contains(document.activeElement)) return
-      const target = event.target
-      const choice = approvalKeyChoice({
-        key: event.key, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey,
-        repeat: event.repeat, keyCode: event.keyCode,
-        composing: composing.current || compositionEnded.current || event.nativeEvent?.isComposing === true,
-        inField: target.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]') != null,
-        onButton: target.closest?.('button, a[href], [role="button"]') != null,
-      })
-      if (choice === null) return
-      event.preventDefault()
-      event.stopPropagation()
-      if (choice !== 'ignore') void choose(choice)
-    }
-    const title = !ready || card.title === null
-      ? officialTitle ?? officialT('escalation', { toolName: pending.toolName })
-      : apResolveText(app, card.title)
-    const explain = ready
-      ? approvalExplainLines(card)
-      : { titleFromModel: false, reason: null, facts: [], byModel: false }
-    const scope = ready ? approvalScopeLine(card) : null
-    const permission = ready ? approvalPermissionLine(card) : null
-    const officialDetail = typeof renderSlot === 'function' && typeof pending.callId === 'string'
-      ? renderSlot('conversation.approval.detail', { callId: pending.callId })
-      : null
-    const requestFiles = ready && card.files.length > 0
-      ? h('ul', { className: 'dwb-ap-files', 'aria-label': t('apcard.files') },
-        card.files.map((file, index) => apFileRow(t, file, index)))
-      : apRequestFiles(pending).length > 0
-        ? apRequestFileList(t, pending)
-        : apFileList(t, chatRequest?.files ?? [])
-    const commandDetail = requestCommand !== null || officialDetail !== null
-      ? h(Fragment, null,
-        officialDetail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, officialDetail),
-        requestCommand === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, requestCommand),
-        requestFiles)
-      : requestFiles
-    const otherPending = ready ? card.otherPending : 0
-    return h('div', {
-      className: 'dwb-ap-root', 'data-approval-key': pending.key, 'data-read-state': readState, 'aria-busy': busy, onKeyDown: keydown,
-      onKeyUpCapture: () => { compositionEnded.current = false },
-      onCompositionStartCapture: () => { composing.current = true },
-      onCompositionEndCapture: () => { composing.current = false; compositionEnded.current = true },
-    },
-    h('div', { className: 'dwb-ap-card' },
-      h('div', { className: 'dwb-ap-strip' },
-        h(ui.StateDot, { state: busy ? 'ongoing' : 'warning' }),
-        officialT('waiting'),
-        otherPending > 0 ? h('span', { className: 'dwb-ap-more' }, t('apcard.more', { n: String(otherPending) })) : null),
-      h('div', { className: 'dwb-ap-body', 'data-approval-scroll': '', tabIndex: 0, role: 'group', 'aria-label': officialT('detail.aria') },
-        h('div', { className: 'dwb-ap-explain' },
-          h('div', { className: 'dwb-ap-title' }, explain.titleFromModel ? title : apPermissionTitle(title)),
-          explain.reason === null ? null : h('p', { className: 'dwb-ap-reason' }, explain.reason),
-          explain.facts.length === 0 ? null : h('dl', { className: 'dwb-ap-facts' },
-            ...explain.facts.flatMap(([key, value]) => [
-              h('dt', { key: key + '-k' }, t('apcard.fact.' + key)),
-              h('dd', { key: key + '-v' }, value),
-            ]))),
-        permission === null ? null : h('p', { className: 'dwb-ap-perm' },
-          t('apcard.perm', { mode: 'key' in permission ? t(permission.key) : permission.raw })),
-        commandDetail !== null ? h('div', { className: 'dwb-ap-cmd', ref: commandBox }, commandDetail) : null,
-        commandClipped ? h('p', { className: 'dwb-ap-cmd-more' }, t('apcard.cmdMore')) : null,
-        explain.byModel ? h('p', { className: 'dwb-ap-by' }, t('apcard.byModel')) : null,
-        ready ? h('label', { className: 'dwb-ap-note', 'data-filled': note.trim() !== '' },
-          h('span', { className: 'dwb-ap-note-icon', 'aria-hidden': true }, h(ui.IconEditOutlineRegular, { size: 12 })),
-          h('input', {
-            type: 'text', value: note, maxLength: card.maxNoteChars, disabled: busy,
-            placeholder: t('apcard.note.placeholder'), 'aria-label': t('apcard.note'),
-            onChange: event => setNote(event.target.value),
-          })) : null,
-        error ? h('p', { className: 'dwb-ap-error', role: 'alert' }, error) : null,
-        scope === null ? null : h('p', { className: 'dwb-ap-scope' }, apScopeText(t, scope))),
-      h('div', { className: 'dwb-ap-row' },
-        h(ApprovalActions, null,
-          h(ui.Button, { variant: 'outline', className: 'dwb-ap-reject', disabled: busy, onClick: () => { void choose('reject') } }, officialT('reject')),
-          canSession
-            ? h(ui.Button, { variant: 'outline', className: 'dwb-ap-session', disabled: busy, onClick: () => { void choose('session') } }, t('apcard.allowSession'))
-            : h(ui.Button, { variant: 'outline', className: 'dwb-ap-session dwb-ap-session-placeholder', disabled: true, 'aria-hidden': true, tabIndex: -1 }, t('apcard.allowSession')),
-          h(ui.Button, { variant: 'primary', className: 'dwb-ap-allow-once', disabled: busy, onClick: () => { void choose('once') } }, officialT('allowOnce'))))))
-  }
-
-  /**
-   * 读卡状态只填充内容；外层卡片和底部操作槽不随状态卸载。
-   * @param {object} props 链条目属性加 app、officialT。
-   * @returns {*} 卡片或 null。
-   */
-  function ApprovalTakeoverBody(props) {
-    const [, rerender] = useState(0)
-    const state = apCardState(props.matched, () => rerender(count => count + 1))
-    return h(ApprovalCardView, {
-      app: props.app,
-      pending: props.matched,
-      card: state.status === 'ready' ? state.card : undefined,
-      officialT: props.officialT,
-      renderSlot: props.renderSlot,
-      readState: state.status,
-      chatRequest: props.chatRequest,
-    })
-  }
-
-  /** 本模块渲染时抛错就画官方卡片。替身 React 没有类组件，类在挂载时才建。 */
-  function apBoundary() {
-    apBoundaryClass ??= class ApprovalCardBoundary extends React.Component {
-      constructor(props) {
-        super(props)
-        this.state = { failed: false }
-      }
-      static getDerivedStateFromError() { return { failed: true } }
-      componentDidCatch(error) {
-        apLastFallback = 'render:' + String(error?.message ?? error)
-        console.warn('[dsh-workbench] 审批卡渲染失败，已改用 DSH 自带的审批卡片：', error)
-      }
-      render() { return this.state.failed ? this.props.fallback() : this.props.children }
-    }
-    return apBoundaryClass
-  }
-
-  /**
-   * 链条目的组件：每条请求一个错误边界。
-   * @param {object} props 链条目属性（matched 是官方待审批对象）加 app。
-   * @returns {*} 卡片。
-   */
-  function ApprovalTakeover(props) {
-    const pending = props.matched
-    const officialT = props.app.ctx.locale.bind('approval')
-    const chatRequest = props.useChat(snapshot => apChatRequest(snapshot, pending.callId))
-    const cardProps = { ...props, chatRequest }
-    const Boundary = apBoundary()
-    return h(Boundary, { key: pending.key, fallback: () => apBoundaryCard(cardProps, pending, officialT) },
-      h(ApprovalTakeoverBody, { ...cardProps, officialT }))
-  }
-
-  /**
-   * 链选择器：只接有 callId、能应答的官方工具审批。
-   * @param {{ pendingInteraction?: object }} owner 链的属性。
-   * @returns {object | null} 官方待审批对象；不接时 null。
-   */
-  function apSelect({ pendingInteraction: pending }) {
-    if (pending?.kind !== 'approval' || typeof pending.callId !== 'string' || pending.callId === '') return null
-    if (typeof pending.answer !== 'function' || typeof pending.sessionId !== 'string') return null
-    return pending
-  }
-
-  /**
-   * 挂上审批卡的接管。链不是预期的结构或缺少语言服务时不接管。
-   * @param {object} app 工作台客户端上下文。
-   * @returns {() => void} 撤销。
-   */
-  function applyApprovalCard(app) {
-    const { ctx } = app
-    const disposers = [mountModuleStyle(AP_CARD_STYLE_ID, AP_CARD_STYLE)]
-    const chain = ctx.slots.spec?.('conversation.composer')
-    if (chain !== undefined && chain?.kind !== 'chain') {
-      apLastFallback = 'slot'
-    } else if (typeof ctx.locale?.bind !== 'function') {
-      apLastFallback = 'locale'
-    } else {
-      disposers.push(ctx.slots.inject('conversation.composer', () => ctx.slots.register(
-        { name: 'conversation.composer', priority: 0, select: apSelect },
-        props => h(ApprovalTakeover, { ...props, app }),
-      )))
-    }
-    return () => {
-      for (const dispose of disposers.reverse()) dispose()
-    }
-  }
-
-  // ---- src/client/approval-rules-copy.js ----
-  /** 审批规则：人工应答与官方自动审查的边界保持明确。 */
-  const RULES_ZH = {
-    'rules.sandbox': '沙箱模式',
-    'rules.mode.read-only': '仅可查看',
-    'rules.mode.workspace-write': '工作区内修改',
-    'rules.mode.danger-full-access': '完全权限',
-    'rules.title': '审批规则',
-    'rules.guide': '管理同项目命令的人工询问规则',
-    'rules.limit': '符合规则的命令不再询问；已启用的自动审查照常进行。',
-    'rules.cancel': '取消',
-    'rules.refresh': '刷新',
-    'rules.cwd': '工作目录',
-    'rules.fixed': '固定参数',
-    'rules.optional': '允许的末尾参数',
-    'rules.noOptional': '不允许其他参数',
-    'rules.scope': '仅在上面的项目和工作目录生效。程序、PATH 或沙箱模式改变后，需要重新审批。',
-    'rules.enabled': '已启用',
-    'rules.disabled': '已停用',
-    'rules.enable': '启用',
-    'rules.disable': '停用',
-    'rules.remove': '移除',
-    'rules.search': '搜索项目或命令',
-    'rules.empty': '还没有审批规则',
-    'rules.noMatch': '没有匹配的规则',
-    'rules.matches': '本次启动后已按规则允许 {n} 次',
-    'rules.loadingList': '正在读取审批规则…',
-    'rules.fail': '无法读取规则，请刷新重试。',
-    'rules.not-simple': '命令含复合语法、引号、展开或转义，继续使用普通审批。',
-    'rules.sensitive-arguments': '命令包含敏感参数，不保存为规则。',
-    'rules.unverified-executable':
-      '无法核实程序身份，或程序是脚本、内建命令或解释器，请使用普通审批。',
-    'rules.unverified-environment': '执行环境或 PATH 无法核实，请使用普通审批。',
-    'rules.unsupported-provider': '当前执行器不支持身份核验，请使用普通审批。',
-    'rules.unsupported-request': '后台或提权请求不使用审批规则。',
-    'rules.unsupported-call': '此调用不是独立的 bash 请求，不使用审批规则。',
-    'rules.check-busy': '正在核对其他命令，请刷新后重试。',
-    'rules.review-denied': '自动审查未放行，本次需要人工审批。',
-    'rules.protected-target': '涉及受保护的 DSH 数据或工作区文件夹，必须人工审批，不使用审批规则。',
-    'rules.never-policy': '当前审批策略不允许代答。',
-    'rules.request-ended': '原审批请求已结束。',
-    'rules.request-changed': '待审批请求已变化，请刷新后核对。',
-    'rules.source-changed': '程序、环境或工作目录已变化，请刷新后核对。',
-    'rules.state-changed': '规则已在其他位置更新，请刷新后重试。',
-    'rules.invalid-state': '规则文件损坏，已退回普通审批；请修复后刷新。',
-    'rules.state-limit': '规则超过配置限额，请先移除不用的规则。',
-    'rules.busy': '规则文件正在被写入，请稍后重试。',
-    'rules.audit-unavailable': '无法保存审计记录，已退回普通审批。',
-    'rules.write-failed': '保存失败，已保留填写的内容；本次未自动答复。',
-    'rules.invalid-options': '可选参数不符合当前请求，请刷新后核对。',
-    'rules.invalid-input': '请求参数无效，请刷新后重试。',
-  }
-  const RULES_EN = {
-    'rules.sandbox': 'Sandbox mode',
-    'rules.mode.read-only': 'Read only',
-    'rules.mode.workspace-write': 'Workspace write',
-    'rules.mode.danger-full-access': 'Full access',
-    'rules.title': 'Approval rules',
-    'rules.guide': 'Manage project command rules for human approval requests',
-    'rules.limit': 'Commands that match a rule are no longer asked about; enabled automatic review still runs.',
-    'rules.cancel': 'Cancel',
-    'rules.refresh': 'Refresh',
-    'rules.cwd': 'Working directory',
-    'rules.fixed': 'Fixed arguments',
-    'rules.optional': 'Allowed trailing options',
-    'rules.noOptional': 'No other arguments are allowed',
-    'rules.scope':
-      'Applies only to this project and working directory. Changes to the program, PATH or sandbox mode require new approval.',
-    'rules.enabled': 'Enabled',
-    'rules.disabled': 'Disabled',
-    'rules.enable': 'Enable',
-    'rules.disable': 'Turn off',
-    'rules.remove': 'Remove',
-    'rules.search': 'Search projects or commands',
-    'rules.empty': 'No approval rules yet',
-    'rules.noMatch': 'No matching rules',
-    'rules.matches': 'Allowed {n} times by rules since startup',
-    'rules.loadingList': 'Loading approval rules…',
-    'rules.fail': 'Unable to read rules. Refresh and try again.',
-    'rules.not-simple': 'Compound syntax, quotes, expansion or escapes require ordinary approval.',
-    'rules.sensitive-arguments': 'Commands with sensitive arguments are not saved as rules.',
-    'rules.unverified-executable':
-      'The program identity cannot be verified, or it is a script, builtin or interpreter. Use ordinary approval.',
-    'rules.unverified-environment':
-      'The environment or PATH cannot be verified. Use ordinary approval.',
-    'rules.unsupported-provider':
-      'This executor does not support identity verification. Use ordinary approval.',
-    'rules.unsupported-request': 'Background and privilege-escalation requests do not use rules.',
-    'rules.unsupported-call': 'This is not an independent bash call and does not use rules.',
-    'rules.check-busy': 'Other commands are being verified. Refresh and try again.',
-    'rules.review-denied':
-      'Automatic review did not allow this call. Manual approval is required.',
-    'rules.protected-target':
-      'This action affects protected DSH data or a workspace folder and requires manual approval; rules do not apply.',
-    'rules.never-policy': 'The current approval policy does not allow a rule answer.',
-    'rules.request-ended': 'The original approval request ended.',
-    'rules.request-changed': 'The pending request changed. Refresh and review it.',
-    'rules.source-changed':
-      'The program, environment or working directory changed. Refresh and review it.',
-    'rules.state-changed': 'Rules changed elsewhere. Refresh and try again.',
-    'rules.invalid-state':
-      'The rules file is invalid. Ordinary approval is used until it is repaired.',
-    'rules.state-limit': 'The configured rule limit was reached. Remove unused rules first.',
-    'rules.busy': 'Another writer is updating the rules. Try again shortly.',
-    'rules.audit-unavailable': 'The audit record could not be saved. Ordinary approval is used.',
-    'rules.write-failed':
-      'Save failed. The entered values are kept; this request was not answered automatically.',
-    'rules.invalid-options':
-      'The optional arguments do not match this request. Refresh and review them.',
-    'rules.invalid-input': 'Invalid request. Refresh and try again.',
-  }
-
-  // ---- src/client/approval-rules.js ----
-  /** “审批规则”页：审批说明的程度、当前会话内的允许、已保存的审批规则；审批卡本身在 approval-card.js。 */
-  const RULES_INJECT = ['uiSession', 'contextMenus', 'sidebarRight'],
-    RULES_PAGE = 'dsh-workbench-approval-rules',
-    RULES_KIND = 'wbrules'
-  const RULES_STYLE = `
-  .dwb-rules,.dwb-rules-dialog{color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5}.dwb-rules{height:100%;overflow:auto;padding:16px;box-sizing:border-box;container:rules/inline-size}.dwb-rules *,.dwb-rules-dialog *{box-sizing:border-box;min-width:0}.dwb-rules h2,.dwb-rules h3,.dwb-rules-dialog h3,.dwb-rules p,.dwb-rules-dialog p{margin:0}.dwb-rules h2,.dwb-rules h3,.dwb-rules-dialog h3{font-size:14px;font-weight:500}:where(.dwb-rules) button,:where(.dwb-rules) input:not([type=checkbox]),:where(.dwb-rules-dialog) button{font:inherit;color:inherit;background:var(--dsw-alias-settings-card-fill);border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);padding:4px 8px;min-height:28px}:where(.dwb-rules) button,:where(.dwb-rules-dialog) button{cursor:pointer}:where(.dwb-rules) button:disabled,:where(.dwb-rules-dialog) button:disabled{opacity:.5;cursor:default}.dwb-rules :focus-visible,.dwb-rules-dialog :focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}.dwb-rules-head{display:flex;align-items:center;gap:8px;margin-bottom:12px}.dwb-rules-head h2{flex:1}.dwb-rules-note{font-size:12px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;margin-block:10px!important}.dwb-rules-search{width:100%;margin:14px 0}.dwb-rules-row{padding:12px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);overflow-wrap:anywhere;cursor:context-menu}.dwb-rules-row[data-enabled=false]{color:var(--dsw-alias-label-secondary)}.dwb-rules-row header{display:flex;align-items:start;gap:12px;justify-content:space-between}.dwb-rules-row code,.dwb-rules-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;font-family:var(--ds-font-family-code)}
-  .dwb-rules-section{display:grid;gap:4px;padding-bottom:16px;margin-bottom:16px;border-bottom:.5px solid var(--dsw-alias-border-l2)}.dwb-rules-explain{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:16px}.dwb-rules-explain .dwb-rules-note{margin-block:2px 0!important}.dwb-rules-explain>[role=status]{grid-column:1/-1}.dwb-rules-allow{cursor:default}.dwb-rules-allow:last-of-type{border-bottom:0;padding-bottom:0}.dwb-rules-allow .dwb-rules-note{margin-block:4px 0!important}.dwb-rules-allow-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;flex:none}.dwb-rules-saved{margin-bottom:2px!important}
-  @container rules (max-width:420px){.dwb-rules-explain{grid-template-columns:1fr}.dwb-rules-row header{flex-wrap:wrap}}
-  .dwb-rules-dialog{display:grid;gap:8px;color:inherit;background:var(--dsw-alias-settings-card-fill);border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-xl);padding:18px;width:min(620px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto}.dwb-rules-dialog:not([open]){display:none}.dwb-rules-dialog::backdrop{background:var(--dsw-alias-bg-mask-1)}.dwb-rules-dialog pre{margin:0;max-height:160px;overflow:auto}.dwb-rules-dialog dl{display:grid;grid-template-columns:100px minmax(0,1fr);gap:8px;margin-block:8px}.dwb-rules-dialog dt{color:var(--dsw-alias-label-secondary)}.dwb-rules-dialog dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}.dwb-rules-actions{display:flex;justify-content:end;gap:8px;margin-top:8px;flex-wrap:wrap}.dwb-rules-dialog fieldset{border:0;padding:0;margin:4px 0}.dwb-rules-dialog label{display:flex;align-items:center;gap:8px;min-height:32px}
-  @media(max-width:500px){.dwb-rules-dialog dl{grid-template-columns:1fr;gap:4px}.dwb-rules-dialog dd{margin-bottom:8px}:where(.dwb-rules) input:not([type=checkbox]){font-size:16px}}
-  `
-  async function rulesRequest(action, body = {}, signal, method) {
-    const get = method === undefined ? ['list', 'sessions'].includes(action) : method === 'GET'
-    const query = get ? new URLSearchParams(Object.entries(body).filter(([, value]) => value !== undefined)) : null
-    const response = await fetch(
-      '/api/dsh-workbench.approval-rules.' + action + (query?.size ? '?' + query : ''),
-      {
-        method: get ? 'GET' : 'POST',
-        ...(get
-          ? {}
-          : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-        signal,
-      },
-    )
-    const value = await response.json()
-    if (!response.ok) throw new Error(value.error?.code ?? 'write-failed')
-    return value
-  }
-  function rulesError(t, code) {
-    return t(Object.hasOwn(RULES_ZH, 'rules.' + code) ? 'rules.' + code : 'rules.fail')
-  }
-  /** “审批说明”三档。保存时带上当前界面语言，宿主按它规定详细说明的行首。 */
-  function ApprovalExplainSetting({ app }) {
-    const { ctx, t } = app
-    const [level, setLevel] = useState(null)
-    const [busy, setBusy] = useState(false)
-    const [error, setError] = useState('')
-    useEffect(() => {
-      const abort = new AbortController()
-      void rulesRequest('explanation', {}, abort.signal, 'GET')
-        .then(value => { if (!abort.signal.aborted) setLevel(value.level) })
-        .catch(e => { if (!abort.signal.aborted) setError(rulesError(t, e.message)) })
-      return () => abort.abort()
-    }, [])
-    const change = async next => {
-      const before = level
-      setLevel(next)
-      setBusy(true)
-      setError('')
-      try {
-        const locale = String(ctx.locale?.getSnapshot?.()?.active ?? '').startsWith('zh') ? 'zh' : 'en'
-        setLevel((await rulesRequest('explanation', { level: next, locale }, undefined, 'POST')).level)
-      } catch (e) {
-        setLevel(before)
-        setError(rulesError(t, e.message))
-      } finally { setBusy(false) }
-    }
-    return h('section', { className: 'dwb-rules-section dwb-rules-explain' },
-      h('div', { className: 'dwb-rules-explain-text' },
-        h('h3', null, t('rules.explain.title')),
-        h('p', { className: 'dwb-rules-note' }, t('rules.explain.description'))),
-      level === null && !error ? h('p', { role: 'status', className: 'dwb-rules-note' }, t('rules.loadingList')) : null,
-      level === null ? null : h(ui.SegmentedControl, {
-        label: t('rules.explain.title'), value: level, disabled: busy,
-        options: ['off', 'brief', 'detailed'].map(value => ({ value, label: t('rules.explain.' + value) })),
-        onChange: value => { void change(value) },
-      }),
-      error ? h('p', { role: 'status', className: 'dwb-rules-note' }, error) : null)
-  }
-  /** 不能存为审批规则的几类，按固定顺序列一次；规则的其他原因归为“其他”。 */
-  function rulesPromoteIssueNote(t, rows) {
-    const kinds = new Set(rows.map(approvalPromoteIssue).filter(issue => issue !== null)
-      .map(issue => ['files', 'sandbox', 'session-inactive'].includes(issue) ? issue : 'other'))
-    const list = ['files', 'sandbox', 'session-inactive', 'other'].filter(kind => kinds.has(kind))
-    if (list.length === 0) return null
-    return t('rules.promoteIssue.lead', { list: list.map(kind => t('rules.promoteIssue.' + kind)).join(t('rules.promoteIssue.separator')) })
-  }
-  /** 会话内允许的一条：范围用等宽字写出来。 */
-  function rulesSessionScope(t, scope) {
-    const target = scope.target
-    if (target.kind === 'subcommand' || target.kind === 'exact') {
-      const { kind, ...params } = approvalCommandScope(target)
-      return apScopeText(t, { key: 'rules.session.' + kind, ...params })
-    }
-    return target.paths.length === 1
-      ? h('code', null, approvalFileName(target.paths[0]))
-      : t('rules.session.files', { n: String(target.paths.length) })
-  }
-  /** 把一条会话内允许存成审批规则：确认参数后走宿主 promote，校验和建规则时一样。 */
-  function RulesPromoteDialog({ app, entry, revision, ruleRevision, onClose, onSaved }) {
-    const t = app.t
-    const proposal = entry.proposal
-    const [options, setOptions] = useState(proposal.pattern.required)
-    const [busy, setBusy] = useState(false)
-    const [error, setError] = useState('')
-    const dialog = useRef(null)
-    useEffect(() => {
-      dialog.current?.showModal?.()
-      return () => { if (dialog.current?.open) dialog.current.close() }
-    }, [])
-    const save = async () => {
-      setBusy(true)
-      setError('')
-      try {
-        await rulesRequest('promote', { sessionId: entry.sessionId, id: entry.id, revision, ruleRevision, options })
-        onSaved()
-      } catch (e) {
-        setError(rulesError(t, e.message))
-        setBusy(false)
-      }
-    }
-    return h('dialog', {
-      ref: dialog, className: 'dwb-rules-dialog', 'aria-label': t('rules.promote.title'),
-      onKeyDown: e => e.stopPropagation(),
-      onCancel: e => { e.preventDefault(); onClose() },
-    },
-    h('h3', null, t('rules.promote.title')),
-    h('pre', null, proposal.command),
-    h('dl', null,
-      h('dt', null, t('rules.fixed')), h('dd', null, proposal.pattern.fixed.join(' '))),
-    h('fieldset', null,
-      h('legend', null, t('rules.optional')),
-      proposal.pattern.offered.length
-        ? proposal.pattern.offered.map(value => h(ui.Checkbox, {
-          key: value, label: value, checked: options.includes(value),
-          disabled: busy || proposal.pattern.required.includes(value),
-          onChange: checked => setOptions(old => checked ? [...old, value] : old.filter(v => v !== value)),
-        }))
-        : h('p', null, t('rules.noOptional'))),
-    h('p', { className: 'dwb-rules-note' }, t('rules.scope')),
-    error ? h('p', { role: 'status' }, error) : null,
-    h('div', { className: 'dwb-rules-actions' },
-      h('button', { type: 'button', onClick: onClose }, t('rules.cancel')),
-      h('button', { type: 'button', disabled: busy, onClick: () => { void save() } }, t('rules.promote.confirm'))))
-  }
-  /** 会话内允许的列表：当前会话排最前；能删除，能存为审批规则的给按钮，不能的写原因。 */
-  function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
-    const { ctx, t } = app
-    const [data, setData] = useState(null)
-    const [error, setError] = useState('')
-    const [busy, setBusy] = useState(false)
-    const [promoting, setPromoting] = useState(null)
-    const [revision, reload] = useState(0)
-    useEffect(() => {
-      const abort = new AbortController()
-      setError('')
-      void rulesRequest('sessions', {}, abort.signal)
-        .then(value => { if (!abort.signal.aborted) setData(value) })
-        .catch(e => { if (!abort.signal.aborted) setError(rulesError(t, e.message)) })
-      return () => abort.abort()
-    }, [revision, outer])
-    const list = ctx.sessions?.list?.getSnapshot?.()
-    const currentId = mainViewSessionId(list?.byId)
-    const forget = async entry => {
-      setBusy(true)
-      setError('')
-      try {
-        await rulesRequest('forget', { sessionId: entry.sessionId, id: entry.id, revision: data.revision })
-      } catch (e) {
-        setError(rulesError(t, e.message))
-      } finally {
-        setBusy(false)
-        reload(n => n + 1)
-      }
-    }
-    const rows = data ? approvalSessionRows(data.entries, currentId) : []
-    const issueNote = rulesPromoteIssueNote(t, rows)
-    return h('section', { className: 'dwb-rules-section' },
-      h('h3', null, t('rules.session.title')),
-      issueNote === null ? null : h('p', { className: 'dwb-rules-note dwb-rules-issues' }, issueNote),
-      error ? h('p', { role: 'status', className: 'dwb-rules-note' }, error) : null,
-      !data ? (error ? null : h('p', { role: 'status', className: 'dwb-rules-note' }, t('rules.loadingList')))
-        : rows.length === 0 ? h('p', { className: 'dwb-rules-note' }, t('rules.session.empty'))
-          : rows.map(entry => {
-            const issue = approvalPromoteIssue(entry)
-            const title = entry.sessionId === currentId ? t('rules.session.current')
-              : list?.byId?.[entry.sessionId]?.displayTitle || entry.sessionId
-            return h('article', { key: entry.sessionId + '/' + entry.id, className: 'dwb-rules-row dwb-rules-allow' },
-              h('header', null,
-                h('span', { className: 'dwb-rules-allow-scope' }, rulesSessionScope(t, entry.scope)),
-                h('span', { className: 'dwb-rules-allow-actions' },
-                  issue === null ? h('button', { type: 'button', disabled: busy, onClick: () => setPromoting(entry) }, t('rules.promote.open')) : null,
-                  h('button', { type: 'button', disabled: busy, onClick: () => { void forget(entry) } }, t('rules.session.forget')))),
-              h('p', { className: 'dwb-rules-note' }, [entry.scope.toolName, title, t('rules.session.allowedAt', { time: workbenchClock(entry.createdAt, app.clock) })].join(' · ')))
-          }),
-      promoting && data ? h(RulesPromoteDialog, {
-        app, entry: promoting, revision: data.revision, ruleRevision: data.ruleRevision,
-        onClose: () => setPromoting(null),
-        onSaved: () => { setPromoting(null); reload(n => n + 1); onPromoted() },
-      }) : null)
-  }
-  function ApprovalRulesPanel({ app, close }) {
-    const { ctx, t } = app,
-      [data, setData] = useState(null),
-      [error, setError] = useState(''),
-      [busy, setBusy] = useState(false),
-      [query, setQuery] = useState(''),
-      [revision, reload] = useState(0)
-    const reading = useRef(null)
-    // 同一页会同时挂多份（插件页的配置页和设置页），菜单登记和打开菜单按份区分。
-    const owner = RULES_PAGE + '-' + React.useId()
-    useEffect(() => {
-      const abort = new AbortController()
-      reading.current = abort
-      setError('')
-      void rulesRequest('list', {}, abort.signal)
-        .then((value) => {
-          if (!abort.signal.aborted) setData(value)
-        })
-        .catch((e) => {
-          if (!abort.signal.aborted) setError(rulesError(t, e.message))
-        })
-      return () => abort.abort()
-    }, [revision])
-    const change = async (id, action) => {
-      reading.current?.abort()
-      setBusy(true)
-      setError('')
-      try {
-        setData(await rulesRequest('change', { id, action, revision: data.revision }))
-      } catch (e) {
-        setError(rulesError(t, e.message))
-      } finally {
-        setBusy(false)
-      }
-    }
-    useEffect(
-      () =>
-        ctx.contextMenus.register({
-          id: owner,
-          target: 'workbench-approval-rule',
-          order: 100,
-          resolve: (target) => {
-            if (target.owner !== owner) return []
-            const { id } = target
-            const rule = data?.rules.find((r) => r.id === id)
-            return rule
-              ? [
-                  {
-                    id: 'toggle',
-                    label: t(rule.enabled ? 'rules.disable' : 'rules.enable'),
-                    icon: { key: rule.enabled ? 'dwb-rules-disable' : 'dwb-rules-enable' },
-                    disabled: busy,
-                    run: () => change(id, rule.enabled ? 'disable' : 'enable'),
-                  },
-                  {
-                    id: 'remove',
-                    label: t('rules.remove'),
-                    icon: { key: 'dwb-rules-remove' },
-                    disabled: busy,
-                    run: () => change(id, 'remove'),
-                  },
-                ]
-              : []
-          },
-        }),
-      [data, busy, owner],
-    )
-    const menu = (event, id) => {
-      if (
-        event.type === 'keydown' &&
-        event.key !== 'ContextMenu' &&
-        !(event.shiftKey && event.key === 'F10')
-      )
-        return
-      event.preventDefault()
-      event.stopPropagation()
-      event.currentTarget.focus({ preventScroll: true })
-      const r = event.currentTarget.getBoundingClientRect()
-      ctx.contextMenus.open(
-        { kind: 'workbench-approval-rule', value: { id, owner } },
-        {
-          x: event.type === 'keydown' ? r.left : event.clientX,
-          y: event.type === 'keydown' ? r.bottom : event.clientY,
-        },
-      )
-    }
-    const rows =
-      data?.rules.filter((r) =>
-        [r.projectPath, r.cwd, r.executable, ...r.pattern.fixed, ...r.pattern.optional]
-          .join(' ')
-          .toLowerCase()
-          .includes(query.trim().toLowerCase()),
-      ) ?? []
-    return h(
-      'div',
-      { className: 'dwb-rules' },
-      h(
-        'header',
-        { className: 'dwb-rules-head' },
-        h(ui.IconShieldOutlineRegular, { size: 16 }),
-        h('h2', null, t('rules.title')),
-        h('button', { disabled: busy, onClick: () => reload((n) => n + 1) }, t('rules.refresh')),
-      ),
-      h(ApprovalExplainSetting, { app }),
-      h(ApprovalSessionAllows, { app, revision, onPromoted: () => reload((n) => n + 1) }),
-      h('h3', { className: 'dwb-rules-saved' }, t('rules.saved')),
-      h('p', { className: 'dwb-rules-note' }, t('rules.limit')),
-      error || data?.error ? h('p', { role: 'status' }, error || rulesError(t, data.error)) : null,
-      data?.lastIssue ? h('p', { role: 'status' }, rulesError(t, data.lastIssue)) : null,
-      h('input', {
-        className: 'dwb-rules-search',
-        type: 'search',
-        value: query,
-        onChange: (e) => setQuery(e.target.value),
-        placeholder: t('rules.search'),
-        'aria-label': t('rules.search'),
-      }),
-      !data
-        ? h('p', { role: 'status' }, t('rules.loadingList'))
-        : h(
-            Fragment,
-            null,
-            h('p', { className: 'dwb-rules-note' }, t('rules.matches', { n: data.matches })),
-            rows.length
-              ? rows.map((r) =>
-                  h(
-                    'article',
-                    {
-                      key: r.id,
-                      className: 'dwb-rules-row',
-                      tabIndex: 0,
-                      'data-enabled': r.enabled,
-                      onContextMenu: (e) => menu(e, r.id),
-                      onKeyDown: (e) => menu(e, r.id),
-                    },
-                    h(
-                      'header',
-                      null,
-                      h('code', null, [r.executable, ...r.pattern.fixed].join(' ')),
-                      h('span', null, t(r.enabled ? 'rules.enabled' : 'rules.disabled')),
-                    ),
-                    h('p', { className: 'dwb-rules-note' }, r.projectPath),
-                    h(
-                      'p',
-                      { className: 'dwb-rules-note' },
-                      t('rules.sandbox') + ' · ' + t('rules.mode.' + r.sandboxMode),
-                    ),
-                    h('p', { className: 'dwb-rules-note' }, t('rules.cwd') + ' · ' + r.cwd),
-                    h(
-                      'p',
-                      { className: 'dwb-rules-note' },
-                      r.pattern.optional.length
-                        ? t('rules.optional') + ' · ' + r.pattern.optional.join(' ')
-                        : t('rules.noOptional'),
-                    ),
-                  ),
-                )
-              : h('p', null, t(query ? 'rules.noMatch' : 'rules.empty')),
-          ),
-    )
-  }
-  function applyApprovalRules(app) {
-    const { ctx, t } = app,
-      disposers = [],
-      keep = (d) => disposers.push(d)
-    keep(mountModuleStyle(RULES_PAGE, RULES_STYLE))
-    keep(applyApprovalCard(app))
-    keep(
-      ctx.slots.inject('settings.section', () =>
-        ctx.slots.register(
-          {
-            name: 'settings.section',
-            id: RULES_PAGE,
-            order: 40,
-            label: () => t('rules.title'),
-            locale: 'dsh-guard-desk',
-          },
-          (props) => h(ApprovalRulesPanel, { ...props, app }),
-        ),
-      ),
-    )
-    keep(
-      ctx.slots.inject('settings.section.icon', () =>
-        ctx.slots.register({ name: 'settings.section.icon', id: RULES_PAGE }, (props) =>
-          h(ui.IconShieldOutlineRegular, props),
-        ),
-      ),
-    )
-    keep(
-      ctx.slots.inject('contextMenu.icon', function* () {
-        yield ctx.slots.register({ name: 'contextMenu.icon', key: 'dwb-rules-enable' }, (props) =>
-          h(ui.IconCheckOutlineRegular, props),
-        )
-        yield ctx.slots.register({ name: 'contextMenu.icon', key: 'dwb-rules-disable' }, (props) =>
-          h(ui.IconCloseOutlineRegular, props),
-        )
-        yield ctx.slots.register({ name: 'contextMenu.icon', key: 'dwb-rules-remove' }, (props) =>
-          h(ui.IconTrashOutlineRegular, props),
-        )
-      }),
-    )
-    keep(
-      ctx.sidebarRightTabs.register({
-        id: RULES_PAGE,
-        kind: RULES_KIND,
-        title: () => t('rules.title'),
-        guide: [
-          {
-            id: 'approval-rules',
-            order: 59,
-            title: () => t('rules.title'),
-            description: () => t('rules.guide'),
-            icon: (props) => h(ui.IconShieldOutlineRegular, props),
-          },
-        ],
-      }),
-    )
-    keep(
-      ctx.slots.inject('sidebar.right.pane.tab', () =>
-        ctx.slots.register(
-          { name: 'sidebar.right.pane.tab', key: RULES_PAGE, locale: 'dsh-guard-desk' },
-          (props) => h(ApprovalRulesPanel, { ...props, app }),
-        ),
-      ),
-    )
-    return () => {
-      for (const dispose of disposers.reverse()) dispose()
-    }
-  }
+  defineFeature('memory', { zh: MEMORY_ZH, en: MEMORY_EN, mount: app => applyMemory(app) })
 
   // ---- lib/workspace-trust-route.js ----
   /**
@@ -3099,7 +3061,7 @@ window.__ModuleLoader__.load({
   // ---- src/client/workspace-trust-model.js ----
   /**
    * 工作区信任（dsh-workbench/workspace-trust）网页端的纯函数：判断预览是否走内联、每个文档的资源记录、
-   * 说明条该显示哪一种。不碰 DOM 和 React，测试直接 import。设计见 docs/plans/2026-11-13-工作区信任.md 4.4、5 节。
+   * 说明条该显示哪一种。不碰 DOM 和 React，测试直接 import。
    */
 
   /** 每个文档最多内联的资源个数和总字节数；超过的按「超过读取上限」拦下。 */
@@ -3126,7 +3088,7 @@ window.__ModuleLoader__.load({
   }
 
   /** 拦下原因在汇总里的先后。 */
-  const TRUST_REASON_ORDER = ['outside', 'hidden', 'type', 'other-route', 'other-session', 'too-large', 'limit', 'not-file', 'changed', 'document-outside', 'missing']
+  const TRUST_REASON_ORDER = ['outside', 'hidden', 'type', 'other-route', 'other-session', 'too-large', 'limit', 'not-file', 'changed', 'missing', 'no-workspace', 'error']
 
   /**
    * 和 dsh-better-sidebar 的 HtmlPreviewFrame 同一个条件：沙箱开着，且页面基准是桌面壳的 `dsh-app:`。
@@ -3178,17 +3140,13 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 一个文档、一个信任版本的资源记录：内联器每取一个同源地址记一条。可订阅，给说明条用。
-   * @returns {{ note: (entry: { reason?: string, display?: string }) => void, reserve: () => boolean, charge: (bytes: number) => boolean, snapshot: () => object, subscribe: (listener: () => void) => () => void }} 记录。
+   * 每个文档按信任版本记录未内联的资源，成功读取只计入额度。
+   * @returns {{ note: (entry: { reason: string, display?: string }) => void, reserve: () => boolean, charge: (bytes: number) => boolean, snapshot: () => object, subscribe: (listener: () => void) => () => void }} 记录。
    */
   function createTrustRecord() {
-    let state = { loaded: 0, untrusted: 0, error: 0, items: [] }
+    let state = { items: [] }
     let count = 0, total = 0
     const listeners = new Set()
-    const publish = (next) => {
-      state = next
-      for (const listener of [...listeners]) listener()
-    }
     return {
       /** 发请求之前占一个名额（同步，并发调用也不会超）；名额用完返回 false。 */
       reserve() {
@@ -3196,20 +3154,16 @@ window.__ModuleLoader__.load({
         count += 1
         return true
       },
-      /** 字节数计入总量；超过总量时返回 false，调用方按 too-large 记。 */
+      /** 字节数计入总量；超过总量时返回 false，调用方按 limit 记。 */
       charge(bytes) {
         if (total + bytes > TRUST_MAX_TOTAL_BYTES) return false
         total += bytes
         return true
       },
       note({ reason, display }) {
-        if (reason === undefined) {
-          publish({ ...state, loaded: state.loaded + 1 })
-          return
-        }
-        if (reason === 'untrusted') publish({ ...state, untrusted: state.untrusted + 1, items: [...state.items, { reason, display }] })
-        else if (reason === 'error') publish({ ...state, error: state.error + 1, items: [...state.items, { reason, display }] })
-        else publish({ ...state, items: [...state.items, { reason, display }] })
+        if (reason !== 'untrusted' && reason !== 'document-outside' && !TRUST_REASON_ORDER.includes(reason)) reason = 'error'
+        state = { items: [...state.items, { reason, display }] }
+        for (const listener of [...listeners]) listener()
       },
       snapshot: () => state,
       subscribe(listener) {
@@ -3240,14 +3194,14 @@ window.__ModuleLoader__.load({
    * - blocked：已信任，有资源被拦下或没找到；
    * - null：不显示（状态还没回来；已信任且全部加载）。
    * @param {{ state: 'loading' | 'ready' | 'error', trusted?: boolean, documentInside?: boolean } | undefined} status 宿主判定的工作区和文档状态。
-   * @param {{ loaded: number, untrusted: number, error: number, items: { reason: string, display: string }[] }} record 资源记录。
+   * @param {{ items: { reason: string, display: string }[] }} record 资源记录。
    * @returns {null | { kind: string, count?: number, blocked?: number, missing?: number, reasons?: [string, number][], items?: object[] }} 说明条。
    */
   function trustNoticeOf(status, record) {
     if (status === undefined || status.state === 'loading') return null
     if (status.state === 'error') return { kind: 'error' }
     if (status.documentInside !== true || record.items.some(item => item.reason === 'document-outside')) return { kind: 'document-outside' }
-    if (!status.trusted || record.untrusted > 0) return { kind: 'untrusted' }
+    if (!status.trusted || record.items.some(item => item.reason === 'untrusted')) return { kind: 'untrusted' }
     const notLoaded = record.items.length
     if (notLoaded === 0) return null
     const tally = new Map()
@@ -3287,9 +3241,7 @@ window.__ModuleLoader__.load({
     'trust.reason.limit': '超过读取上限',
     'trust.reason.not-file': '不是普通文件',
     'trust.reason.changed': '读取时文件已变化',
-    'trust.reason.document-outside': '文件不在工作区内',
     'trust.reason.missing': '未找到',
-    'trust.reason.untrusted': '工作区未被信任',
     'trust.reason.error': '无法读取',
     'trust.reason.no-workspace': '未找到工作区',
     'trust.settings.title': '工作区信任',
@@ -3323,9 +3275,7 @@ window.__ModuleLoader__.load({
     'trust.reason.limit': 'Over the read limit',
     'trust.reason.not-file': 'Not a regular file',
     'trust.reason.changed': 'File changed while reading',
-    'trust.reason.document-outside': 'File outside the workspace',
     'trust.reason.missing': 'Not found',
-    'trust.reason.untrusted': 'Workspace not trusted',
     'trust.reason.error': 'Could not read',
     'trust.reason.no-workspace': 'Workspace not found',
     'trust.settings.title': 'Workspace trust',
@@ -3338,7 +3288,7 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/workspace-trust.js ----
   /**
-   * 工作区信任（dsh-workbench/workspace-trust，feat#121）的网页端。
+   * 工作区信任（dsh-workbench/workspace-trust）的网页端。
    *
    * dsh-better-sidebar 打过工作台补丁后，它的 HtmlPreviewFrame 每次渲染都看 `globalThis.__dshWorkbenchHtmlPreviewFrame`：
    * 在时把预览交给这里的 WorkspaceTrustFrame（并把原来的预览框作为 Frame 传进来），不在时照原样渲染，原样渲染时
@@ -3347,7 +3297,7 @@ window.__ModuleLoader__.load({
    * 每次打开或切换文档都重新预检；本次回答回来前不挂预览框。信任或撤销后版本号加一，预览框重新挂载、重新内联。
    *
    * 浏览器一侧只做便宜的分类（不是同一个会话的 /sidebar/html/ 地址直接拦下；没信任时不发请求），
-   * 边界检查和读取都在宿主端（lib/workspace-trust-read.js）。设计见 docs/plans/2026-11-13-工作区信任.md。
+   * 边界检查和读取都在宿主端（lib/workspace-trust-read.js）。
    */
 
   const WORKSPACE_TRUST_GLOBAL = '__dshWorkbenchHtmlPreviewFrame'
@@ -3550,7 +3500,7 @@ window.__ModuleLoader__.load({
         record.note({ reason: 'error', display })
         return undefined
       }
-      // 没信任：不发请求，只记一笔，说明条按它计数。
+      // 没有信任时不发请求，保持静态预览。
       if (!status.trusted) {
         record.note({ reason: 'untrusted', display })
         return undefined
@@ -3576,7 +3526,6 @@ window.__ModuleLoader__.load({
         record.note({ reason: 'limit', display })
         return undefined
       }
-      record.note({ display })
       return { bytes: result.bytes, mediaType: result.mediaType }
     }
   }
@@ -3789,7 +3738,7 @@ window.__ModuleLoader__.load({
     })
     keep(ctx.slots.inject('settings.section', () =>
       ctx.slots.register(
-        { name: 'settings.section', id: WORKSPACE_TRUST_PAGE, order: 41, label: () => t('trust.settings.title'), locale: 'dsh-guard-desk' },
+        { name: 'settings.section', id: WORKSPACE_TRUST_PAGE, order: 41, label: () => t('trust.settings.title'), locale: PACKAGE_NAME },
         props => h(WorkspaceTrustSettings, { ...props, app }),
       )))
     keep(ctx.slots.inject('settings.section.icon', () =>
@@ -3799,11 +3748,13 @@ window.__ModuleLoader__.load({
     }
   }
 
+  defineFeature('workspace-trust', { zh: WORKSPACE_TRUST_ZH, en: WORKSPACE_TRUST_EN, mount: app => applyWorkspaceTrust(app) })
+
   // ---- src/client/workspace-move-copy.js ----
   /**
-   * 更换工作区文件夹（feat#187）的界面文字，照样稿 docs/mocks/2026-11-19-更换工作区文件夹.html（11-19 定稿）。
+   * 更换工作区文件夹的界面文字。
    * 用语查过 dsh-terms：更换（「更换安装源」）、撤销、恢复、重新检查、稍后、取消、关闭、在文件夹显示、侧边栏、已归档、分叉会话、
-   * 子智能体都是 DSH 的词；「不存在」是 11-19 定的用词（DSH 侧栏文件页写「这个目录不在了」，不照它）。
+   * 子智能体都是 DSH 的词；「不存在」是自定的用词（DSH 侧栏文件页写「这个目录不在了」，不照它）。
    * 退出并迁移、退出并撤销、退出并恢复、开始迁移、迁移的内容、不迁移的内容是 DSH 没有的新词。
    * 英文没有单复数机制，数量照工作台其他英文写成「Sessions: 3」。
    */
@@ -3854,6 +3805,7 @@ window.__ModuleLoader__.load({
     'move.oldPaths': '会话记录中的原路径不会更新；继续这些会话时，模型需按新路径查找文件。',
     'move.quitTip': '迁移需要退出 DSH：DSH 关闭后开始迁移，完成后自动重新打开。迁移前自动备份，完成后可撤销。',
     'move.quitTip.terminal': '迁移需要退出 DSH：在终端中退出后开始迁移，完成后需要重新启动 DSH。迁移前自动备份，完成后可撤销。',
+    'move.quitTip.manual': '请手动退出 DSH，迁移完成后重新启动 DSH。迁移前会自动备份，完成后可撤销。',
     'move.recheck': '重新检查',
     'move.start': '退出并迁移',
     'move.start.terminal': '开始迁移',
@@ -3873,6 +3825,7 @@ window.__ModuleLoader__.load({
     'move.quitting': '正在退出 DSH…',
     'move.quitManual': 'DSH 尚未退出。请按 ⌘Q 退出，退出后开始“{verb}”。',
     'move.quitTerminal': '请在终端中退出 DSH，退出后开始“{verb}”。',
+    'move.quitDesktop': '请手动退出 DSH，退出后开始“{verb}”。',
     'move.result.moved': '{source} 已迁移到 {target}，共 {count} 个会话。',
     'move.result.undone': '已撤销迁移，{source} 已回到 {target}。',
     'move.result.recovered': '上次未完成的迁移已恢复，{source} 已回到 {target}。',
@@ -3896,6 +3849,7 @@ window.__ModuleLoader__.load({
     'move.undoTitle': '撤销此次迁移？',
     'move.undoBody': '将退出 DSH，把 {count} 个会话移回原位置，并还原迁移改过的工作区设置，然后重新打开。文件夹中的文件不受影响；原文件夹不存在时，撤销后工作区显示“此文件夹不存在”。',
     'move.undoBody.terminal': '需要在终端中退出 DSH，把 {count} 个会话移回原位置，并还原迁移改过的工作区设置，完成后需要重新启动 DSH。文件夹中的文件不受影响。',
+    'move.undoBody.manual': '请手动退出 DSH。系统将把 {count} 个会话移回原位置，还原迁移改过的工作区设置。文件夹中的文件不受影响。完成后请重新启动 DSH。',
     'move.undoKeeps': '迁移后会话里新写的内容一起保留，随会话回到原位置。',
     'move.undoConfirm': '退出并撤销',
     'move.undoConfirm.terminal': '开始撤销',
@@ -3919,6 +3873,7 @@ window.__ModuleLoader__.load({
     'move.recoverTitle': '上次迁移未完成',
     'move.recoverBody': '{source} 迁移到 {target} 时中断。部分会话可能已在新位置。恢复到迁移前的状态需要退出 DSH，完成后自动重新打开。恢复前请勿继续这些会话。',
     'move.recoverBody.terminal': '{source} 迁移到 {target} 时中断。请先在终端中退出 DSH，待恢复完成后重新启动 DSH。恢复前请勿继续这些会话。',
+    'move.recoverBody.manual': '{source} 迁移到 {target} 时中断。部分会话可能已在新位置。请手动退出 DSH，待恢复完成后重新启动 DSH。恢复前请勿继续这些会话。',
     'move.recoverLater': '稍后',
     'move.recoverConfirm': '退出并恢复',
     'move.recoverConfirm.terminal': '开始恢复',
@@ -3972,6 +3927,7 @@ window.__ModuleLoader__.load({
     'move.oldPaths': 'Paths written in session logs are not updated. When you continue these sessions, the model has to find files at the new path.',
     'move.quitTip': 'Moving requires quitting DSH: the move starts after DSH closes, and DSH reopens when it finishes. A backup is made first, and the move can be undone.',
     'move.quitTip.terminal': 'Moving requires quitting DSH: quit it in the terminal to start the move, then start DSH again when it finishes. A backup is made first, and the move can be undone.',
+    'move.quitTip.manual': 'Quit DSH manually to start the move. A backup is made first so you can undo the move. Start DSH again when the move finishes.',
     'move.recheck': 'Check again',
     'move.start': 'Quit and move',
     'move.start.terminal': 'Start move',
@@ -3991,6 +3947,7 @@ window.__ModuleLoader__.load({
     'move.quitting': 'Quitting DSH…',
     'move.quitManual': 'DSH has not quit. Press ⌘Q to quit. Then start “{verb}”.',
     'move.quitTerminal': 'Quit DSH in the terminal. Then start “{verb}”.',
+    'move.quitDesktop': 'Quit DSH manually to start “{verb}”.',
     'move.result.moved': '{source} moved to {target}. Sessions: {count}.',
     'move.result.undone': 'Move undone. {source} is back at {target}.',
     'move.result.recovered': 'The unfinished move was restored. {source} is back at {target}.',
@@ -4014,6 +3971,7 @@ window.__ModuleLoader__.load({
     'move.undoTitle': 'Undo this move?',
     'move.undoBody': 'DSH will quit and return {count} sessions to their original location. It will restore the workspace settings changed by the move, then reopen. Files in the folders are not affected. If the old folder no longer exists, the workspace will show “This folder does not exist”.',
     'move.undoBody.terminal': 'Quit DSH in the terminal to return {count} sessions to their original location and restore the workspace settings changed by the move, then start DSH again. Files in the folders are not affected.',
+    'move.undoBody.manual': 'Quit DSH manually to return {count} sessions to their original location and restore the workspace settings changed by the move. Files in the folders are not affected. Start DSH again when the undo finishes.',
     'move.undoKeeps': 'Content written in these sessions since the move is kept and goes back with them.',
     'move.undoConfirm': 'Quit and undo',
     'move.undoConfirm.terminal': 'Start undo',
@@ -4037,6 +3995,7 @@ window.__ModuleLoader__.load({
     'move.recoverTitle': 'The last move did not finish',
     'move.recoverBody': 'Moving {source} to {target} was interrupted. Some sessions may already be at the new location. Restoring requires quitting DSH, and DSH reopens when it finishes. Do not continue these sessions before restoring.',
     'move.recoverBody.terminal': 'Moving {source} to {target} was interrupted. Quit DSH in the terminal, then start DSH again after the restore finishes. Do not continue these sessions before restoring.',
+    'move.recoverBody.manual': 'Moving {source} to {target} was interrupted. Some sessions may already be at the new location. Quit DSH manually, then start it again after the restore finishes. Do not continue these sessions before restoring.',
     'move.recoverLater': 'Later',
     'move.recoverConfirm': 'Quit and restore',
     'move.recoverConfirm.terminal': 'Start restore',
@@ -4045,7 +4004,7 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/workspace-move.js ----
   /**
-   * 更换工作区文件夹（feat#187，dsh-workbench/workspace-folders 行）的网页端，样稿 docs/mocks/2026-11-19-更换工作区文件夹.html。
+   * 更换工作区文件夹（dsh-workbench/workspace-folders 行）的网页端。
    * 宿主端见 lib/workspace-move-route.js。
    * - 工作区设置对话框里（src/client/workspace-folders.js 调用）：选好新位置后的迁移面板（MovePanel）、做完的迁移那一行（「撤销」）、
    *   停在中途的迁移的提示（「退出并恢复」）。
@@ -4391,6 +4350,7 @@ window.__ModuleLoader__.load({
     const verb = t(`move.verb.${action}`)
     let message = 'move.quitting'
     if (reopened) message = 'move.readingResult'
+    else if (kind === 'manual') message = 'move.quitDesktop'
     else if (kind === 'terminal' || (manual && kind === 'command')) message = 'move.quitTerminal'
     else if (manual) message = 'move.quitManual'
     const text = t(message, { verb })
@@ -4444,7 +4404,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dwb-wf-btns' }, h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: onRechoose }, t('folders.rechoose'))))
     }
     const { preview } = move
-    const terminal = move.kind === 'terminal'
+    const manual = move.kind === 'manual' || move.kind === 'terminal'
     const blockers = []
     const unnamed = new Map()
     for (const item of preview.blockers) {
@@ -4462,7 +4422,7 @@ window.__ModuleLoader__.load({
       : h('div', { className: 'dwb-wf-btns' },
         h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: onRechoose }, t('folders.rechoose')),
         blockers.length > 0 ? h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: onRecheck }, t('move.recheck')) : null,
-        h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy || blockers.length > 0, onClick: onStart }, t(terminal ? 'move.start.terminal' : 'move.start')))
+        h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy || blockers.length > 0, onClick: onStart }, t(manual ? 'move.start.terminal' : 'move.start')))
     if (blockers.length > 0) {
       return h('div', { className: 'dwb-wf-panel' }, line,
         h('p', { ...focusTarget, className: 'dwb-wf-kind' }, moveKindText(t, preview)),
@@ -4476,7 +4436,7 @@ window.__ModuleLoader__.load({
       lines.stays.length > 0 ? h('div', null, h('h4', { className: 'dwb-mv-head' }, t('move.stays')), list(lines.stays)) : null,
       ...lines.tips.map(text => h('p', { key: text, className: 'dwb-mv-tip' }, text)),
       h('p', { className: 'dwb-mv-tip' }, t('move.oldPaths')),
-      h('p', { className: 'dwb-mv-tip' }, t(terminal ? 'move.quitTip.terminal' : 'move.quitTip')),
+      h('p', { className: 'dwb-mv-tip' }, t(move.kind === 'manual' ? 'move.quitTip.manual' : manual ? 'move.quitTip.terminal' : 'move.quitTip')),
       buttons)
   }
 
@@ -4516,7 +4476,8 @@ window.__ModuleLoader__.load({
       if (!restarted && view.requestId !== undefined) void client.ack(view.requestId).catch(() => {}) // 已在这里显示过；记不下时下次打开再提示一遍
       if (live.current) setState({ phase: 'result', view })
     }
-    const terminal = (state.kind ?? kind) === 'terminal'
+    const mode = state.kind ?? kind
+    const undoBody = mode === 'manual' ? 'move.undoBody.manual' : mode === 'terminal' ? 'move.undoBody.terminal' : 'move.undoBody'
     const refusal = (check) => {
       if (check.reason !== 'changed-since-move') return t('move.undoRefused.gone')
       if (check.conflict) return t(`move.conflict.${check.conflict.code}`, check.conflict)
@@ -4536,15 +4497,15 @@ window.__ModuleLoader__.load({
       case 'confirm':
       case 'starting':
         body = h(Fragment, null,
-          h('p', null, t(terminal ? 'move.undoBody.terminal' : 'move.undoBody', { count: target.sessions })),
+          h('p', null, t(undoBody, { count: target.sessions })),
           state.keeps ? h('p', null, t('move.undoKeeps')) : null)
         buttons = [
           h(ui.Button, { key: 'cancel', variant: 'outline', disabled: state.phase === 'starting', onClick: close }, t('move.cancel')),
-          h(ui.Button, { key: 'go', variant: 'primary', disabled: state.phase === 'starting', onClick: () => { void confirm() } }, t(terminal ? 'move.undoConfirm.terminal' : 'move.undoConfirm')),
+          h(ui.Button, { key: 'go', variant: 'primary', disabled: state.phase === 'starting', onClick: () => { void confirm() } }, t(mode === 'manual' || mode === 'terminal' ? 'move.undoConfirm.terminal' : 'move.undoConfirm')),
         ]
         break
       case 'waiting':
-        body = h(Fragment, null, h('p', null, t(terminal ? 'move.undoBody.terminal' : 'move.undoBody', { count: target.sessions })),
+        body = h(Fragment, null, h('p', null, t(undoBody, { count: target.sessions })),
           h(MoveWait, { t, client, requestId: state.requestId, hostId: state.hostId, kind: state.kind ?? kind, action: 'undo', onResult: finished }))
         buttons = [h(ui.Button, { key: 'close', variant: 'outline', onClick: close }, t('move.close'))]
         break
@@ -4588,7 +4549,7 @@ window.__ModuleLoader__.load({
     useEffect(() => {
       for (const id of requestIds ?? []) void client.ack(id).catch(() => {})
     }, [client, requestIds])
-    const terminal = (state.kind ?? kind) === 'terminal'
+    const mode = state.kind ?? kind
     const confirm = async () => {
       setState({ phase: 'starting' })
       try {
@@ -4603,11 +4564,12 @@ window.__ModuleLoader__.load({
       if (!restarted && view.requestId !== undefined) void client.ack(view.requestId).catch(() => {}) // 已在这里显示过；记不下时下次打开再提示一遍
       if (live.current) setState({ phase: 'result', view })
     }
-    const text = t(terminal ? 'move.recoverBody.terminal' : 'move.recoverBody', { source: target.source.title, target: target.target.display })
+    const recoverBody = mode === 'manual' ? 'move.recoverBody.manual' : mode === 'terminal' ? 'move.recoverBody.terminal' : 'move.recoverBody'
+    const text = t(recoverBody, { source: target.source.title, target: target.target.display })
     let body = h('p', null, text)
     let buttons = [
       h(ui.Button, { key: 'later', variant: 'outline', disabled: state.phase === 'starting', onClick: close }, t('move.recoverLater')),
-      h(ui.Button, { key: 'go', variant: 'primary', disabled: state.phase === 'starting', onClick: () => { void confirm() } }, t(terminal ? 'move.recoverConfirm.terminal' : 'move.recoverConfirm')),
+      h(ui.Button, { key: 'go', variant: 'primary', disabled: state.phase === 'starting', onClick: () => { void confirm() } }, t(mode === 'manual' || mode === 'terminal' ? 'move.recoverConfirm.terminal' : 'move.recoverConfirm')),
     ]
     if (state.phase === 'waiting') {
       body = h(Fragment, null, body, h(MoveWait, { t, client, requestId: state.requestId, hostId: state.hostId, kind: state.kind ?? kind, action: 'recover', onResult: finished }))
@@ -4651,7 +4613,7 @@ window.__ModuleLoader__.load({
     })
   }
 
-  /** 迁移面板、确认框和记录那一行的样式。尺寸照样稿；颜色取 DSH 的深浅色变量，和工作区设置对话框（dwb-wf-）同一套。 */
+  /** 迁移面板、确认框和记录那一行的样式。颜色取 DSH 的深浅色变量，和工作区设置对话框（dwb-wf-）同一套。 */
   const WORKSPACE_MOVE_STYLE = `
   .dwb-mv-head { margin: 0; font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-primary); }
   .dwb-mv-list { margin: 2px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-secondary); }
@@ -4779,10 +4741,10 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/workspace-folders-copy.js ----
   /**
-   * 工作区文件夹和权限（feat#159）的界面文字。用语查过 dsh-terms：重命名、工作区名称、重新选择、取消、移除、关闭、只读、
+   * 工作区文件夹和权限的界面文字。用语查过 dsh-terms：重命名、工作区名称、重新选择、取消、移除、关闭、只读、
    * 仅可查看 / 工作区内修改（权限的名字）都是 DSH 的词；「已存在名为……的工作区」「将把……从工作区列表中移除……」照 DSH 原句。
    * 工作区设置、主文件夹、子文件夹、外部文件夹、添加文件夹是 DSH 没有的新词，登记在 ui-guard.json 的 allow.terms。
-   * 返工（审查第 3 条）加的两种拒绝：根目录、用户主目录、数据目录也是 DSH 没有的词，同样登记；$DSH_HOME 照 DSH 设置页的写法。
+   * 两种拒绝：根目录、用户主目录、数据目录也是 DSH 没有的词，同样登记；$DSH_HOME 照 DSH 设置页的写法。
    */
   const WORKSPACE_FOLDERS_ZH = {
     'folders.menu': '工作区设置…',
@@ -4878,7 +4840,7 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/workspace-folders.js ----
   /**
-   * 工作区文件夹和权限（dsh-workbench/workspace-folders，feat#159）的网页端：侧边栏工作区那一行的右键菜单加「工作区设置…」，
+   * 工作区文件夹和权限（dsh-workbench/workspace-folders）的网页端：侧边栏工作区那一行的右键菜单加「工作区设置…」，
    * 打开一个对话框（版式照 Antigravity 的项目设置）：名字（就地改名，用官方 workspaces.rename）和说明，文件夹列表，最后一行「添加文件夹」。
    * - 子文件夹：主文件夹里面另登记的工作区。添加用官方 workspaces.create，移除用官方 workspaces.delete（先确认，说明照官方删除工作区），
    *   「只读 / 可写」存到宿主端。
@@ -4972,7 +4934,7 @@ window.__ModuleLoader__.load({
   /**
    * 工作区设置对话框。
    * @param {{ app: { ctx: object, t: Function }, target: { workspaceId: string, displayTitle: string }, client: object, moves?: { client: object, notices: object, titleOf: Function }, close: () => void }} props
-   *   moves 是更换文件夹（feat#187）要的：迁移的路由、对话框外的撤销和恢复、会话标题；没有时主文件夹那一行不显示「更换文件夹…」。
+   *   moves 是更换文件夹要的：迁移的路由、对话框外的撤销和恢复、会话标题；没有时主文件夹那一行不显示「更换文件夹…」。
    * @returns {object} React 元素。
    */
   function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
@@ -5043,8 +5005,10 @@ window.__ModuleLoader__.load({
     /** 宿主端改完设置的回答：成功时换成新的列表。 */
     const adopt = (value) => {
       if (!live.current) return
-      if (value.ok === true) setData(value)
-      else setError(failed(value.reason))
+      if (value.ok === true) {
+        setData(value)
+        if (move?.preview?.target.kind === 'workspace') refreshMove()
+      } else setError(failed(value.reason))
     }
 
     const startRename = () => {
@@ -5078,6 +5042,7 @@ window.__ModuleLoader__.load({
         if (!live.current) return
         setName(title)
         setEditing(false)
+        refreshMove()
       })
     }
     // 官方对话框在 document 上听 Esc，看到 defaultPrevented 就不关：改名时 Esc 只取消改名。
@@ -5159,6 +5124,10 @@ window.__ModuleLoader__.load({
         if (live.current) setMove({ path, error: foldersReason(reason) })
       }
     }
+    // 改过登记表或即将合并的设置后，原计划在退出时一定会过期。
+    const refreshMove = () => {
+      if (live.current && move?.planId && !move.waiting) void planMove(move.path)
+    }
     /** 「退出并迁移」：宿主起小进程，小进程请 DSH 退出；DSH 没退出时面板里显示进度和结果。 */
     const startMove = async () => {
       const current = move
@@ -5189,6 +5158,7 @@ window.__ModuleLoader__.load({
     const removeExternal = row => perform(async () => { adopt(await client.removeExternal(workspaceId, row.path)) })
     const removeSubfolder = row => perform(async () => {
       await ctx.workspaces.delete(row.id)
+      refreshMove()
       if (live.current) setConfirming(null)
       await reload()
     })
@@ -5230,7 +5200,7 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dwb-wf-alert' }, t('move.recoverInline')),
           h('div', { className: 'dwb-wf-btns' },
             h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: () => { openOutside({ type: 'recover', target: stuck }) } },
-              t(moveStatus.kind === 'terminal' ? 'move.recoverConfirm.terminal' : 'move.recoverConfirm')))))
+              t(moveStatus.kind === 'terminal' || moveStatus.kind === 'manual' ? 'move.recoverConfirm.terminal' : 'move.recoverConfirm')))))
       }
       if (move !== null) {
         rows.push(h(MovePanel, {
@@ -5314,11 +5284,11 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 样式。尺寸照样稿：对话框 560 像素宽，行内 13 像素字、说明 12 像素；颜色都取 DSH 的深浅色变量。
+   * 样式。对话框 560 像素宽，行内 13 像素字、说明 12 像素；颜色都取 DSH 的深浅色变量。
    * 文件夹卡片的圆角 = DSH 对话框的 28 像素 − 内边距 22 像素 = 6 像素（套在里面的圆角跟着外面的走）。
    * 「只读 / 可写」用官方的 SegmentedControl，格子压到 20 像素高（连官方 4 像素的内边距共 28 像素；它本来是设置页的 36 像素）。
    * 官方对话框自带 24 像素的下边距，这里的内容自己留边，去掉它。「添加文件夹」那一行和选好后的说明用文字色调出的 4% 叠色，
-   * 深色下略亮、浅色下略暗，和样稿的 --surface 同向（DSH 对话框本身已经是抬高一层的颜色）。窄到 422 像素左右时，右边的标签和切换换到路径下面。
+   * 深色下略亮、浅色下略暗（DSH 对话框本身已经是抬高一层的颜色）。窄到 422 像素左右时，右边的标签和切换换到路径下面。
    */
   const WORKSPACE_FOLDERS_STYLE = `
   .dwb-wf-modal { width: min(560px, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
@@ -5421,6 +5391,8 @@ window.__ModuleLoader__.load({
     }
   }
 
+  defineFeature('workspace-folders', { inject: WORKSPACE_FOLDERS_INJECT, zh: { ...WORKSPACE_FOLDERS_ZH, ...WORKSPACE_MOVE_ZH }, en: { ...WORKSPACE_FOLDERS_EN, ...WORKSPACE_MOVE_EN }, mount: app => applyWorkspaceFolderSettings(app) })
+
   // ---- src/client/main.js ----
   /**
    * 客户端入口：读功能清单，按开着的行挂各功能的界面。插件页的行开关经 HMR 即时生效
@@ -5429,30 +5401,20 @@ window.__ModuleLoader__.load({
    * 焦点（focus、visibilitychange）、插件管理的变更事件（plugin-manager/changed）。
    */
 
-  /** 客户端要用的 DSH 服务：共用的这几个，加上各功能自己要的服务，去重。 */
+  /** 客户端要用的 DSH 服务：共用的这几个，加上各功能登记的（defineFeature），去重。 */
   const INJECT = [...new Set([
     'slots', 'locale', 'remote', 'sessions', 'uiSession',
     'remote.agentPresets', 'remote.models', 'remote.desktopFiles', 'uiSession.sessionStatus', 'sidebarRightTabs',
-    ...MCP_INJECT, ...RULES_INJECT, ...WORKSPACE_FOLDERS_INJECT, 
+    ...FEATURE_INJECT,
   ])]
-
-  /** 各功能行的界面挂载（都返回撤销函数）。app 在 applyClient 里建好后再被调用。 */
-  const FEATURE_UI = {
-    'approval-rules': app => applyApprovalRules(app),
-    mcp: app => applyMcp(app),
-    memory: (app) => applyMemory(app),
-    'workspace-trust': (app) => applyWorkspaceTrust(app),
-    'workspace-folders': (app) => applyWorkspaceFolderSettings(app),
-  }
 
   /**
    * 客户端入口。
    * @param {object} ctx 客户端上下文。
    */
   function applyClient(ctx) {
-    const t = registerClientCopy(ctx, 'dsh-guard-desk', {
-      zh: { ...zh, ...MEMORY_ZH, ...MCP_ZH, ...RULES_ZH, ...APCARD_ZH, ...WORKSPACE_TRUST_ZH, ...WORKSPACE_FOLDERS_ZH, ...WORKSPACE_MOVE_ZH,  },
-      en: { ...en, ...MEMORY_EN, ...MCP_EN, ...RULES_EN, ...APCARD_EN, ...WORKSPACE_TRUST_EN, ...WORKSPACE_FOLDERS_EN, ...WORKSPACE_MOVE_EN,  },
+    const t = registerClientCopy(ctx, PACKAGE_NAME, {
+      zh: { ...SHARED_ZH, ...FEATURE_COPY.zh }, en: { ...SHARED_EN, ...FEATURE_COPY.en },
     }, 'dsh-workbench: dictionaries')
     mountStyle(ctx)
     const store = createFeatureStore()

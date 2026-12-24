@@ -1,7 +1,8 @@
 /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-workbench.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
+import { PACKAGE_ID } from './package.js'
 
 /** 功能清单接口的文档相对路径（和 DSH 网页端同源，带登录 cookie）。 */
-const FEATURES_PATH = 'api/dsh-workbench.features'
+const FEATURES_PATH = `api/${PACKAGE_ID}.features`
 
 /** 用量主页挂载时发布给命令面板的入口。整包和小包共用这个槽位名。 */
 export const USAGE_PALETTE_SLOT = 'dsh-workbench.usage.palette'
@@ -286,6 +287,25 @@ export function reconcileFeatures(mounted, has, ui, app) {
       }
     }
   }
+}
+
+/** 各功能行的挂载函数，按登记顺序挂上：行 id → 挂载函数。 */
+export const FEATURE_UI = {}
+/** 各功能要的 DSH 服务和中英文词典，登记时并进来，由入口（main.js）一次注入和注册。 */
+export const FEATURE_INJECT = new Set()
+export const FEATURE_COPY = { zh: {}, en: {} }
+
+/**
+ * 登记一个功能行的网页部分，写在这个功能最后一个模块的末尾。
+ * @param {string} id 行 id，不带 dsh-workbench- 前缀。
+ * @param {{ mount: (app: object) => () => void, inject?: string[], zh?: Record<string, string>, en?: Record<string, string> }} feature
+ *   挂载函数（返回撤销函数）、要的 DSH 服务、词典。
+ */
+export function defineFeature(id, { mount, inject = [], zh = {}, en = {} }) {
+  FEATURE_UI[id] = mount
+  for (const service of inject) FEATURE_INJECT.add(service)
+  Object.assign(FEATURE_COPY.zh, zh)
+  Object.assign(FEATURE_COPY.en, en)
 }
 
 /** 仅协调工作台内部的 Esc 处理，保留宿主停止快捷键。 */

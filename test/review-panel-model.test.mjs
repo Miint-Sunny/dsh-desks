@@ -54,10 +54,11 @@ test('轮次：只列有 workspace/changes 的轮，最近的在上面', () => {
 
 test('范围菜单：Git 范围带文件数，分支写基准，轮次带文件数或「已不可用」；不是 Git 仓库只能选轮次', () => {
   const turns = [{ turn: 5, seq: 50 }, { turn: 2, seq: 20 }]
-  const turnFiles = new Map([[50, 3], [20, null]])
+  const turnFiles = new Map([[50, { count: 3, total: 5 }], [20, null]])
   const entries = scopeMenuEntries({ repo: repo(), base: 'main', turns, turnFiles })
   assert.deepEqual(entries.map(entry => entry.id), ['unstaged', 'staged', 'uncommitted', 'branch', 'sep', 'turn:50', 'turn:20'])
   assert.deepEqual(entries.slice(0, 4).map(entry => [entry.count ?? entry.base, entry.disabled]), [[4, false], [2, false], [4, false], ['main', false]])
+  assert.equal(entries[5].total, 5)
   assert.deepEqual(entries.slice(5).map(entry => [entry.turn, entry.count, entry.unavailable]), [[5, 3, false], [2, undefined, true]])
   const notGit = scopeMenuEntries({ repo: repo({ kind: 'not-git', counts: { unstaged: 0, staged: 0, uncommitted: 0 } }), base: null, turns, turnFiles })
   assert.deepEqual(notGit.slice(0, 4).map(entry => [entry.id, entry.disabled, entry.reason]), [
@@ -111,7 +112,7 @@ test('全部回退的确认：按钮写清几个文件，未跟踪的文件单�
 })
 
 test('错误码对文案：第 8 节的错误码和宿主补的几种都有自己的话，没见过的落到通用的那句', () => {
-  const codes = ['stale', 'running', 'locked', 'busy', 'conflict', 'not-git', 'no-staged', 'detached', 'hook-failed', 'push-rejected', 'push-failed', 'invalid-branch-name', 'not-found', 'too-large', 'bad-path', 'bad-request', 'git-unavailable', 'no-reviewable-files', 'forbidden', 'network']
+  const codes = ['stale', 'running', 'locked', 'busy', 'conflict', 'not-git', 'no-staged', 'detached', 'hook-failed', 'commit-failed', 'branch-failed', 'git-failed', 'push-rejected', 'push-failed', 'invalid-branch-name', 'not-found', 'too-large', 'bad-path', 'bad-request', 'git-unavailable', 'no-reviewable-files', 'forbidden', 'network']
   const keys = codes.map(code => reviewErrorKey(code))
   assert.equal(new Set(keys).size, codes.length)
   for (const key of keys) assert.match(key, /^rp\.err\./)

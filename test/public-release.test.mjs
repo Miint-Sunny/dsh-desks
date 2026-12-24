@@ -27,13 +27,8 @@ test('公开源码带有发布页面的脚本授权回归测试', () => {
 
 // test/ 下不进公开仓库的文件：npm test 不跑的手动脚本，和测本机检出里才有的材料的测试。
 const localOnlyTestFiles = {
-  'test/host-smoke.mjs': '手动跑的冒烟脚本，由 scripts/rehearse.sh 装进临时 DSH profile',
-  'test/subagent-scope-smoke.mjs': '手动跑的冒烟脚本，由 scripts/rehearse.sh 装进临时 DSH profile',
-  'test/review-mocks.browser.mjs': '手动跑的浏览器脚本，读 docs/mocks 的样稿，用本机 media-look 检出里的 puppeteer-core',
   'test/usage-page-shots.mjs': '手动跑的截图脚本，用本机 media-look 检出里的 puppeteer-core 和 Headless Shell',
   'test/mock-standalone.test.mjs': '测 scripts/mock-standalone.mjs 和 docs/mocks 的样稿，两者都不公开',
-  'test/new-docs.test.mjs': '和 main 分支比新加的 docs/；公开仓库的 docs/ 只有配置说明，由 public:check 查',
-  'test/usage-compare.test.mjs': '测 docs/research 里的用量对照脚本，docs/research 不公开',
 }
 
 test('test/ 下 git 跟踪的文件都登记在 public-files.json 里：不在清单里的不进公开仓库，只在本机用的写明原因', () => {
@@ -42,7 +37,9 @@ test('test/ 下 git 跟踪的文件都登记在 public-files.json 里：不在�
   assert.ok(tracked.includes('test/public-release.test.mjs'), 'git ls-files 没列出测试文件')
   const published = new Set(publicFiles(root))
   assert.deepEqual(tracked.filter(file => !published.has(file) && !Object.hasOwn(localOnlyTestFiles, file)), [])
-  assert.deepEqual(Object.keys(localOnlyTestFiles).filter(file => published.has(file)), [])
+  // packages/ 只在公开仓库里有，那里没有这些只在本机用的文件；登记是否过期在开发仓库里查。
+  const isPublic = existsSync(join(root, 'packages'))
+  assert.deepEqual(Object.keys(localOnlyTestFiles).filter(file => published.has(file) || (!isPublic && !tracked.includes(file))), [])
 })
 
 test('privacy diagnostics locate private material without echoing it', () => {
@@ -314,7 +311,7 @@ test('the published files carry no owner quotations, private directories, addres
   assert.deepEqual(findings.map(item => `${item.file}:${item.line} ${item.rule}`), [])
 })
 
-test('FW2-38 中途复制失败不留下半份导出，同一路径能重试', async t => {
+test('中途复制失败不留下半份导出，同一路径能重试', async t => {
   const { root, destination } = fixture(t)
   const { default: fs } = await import('node:fs')
   const { syncBuiltinESMExports } = await import('node:module')

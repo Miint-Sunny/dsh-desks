@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import fs, { existsSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fixture } from './fixtures/usage/events.mjs'
@@ -70,7 +71,7 @@ test('路由参数错误为 400 代码；不读数据；正确路由响应字段
   const [main,cost]=registered
   assert.equal(main.path,'/api/dsh-workbench.usage.overview')
   assert.deepEqual(main.methods,['GET'])
-  // 连接层只接受声明了 requestBody 的路由，没写时真实请求答 400（11-06 在临时 DSH 里查到）。
+  // 连接层只接受声明了 requestBody 的路由，没写时真实请求答 400。
   for(const route of registered)assert.equal(route.requestBody,'buffered')
   for(const query of ['group=no','group=all&group=other','extra=1']){
     const r=await main.fetch(new Request(`http://localhost${main.path}?${query}`))
@@ -103,7 +104,7 @@ test('双周比较独立于近 N 天展示范围',()=>{
   assert.equal(out.cmp.find(r=>r.label==='requests').a,2)
   assert.ok(Object.values(out.cmp[0].a).some(v => v > 0),'上周的费用在 cmp 里，各币种自己的数')
 })
-test('feat#338 第三步：用量路由读取 model-capabilities.json 单缓存中的最新价格，且旧价目表和独立脚本已删除', async t => {
+test('用量路由读取 model-capabilities.json 单缓存中的最新价格，且旧价目表和独立脚本已删除', async t => {
   assert.equal(existsSync(new URL('../lib/usage-prices-generated.js', import.meta.url)), false, '旧价目表应已删除')
   assert.equal(existsSync(new URL('../scripts/model-prices.mjs', import.meta.url)), false, '旧价格生成脚本应已删除')
 
@@ -156,7 +157,7 @@ test('feat#338 第三步：用量路由读取 model-capabilities.json 单缓存�
   assert.deepEqual(afterCost.money, { USD: 10 })
 })
 
-test('feat#338 实现 汇率路由随用量路由一起注册、一起注销；注册和读概览时不出网，只有页面要汇率才取', async t => {
+test('汇率路由随用量路由一起注册、一起注销；注册和读概览时不出网，只有页面要汇率才取', async t => {
   const registered=[],scope={connection:{fetch:{register:r=>{registered.push(r);return()=>registered.splice(registered.indexOf(r),1)}}}}
   const dir=await mkdtemp(join(tmpdir(),'dwb-rate-route-'))
   t.after(()=>rm(dir,{recursive:true,force:true}))
@@ -179,7 +180,7 @@ test('feat#338 实现 汇率路由随用量路由一起注册、一起注销；�
   assert.equal(registered.length,0)
 })
 
-test('feat#338 补充 概览带 providerNames：名字来自 DSH 的提供商服务（同模型设置页）；没有这个服务时只有表里的产品名，它出错时是空对象，概览都照常返回', async t => {
+test('概览带 providerNames：名字来自 DSH 的提供商服务（同模型设置页）；没有这个服务时只有表里的产品名，它出错时是空对象，概览都照常返回', async t => {
   const registered = []
   const scope = { connection: { fetch: { register: r => { registered.push(r); return () => {} } } } }
   const dir = await mkdtemp(join(tmpdir(), 'dwb-names-route-'))
@@ -211,6 +212,23 @@ test('feat#338 补充 概览带 providerNames：名字来自 DSH 的提供商服
   assert.deepEqual(bare.providerNames, { anthropic: 'Anthropic' })
   assert.equal(bare.life.tokens, 2200)
 
+  // 停用后仍显示自定义名称，启用写回后取目录中的新名称。
+  const directory = []
+  await mkdir(join(dir, 'disabled-providers'))
+  await writeFile(join(dir, 'disabled-providers', 'lab.json'), JSON.stringify({
+    version: 1, providers: { relay: { routes: { relay: { displayName: '我的中转' } }, positions: { relay: 0 } } },
+  }))
+  scope.get = name => ({
+    llm: { listConfigurableProviders: () => directory },
+    profileContext: { name: 'lab' },
+  })[name]
+  const read = async () => (await registered[0].fetch(new Request('http://localhost/api/dsh-workbench.usage.overview'))).json()
+  const disabled = await read()
+  assert.deepEqual(disabled.providerNames, data.providerNames)
+  assert.equal(disabled.life.tokens, 2200)
+  directory.push({ provider: 'relay', displayName: '新名称' })
+  assert.equal((await read()).providerNames.relay, '新名称')
+
   // 服务出错：名字是空对象，概览照常返回。
   registered.length = 0
   routes.applyUsageRoutes(scope, { ...options, listProviders: async () => { throw new Error('boom') } })
@@ -218,7 +236,7 @@ test('feat#338 补充 概览带 providerNames：名字来自 DSH 的提供商服
   assert.deepEqual(failed.providerNames, {})
   assert.equal(failed.life.tokens, 2200)
 })
-test('feat#338 补充 概览带 rmb=1 时用当天缓存的汇率另算按人民币的统计，并把用的那条汇率记录带回（rmb）；一条记录都没有又取不到时 rmb 是 null、照旧分币种；不写 rmb 就算有缓存也不折算；rmb 的值不是 1 或重复出现是 400', async t => {
+test('概览带 rmb=1 时用当天缓存的汇率另算按人民币的统计，并把用的那条汇率记录带回（rmb）；一条记录都没有又取不到时 rmb 是 null、照旧分币种；不写 rmb 就算有缓存也不折算；rmb 的值不是 1 或重复出现是 400', async t => {
   const registered=[]
   const scope={connection:{fetch:{register:r=>{registered.push(r);return()=>{}}}}}
   const dir=await mkdtemp(join(tmpdir(),'dwb-rmb-route-'))
@@ -310,6 +328,55 @@ test('本机时区切换后，刚取到的汇率和概览认新时区当天的�
   assert.deepEqual(await (await get('rate')).json(), record, '旧缓存按取到的时刻还原本机日期')
   assert.equal(fetches, 1, '读概览和再次查汇率都用当天的缓存')
 })
+test('在线能力缓存未变时命中概览，同版日价不反复读文件，原子替换后重算', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-live-hit-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const capFile = join(dir, 'model-capabilities.json'), priceFile = join(dir, 'usage-prices.json')
+  const live = generated => JSON.stringify({ source: 'live', generated,
+    modelsDev: { source: 'https://models.dev/api.json', models: { alpha: { contextWindow: 300000 } } },
+    openRouter: { source: 'https://openrouter.ai/api/v1/models', models: {} },
+    endpoints: { source: 'https://models.dev/api.json', narrowed: {} } })
+  await writeFile(capFile, live('2099-01-01'))
+  const digest = digestSession(fixture())
+  const rates = value => JSON.stringify({ version: 2, prices: {
+    [new Date(now).toISOString().slice(0, 10) + '\0alpha']: { cur: 'USD', from: 'vendor', rates: [value, 0, 0] },
+  } })
+  await writeFile(priceFile, rates(2))
+  const rows = [{ ...digest.rows[0], t: now, m: 'alpha', input: 1e6, rd: 0, wr: 0, out: 0 }]
+  let scans = 0, reads = 0
+  const data = { ...digest, get rows() { scans++; return rows } }
+  const registered = []
+  const stop = routes.applyUsageRoutes({ connection: { fetch: { register: r => { registered.push(r); return () => {} } } } }, {
+    dir, store: { refresh: async () => [data], version: () => 1, unreadable: () => 0 },
+    getConfig: () => config, getCapabilities: () => readActiveCapabilities(dir), now: () => now,
+  })
+  t.after(stop)
+  const read = fs.readFileSync
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === priceFile) reads++
+    return read(file, ...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  const route = registered.find(r => r.path.endsWith('.overview'))
+  const get = async () => (await route.fetch(new Request('http://localhost' + route.path))).json()
+  const first = await get(), before = scans
+  assert.equal(first.life.money.USD, 2)
+  assert.deepEqual(await get(), first)
+  t.diagnostic(`同小时两次概览，摘要访问 ${before} → ${scans}，日价文件读取 ${reads}`)
+  assert.equal(scans, before)
+  assert.equal(reads, 1)
+  const replace = async (file, text) => {
+    await writeFile(file + '.new', text)
+    await fs.promises.rename(file + '.new', file)
+  }
+  await replace(capFile, live('2099-01-02'))
+  await get()
+  assert.ok(scans > before)
+  await replace(priceFile, rates(3))
+  assert.equal((await get()).life.money.USD, 3)
+})
+
 test('随包能力生效时重复读取概览不再扫描同版摘要，版本变化才重算', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'usage-bundled-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -335,7 +402,7 @@ test('随包能力生效时重复读取概览不再扫描同版摘要，版本�
   assert.ok(scans > before)
 })
 
-test('feat#389.5 概览带 rmb=1：当天没有记录就取一次并存下，同一天不再出网；取不到用最近一次的（不管哪一天）；从没有过又取不到才分币种',async t => {
+test('概览带 rmb=1：当天没有记录就取一次并存下，同一天不再出网；取不到用最近一次的（不管哪一天）；从没有过又取不到才分币种',async t => {
   const dir=await mkdtemp(join(tmpdir(),'dwb-rmb-auto-'))
   t.after(()=>rm(dir,{recursive:true,force:true}))
   const digest={session:{s:'S1',title:'会话',ws:'/tmp',preset:'standard'},deleted:false,tools:[],retryLog:[],turnEnds:[],rows:[
@@ -366,7 +433,7 @@ test('feat#389.5 概览带 rmb=1：当天没有记录就取一次并存下，同
   await get();assert.equal(calls,2,'取失败后一段时间内不再出网')
 })
 
-test('feat#389.5 概览读汇率时请求被取消不算上游失败：不进入冷却，下一次照常取；真正的上游失败才冷却',async t => {
+test('概览读汇率时请求被取消不算上游失败：不进入冷却，下一次照常取；真正的上游失败才冷却',async t => {
   const dir=await mkdtemp(join(tmpdir(),'dwb-rmb-abort-'))
   t.after(()=>rm(dir,{recursive:true,force:true}))
   const digest={session:{s:'S1',title:'会话',ws:'/tmp',preset:'standard'},deleted:false,tools:[],retryLog:[],turnEnds:[],rows:[

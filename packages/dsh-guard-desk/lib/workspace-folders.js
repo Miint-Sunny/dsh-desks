@@ -1,5 +1,5 @@
 /**
- * dsh-workbench/workspace-folders 行的宿主端（feat#159）：工作区的子文件夹和外部文件夹，以及它们落到会话上的可写目录。
+ * dsh-workbench/workspace-folders 行的宿主端：工作区的子文件夹和外部文件夹，以及它们落到会话上的可写目录。
  *
  * 落地方式是官方的 `ctx.sandboxPolicy.registerWritableRoot(session, dir)`：它只对活着的会话、只在「工作区内修改」下起作用，
  * 不进会话日志、重启和分叉后不保留，所以设置存在工作台的数据目录（lib/workspace-folders-store.js），按会话头的 cwd 找到工作区，
@@ -7,7 +7,7 @@
  * - 会话加载时（agent/created，含恢复、分叉、子智能体）；挂载这一行时，对已经加载的会话（agents.list()）各一次；
  * - 组装系统提示词时：一个不出文字的 context 排在官方沙箱说明（SANDBOX_POLICY）前一位。rc.3 的 context 按 order 依次同步求值，
  *   组装时和发请求前的刷新（refreshContext）都是，所以沙箱说明写的就是刚对好的目录。rc.3 发请求前那次刷新本来就在 agent/pre-step
- *   之后，没有这个 context 时模型看到的、日志记下的也已是新的（2026-11-17 隔离宿主新旧对照）；它让组装那一刻和 pre-step 拿到的也一致；
+ *   之后，没有这个 context 时模型看到的、日志记下的也已是新的；它让组装那一刻和 pre-step 拿到的也一致；
  * - 每次请求前（agent/pre-step）；设置改了以后，对开着的会话马上重登。
  * 模型每次请求前拿到的沙箱说明里有这些目录，那段说明官方会记进会话日志。哪些目录、怎么分类见 lib/workspace-folders-model.js；
  * 外部文件夹不收根目录、主目录和它的上级、DSH 的数据目录（含它里面的和它的上级），设置文件被手改过也不登记。
@@ -26,9 +26,7 @@
 import { randomBytes } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname } from 'node:path'
-import { jsonResponse as json, workbenchDataDir } from './data-dir.js'
-import { registerFeature } from './features.js'
+import { dshHomeDir, jsonResponse as json, workbenchDataDir } from './data-dir.js'
 import { createFoldersStore } from './workspace-folders-store.js'
 import { createExternalRefusal, displayFolder, externalRefusal, folderList, resolvePickedFolder, usableFolder, usableRoots, writableRootsFor } from './workspace-folders-model.js'
 import { applyWorkspaceMoveRoute } from './workspace-move-route.js'
@@ -54,22 +52,17 @@ function realOr(path) {
  * 让活着的会话登记的可写目录和设置保持一致。每个会话记着自己登记了哪些目录和对应的撤销函数。
  * @param {{ register: (session: object, dir: string) => () => void, rootsFor: (agent: object) => string[], warn?: (message: string) => void }} deps
  *   官方的登记函数、一个会话现在应该登记哪些目录、记警告。
- * @returns {{ sync: (agent: object, roots?: string[]) => { ok: boolean, roots: string[] }, drop: (agent: object) => void, syncAll: () => void, dispose: () => void, registered: (agent: object) => string[] }} 同步器；sync 答这次是否全部登记上，以及现在登记着的目录。
+ * @returns {{ sync: Function, drop: Function, syncAll: Function, dispose: Function }} 同步器。
  */
 export function createRootSync({ register, rootsFor, warn = () => {} }) {
   const byAgent = new Map()
-  /**
-   * @param {object} agent 会话。
-   * @param {string[]} [roots] 这次该登记的目录已经算好时直接给，不再调 rootsFor。
-   * @returns {{ ok: boolean, roots: string[] }} 这次是否全部登记上（算目录、每个目录的登记都没出错），以及现在登记着的目录。
-   */
-  const sync = (agent, roots) => {
+  const sync = agent => {
     let want
     try {
-      want = roots ?? rootsFor(agent)
+      want = rootsFor(agent)
     } catch (error) {
       warn(`workspace folders: cannot compute writable folders: ${error?.message ?? error}`)
-      return { ok: false, roots: [...byAgent.get(agent)?.keys() ?? []] }
+      return
     }
     const have = byAgent.get(agent) ?? new Map()
     byAgent.set(agent, have)
@@ -78,17 +71,14 @@ export function createRootSync({ register, rootsFor, warn = () => {} }) {
       have.delete(dir)
       dispose()
     }
-    let ok = true
     for (const dir of want) {
       if (have.has(dir)) continue
       try {
         have.set(dir, register(agent.session, dir))
       } catch (error) {
-        ok = false
         warn(`workspace folders: cannot register ${dir}: ${error?.message ?? error}`)
       }
     }
-    return { ok, roots: [...have.keys()] }
   }
   const drop = (agent) => {
     const have = byAgent.get(agent)
@@ -104,7 +94,6 @@ export function createRootSync({ register, rootsFor, warn = () => {} }) {
     dispose() {
       for (const agent of [...byAgent.keys()]) drop(agent)
     },
-    registered: agent => [...byAgent.get(agent)?.keys() ?? []],
   }
 }
 
@@ -122,35 +111,15 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
   const token = randomBytes(32).toString('base64url')
   const warn = message => scope.logger?.warn?.(message)
   const registry = () => scope.workspaceRegistry.list().map(workspace => ({ id: workspace.id, path: workspace.path, title: workspace.title }))
-  const registrySignature = workspaces => workspaces.map(workspace => `${workspace.id}\0${workspace.path}`).join('\n')
-  const cwdOf = agent => realOr(agent.session?.header?.cwd ?? '')
-  /** 按设置这个会话该登记哪些目录（还没看存在与否）。 */
-  const candidatesFor = (agent, workspaces) => writableRootsFor({ cwd: cwdOf(agent), workspaces, settings: store.read(), refuse: createExternalRefusal({ homes, dshHomes }) })
-  // 同一次核验内复用静态主目录/数据目录的名称与身份，动态外部目录逐个实时核验。
-  const rootsFor = (agent, workspaces = registry()) => usableRoots(candidatesFor(agent, workspaces))
+  const rootsFor = agent => usableRoots(writableRootsFor({
+    cwd: realOr(agent.session?.header?.cwd ?? ''), workspaces: registry(), settings: store.read(),
+    refuse: createExternalRefusal({ homes, dshHomes }),
+  }))
   const sync = createRootSync({
     register: (session, dir) => scope.sandboxPolicy.registerWritableRoot(session, dir),
     rootsFor,
     warn,
   })
-  // 同一步的 agent/pre-step 刚同步过时，紧跟的 systemPrompt.context 按它记下的依据判断还要不要再对一遍。
-  const preStepSynced = new WeakMap()
-  /** 两组目录是不是同一批（不看顺序）。 */
-  const sameDirs = (left, right) => left.length === right.length && left.every(dir => right.includes(dir))
-  /**
-   * 请求前那次同步的结果组装时还能不能用：那次全部登记上了，设置、登记表、会话工作目录和各个目录的存在与否
-   * 都没变才可以。目录可能在那次同步之后被删掉或换成符号链接，所以这里仍然逐个看一眼；有一处对不上就重新对一遍。
-   */
-  const reusable = (synced, agent) => {
-    if (synced === undefined || !synced.ok) return false
-    try {
-      return synced.stamp === store.stamp() && synced.cwd === cwdOf(agent) && synced.wsKey === registrySignature(registry())
-        && sameDirs(usableRoots(synced.candidates), synced.roots) && sameDirs(sync.registered(agent), synced.roots)
-    } catch {
-      return false
-    }
-  }
-  /** 在组装系统提示词和挂载时对一遍：出错只记警告，不能让这一步请求或这一行的挂载失败。 */
   const syncQuietly = (agent) => {
     try {
       sync.sync(agent)
@@ -160,36 +129,15 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
   }
   const offs = [
     scope.on('agent/created', ({ agent }) => { sync.sync(agent) }),
-    scope.on('agent/pre-step', (payload, next) => {
-      const agent = payload.agent
-      let tokenState
-      try {
-        // 登记表只读一次：同步和组装时的比较都用这一份。
-        const workspaces = registry()
-        // 登记回调可能触发设置更新，依据必须取自计算候选之前。
-        const stamp = store.stamp(), cwd = cwdOf(agent)
-        const candidates = candidatesFor(agent, workspaces)
-        const { ok, roots } = sync.sync(agent, usableRoots(candidates))
-        tokenState = { stamp, wsKey: registrySignature(workspaces), cwd, candidates, roots, ok }
-      } catch (error) {
-        preStepSynced.delete(agent)
-        warn(`workspace folders: cannot sync writable folders: ${error?.message ?? error}`)
-      }
-      if (tokenState !== undefined) preStepSynced.set(agent, tokenState)
-      const clear = () => { if (preStepSynced.get(agent) === tokenState) preStepSynced.delete(agent) }
-      try {
-        const result = next()
-        if (result !== null && (typeof result === 'object' || typeof result === 'function') && typeof result.then === 'function') {
-          return Promise.resolve(result).finally(clear)
-        }
-        clear()
-        return result
-      } catch (error) {
-        clear()
-        throw error
-      }
+    // 删除工作区不会卸载会话，已打开的会话要在下次工具调用前收回额外授权。
+    scope.on('domain/changed', change => {
+      if (change.domain === 'workspace' && change.table === 'workspaces' && change.operation === 'deleted') sync.syncAll()
+    }),
+    scope.on('agent/pre-step', ({ agent }, next) => {
+      syncQuietly(agent)
+      return next()
     }, { prepend: true }),
-    scope.on('agent/disposed', ({ agent }) => { preStepSynced.delete(agent); sync.drop(agent) }),
+    scope.on('agent/disposed', ({ agent }) => { sync.drop(agent) }),
     // 为什么排在这里见文件头。返回空串：rc.3 渲染时滤掉空文字（renderContextSections），说明里不多一段。
     scope.systemPrompt.context({
       name: SYNC_CONTEXT,
@@ -197,7 +145,7 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
       text: (context) => {
         const agent = context?.agent
         // Read-only compositions also assemble this context, but never own writable roots.
-        if (agent && scope.agents.get(agent.id) === agent && !reusable(preStepSynced.get(agent), agent)) syncQuietly(agent)
+        if (agent && scope.agents.get(agent.id) === agent) syncQuietly(agent)
         return ''
       },
     }),
@@ -293,11 +241,10 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
 export function apply(ctx, config = {}) {
   const undoDays = config.moveUndoDays ?? 30
   if (!Number.isSafeInteger(undoDays) || undoDays < 1) throw new TypeError(`workspace-folders: moveUndoDays must be a positive integer, got ${JSON.stringify(config.moveUndoDays)}`)
-  ctx.effect(() => registerFeature('workspace-folders'), '@miint-sunny/dsh-workbench/workspace-folders: feature registration')
   ctx.inject(['connection', 'sandboxPolicy', 'workspaceRegistry', 'systemPrompt', 'agents'], (scope) => {
     const home = homedir()
     // 工作台的数据目录是 $DSH_HOME/dsh-workbench（lib/data-dir.js），它的上一级就是 DSH 的数据目录。
-    const dshHome = config.dshHome ?? dirname(workbenchDataDir())
+    const dshHome = config.dshHome ?? dshHomeDir()
     scope.effect(() => applyWorkspaceFolders(scope, { dataDir: config.dataDir ?? workbenchDataDir(), home, dshHome }), '@miint-sunny/dsh-workbench/workspace-folders: writable folders and routes')
     scope.effect(() => applyWorkspaceMoveRoute(scope, { dshHome, homes: [...new Set([home, realOr(home)])], undoDays }), '@miint-sunny/dsh-workbench/workspace-folders: workspace move routes')
   })

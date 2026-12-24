@@ -1,5 +1,5 @@
 /**
- * 关联会话（feat#367.3）的纯函数：宿主父子记录的解析和索引、会话面板「关联会话」清单每一行的状态和时间列、
+ * 关联会话的纯函数：宿主父子记录的解析和索引、会话面板「关联会话」清单每一行的状态和时间列、
  * 子会话「环境」分栏里的「来自」行、侧边栏缩进的相邻判断和样式、什么时候重读宿主的父子记录。
  * 不碰 DOM，node --test 直接可跑；界面在 session-links.js，父子记录在宿主的 session-cards.json。
  * 顶层名字都带 links 前缀：客户端各模块拼进同一个作用域，不能和别的模块重名。
@@ -9,7 +9,7 @@ import { CARD_TURN_OUTCOMES } from '../../lib/session-cards-state.js'
 /** 会话编号的样子（和宿主 session-cards.js 的 SESSION_ID 一致）；也保证能直接写进样式的属性选择器。 */
 const LINKS_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/u
 
-/** 侧边栏子会话的缩进（样稿 B 版）。 */
+/** 侧边栏子会话的缩进。 */
 const LINKS_INDENT_PX = 16
 
 /** 普通对象。 */

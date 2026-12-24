@@ -10,8 +10,8 @@ import { applyWorkspaceMove, pendingWorkspaceMoves, planWorkspaceMove, recoverWo
 import { planView } from '../lib/workspace-move-route.js'
 import { memoryHeader, memoryKey } from '../lib/memory-store.js'
 import { projectKey, readLog } from '../lib/workspace-move-log.js'
-import { createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
-import { previousWorkspaceMove } from './helpers/workspace-move-empty.mjs'
+import { createLocalSubprocess, fileToolChange, runGit } from './checkpoints-spawn.mjs'
+import { emptyWorkspace, previousWorkspaceMove } from './helpers/workspace-move-empty.mjs'
 import { treeHashes } from './helpers/dsh-app.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
@@ -46,6 +46,7 @@ async function savedCheckpoint(t, { nested = false, git = true, added = false, w
     agents: new Map([[id, agent]]), workingDirectory: { get: () => host.cwd },
     subprocess: createLocalSubprocess(), dataRoot: store.root, fs: { processPath: target => target.path },
   })
+  if (nested) await mkdir(join(target, 'b'))
   if (git) for (const dir of nested ? [target] : [source, target]) {
     const result = await runGit(dir, ['init', '--template='])
     assert.equal(result.exitCode, 0, result.stderr)
@@ -61,8 +62,7 @@ async function savedCheckpoint(t, { nested = false, git = true, added = false, w
     emit('turn/start')
     const exec = { agent }
     await service.onPreExecute(exec, () => {})
-    await service.onFsIntent({ path }, exec, () => ({}))
-    await writeFile(path, content)
+    await fileToolChange(service, exec, path, content)
     emit('turn/end')
     return service
   }
@@ -150,6 +150,21 @@ for (const kind of ['仓库子目录', '上级仓库', '仓库根目录', '普�
     assert.deepEqual(after, original)
     assert.equal(view.carries.includes('checkpoints'), false)
     assert.deepEqual(view.warnings, [{ code: 'checkpoints-retained', count: 1 }])
+  })
+}
+
+for (const kind of ['同仓兄弟目录', '同仓根目录']) {
+  test(`旧 Git 检查点与迁移后的会话头冲突时只允许分叉，撤销迁移后恢复可用（${kind}）`, async t => {
+    const old = await previousWorkspaceMove(t, 'ca836a68196c7ee4b7d787be919c926799406bc4')
+    if (!old) return
+    const { createCheckpointsService: writer } = await import(new URL('./checkpoints.js', old.moduleUrl))
+    const { move, check, store, id, target } = await savedCheckpoint(t, { nested: true, writer })
+    const destination = kind === '同仓兄弟目录' ? join(target, 'b') : target
+    const { undo } = await move(destination)
+    // 后来写入的新版元信息不能替旧版证明原目录。
+    await store.writeMeta(id, { kind: 'git', root: target, cwd: destination })
+    await writeFile(join(destination, 'draft'), 'new')
+    await check(undo)
   })
 }
 
@@ -340,6 +355,40 @@ test('目标记忆目录含其他数据时预览明确保留两处记忆目录',
   assert.equal((await preview()).workbench.memory.action, 'conflict')
 })
 
+test('无关旧会话的路径上级变成文件仍可预览和并入，源工作区登记的同类会话不能跳过', async () => {
+  const { home, id, old, work } = await emptyWorkspace()
+  const preview = () => planWorkspaceMove({ home, workspaceId: id, targetPath: work, appRunning: () => false })
+  const log = async (id, cwd, createdAt) => {
+    const path = join(home, 'sessions', projectKey(cwd), id, 'session.v4.jsonl')
+    const header = { type: 'session', version: 4, id, cwd, createdAt, isSeeded: false, delegationDepth: 0 }
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, JSON.stringify(header) + '\n')
+    return path
+  }
+  await log('session-a', old, 1)
+  await writeFile(join(home, 'retired'), '已改作普通文件')
+  const path = await log('retired', join(home, 'retired', 'old'), 2)
+  const before = await readFile(path)
+  const file = join(home, 'storages/workspace.json')
+  const registry = JSON.parse(await readFile(file))
+  const source = registry.tables.workspaces[id]
+  source.sessionIds = ['session-a', 'retired']
+  await writeFile(file, JSON.stringify(registry))
+  await assert.rejects(preview(), { code: 'ENOTDIR' })
+
+  // 同一旧日志若只登记在目标组，不参与源工作区迁移，搬后核对也应保留它。
+  source.sessionIds = ['session-a']
+  registry.global.workspaceIds.push('dest')
+  registry.tables.workspaces.dest = { ...source, title: 'new', path: work, sessionIds: ['retired'] }
+  await writeFile(file, JSON.stringify(registry))
+  const plan = await preview()
+  assert.deepEqual(plan.sessions.map(item => item.id), ['session-a'])
+  assert.deepEqual(plan.blockers, [])
+  await applyWorkspaceMove({ home, plan, appRunning: () => false })
+  assert.deepEqual(await readFile(path), before)
+  assert.deepEqual(JSON.parse(await readFile(file)).tables.workspaces.dest.sessionIds, ['retired', 'session-a'])
+})
+
 test('无法辨认源工作区的会话头时阻止整组迁移', async () => {
   const { log, preview } = await fixture()
   await writeFile(log, '{"type":"session"')
@@ -454,7 +503,7 @@ test('预览通过后宿主记忆上限降低，执行前重新计算仍拦截',
   } finally { off() }
 })
 
-test('FW1-43 续写到上限后，撤销需为较长原位置的头部留出字节', async () => {
+test('续写到上限后，撤销需为较长原位置的头部留出字节', async () => {
   const { home, source, data, preview } = await fixture()
   const target = join(home, 'b')
   await mkdir(target)
@@ -475,7 +524,7 @@ test('FW1-43 续写到上限后，撤销需为较长原位置的头部留出字�
   assert.ok((await workspaceMoveUndoCheck({ home, moveId })).undoable)
 })
 
-test('FW1-45 目录初始化 Git 后迁移当前记忆，失去目录时不猜两份候选', async () => {
+test('目录初始化 Git 后迁移当前记忆，失去目录时不猜两份候选', async () => {
   const { execFileSync } = await import('node:child_process')
   const { source, data, preview, home } = await fixture()
   const put = async (kind, path, text) => {
@@ -495,7 +544,7 @@ test('FW1-45 目录初始化 Git 后迁移当前记忆，失去目录时不猜�
   assert.ok(missing.warnings.some(w => w.code === 'memory-retained'))
 })
 
-test('FW1-46 路径编码同名时原址换会话头，撤销保留追加事件', async () => {
+test('路径编码同名时原址换会话头，撤销保留追加事件', async () => {
   const { home, source, log, preview } = await fixture()
   const from = join(home, 'a-b'), to = join(home, 'a', 'b')
   assert.equal(projectKey(from), projectKey(to))
@@ -519,7 +568,7 @@ test('FW1-46 路径编码同名时原址换会话头，撤销保留追加事件'
   assert.equal(await readFile(path, 'utf8'), before + tail)
 })
 
-for (const kind of ['file', 'loop', 'broken-git', 'shared']) test('FW1-45 补 无关登记项不阻断迁移预览 ' + kind, async () => {
+for (const kind of ['file', 'loop', 'broken-git', 'shared']) test('无关登记项不阻断迁移预览 ' + kind, async () => {
   const { execFileSync } = await import('node:child_process')
   const { home, data, source, preview } = await fixture()
   execFileSync('git', ['init', '-q', source])
@@ -545,4 +594,63 @@ for (const kind of ['file', 'loop', 'broken-git', 'shared']) test('FW1-45 补 �
   assert.equal(plan.workbench.memory.action, kind === 'file' ? 'move' : 'none')
   assert.equal(plan.warnings.some(w => w.code === 'memory-retained'), kind !== 'file')
   assert.equal(await readFile(join(dir, 'MEMORY.md'), 'utf8'), contents)
+})
+
+for (const compression of ['none', 'zstd']) {
+  test(`预览只读无关会话的头，跨多个读取块仍能识别（${compression}）`, async t => {
+    const { home, source, preview } = await fixture()
+    const { randomBytes } = await import('node:crypto')
+    const { syncBuiltinESMExports } = await import('node:module')
+    const { default: fs } = await import('node:fs/promises')
+    const cwd = join(source, 'sub')
+    const path = join(home, 'sessions', projectKey(cwd), 's', 'session.v4.jsonl' + (compression === 'zstd' ? '.zstd' : ''))
+    await mkdir(dirname(path), { recursive: true })
+    const frame = value => {
+      const bytes = Buffer.from(JSON.stringify(value) + '\n')
+      return compression === 'zstd' ? zstdCompressSync(bytes) : bytes
+    }
+    const head = frame({ type: 'session', version: 4, id: 's', cwd, createdAt: 1, agentPreset: randomBytes(16000).toString('hex') })
+    const body = frame({ type: 'user/message', seq: 0, time: 2, data: { text: randomBytes(300000).toString('base64') } })
+    await writeFile(path, Buffer.concat([head, body]))
+    let bytes = 0
+    const { open, readFile } = fs
+    const whole = t.mock.method(fs, 'readFile', async (file, ...args) => {
+      const content = await readFile(file, ...args)
+      if (file === path) bytes += content.length
+      return content
+    })
+    const opened = t.mock.method(fs, 'open', async (file, ...args) => {
+      const handle = await open(file, ...args)
+      if (file === path) {
+        const read = handle.read.bind(handle)
+        handle.read = async (...params) => {
+          const result = await read(...params)
+          bytes += result.bytesRead
+          return result
+        }
+      }
+      return handle
+    })
+    syncBuiltinESMExports()
+    try {
+      const plan = await preview()
+      assert.equal(plan.warnings.find(item => item.code === 'subfolder-sessions')?.count, 1)
+      assert.ok(bytes >= head.length && bytes < head.length + body.length, String(bytes))
+    } finally {
+      whole.mock.restore()
+      opened.mock.restore()
+      syncBuiltinESMExports()
+    }
+  })
+}
+
+test('迁移预览不扫描其他会话的对象和副本，仍提示提到旧路径的设置', async () => {
+  const { source, data, preview } = await fixture()
+  for (const name of ['objects', 'captures']) {
+    const dir = join(data, 'checkpoints', 'other', name)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'snapshot'), Buffer.from(source))
+  }
+  await writeFile(join(data, 'approval-rules.json'), JSON.stringify({ projectPath: source }))
+  assert.deepEqual((await preview()).workbench.untouched, [{ file: 'approval-rules.json', mentions: 1 }])
 })

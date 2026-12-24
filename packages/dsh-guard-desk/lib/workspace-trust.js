@@ -1,5 +1,5 @@
 /**
- * dsh-workbench/workspace-trust 行的宿主端（feat#121）：dsh-better-sidebar 的桌面端 HTML 预览要内联本地资源时，
+ * dsh-workbench/workspace-trust 行的宿主端：dsh-better-sidebar 的桌面端 HTML 预览要内联本地资源时，
  * 只为已信任的工作区、在边界以内读取。信任记录在 lib/workspace-trust-store.js，边界检查和读取在
  * lib/workspace-trust-read.js，路由路径解码在 lib/workspace-trust-route.js。
  *
@@ -12,14 +12,12 @@
  * - POST /api/dsh-workbench.workspace-trust：`{ action: 'status', sessionId, documentPath }`、`{ action: 'trust', sessionId, documentPath, confirmation }`、`{ action: 'revoke', path }`
  * - POST /api/dsh-workbench.workspace-trust.resource：`{ document, resource }`（/sidebar/html/ 之后的那段），
  *   通过时回字节，不通过时 403 `{ ok: false, reason, display }`
- * 设计见 docs/plans/2026-11-13-工作区信任.md。
  */
 import { createHmac, randomBytes } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import nodePath, { isAbsolute, relative, resolve, sep } from 'node:path'
 import { jsonResponse as json, workbenchDataDir } from './data-dir.js'
-import { registerFeature } from './features.js'
 import { createTrustStore } from './workspace-trust-store.js'
 import { decodePreviewRoute } from './workspace-trust-route.js'
 import { readTrustedResource, workspaceDocumentPath } from './workspace-trust-read.js'
@@ -299,7 +297,6 @@ async function headerWorkspaceRoot(ctx, sessionId) {
  * @param {{ dataDir?: string }} [config] 行配置；dataDir 覆盖数据目录（测试用）。
  */
 export function apply(ctx, config = {}) {
-  ctx.effect(() => registerFeature('workspace-trust'), '@miint-sunny/dsh-workbench/workspace-trust: feature registration')
   ctx.inject(['connection'], (scope) => {
     scope.effect(() => applyWorkspaceTrustRoutes(scope, {
       dataDir: config.dataDir ?? workbenchDataDir(),

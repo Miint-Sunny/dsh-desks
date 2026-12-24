@@ -111,11 +111,20 @@ test('正向应用（这一轮删掉的文件被回退补了回来）：找到�
   assert.deepEqual(forwardHunk(['x', '改过的'], hunk, 0), { ok: false, mismatch: true })
 })
 
-test('FW2-27 整文件不能用刚改出的内容匹配另一块', () => {
+test('整文件不能用刚改出的内容匹配另一块', () => {
   const hunk = (newStart, from, to) => ({ newStart, lines: [' a', ' b', ' c', '-' + from, '+' + to, ' d', ' e', ' f'] })
   const hunks = [hunk(1, 'old', 'new'), hunk(9, 'new', 'third')]
   for (const prefix of [[], ['extra']]) {
     const current = [...prefix, 'a', 'b', 'c', 'user', 'd', 'e', 'f', 'middle', 'a', 'b', 'c', 'third', 'd', 'e', 'f']
     assert.equal(reverseHunks(current, hunks).ok, false)
   }
+})
+
+test('几十万短行的改动可以整文件回退、逐块回退和撤销', () => {
+  const size = 180000
+  const hunk = { oldStart: 1, newStart: 1, lines: Array(size).fill('-a').concat(Array(size).fill('+b')) }
+  const after = Array(size).fill('b'), before = Array(size).fill('a')
+  assert.deepEqual(reverseHunks(after, [hunk]).lines, before)
+  assert.deepEqual(reverseHunk(after, hunk).lines, before)
+  assert.deepEqual(forwardHunk(before, hunk).lines, after)
 })

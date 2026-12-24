@@ -1,9 +1,10 @@
 /** 每日原始模型 ID 的原厂查表结果。配置价格和默认规则永远不写入这里。 */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isPlainObject, writeJsonConfig } from './data-dir.js'
 import { readActiveCapabilities } from './model-settings/capabilities-store.js'
 import { lookupUsageCatalogPrice } from './usage-api-cost.js'
+import { priceRows, readUsageConfig } from './usage-config.js'
 import { capabilityPriceDay, isValidCapabilityPrice, usagePriceKey } from './model-settings/capabilities-prices.js'
 import { readDigestRows } from './usage-store.js'
 
@@ -14,8 +15,24 @@ const validDay = day => typeof day === 'string'
   && /^\d{4}-\d{2}-\d{2}$/u.test(day)
   && capabilityPriceDay(Date.parse(`${day}T00:00:00Z`)) === day
 
+// 只保留最近一次读取。用量、上下文和对账共用只读快照，补价时不修改它。
+let lastPriceState
+
+export function usagePriceStateKey(dir) {
+  if (!dir) return 'none'
+  try {
+    const s = statSync(join(dir, USAGE_PRICES_FILE), { bigint: true })
+    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
+  } catch (error) {
+    return error.code === 'ENOENT' ? 'missing' : null
+  }
+}
+
 export function readUsagePriceState(dir) {
-  if (typeof dir !== 'string' || dir.length === 0) return { version: 2, prices: {}, corruptDates: [], estimatedDates: [] }
+  const stamp = usagePriceStateKey(dir)
+  if (stamp === 'none' || stamp === 'missing') return { version: 2, prices: {}, corruptDates: [], estimatedDates: [] }
+  if (stamp === null) return undefined
+  if (lastPriceState?.stamp === stamp && lastPriceState.dir === dir) return lastPriceState.state
   try {
     const raw = JSON.parse(readFileSync(join(dir, USAGE_PRICES_FILE), 'utf8'))
     if (!isPlainObject(raw) || raw.version !== 2 || !isPlainObject(raw.prices)
@@ -38,18 +55,21 @@ export function readUsagePriceState(dir) {
         corruptDates.add(day)
       }
     }
-    return { version: 2, prices, corruptDates: [...corruptDates], estimatedDates: [...estimatedDates] }
+    const state = { version: 2, prices, corruptDates: [...corruptDates], estimatedDates: [...estimatedDates] }
+    lastPriceState = { dir, stamp, state }
+    return state
   } catch (error) {
     return error.code === 'ENOENT' ? { version: 2, prices: {}, corruptDates: [], estimatedDates: [] } : undefined
   }
 }
 
-export function usagePriceStateKey(dir) {
-  const state = readUsagePriceState(dir)
-  return state === undefined ? 'corrupt' : JSON.stringify([state.prices, state.corruptDates, state.estimatedDates])
+/** 上下文页只读取已有日价，预估和浏览历史都不能提前锁价。 */
+export function priceUsageReadOnly(dir, rows) {
+  const capabilities = { ...readActiveCapabilities(dir), usagePrices: readUsagePriceState(dir)?.prices }
+  return priceRows(rows, readUsageConfig(dir), capabilities).rows
 }
 
-function writeState(dir, state) { writeJsonConfig(dir, USAGE_PRICES_FILE, { version: 2, prices: state.prices, estimatedDates: state.estimatedDates ?? [] }, { indent: undefined }) }
+function writeState(dir, state) { writeJsonConfig(dir, USAGE_PRICES_FILE, { version: 2, prices: state.prices, estimatedDates: state.estimatedDates ?? [] }, { indent: 0 }) }
 
 /** 只存最终原厂查表价或 null。默认规则和配置规则由显示时现套。 */
 export function lockUsagePrices(dir, rows, capabilities) {
@@ -65,6 +85,7 @@ export function lockUsagePrices(dir, rows, capabilities) {
     return { ...capabilities, usagePrices: state.prices, priceHistoryMissing: true, priceHistoryMissingDates: [...missingDates].sort() }
   }
   const create = !existsSync(join(dir, USAGE_PRICES_FILE))
+  let prices = state.prices
   const changedDates = new Set()
   const estimatedDates = new Set(state.estimatedDates ?? [])
   if (create) {
@@ -76,23 +97,23 @@ export function lockUsagePrices(dir, rows, capabilities) {
   for (const row of rows) {
     const key = usagePriceKey(row.m, row.t)
     if (key === undefined) continue
-    const hadEntry = Object.hasOwn(state.prices, key)
-    if (hadEntry && state.prices[key] !== UNPRICED) continue
+    const hadEntry = Object.hasOwn(prices, key)
+    if (hadEntry && prices[key] !== UNPRICED) continue
     const price = lookupUsageCatalogPrice(row.m, capabilities) ?? UNPRICED
     if (!hadEntry || price !== UNPRICED) {
-      state.prices[key] = price
+      if (prices === state.prices) prices = { ...prices }
+      prices[key] = price
       changedDates.add(key.slice(0, 10))
     }
   }
-  state.estimatedDates = [...estimatedDates].sort()
   try {
-    if (create || changedDates.size) writeState(dir, state)
+    if (create || changedDates.size) writeState(dir, { prices, estimatedDates: [...estimatedDates].sort() })
   } catch {
     // 旧日锁仍有效，新增的内存估价下次读取时重试写入。
     for (const day of changedDates) estimatedDates.add(day)
-    return { ...capabilities, usagePrices: state.prices, priceWriteFailed: true, priceHistoryMissing: true, priceHistoryMissingDates: [...estimatedDates].sort() }
+    return { ...capabilities, usagePrices: prices, priceWriteFailed: true, priceHistoryMissing: true, priceHistoryMissingDates: [...estimatedDates].sort() }
   }
-  return { ...capabilities, usagePrices: state.prices, priceHistoryMissing: estimatedDates.size > 0, priceHistoryMissingDates: [...estimatedDates] }
+  return { ...capabilities, usagePrices: prices, priceHistoryMissing: estimatedDates.size > 0, priceHistoryMissingDates: [...estimatedDates] }
 }
 
 export async function beforeAdoptUsagePrices(dir, previous, now = Date.now()) {

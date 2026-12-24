@@ -1,6 +1,6 @@
 /**
  * 工作区信任（dsh-workbench/workspace-trust）网页端的纯函数：判断预览是否走内联、每个文档的资源记录、
- * 说明条该显示哪一种。不碰 DOM 和 React，测试直接 import。设计见 docs/plans/2026-11-13-工作区信任.md 4.4、5 节。
+ * 说明条该显示哪一种。不碰 DOM 和 React，测试直接 import。
  */
 import { decodePreviewRoute, PREVIEW_ROUTE_MARK } from '../../lib/workspace-trust-route.js'
 
@@ -28,7 +28,7 @@ export function createConcurrencyGate(max) {
 }
 
 /** 拦下原因在汇总里的先后。 */
-export const TRUST_REASON_ORDER = ['outside', 'hidden', 'type', 'other-route', 'other-session', 'too-large', 'limit', 'not-file', 'changed', 'document-outside', 'missing']
+export const TRUST_REASON_ORDER = ['outside', 'hidden', 'type', 'other-route', 'other-session', 'too-large', 'limit', 'not-file', 'changed', 'missing', 'no-workspace', 'error']
 
 /**
  * 和 dsh-better-sidebar 的 HtmlPreviewFrame 同一个条件：沙箱开着，且页面基准是桌面壳的 `dsh-app:`。
@@ -80,17 +80,13 @@ export function displayOfUrl(url) {
 }
 
 /**
- * 一个文档、一个信任版本的资源记录：内联器每取一个同源地址记一条。可订阅，给说明条用。
- * @returns {{ note: (entry: { reason?: string, display?: string }) => void, reserve: () => boolean, charge: (bytes: number) => boolean, snapshot: () => object, subscribe: (listener: () => void) => () => void }} 记录。
+ * 每个文档按信任版本记录未内联的资源，成功读取只计入额度。
+ * @returns {{ note: (entry: { reason: string, display?: string }) => void, reserve: () => boolean, charge: (bytes: number) => boolean, snapshot: () => object, subscribe: (listener: () => void) => () => void }} 记录。
  */
 export function createTrustRecord() {
-  let state = { loaded: 0, untrusted: 0, error: 0, items: [] }
+  let state = { items: [] }
   let count = 0, total = 0
   const listeners = new Set()
-  const publish = (next) => {
-    state = next
-    for (const listener of [...listeners]) listener()
-  }
   return {
     /** 发请求之前占一个名额（同步，并发调用也不会超）；名额用完返回 false。 */
     reserve() {
@@ -98,20 +94,16 @@ export function createTrustRecord() {
       count += 1
       return true
     },
-    /** 字节数计入总量；超过总量时返回 false，调用方按 too-large 记。 */
+    /** 字节数计入总量；超过总量时返回 false，调用方按 limit 记。 */
     charge(bytes) {
       if (total + bytes > TRUST_MAX_TOTAL_BYTES) return false
       total += bytes
       return true
     },
     note({ reason, display }) {
-      if (reason === undefined) {
-        publish({ ...state, loaded: state.loaded + 1 })
-        return
-      }
-      if (reason === 'untrusted') publish({ ...state, untrusted: state.untrusted + 1, items: [...state.items, { reason, display }] })
-      else if (reason === 'error') publish({ ...state, error: state.error + 1, items: [...state.items, { reason, display }] })
-      else publish({ ...state, items: [...state.items, { reason, display }] })
+      if (reason !== 'untrusted' && reason !== 'document-outside' && !TRUST_REASON_ORDER.includes(reason)) reason = 'error'
+      state = { items: [...state.items, { reason, display }] }
+      for (const listener of [...listeners]) listener()
     },
     snapshot: () => state,
     subscribe(listener) {
@@ -142,14 +134,14 @@ export function previewInteractive(status, record) {
  * - blocked：已信任，有资源被拦下或没找到；
  * - null：不显示（状态还没回来；已信任且全部加载）。
  * @param {{ state: 'loading' | 'ready' | 'error', trusted?: boolean, documentInside?: boolean } | undefined} status 宿主判定的工作区和文档状态。
- * @param {{ loaded: number, untrusted: number, error: number, items: { reason: string, display: string }[] }} record 资源记录。
+ * @param {{ items: { reason: string, display: string }[] }} record 资源记录。
  * @returns {null | { kind: string, count?: number, blocked?: number, missing?: number, reasons?: [string, number][], items?: object[] }} 说明条。
  */
 export function trustNoticeOf(status, record) {
   if (status === undefined || status.state === 'loading') return null
   if (status.state === 'error') return { kind: 'error' }
   if (status.documentInside !== true || record.items.some(item => item.reason === 'document-outside')) return { kind: 'document-outside' }
-  if (!status.trusted || record.untrusted > 0) return { kind: 'untrusted' }
+  if (!status.trusted || record.items.some(item => item.reason === 'untrusted')) return { kind: 'untrusted' }
   const notLoaded = record.items.length
   if (notLoaded === 0) return null
   const tally = new Map()

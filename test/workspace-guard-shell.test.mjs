@@ -229,6 +229,25 @@ test('git 按实际工作目录及清理范围判断，预演和工作区内部�
   ]) assert.equal(inspectShellCommand(command, context)?.kind ?? null, kind, command)
 })
 
+for (const operation of ['restore --staged', 'checkout --']) {
+  test(`git ${operation} 处理单个文件时不影响其他子工作区`, t => {
+    const { docs, context } = setupEnv(t)
+    const parent = { ...context, workspaceRoots: [docs, ...context.workspaceRoots] }
+    assert.equal(inspectShellCommand(`git ${operation} work/AGENTS.md`, parent), null)
+    assert.equal(inspectShellCommand(`git ${operation} ../.dsh/storages/workspace.json`, parent)?.kind, 'dsh-data')
+    assert.equal(inspectShellCommand(`git -C ~/.dsh/sessions ${operation} note`, parent)?.kind, 'dsh-data')
+  })
+}
+
+test('Git 恢复操作涉及子工作区根或整棵目录时仍须确认', t => {
+  const { docs, context } = setupEnv(t)
+  const parent = { ...context, workspaceRoots: [docs, ...context.workspaceRoots] }
+  for (const command of [
+    'git checkout -- work/AGENTS.md dsh_work', 'git checkout -- .', 'git checkout main',
+    'git restore --staged --worktree .', 'git reset --hard',
+  ]) assert.equal(inspectShellCommand(command, parent)?.kind, 'workspace-root', command)
+})
+
 test('物理路径中的上一级按符号链接的目标计算', t => {
   const { linksDir, sessions, context } = setupEnv(t)
   symlinkSync(join(sessions, '--Users-alice-Documents-work--'), join(linksDir, 'session'))
@@ -247,6 +266,17 @@ test('循环与带引号的赋值保留已知目录', t => {
   assert.equal(inspectShellCommand(`target="${work}"; touch "$target/note"`, context), null)
 })
 
+test('循环重定向检查每个输出文件，跳过描述符复制', t => {
+  const { context, storages } = setupEnv(t)
+  for (const command of [
+    'for out in report.txt "$DSH_HOME/sessions/report.txt"; do date > "$out"; done',
+    'for out in "$DSH_HOME/sessions/report.txt" report.txt; do date >> "$out"; done',
+    'for out in 1 "$DSH_HOME/storages/report.txt"; do date >& "$out"; done',
+  ]) assert.equal(inspectShellCommand(command, context)?.kind, 'dsh-data', command)
+  assert.equal(inspectShellCommand('for out in a b; do date > "$out"; done', context), null)
+  assert.equal(inspectShellCommand('for fd in 1 2; do date >& "$fd"; done', { ...context, cwd: storages }), null)
+})
+
 test('子进程改目录不会改变下一条命令的位置', t => {
   const { work, storages, context } = setupEnv(t)
   for (const command of [
@@ -262,6 +292,19 @@ test('find 批量处理普通文件与清理整个目录的范围不同', t => {
   assert.equal(inspectShellCommand('find . -type f -print0 | xargs -0 rm', { ...context, cwd: work }), null)
   assert.equal(inspectShellCommand('find ~/.dsh -type f -delete', context)?.kind, 'dsh-data')
   assert.equal(inspectShellCommand('find . -delete -type f', { ...context, cwd: work })?.kind, 'workspace-root')
+})
+
+test('find -exec 只删除筛选出的普通文件时放行，另给的删除目标照常检查', t => {
+  const { work, context } = setupEnv(t)
+  const local = { ...context, cwd: work }
+  for (const action of ['-exec rm {} +', '-exec rm -- {} \\;', '-delete', '-print0 | xargs -0 rm']) {
+    assert.equal(inspectShellCommand(`find . -type f -name '*.tmp' ${action}`, local), null, action)
+    assert.equal(inspectShellCommand(`find ~/.dsh -type f ${action}`, local)?.kind, 'dsh-data', action)
+  }
+  for (const command of [
+    'find . -exec rm -rf {} +', 'find . -type f -exec rm -rf ../dsh_work {} +',
+    'find . -type f -o -type d -exec rm -rf {} +',
+  ]) assert.equal(inspectShellCommand(command, local)?.kind, 'workspace-root', command)
 })
 
 test('文件描述符复制保持只读，文件重定向仍要检查目标', t => {

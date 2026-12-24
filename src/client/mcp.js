@@ -1,5 +1,7 @@
 /** 设置分类与右侧栏入口共用按需 MCP 页面。 */
-import { mainViewSessionId } from './features.js'
+import { MCP_EN, MCP_ZH } from './mcp-copy.js'
+import { PACKAGE_NAME } from './package.js'
+import { mainViewSessionId, defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 const MCP_INJECT = ['contextMenus', 'sidebarRight', 'uiWorkspace']
 const MCP_PAGE = 'dsh-workbench-mcp',
@@ -572,7 +574,7 @@ function applyMcp(app) {
           id: MCP_PAGE,
           order: 30,
           label: () => t('mcp.title'),
-          locale: '@miint-sunny/dsh-workbench',
+          locale: PACKAGE_NAME,
         },
         (props) => h(McpPanel, { ...props, app }),
       ),
@@ -620,7 +622,7 @@ function applyMcp(app) {
   keep(
     ctx.slots.inject('sidebar.right.pane.tab', () =>
       ctx.slots.register(
-        { name: 'sidebar.right.pane.tab', key: MCP_PAGE, locale: '@miint-sunny/dsh-workbench' },
+        { name: 'sidebar.right.pane.tab', key: MCP_PAGE, locale: PACKAGE_NAME },
         (props) => h(McpPanel, { ...props, app }),
       ),
     ),
@@ -629,3 +631,5 @@ function applyMcp(app) {
     for (const dispose of disposers.reverse()) dispose()
   }
 }
+
+defineFeature('mcp', { inject: MCP_INJECT, zh: MCP_ZH, en: MCP_EN, mount: applyMcp })

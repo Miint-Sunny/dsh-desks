@@ -2,7 +2,7 @@
  * 重新生成和编辑重发（dsh-workbench/rerun）的宿主端：行配置的默认值、校验和存取路由，以及带附件的轮次的重放路由。
  * 分叉、发送、归档都在客户端做（ctx.sessions.fork / prompt / uiWorkspace，见
  * src/client/rerun.js）；宿主端存「分叉后归档原会话」这一个开关。提问带图片、文件、@ 引用或技能的轮次，
- * 客户端重发文字带不上它们，改由宿主端把分叉出的会话里继承的那条排队消息原样再投递一次（replayQueuedMessage，feat#299）。
+ * 客户端重发文字带不上它们，改由宿主端把分叉出的会话里继承的那条排队消息原样再投递一次（replayQueuedMessage）。
  * 本模块不 import 任何 @deepseek-ai 包，`node --test` 直接可跑。
  *
  * 配置存 `$DSH_HOME/dsh-workbench/rerun.json`（目录见 lib/data-dir.js），读写都走
@@ -35,7 +35,7 @@ export function parseRerunConfig(value) {
  * @returns {() => void} 注销函数。
  */
 export function applyRerunRoutes(scope, options = {}) {
-  return registerJsonConfigRoute(scope, { path: '/api/dsh-workbench.rerun.config', file: 'rerun.json', parse: parseRerunConfig, fallback: defaultRerunConfig, dir: options.dir })
+  return registerJsonConfigRoute(scope, { path: '/api/dsh-workbench.rerun.config', file: 'rerun.json', parse: parseRerunConfig, fallback: defaultRerunConfig, strictRead: true, dir: options.dir })
 }
 
 // 只读投影无法原地恢复时，保留同一空闲 agent 的重试项，随 agent 一起释放。
@@ -44,7 +44,7 @@ const interrupted = new WeakMap()
 /**
  * 把分叉出的会话里继承的那条排队消息原样再投递一次：从「下一轮」排队消息里取出它，再用 followup 放回去并唤醒会话。
  * 分叉点是这一轮提问入队的事件，分叉出的会话带着这条还没被领走的消息；会话载入时不会为排着的消息自己开一轮，所以要唤醒。
- * 消息里的图片、文件、@ 引用和技能原样保留。不成功时什么都不改；来源写不进会话日志的消息（fix#271）先查出来再动队列，抛错时它还排着。
+ * 先检查消息来源，再从已核对的副本中移除同批继承的其他用户消息，避免唤醒后连带执行。
  * @param {{get(id: string): object | undefined}} agents DSH 的 agents 服务。
  * @param {{sessionId: string, messageId: string}} request 分叉出的会话和那条排队消息的 id。
  * @returns {{ok: true} | {ok: false, reason: 'notLoaded' | 'notIdle' | 'notQueued'}} 结果：会话没载入、正在运行、排队消息里没有这一条。
@@ -58,11 +58,15 @@ export function replayQueuedMessage(agents, { sessionId, messageId, retryId }) {
   const index = inbox.nextTurn.findIndex(item => item.id === messageId)
   const retries = interrupted.get(agent) ?? new Map()
   const saved = retries.get(messageId)
-  if (retryId !== undefined && (saved?.retryId !== retryId || inbox.nextStep?.some(item => item.id === messageId)
+  if (retryId !== undefined && (saved?.retryId !== retryId || saved.seq !== agent.session.seq || inbox.nextStep?.some(item => item.id === messageId)
     || (index >= 0) !== saved.restored)) return { ok: false, reason: 'notQueued' }
-  const message = index < 0 ? saved?.message : inbox.nextTurn[index]
+  const message = index < 0 && retryId !== undefined ? saved?.message : inbox.nextTurn[index]
   if (message === undefined) return { ok: false, reason: 'notQueued' }
   assertWritableSource(message)
+  if (message.source.kind !== 'user') return { ok: false, reason: 'notQueued' }
+  for (const item of inbox.nextTurn) {
+    if (item.source?.kind === 'user' && item.id !== messageId && !inbox.remove(item.id)) return { ok: false, reason: 'queueChanged' }
+  }
   if (index >= 0 && !inbox.remove(message.id)) return { ok: false, reason: 'notQueued' }
   retries.delete(messageId)
   try {
@@ -73,7 +77,7 @@ export function replayQueuedMessage(agents, { sessionId, messageId, retryId }) {
       const queue = inbox.nextTurn
       if (index >= 0 && Array.isArray(queue) && Object.isExtensible(queue)) queue.splice(index, 0, message)
       const retryId = randomUUID()
-      retries.set(messageId, { message, retryId, restored: accepted() })
+      retries.set(messageId, { message, retryId, seq: agent.session.seq, restored: accepted() })
       interrupted.set(agent, retries)
       throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { retryId })
     }
@@ -115,6 +119,20 @@ export function applyRerunReplayRoute(scope) {
         return replayJson({ ok: false, message: error instanceof Error ? error.message : String(error) }, 400)
       }
       try {
+        const agent = scope.agents.get(body.sessionId)
+        if (agent && agent.status === 'idle' && body.retryId === undefined) {
+          // 分叉前缀以外的队列变动属于副本。读取期间会话或序号变了也不能再动它。
+          const { session } = agent
+          const start = session?.inheritedEventCount
+          const seq = session?.seq
+          if (!(start > 0) || !Number.isSafeInteger(seq) || !session.readEvents) return replayJson({ ok: false, reason: 'queueChanged' })
+          const events = await session.readEvents(start)
+          if (scope.agents.get(body.sessionId) !== agent || seq !== session.seq
+            || events.some(event => event.type === 'agent/inbox/spliced' || event.type === 'turn/start')
+            || agent.inbox.nextStep?.some(item => item.source?.kind === 'user')) {
+            return replayJson({ ok: false, reason: 'queueChanged' })
+          }
+        }
         return replayJson(replayQueuedMessage(scope.agents, body))
       } catch (error) {
         return replayJson({ ok: false, message: error instanceof Error ? error.message : String(error),

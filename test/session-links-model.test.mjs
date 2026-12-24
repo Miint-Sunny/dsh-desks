@@ -1,5 +1,5 @@
 /**
- * 关联会话（feat#367.3）的纯函数（src/client/session-links-model.js）：宿主回答的解析、清单每一行的状态和
+ * 关联会话的纯函数（src/client/session-links-model.js）：宿主回答的解析、清单每一行的状态和
  * 时间列、子会话「来自」行、侧边栏缩进的相邻判断、什么时候重读宿主的父子记录。
  */
 import { test } from 'node:test'

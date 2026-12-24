@@ -1,5 +1,5 @@
 /**
- * ⌘↵ 执行推荐的下一步（feat#166，审查第 7 条）：在构建好的 lib/client.js 里真的挂上监听
+ * ⌘↵ 执行推荐的下一步：在构建好的 lib/client.js 里真的挂上监听
  * （mountNextStepKeys → installNextStepKeys），再往替身 window 上发按键。页面用一个很小的
  * 替身 DOM：元素记着自己符合哪些选择器和上一层，closest、matches、querySelectorAll 按这个找。
  */

@@ -14,6 +14,8 @@ test('简单 argv 保留参数边界；复合命令、展开、赋值、引号�
 })
 test('规则按完整 argv 匹配，git status 只有明确选中的有限尾参数',()=>{
  const proposal=approvalPattern(['git','status','--short']);assert.deepEqual(proposal.fixed,['status']);assert.deepEqual(proposal.required,['--short'])
+ assert.deepEqual(proposal.offered,['--short','--branch'])
+ assert.deepEqual(approvalPattern(['git','status','--porcelain']).offered,[])
  const pattern={fixed:proposal.fixed,optional:['--short','--branch']}
  assert(patternMatches(pattern,['status']));assert(patternMatches(pattern,['status','--branch','--short']))
  for(const args of [['status-anything'],['status','--short','--short'],['status','--ignored'],['status','--short','file']])assert.equal(patternMatches(pattern,args),false)
@@ -31,6 +33,34 @@ test('保存规则持久化、修订冲突、请求撤回不写入，审计只�
  await assert.rejects(store.create(first.revision,candidate,[],()=>false),{code:'request-ended'})
  const changed=await store.change(first.revision,first.rules[0].id,'disable');assert.equal(changed.rules[0].enabled,false)
 })
+test('审批规则满额时可以原位替换，新增超限保留原规则，删除后可再新增', async t => {
+  const file = join(await temp(t), 'rules.json'), limits = parseApprovalRulesConfig({ maxRules: 1 })
+  const store = createApprovalRuleStore(file, limits)
+  const candidate = { project: { key: 'p', path: '/p' }, cwd: '/p', executable: '/bin/echo', identity: 'id', sandboxMode: 'read-only', argv: ['echo', 'one'] }
+  const other = { ...candidate, argv: ['echo', 'two'] }
+  const first = await store.create(0, candidate, [])
+  const disabled = await store.change(first.revision, first.rules[0].id, 'disable')
+  const replaced = await store.create(disabled.revision, candidate, [])
+  assert.deepEqual(replaced.rules, first.rules)
+  await assert.rejects(store.create(replaced.revision, other, []), { code: 'state-limit' })
+  assert.deepEqual(await createApprovalRuleStore(file, limits).read(), replaced)
+  const removed = await store.change(replaced.revision, first.rules[0].id, 'remove')
+  const added = await store.create(removed.revision, other, [])
+  assert.deepEqual(added.rules[0].pattern.fixed, ['two'])
+})
+
+test('审批规则可选参数写入超限报限额，读到超限记录仍报状态无效', async t => {
+  const file = join(await temp(t), 'rules.json'), limits = parseApprovalRulesConfig({ maxArgs: 2 })
+  const store = createApprovalRuleStore(file, limits)
+  const candidate = { project: { key: 'p', path: '/p' }, cwd: '/p', executable: '/usr/bin/git', identity: 'id', sandboxMode: 'read-only', argv: ['git', 'status'] }
+  const first = await store.create(0, candidate, ['--short'])
+  const options = ['--short', '--branch']
+  await assert.rejects(store.create(first.revision, candidate, options), { code: 'state-limit' })
+  assert.deepEqual(await store.read(), first)
+  await createApprovalRuleStore(file, config).create(first.revision, candidate, options)
+  await assert.rejects(createApprovalRuleStore(file, limits).read(), { code: 'invalid-state' })
+})
+
 test('程序内容改变会改变身份，脚本包装与越界程序不会被当作原生二进制',async t=>{
  const dir=await temp(t),file=join(dir,'native');await copyFile('/bin/echo',file);await chmod(file,0o755)
  const inspect=createExecutableInspector({...config,executableRoots:[dir]});const before=await inspect.file(file);await writeFile(file,Buffer.concat([await(await import('node:fs/promises')).readFile(file),Buffer.from('changed')]));const after=await inspect.file(file);assert.notEqual(after.hash,before.hash)
@@ -69,7 +99,7 @@ test('规则在审计等待期间被停用或请求被撤回，都不能自动�
  class LocalBashExecutor {resolve(r){return{...r,stdoutMaxBytes:100}}spawnSpec(r,argv){return{argv,cwd:r.workdir,env:{GIT_PAGER:'cat'}}}}
  let listener
  const agent={id:'s',session:{id:'s',header:{cwd:dir}},ctx:{on:(_name,fn)=>{listener=fn;return()=>{}}}}
- const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{effectivePolicy:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
+ const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{overrideOf:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
  const args={description:'QA',command:'/bin/echo hello'},inspector=createExecutableInspector(config),candidate=await inspector.inspect(ctx,{agent},args,new AbortController().signal);let state=await store.create(0,candidate,[],()=>true)
  let release,entered
  const wrapped={...store,audit:async record=>{if(record.kind==='match-attempt'){entered.resolve();await release.promise}return store.audit(record)}}
@@ -84,7 +114,7 @@ test('审计后规则文件损坏时，不得用缓存许可自动答复',async 
  const dir=await temp(t),file=join(dir,'rules.json'),store=createApprovalRuleStore(file,config)
  class LocalBashExecutor {resolve(r){return{...r,stdoutMaxBytes:100}}spawnSpec(r,argv){return{argv,cwd:r.workdir,env:{GIT_PAGER:'cat'}}}}
  let listener;const agent={id:'s',session:{id:'s',header:{cwd:dir}},ctx:{on:(_name,fn)=>{listener=fn;return()=>{}}}}
- const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{effectivePolicy:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
+ const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{overrideOf:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
  const args={description:'QA',command:'/bin/echo hello'},candidate=await createExecutableInspector(config).inspect(ctx,{agent},args,new AbortController().signal);await store.create(0,candidate,[],()=>true)
  const wrapped={...store,audit:async record=>{await store.audit(record);if(record.kind==='match-attempt')await writeFile(file,'{corrupt')}}
  const{createApprovalRulesManager}=await import('../lib/approval-rules-manager.js'),manager=createApprovalRulesManager({ctx,config,store:wrapped});t.after(()=>manager.dispose());await manager.start()
@@ -96,7 +126,7 @@ test('删除审批规则文件后，缓存的旧规则不能自动放行',async 
  const dir=await temp(t),file=join(dir,'rules.json'),store=createApprovalRuleStore(file,config)
  class LocalBashExecutor {resolve(r){return{...r,stdoutMaxBytes:100}}spawnSpec(r,argv){return{argv,cwd:r.workdir,env:{GIT_PAGER:'cat'}}}}
  let listener;const agent={id:'s',session:{id:'s',header:{cwd:dir}},ctx:{on:(_name,fn)=>{listener=fn;return()=>{}}}}
- const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{effectivePolicy:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
+ const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{overrideOf:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
  const args={description:'QA',command:'/bin/echo hello'},candidate=await createExecutableInspector(config).inspect(ctx,{agent},args,new AbortController().signal)
  await store.create(0,candidate,[],()=>true)
  const{createApprovalRulesManager}=await import('../lib/approval-rules-manager.js'),manager=createApprovalRulesManager({ctx,config,store});t.after(()=>manager.dispose());await manager.start()
@@ -113,7 +143,7 @@ test('保护路径引发的审批请求，即使规则匹配也不得自动代�
  const dir=await temp(t),store=createApprovalRuleStore(join(dir,'rules.json'),config)
  class LocalBashExecutor {resolve(r){return{...r,stdoutMaxBytes:100}}spawnSpec(r,argv){return{argv,cwd:r.workdir,env:{GIT_PAGER:'cat'}}}}
  let listener;const agent={id:'s',session:{id:'s',header:{cwd:dir}},ctx:{on:(_name,fn)=>{listener=fn;return()=>{}}}}
- const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{effectivePolicy:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
+ const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{overrideOf:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>command==='bash'?'/bin/bash':command}}
  const args={description:'QA',command:'/bin/echo hello'},candidate=await createExecutableInspector(config).inspect(ctx,{agent},args,new AbortController().signal);await store.create(0,candidate,[],()=>true)
  const{createApprovalRulesManager}=await import('../lib/approval-rules-manager.js'),manager=createApprovalRulesManager({ctx,config,store});t.after(()=>manager.dispose());await manager.start()
  const{WORKSPACE_GUARD_REASON_PREFIX}=await import('../lib/workspace-guard-copy.js')
@@ -125,12 +155,12 @@ test('保护路径引发的审批请求，即使规则匹配也不得自动代�
  assert.deepEqual(inspected,{eligible:false,reason:'protected-target',scope:null})
 })
 
-test('审-7 定位程序期间允许的目录被撤掉：接受之前按现在的允许根再核一遍，答 unverified-executable',async t=>{
+test('定位程序期间允许的目录被撤掉：接受之前按现在的允许根再核一遍，答 unverified-executable',async t=>{
  // 允许根用临时目录里的链接表示：指向 /bin。先确认链接在时检查照常通过，再在定位第二个程序的替身里撤掉链接。
  class LocalBashExecutor {resolve(r){return{...r,stdoutMaxBytes:100}}spawnSpec(r,argv){return{argv,cwd:r.workdir,env:{}}}}
  const make=async (revoke,otherRoot=false)=>{const dir=await temp(t),link=join(dir,'allowed');await symlink('/bin',link)
   const agent={id:'s',session:{id:'s',header:{cwd:dir}},ctx:{on:()=>()=>{}}}
-  const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{effectivePolicy:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>{if(command==='bash')return'/bin/bash';if(revoke)await rm(link);return otherRoot?'/usr/bin/true':'/bin/echo'}}}
+  const ctx={agents:{list:()=>[agent],get:()=>agent},agentPresets:{presetForSession:()=>null,serviceFor:()=>undefined},approval:{overrideOf:()=> 'ask'},workingDirectory:{get:()=>dir},sandboxPolicy:{resolve:()=>({mode:'read-only'})},shell:new LocalBashExecutor(),subprocess:{resolveExecutable:async command=>{if(command==='bash')return'/bin/bash';if(revoke)await rm(link);return otherRoot?'/usr/bin/true':'/bin/echo'}}}
   return{ctx,link,inspect:()=>createExecutableInspector({...config,executableRoots:otherRoot?[link,'/usr/bin']:[link]}).inspect(ctx,{agent},{description:'QA',command:otherRoot?'/usr/bin/true':'/bin/echo hello'},new AbortController().signal)}}
  const kept=await make(false);assert.equal((await kept.inspect()).executable,'/bin/echo','链接还在时照常通过')
  const shellRevoked=await make(true,true)

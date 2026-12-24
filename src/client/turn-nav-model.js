@@ -132,7 +132,7 @@ export function turnNavCount(height, geometry) {
 }
 
 /**
- * 把一根刻度挪进轨道里不淡出的那一段，挪得最少（样稿的 reveal）。
+ * 把一根刻度挪进轨道里不淡出的那一段，挪得最少。
  * @param {number} index 刻度序号。
  * @param {{scrollTop: number, height: number, total: number}} view 轨道滚动区现在滚到哪、看得见多高、刻度容器多高。
  * @param {{pitch: number, inset: number}} geometry turnNavGeometry 的结果。

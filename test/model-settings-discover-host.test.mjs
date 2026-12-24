@@ -1,4 +1,4 @@
-/** 模型设置 feat#120 的宿主端（从 dsh-model-settings 的 test/feat120-host.test.mjs 搬来，feat#217）：「获取可用模型」对目录里的提供商真的请求一次、「设为默认模型」。DSH 的服务全是假的，密钥是编的。 */
+/** 模型设置的宿主端：「获取可用模型」对目录里的提供商真的请求一次、「设为默认模型」。DSH 的服务全是假的，密钥是编的。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { discoverRequestOf, runDiscover } from '../lib/model-settings/discover.js'
@@ -87,6 +87,15 @@ test('协议：目录不统一时 OpenAI 两种按 OpenAI 问，但不收目录�
   assert.deepEqual(await runDiscover(fakeDeps({ catalogApi: { api: undefined, shared: false, apis: ['anthropic-messages', 'google-generative-ai'] } }).deps, { provider: 'google' }), { ok: false, reason: 'unsupported' })
   assert.deepEqual(await runDiscover(fakeDeps({ catalogApi: null }).deps, { provider: 'google' }), { ok: false, reason: 'unsupported' })
   assert.deepEqual(await runDiscover(fakeDeps({ catalogApi: { api: 'bedrock-converse-stream', shared: true } }).deps, { provider: 'google' }), { ok: false, reason: 'unsupported' })
+})
+
+test('混合目录显式指定整条线路的协议后允许直接添加目录外模型', async () => {
+  const catalogApi = { shared: false, apis: ['anthropic-messages', 'openai-completions'] }
+  const profile = { baseURL: 'https://relay.example/v1', api: 'openai-completions' }
+  const { deps } = fakeDeps({ provider: 'openrouter', profile, catalogApi, credentials: { OPENROUTER_API_KEY: KEY } })
+  const result = await runDiscover(deps, { provider: 'openrouter' })
+  assert.equal(result.acceptsUnlisted, true)
+  assert.equal(result.url, 'https://relay.example/v1/models')
 })
 
 test('OpenRouter（pi-ai 1.3.0 的真实组合：Anthropic Messages 15 个在 /api，OpenAI Chat Completions 381 个在 /api/v1）：按 OpenAI 兼容协议向 /api/v1 问一次，不收目录外的模型', async () => {
@@ -219,6 +228,7 @@ test('宿主端接口：模型设置与能力路由都注册；凭据按 credent
     '/api/dsh-workbench.model-settings.check',
     '/api/dsh-workbench.model-settings.default-model',
     '/api/dsh-workbench.model-settings.discover',
+    '/api/dsh-workbench.model-settings.providers',
   ])
   const answer = await (await post(routes.get('/api/dsh-workbench.model-settings.discover'), { provider: 'google' })).json()
   assert.equal(answer.ok, true)
@@ -251,7 +261,7 @@ test('凭据名的规则：路由名大写、非字母数字换成下划线，�
   assert.equal(hostDeriveKeyRef('minimax-cn'), 'MINIMAX_CN_API_KEY')
 })
 
-test('FW2-16 检查准备中取消后不再启动模型流', async () => {
+test('检查准备中取消后不再启动模型流', async () => {
   const entered = Promise.withResolvers(), pending = Promise.withResolvers()
   let streams = 0
   const llm = { async prepareCall(_, signal) {

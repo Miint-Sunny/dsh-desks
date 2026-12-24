@@ -133,7 +133,7 @@ test('store：同一个会话的写排队，20 条并发追加不交错', async 
   }
 })
 
-// ---- 第 40 件阶段一（记录要安全）的回归测试 ----
+// ---- 记录要安全 ----
 
 test('store：files 种类同一轮增量追加，读时合并成一条（不再每文件抄整张表）', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dwb-store-'))
@@ -163,6 +163,16 @@ test('store：files 种类同一轮增量追加，读时合并成一条（不再
     const merged = await store.readEntries('s1')
     assert.equal(merged[0].captures['src/module-0.js'].kind, 'absent')
     assert.equal(Object.keys(merged[0].captures).length, 400)
+    for (const cwd of ['/a', '/b']) {
+      const entry = { turn: 2, seq: 20, time: 2000, kind: 'files', root: cwd, cwd }
+      await store.appendEntry('s1', { ...entry, captures: { constructor: { kind: 'absent' } } })
+      await store.appendEntry('s1', { ...entry, captures: { ['__proto__']: { kind: cwd === '/a' ? 'absent' : 'oversized' } } })
+    }
+    const [, a, b] = await store.readEntries('s1')
+    assert.equal(Object.getPrototypeOf(a.captures), Object.prototype)
+    assert.equal(a.captures.constructor.kind, 'absent')
+    assert.equal(a.captures.__proto__.kind, 'absent')
+    assert.equal(b.captures.__proto__.kind, 'oversized')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -186,7 +196,7 @@ test('store：sizeBytes 把会话目录整个算进去（jsonl、meta、restore 
   }
 })
 
-test('store：restore.json 的新字段（fix#254、fix#255 第二轮）读写一致，类型不对时整份当没有', async () => {
+test('store：restore.json 的新字段读写一致，类型不对时整份当没有', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dwb-store-'))
   try {
     const store = createCheckpointsStore(root)

@@ -1,13 +1,26 @@
-import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSync, realpathSync } from 'node:fs'
+import childProcess, { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:net'
+import { lspPackages } from '../../lib/lsp-config.js'
 
 export const repository = fileURLToPath(new URL('../..', import.meta.url))
 
 export const presetHostAvailable = (app = process.env.DSH_APP) => Boolean(app && existsSync(app))
+
+const presetCli = app => join(app, 'Contents/Resources/runtime/cli/bin/dsh')
+
+/** 临时宿主的 --version 和 LSP 检查都使用 getDshRuntimeVersion，保留完整的预发布版本号。 */
+export function lspDependencies({ app = process.env.DSH_APP, fixtures = process.env.DSH_LSP_FIXTURES, match = true } = {}) {
+  const version = childProcess.execFileSync(presetCli(app), ['--version'], { encoding: 'utf8', timeout: 5000, env: { PATH: '/usr/bin:/bin' } }).trim()
+  const current = 'lsp-' + version
+  const fixture = readdirSync(fixtures, { withFileTypes: true })
+    .find(entry => entry.isDirectory() && /^lsp-\d/.test(entry.name) && (entry.name === current) === match)?.name
+  if (!fixture) return
+  return Object.fromEntries(lspPackages.map(name => [name, resolve(fixtures, fixture, 'node_modules', name)]))
+}
 
 export async function presetHost({ app = process.env.DSH_APP, rows = [], dependencies = {}, bundles = [], inspect = '', files = {}, packageName = '@miint-sunny/dsh-workbench', source = repository, timeout = 30000 } = {}) {
   if (!app) throw new Error('DSH_APP must point to a disposable App copy')
@@ -19,7 +32,7 @@ export async function presetHost({ app = process.env.DSH_APP, rows = [], depende
     }
   }
   const dir = mkdtempSync(join(tmpdir(), 'dwb-presets-'))
-  const home = join(dir, 'home'), profile = join(home, 'profiles', 'chore136')
+  const home = join(dir, 'home'), profile = join(home, 'profiles', 'preset-host')
   mkdirSync(join(profile, 'node_modules'), { recursive: true })
   const links = { [packageName]: source, ...dependencies }
   for (const [name, source] of Object.entries(links)) {
@@ -65,7 +78,7 @@ export function apply(ctx) {
   ctx.effect(() => () => { stopped = true; clearTimeout(timer) })
 }
 `)
-  writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify([...rows, { insert: [{ id: 'chore136-inspect', name: './inspect.mjs' }] }]))
+  writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify([...rows, { insert: [{ id: 'preset-host-inspect', name: './inspect.mjs' }] }]))
   const port = await new Promise((res, reject) => {
     const server = createServer().once('error', reject).listen(0, '127.0.0.1', () => {
       const value = server.address().port
@@ -75,7 +88,7 @@ export function apply(ctx) {
   const env = { HOME: join(dir, 'user'), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8',
     DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1', npm_config_offline: 'true', npm_config_update_notifier: 'false' }
   mkdirSync(env.HOME)
-  const child = spawn(join(app, 'Contents/Resources/runtime/cli/bin/dsh'), ['--profile', 'chore136', '--port', String(port), '--no-open'],
+  const child = spawn(presetCli(app), ['--profile', 'preset-host', '--port', String(port), '--no-open'],
     { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] })
   let log = ''
   child.stdout.on('data', chunk => { log += chunk })

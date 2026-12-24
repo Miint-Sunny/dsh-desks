@@ -7,7 +7,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +16,7 @@ import { apply, registerCheckpointsRoutes } from '../lib/checkpoints.js'
 import { parseCheckpointsConfig, writeCheckpointsConfig } from '../lib/checkpoints-state.js'
 import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
 import { tempDirSync } from './helpers/temp-dir.mjs'
+import { checkpointsEntryView, createCheckpointsApi } from '../src/client/checkpoints.js'
 
 /**
  * 假 ctx：effect 收注销函数、inject 收依赖和回调、on 收监听器，测试里手动驱动。
@@ -62,7 +64,7 @@ const fakeServices = work => ({
   connection: { fetch: { register: () => () => {} } },
 })
 
-test('wiring：apply 在假 ctx 上登记功能、挂钩子、注册路由，卸载全撤', async () => {
+test('wiring：apply 在假 ctx 上挂钩子、注册路由，卸载全撤', async () => {
   // 等这一行的卸载钩子后，测试才释放数据目录。
   const work = tempDirSync('dwb-wire-')
   const previousHome = process.env.DSH_HOME
@@ -71,12 +73,11 @@ test('wiring：apply 在假 ctx 上登记功能、挂钩子、注册路由，卸
     await runGit(work, ['init', join(work, 'repo')])
     const { ctx, book } = makeCtx(fakeServices(work))
     apply(ctx)
-    assert.equal(book.effects.length, 1) // 功能登记
     assert.deepEqual(book.injects.map(item => item.deps), [['subprocess', 'fs', 'agents', 'sessionPersistence', 'workingDirectory']])
     book.runInjects()
     // 钩子挂上了；connection 的 inject 排在队尾也被驱动，路由注册过。
     assert.deepEqual(book.listeners.map(item => item.event).sort(), [
-      'domain/changed', 'fs/delete-intent', 'fs/edit-intent', 'fs/write-intent', 'session/disposed', 'session/event', 'tools/pre-execute', 'working-directory/access',
+      'domain/changed', 'fs/delete-intent', 'fs/edit-intent', 'fs/observed', 'fs/write-intent', 'session/disposed', 'session/event', 'tools/pre-execute', 'tools/result', 'working-directory/access',
     ])
     // 撤销：全部注销函数跑一遍不抛错。
     for (const dispose of book.effects.splice(0)) await dispose()
@@ -126,7 +127,83 @@ test('wiring：session/event 存档（合格才存）、tools/pre-execute 等队
   }
 })
 
-test('wiring：等检查点超过 waitSeconds 秒先放行，检查点之后存完', async t => {
+test('空白会话换预设后按实际选择存点，预设服务缺席时沿用会话头', async () => {
+  const home = tempDirSync('dwb-preset-'), cwd = tempDirSync('dwb-cwd-')
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const store = createCheckpointsStore(join(home, 'dsh-workbench', 'checkpoints'))
+  const services = fakeServices(home)
+  services.workingDirectory = { get: session => session.header.cwd }
+  const selected = new Map()
+  let registry = { presetForSession: session => selected.get(session) ?? session.header.agentPreset }
+  services.get = name => name === 'agentPresets' ? registry : undefined
+  const { ctx, book } = makeCtx(services)
+  try {
+    apply(ctx)
+    book.runInjects()
+    const emit = book.listeners.find(item => item.event === 'session/event').listener
+    const beforeTool = book.listeners.find(item => item.event === 'tools/pre-execute').listener
+    const turns = async (id, initial, actual) => {
+      const session = { id, header: Object.freeze({ cwd, agentPreset: initial }) }
+      if (actual) {
+        selected.set(session, actual)
+        emit(session, { type: 'agent-preset/selected', seq: 0, data: { agentPreset: actual } })
+      }
+      emit(session, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+      await beforeTool({ agent: { session } }, () => true)
+      return (await store.readEntries(id)).map(entry => entry.turn)
+    }
+    const blocked = await turns('blocked', 'coding', 'whale')
+    const allowed = await turns('allowed', 'whale', 'coding')
+    assert.deepEqual({ blocked, allowed }, { blocked: [], allowed: [1] })
+    registry = undefined
+    assert.deepEqual(await turns('original', 'whale'), [])
+    assert.deepEqual(await turns('ordinary', 'coding'), [1])
+  } finally {
+    for (const dispose of book.effects) await dispose()
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  }
+})
+
+for (const fail of [false, true]) {
+  test('无工具轮次立即结束，首次列表等本会话的存档' + (fail ? '失败后返回' : '落盘且不挡其他会话'), async t => {
+    const work = tempDirSync('dwb-list-'), cwd = join(work, 'repo')
+    await runGit(work, ['init', cwd])
+    const base = createLocalSubprocess({ home: join(work, 'git-home') })
+    const started = Promise.withResolvers(), release = Promise.withResolvers()
+    const service = createLocalCheckpointsService({
+      subprocess: {
+        async resolveExecutable(...args) {
+          started.resolve()
+          await release.promise
+          return base.resolveExecutable(...args)
+        },
+        spawn(spec) {
+          if (fail) throw new Error('git unavailable')
+          return base.spawn(spec)
+        },
+      },
+      agents: { get: () => undefined }, dataRoot: join(work, 'checkpoints'), logger: { warn() {} },
+    })
+    t.after(() => { release.resolve(); return service.dispose() })
+    const session = { id: 's1', header: { cwd } }
+    service.onSessionEvent(session, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+    await started.promise
+    service.onSessionEvent(session, { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } })
+    const api = createCheckpointsApi(url => service.list(new URL(url, 'http://dsh/').searchParams.get('sessionId')))
+    const stop = api.watch('s1')
+    t.after(stop)
+    const first = api.list('s1')
+    assert.deepEqual((await api.list('other')).entries, [])
+    release.resolve()
+    const result = await first
+    assert.equal(result.ok, true)
+    assert.equal(checkpointsEntryView(api.peek('s1'), { turn: 1, seq: 1, running: false }).ok, !fail)
+  })
+}
+
+test('超过等待上限后工具先改了文件，迟到的 Git 树不能作为轮前检查点', async t => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-wire-'))
   t.after(() => rmSync(work, { recursive: true, force: true }))
   const repo = join(work, 'repo')
@@ -160,13 +237,72 @@ test('wiring：等检查点超过 waitSeconds 秒先放行，检查点之后存�
     assert.equal(allowed, false)
     t.mock.timers.tick(1)
     assert.equal(await decision, 'allowed')
+    await writeFile(join(repo, 'a.txt'), 'tool edit')
   } finally {
     t.mock.timers.reset()
     releaseGit.resolve()
     await service.dispose()
   }
-  const raw = await readFile(join(home, 'dsh-workbench', 'checkpoints', 's1', 'checkpoints-v2.jsonl'), 'utf8')
-  assert.ok(raw.includes('"turn":1'), `检查点最终要存上，实际：${raw}`)
+  assert.deepEqual((await (await service.list('s1')).json()).entries, [])
+})
+
+test('清理复核缺席会话，保护活动会话、迁移和撤销中的会话及未能识别的日志', async t => {
+  const home = tempDirSync('dwb-clean-')
+  const data = join(home, 'dsh-workbench'), dataRoot = join(data, 'checkpoints')
+  const store = createCheckpointsStore(dataRoot)
+  const persistence = {
+    root: join(home, 'sessions'),
+    list: async () => [],
+    stat: async id => {
+      if (id === 'unreadable') throw new Error('unsupported format')
+      if (id === 'returned') return { header: { id } }
+    },
+  }
+  const service = createLocalCheckpointsService({
+    dataRoot, sessionPersistence: persistence,
+    agents: { get: id => id === 'loaded' ? { session: { id } } : undefined },
+  })
+  t.after(() => service.dispose())
+  const kept = ['loaded', 'moving', 'returning', 'unreadable', 'returned', 'damaged']
+  for (const id of [...kept, 'gone', 'completed']) {
+    await store.appendEntry(id, { kind: 'files', time: Date.now(), turn: 1, seq: 0, captures: {} })
+  }
+  const damaged = join(persistence.root, '--project--', 'damaged')
+  await mkdir(damaged, { recursive: true })
+  await writeFile(join(damaged, 'session.v4.jsonl'), '{"type":"session"')
+  for (const id of ['moving', 'returning', 'completed']) {
+    const dir = join(data, 'workspace-moves', id)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'plan.json'), JSON.stringify({ sessions: [{ id }] }))
+    await writeFile(join(dir, 'journal.json'), JSON.stringify({
+      status: id === 'completed' ? 'done' : 'applying', entries: [],
+      ...(id === 'returning' && { rollback: { status: 'undone', left: 1 } }),
+    }))
+  }
+  await service.cleanup()
+  assert.deepEqual((await store.listSessionIds()).sort(), kept.sort())
+})
+
+test('停用期间已取消归档的会话不被旧时间清理，取不到当前归档列表时也不删', async t => {
+  const dataRoot = join(tempDirSync('dwb-archive-'), 'checkpoints')
+  const store = createCheckpointsStore(dataRoot)
+  const now = Date.now(), old = now - 15 * 86_400_000
+  const ids = ['resumed', 'still', 'new']
+  for (const id of ids) await store.appendEntry(id, { kind: 'files', captures: {}, turn: 2, seq: 4, time: now })
+  await store.writeArchived({ resumed: old, still: old })
+  let archived
+  const service = createLocalCheckpointsService({
+    agents: { get: () => undefined }, dataRoot, clock: () => now,
+    sessionPersistence: { list: async () => ids.map(id => ({ header: { id } })) },
+    archivedSessionIds: () => { if (!archived) throw Error('not ready'); return archived },
+  })
+  t.after(() => service.dispose())
+  await service.cleanup()
+  assert.deepEqual(await store.readArchived(), { resumed: old, still: old })
+  archived = ['still', 'new']
+  await service.cleanup()
+  assert.deepEqual((await store.listSessionIds()).sort(), ['new', 'resumed'])
+  assert.deepEqual(await store.readArchived(), { new: now })
 })
 
 test('wiring：清理（过期、归档满天数、对账），domain/changed 记归档时间', async () => {
@@ -181,13 +317,14 @@ test('wiring：清理（过期、归档满天数、对账），domain/changed �
   const service = createLocalCheckpointsService({
     subprocess: createLocalSubprocess({ home: join(work, 'git-home') }),
     agents: { get: () => undefined },
-    sessionPersistence: { list: async () => persistenceHeaders },
+    sessionPersistence: { list: async () => persistenceHeaders, stat: async id => persistenceHeaders.find(item => item.header.id === id) },
+    archivedSessionIds: () => ['arch-old', 'arch-new'],
     dataRoot,
     configDir: join(home, 'dsh-workbench'),
     clock: () => now,
     logger: { warn: () => {}, info: () => {} },
   })
-  const store = (await import('../lib/checkpoints-store.js')).createCheckpointsStore(dataRoot)
+  const store = createCheckpointsStore(dataRoot)
   try {
     // s1：全部检查点都过期（15 天前）、目录也 15 天没动 → 整个删（目录时间也是过期判断的一部分）。
     await store.appendEntry('s1', { turn: 1, seq: 1, time: now - 15 * DAY, kind: 'git', tree: 't' })
@@ -321,3 +458,127 @@ test('checkpoint teardown drains the still-running startup cleanup before releas
     else process.env.DSH_HOME = previous
   }
 })
+
+test('会话根移走、链接断开或扫描中途缺项时不按缺席清理，接回后仍清理真删除', async t => {
+  const home = tempDirSync('dwb-storage-'), root = join(home, 'sessions'), volume = join(home, 'volume')
+  const dataRoot = join(home, 'dsh-workbench', 'checkpoints')
+  const store = createCheckpointsStore(dataRoot)
+  const persistence = { root, list: async () => [], stat: async () => undefined }
+  const service = createLocalCheckpointsService({ dataRoot, agents: new Map(), sessionPersistence: persistence })
+  t.after(() => service.dispose())
+  const ids = ['absent', 'lost']
+  for (const id of ids) {
+    const point = { turn: 1, seq: 1, kind: 'files', time: Date.now(), root: home, captures: {} }
+    await store.appendEntry(id, point)
+    await store.writeRestore(id, point)
+  }
+  const check = async () => {
+    await service.cleanup()
+    assert.deepEqual((await store.listSessionIds()).sort(), ids)
+    assert.ok(await store.readRestore('lost'))
+  }
+  await check()
+  const { default: fs } = await import('node:fs/promises')
+  const { syncBuiltinESMExports } = await import('node:module')
+  await fs.symlink(volume, root, 'dir')
+  await check()
+  const project = join(root, '--project--')
+  await mkdir(join(volume, '--project--', 'lost'), { recursive: true })
+  const read = fs.readdir
+  let lost = false
+  const hook = t.mock.method(fs, 'readdir', (path, options) => {
+    if (path === project && !lost) {
+      lost = true
+      throw Object.assign(new Error('unmounted'), { code: 'ENOENT' })
+    }
+    return read(path, options)
+  })
+  syncBuiltinESMExports()
+  try {
+    await check()
+    assert.ok(lost)
+    // SQLite 的旧根允许尚未创建，但扫描到一半断开仍不能当作空目录。
+    delete persistence.root
+    persistence.rootPath = root
+    lost = false
+    await check()
+    assert.ok(lost)
+  } finally { hook.mock.restore(); syncBuiltinESMExports() }
+  await service.cleanup()
+  assert.deepEqual(await store.listSessionIds(), ['lost'])
+  assert.ok(await store.readRestore('lost'))
+})
+
+test('还没有旧 JSONL 目录时按列表和单项查询清理', async t => {
+  const home = tempDirSync('dwb-sqlite-'), dataRoot = join(home, 'dsh-workbench', 'checkpoints')
+  const store = createCheckpointsStore(dataRoot)
+  const sessionPersistence = { list: async () => [], stat: async id => id === 'back' ? { header: { id } } : undefined }
+  const service = createLocalCheckpointsService({ dataRoot, agents: new Map(), sessionPersistence })
+  t.after(() => service.dispose())
+  for (const id of ['gone', 'back']) await store.appendEntry(id, { turn: 1, seq: 1, time: Date.now(), kind: 'files', captures: {} })
+  await service.cleanup()
+  assert.deepEqual(await store.listSessionIds(), ['back'])
+})
+
+for (const custom of [true, false]) {
+  test('SQLite 列表和单查都缺席时核对旧会话目录，保留检查点和撤销备份' + (custom ? '（指定目录）' : '（默认目录）'), async t => {
+    const home = tempDirSync('dwb-sqlite-'), dataRoot = join(home, 'dsh-workbench', 'checkpoints')
+    const root = join(home, custom ? 'legacy' : 'sessions')
+    const sessionPersistence = { list: async () => [], stat: async () => undefined, ...(custom && { rootPath: root }) }
+    const service = createLocalCheckpointsService({ dataRoot, agents: new Map(), sessionPersistence })
+    t.after(() => service.dispose())
+    const store = createCheckpointsStore(dataRoot)
+    const point = { turn: 1, seq: 1, time: Date.now(), kind: 'files', root: home, captures: {} }
+    for (const id of ['legacy', 'gone']) await store.appendEntry(id, point)
+    await store.writeRestore('legacy', point)
+    await mkdir(join(root, '--project--', 'legacy'), { recursive: true })
+    await service.cleanup()
+    assert.deepEqual(await store.listSessionIds(), ['legacy'])
+    assert.ok(await store.readRestore('legacy'))
+  })
+}
+
+for (const late of [true, false]) {
+  test('登记表' + (late ? '晚于' : '早于') + '启动清理就绪，期间取消归档的会话再次归档要重新计时', async t => {
+    const home = tempDirSync('dwb-archive-ready-')
+    const previous = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    const store = createCheckpointsStore(join(home, 'dsh-workbench', 'checkpoints'))
+    const now = Date.now(), original = now - 13 * 86_400_000
+    const ids = ['reopened', 'still']
+    for (const id of ids) await store.appendEntry(id, { kind: 'files', captures: {}, time: now, seq: 1, turn: 1 })
+    await store.writeArchived({ reopened: original, still: original })
+    const services = fakeServices(home)
+    const ready = { archivedSessionIds: ['still'] }
+    const firstRead = Promise.withResolvers()
+    let registry = late ? undefined : ready, mount
+    services.get = name => {
+      if (name === 'workspaceRegistry') { firstRead.resolve(); return registry }
+    }
+    services.sessionPersistence.list = async () => ids.map(id => ({ header: { id } }))
+    const { ctx, book } = makeCtx(services)
+    t.after(async () => {
+      for (const dispose of book.effects) await dispose()
+      if (previous === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previous
+    })
+    const inject = ctx.inject
+    ctx.inject = (deps, callback) => {
+      if (!deps.includes('workspaceRegistry')) return inject(deps, callback)
+      mount = () => callback({ workspaceRegistry: registry })
+      if (!late) mount()
+    }
+    apply(ctx)
+    book.runInjects()
+    await firstRead.promise
+    registry = ready
+    if (late) mount?.()
+    registry.archivedSessionIds = ids
+    await book.listeners.find(x => x.event === 'domain/changed').listener({
+      domain: 'workspace', table: '', operation: 'put', value: { archivedSessionIds: ids },
+    })
+    const archived = await store.readArchived()
+    assert.equal(archived.still, original)
+    assert.ok(archived.reopened >= now, '重新归档不能沿用上次的时间')
+  })
+}

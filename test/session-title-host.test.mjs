@@ -1,5 +1,5 @@
 /**
- * 会话标题并进工作台后的宿主端（feat#217）：真跑 lib/session-title.js 的 apply，DSH 换成下面的替身。
+ * 会话标题并进工作台后的宿主端：真跑 lib/session-title.js 的 apply，DSH 换成下面的替身。
  * 替身照 DSH 0.2.2-rc.5 的几处行为写：标题服务同时只有一个提供方，register 返回撤销函数、登记在调用方的 ctx 上；
  * 轮末是 session/event 的 turn/end；/retitle 经 commands 注册，返回撤销函数。effect 照 cordis：async generator 的
  * effect 在后台跑，yield 出来的撤销函数归这个 effect，撤下时倒序、一个接一个跑。
@@ -39,7 +39,6 @@ registerHooks({
 })
 const row = await import('../lib/session-title.js')
 const { DEFAULTS, PROVIDER_ID } = await import('../lib/session-title-provider.js')
-const { enabledFeatures } = await import('../lib/features.js')
 
 const HAN = /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/u
 const human = (seq, text) => ({ type: 'user/message', seq, data: { content: [{ type: 'text', text }], source: { kind: 'user' } } })
@@ -76,7 +75,6 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
   const refreshes = []
   const requests = []
   const warnings = []
-  const pending = new Map()
   const disposers = []
   const running = []
   const keep = dispose => { disposers.push(dispose); return dispose }
@@ -112,25 +110,9 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
         return keep(async () => { providers.splice(providers.indexOf(provider), 1); onUnregister?.() })
       },
       get: session => session.title,
-      async refresh(session, signal) {
+      async refresh(session) {
         refreshes.push(session.id)
-        const previous = pending.get(session.id)
-        if (previous !== undefined) {
-          previous.controller.abort(new Error('title refresh superseded automatic generation'))
-          await Promise.allSettled([previous.operation])
-          pending.delete(session.id)
-        }
-        if (failRefresh) throw failRefresh
-        if (failRefresh) throw failRefresh
-        const messages = session.events.filter(event => event.type === 'user/message').map(event => ({ seq: event.seq, text: event.data.content[0].text }))
-        if (providers.length === 0) {
-          if (messages.length === 0) return undefined
-          session.append('session/title', { title: messages[0].text, messageSeqs: [messages[0].seq], source: { kind: 'fallback' } })
-          return session.title
-        }
-        const result = await providers[0].generate({ session, messages, route: { provider: 'p', model: 'm' }, signal: signal ?? new AbortController().signal })
-        session.append('session/title', { title: result.title, messageSeqs: result.messageSeqs, source: { kind: 'provider', provider: providers[0].id } })
-        return session.title
+        throw failRefresh ?? new Error('重算不应再调用官方 refresh')
       },
     },
     sessions: { get: id => liveSessions.get(id) },
@@ -144,8 +126,9 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
     logger: { warn: message => warnings.push(message) },
     on(event, listener) {
       assert.ok(['session/event', 'session/disposed'].includes(event))
-      listeners.add(listener)
-      return keep(() => listeners.delete(listener))
+      const entry = { event, listener }
+      listeners.add(entry)
+      return keep(() => listeners.delete(entry))
     },
     effect: runEffect,
     inject(names, mount) {
@@ -167,21 +150,13 @@ function createHost({ answer = '新标题', failRefresh, onRegister, onUnregiste
     },
     disposeAll: async () => { for (const dispose of disposers.splice(0).reverse()) await dispose() },
   }
-  const emit = (session, event) => { for (const listener of [...listeners]) listener(session, event) }
+  const emit = (session, event) => { for (const entry of listeners) if (entry.event === 'session/event') entry.listener(session, event) }
   const ready = () => Promise.all(running)
-  const startAutomatic = session => {
-    const controller = new AbortController()
-    const messages = session.snapshotEvents().filter(event => event.type === 'user/message').map(event => ({ seq: event.seq, text: event.data.content[0].text }))
-    const operation = providers[0].generate({ session, messages, route: { provider: 'p', model: 'm' }, signal: controller.signal })
-    pending.set(session.id, { controller, operation })
-    operation.catch(() => {})
-    return operation
-  }
   const switchLocale = next => {
     preference = next
     for (const listener of [...settingsListeners]) listener('locale')
   }
-  return { ctx, providers, commands, listeners, refreshes, requests, warnings, emit, ready, startAutomatic, switchLocale }
+  return { ctx, providers, commands, listeners, refreshes, requests, warnings, emit, ready, switchLocale }
 }
 
 const config = (overrides = {}) => ({ ...DEFAULTS, titleEfforts: [...DEFAULTS.titleEfforts], ...overrides })
@@ -219,7 +194,7 @@ test('/retitle：注册成命令；带参数时报用法；成功写出新标题
   assert.deepEqual(await invoke('现在'), { kind: 'error', text: '用法：/retitle（不带参数）' })
   assert.deepEqual(await invoke(''), { kind: 'success', text: '会话标题：新标题' })
   assert.match(host.requests.at(-1).messages[0].content[0].text, /recent_conversation/)
-  assert.deepEqual(host.refreshes, ['s1'])
+  assert.deepEqual(host.refreshes, [])
 
   const failing = createHost()
   failing.ctx.llm.stream = async function* () { throw new Error('rate limited') }
@@ -256,7 +231,8 @@ test('英文界面：/retitle 的说明和每一种执行结果都不含汉字�
   assert.match(done.text, /Streaming parser/u)
   texts.push(done.text)
 
-  const failing = createHost({ locale: 'en', failRefresh: new Error('rate limited') })
+  const failing = createHost({ locale: 'en' })
+  failing.ctx.llm.stream = async function* () { throw new Error('rate limited') }
   row.apply(failing.ctx, config())
   await failing.ready()
   const failed = await run(failing, sessionOf('en-failing', [human(1, 'a')]))
@@ -290,7 +266,7 @@ test('配置表单的说明中英各一份，英文不含汉字', () => {
   }
 })
 
-test('轮末：临时标题的会话又发过消息时只看首条补一次；手动改过的标题不碰；refreshEveryPrompts 到了才带上下文重算；子智能体不管', async () => {
+test('轮末：临时标题的会话又发过消息时用最近对话补一次；手动改过的标题不碰；refreshEveryPrompts 到了才带上下文重算；子智能体不管', async () => {
   const host = createHost()
   row.apply(host.ctx, config({ refreshEveryPrompts: 2 }))
   await host.ready()
@@ -299,7 +275,7 @@ test('轮末：临时标题的会话又发过消息时只看首条补一次；�
   await settle()
   host.emit(fallback, turnEnd(4))
   await settle()
-  assert.deepEqual(host.refreshes, ['fallback'], '补救每次启动只做一次')
+  assert.deepEqual(host.refreshes, [], '补救每次启动只做一次')
   assert.match(host.requests[0].messages[0].content[0].text, /recent_conversation/, '补救使用最新上下文更新标题')
 
   const renamed = sessionOf('renamed', [human(1, 'a'), human(2, 'b'), human(3, 'c')], { title: { title: '我起的', messageSeqs: [], source: { kind: 'user' } } })
@@ -309,57 +285,58 @@ test('轮末：临时标题的会话又发过消息时只看首条补一次；�
   const subagent = sessionOf('child', [human(1, 'a'), human(2, 'b'), human(3, 'c')], { title: { title: '模型起的', messageSeqs: [1], source: { kind: 'provider' } }, header: { origin: 'subagent' } })
   host.emit(subagent, turnEnd(4))
   await settle()
-  assert.deepEqual(host.refreshes, ['fallback'], '手动标题、还没到间隔的、子智能体都不重算')
+  assert.deepEqual(host.refreshes, [], '手动标题、还没到间隔的、子智能体都不重算')
 
   const due = sessionOf('due', [human(1, 'a'), assistant(2, 'x'), human(3, 'b'), human(4, 'c')], { title: { title: '模型起的', messageSeqs: [1], source: { kind: 'provider' } } })
   host.emit(due, turnEnd(5))
   await settle()
-  assert.deepEqual(host.refreshes, ['fallback'])
+  assert.deepEqual(host.refreshes, [])
   assert.equal(host.requests.length, 2)
   assert.match(host.requests.at(-1).messages[0].content[0].text, /recent_conversation/, '到了间隔就带上下文重算')
   await host.ctx.disposeAll()
 })
 
-test('撤下这一行：/retitle、轮末监听和功能清单均撤下', async () => {
+test('撤下这一行：/retitle 和轮末监听都撤下', async () => {
   const host = createHost({ official: true })
   const official = host.providers[0]
   row.apply(host.ctx, config())
   await host.ready()
   assert.deepEqual(host.providers, [official])
-  assert.ok(enabledFeatures().some(feature => feature.id === 'session-title'))
   await host.ctx.disposeAll()
   assert.deepEqual(host.providers, [official])
   assert.equal(host.commands.has('retitle'), false)
   assert.equal(host.listeners.size, 0)
-  assert.equal(enabledFeatures().some(feature => feature.id === 'session-title'), false)
 })
 
-test('官方标题正在生成时，重算通过官方服务取消旧请求后再登记头尾标题', async () => {
-  const host = createHost({ official: true })
-  let cancelled = false
-  let calls = 0
-  host.providers[0].generate = ({ signal }) => {
-    calls += 1
-    if (calls > 1) return Promise.resolve({ title: '官方标题', messageSeqs: [1] })
-    return new Promise((resolve, reject) => {
-      signal.addEventListener('abort', () => { cancelled = true; reject(signal.reason) }, { once: true })
-    })
-  }
-  const initial = sessionOf('initial', [human(1, '开头'), assistant(2, '后续')], {
-    title: { title: '开头', messageSeqs: [1], source: { kind: 'fallback' }, eventSeq: 3 },
+test('临时标题重算只用指定模型，官方失败不妨碍新标题，迟到的首条起名不能覆盖它', async t => {
+  const host = createHost({ official: true, failRefresh: new Error('official offline') })
+  row.apply(host.ctx, config({ provider: 'aux', model: 'title' }))
+  t.after(() => host.ctx.disposeAll())
+  const official = host.providers[0].id
+  const session = sessionOf('initial', [human(1, '开头'), assistant(2, '后续'),
+    { type: 'session/title-llm-request', seq: 3, data: { titleProvider: official, messageSeqs: [1] } }], {
+    title: { title: '开头', messageSeqs: [1], source: { kind: 'fallback' }, eventSeq: 2 },
   })
-  row.apply(host.ctx, config())
-  await host.ready()
-  const firstPrompt = host.startAutomatic(initial)
-  const command = host.commands.get('retitle')
-  await command.handler({ rawInput: '', signal: new AbortController().signal, agent: { session: initial } })
-  await firstPrompt.catch(() => {})
-  assert.equal(cancelled, true)
-  assert.deepEqual(host.providers.map(provider => provider.id), ['session-title-first-prompt-llm'])
-  assert.deepEqual(host.refreshes, ['initial'])
-  assert.deepEqual(initial.appended.filter(event => event.type === 'session/title').map(event => event.data.source.kind), ['provider', 'provider'])
-  assert.deepEqual(initial.appended.at(-1).data.source, { kind: 'provider', provider: PROVIDER_ID, model: { provider: 'p', model: 'm' } })
-  await host.ctx.disposeAll()
+  const result = await host.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session } })
+  assert.equal(result.kind, 'success')
+  assert.deepEqual(host.refreshes, [])
+  assert.deepEqual(host.requests.map(req => [req.provider, req.model]), [['aux', 'title']])
+  const newer = session.title
+  const arrive = () => {
+    session.append('session/title', { title: '迟到', messageSeqs: [1], source: { kind: 'provider', provider: official } })
+    const append = session.append
+    session.append = () => assert.fail('session/event 发布中不能追加事件')
+    try { host.emit(session, session.events.at(-1)) } finally { session.append = append }
+  }
+  arrive()
+  await settle()
+  assert.equal(session.title.title, newer.title)
+  assert.equal(session.title.source.provider, PROVIDER_ID)
+  assert.equal(host.requests.length, 1)
+  host.emit(session, { type: 'session/title-llm-request', data: { titleProvider: official } })
+  arrive()
+  await settle()
+  assert.equal(session.title.title, '迟到')
 })
 
 test('并发更新期间发生人工改名时不覆盖人工标题', async t => {
@@ -446,7 +423,7 @@ test('新一次重算取消同一会话的旧请求，只提交最新标题', as
   await host.ctx.disposeAll()
 })
 
-test('FW1-36 尾部只有助手消息时成功刷新仍推进计数', async t => {
+test('尾部只有助手消息时成功刷新仍推进计数', async t => {
   const host = createHost()
   row.apply(host.ctx, config({ tailMessages: 1, refreshEveryPrompts: 2 }))
   t.after(() => host.ctx.disposeAll())
@@ -461,4 +438,23 @@ test('FW1-36 尾部只有助手消息时成功刷新仍推进计数', async t =>
     assert.deepEqual(session.title.messageSeqs, [1])
   }
   assert.deepEqual(times, [3, 5])
+})
+
+test('首条起名准备模型较慢，在工作台写完标题后才记录请求时仍保留重算结果', async t => {
+  const host = createHost({ official: true })
+  row.apply(host.ctx, config({ provider: 'aux', model: 'title' }))
+  t.after(() => host.ctx.disposeAll())
+  const session = sessionOf('preparing', [human(1, '开头'), assistant(2, '后续')], {
+    title: { title: '开头', messageSeqs: [1], source: { kind: 'fallback' }, eventSeq: 3 },
+  })
+  session.firstLifecycleSeq = 0
+  const run = await host.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session } })
+  assert.equal(run.kind, 'success')
+  const provider = host.providers[0].id
+  host.emit(session, { type: 'session/title-llm-request', data: { titleProvider: provider, messageSeqs: [1] } })
+  session.append('session/title', { title: '首条', messageSeqs: [1], source: { kind: 'provider', provider } })
+  host.emit(session, session.events.at(-1))
+  await settle()
+  assert.equal(session.title.source.provider, PROVIDER_ID)
+  assert.equal(host.requests.length, 1)
 })

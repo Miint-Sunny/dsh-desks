@@ -1,7 +1,7 @@
 /**
  * 检查点（dsh-workbench/checkpoints）的 git 层：定位仓库、把工作树快照成 tree、算两棵树的
- * 差异、把工作树恢复成某棵 tree。做法照官方 dsh-workspace-changes（docs/research/raw/G-检查点-rc1源码核对.md
- * Q2/Q3，含本机试过的还原算法），但官方包的 exports 不放行它的内部模块，只能照写。
+ * 差异、把工作树恢复成某棵 tree。做法照官方 dsh-workspace-changes，但官方包的 exports 不放行它的
+ * 内部模块，只能照写。
  *
  * 每条 git 命令都带 -c 覆盖，把仓库 .git/config 里会执行代码或往 .git 写文件的设置关掉
  * （钩子指向一个自建的空目录、fsmonitor、splitIndex、untrackedCache、gc.auto），所以 git
@@ -15,10 +15,13 @@
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { inflateSync } from 'node:zlib'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 /** git 子进程收到终止信号后的宽限毫秒数（固定生命周期常量，照官方）。 */
 const TERMINATE_GRACE_MS = 2_000
+
+/** Git 命令默认的标准输出上限。 */
+const DEFAULT_OUTPUT_BYTES = 8 * 1024 * 1024
 
 /** stderr 最多收多少字节（诊断用，照官方）。 */
 const STDERR_TAIL_BYTES = 16 * 1024
@@ -107,7 +110,7 @@ export function createGitRunner(subprocess, executable, limits = {}) {
     throw new Error('createGitRunner requires limits.hooksDir (an empty directory for core.hooksPath)')
   }
   const timeoutMs = limits.timeoutMs ?? 30_000
-  const outputMaxBytes = limits.outputMaxBytes ?? 8 * 1024 * 1024
+  const outputMaxBytes = limits.outputMaxBytes ?? DEFAULT_OUTPUT_BYTES
   return {
     /**
      * 跑一条 `git <args>` 到结束。
@@ -164,6 +167,11 @@ function gitFailure(what, stderr) {
   if (/no space left on device|disk quota exceeded/i.test(stderr)) return codedError('disk-full', message)
   if (/permission denied|operation not permitted|read-only file system/i.test(stderr)) return codedError('permission-denied', message, { target: command })
   return codedError('git-failed', message, { command })
+}
+
+// Git 读不到部分路径时也可能退出 0。普通属性和换行提示不影响收录。
+function incompleteRead({ stderr, stderrTruncated }) {
+  return stderrTruncated || /^(?:fatal:|error:|warning: (?:could not|unable to|cannot|failed to|skipping|cannot stat))|permission denied/im.test(stderr ?? '')
 }
 
 /** 退出码不是 0 时带着 stderr 抛错。 */
@@ -235,6 +243,21 @@ export async function locateWorkspace(runner, cwd, sessionDir, checkpointsRoot =
   return { root, gitDir, scratch, objects, env, excludes, infoAttributes }
 }
 
+/** 比较当前工作树产生的对象只在本次操作内使用，不能占用会话的持久额度。 */
+export async function withTemporaryObjects(workspace, work) {
+  const scratch = await mkdtemp(join(dirname(workspace.scratch), '.preview-'))
+  try {
+    const objects = join(scratch, 'objects')
+    await mkdir(objects)
+    const alternates = [workspace.objects, workspace.env.GIT_ALTERNATE_OBJECT_DIRECTORIES]
+      .map(path => path.includes(delimiter) ? JSON.stringify(path) : path).join(delimiter)
+    const env = { ...workspace.env, GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates }
+    return await work({ ...workspace, scratch, objects, env })
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+}
+
 /**
  * 把整个工作树快照成 tree：私有 index 先从仓库 index 复制，`add --all --ignore-errors`
  * 之后 `write-tree`。新 blob 和 tree 落进私有对象目录；被忽略的文件不进树，仓库的 index、
@@ -290,8 +313,7 @@ export async function snapshotTree(runner, workspace, signal, forRestore = false
       if (nested.length) added = await add([...workspace.excludes, ...nested])
     }
     ok(added, `git add in ${workspace.root}`)
-    // git add 对无法遍历的目录可能只告警并退出 0。换行转换等普通提示不影响收录。
-    if (added.stderrTruncated || /^(?:fatal:|error:|warning: (?:could not|unable to|cannot|failed to|skipping|cannot stat))|permission denied/im.test(added.stderr ?? '')) {
+    if (incompleteRead(added)) {
       throw codedError('snapshot-incomplete', 'git add 未能确认快照完整性，请核对工作区文件与目录的读取权限。')
     }
     return ok(await runner.run(['write-tree'], { cwd: workspace.root, env, signal }), 'git write-tree').stdout.trim()
@@ -536,8 +558,13 @@ async function behindSymlink(root, path, seen) {
  * @returns {Promise<{ raw: object[], deletes: string[], writes: string[], skipped: { path: string, reason: string }[], gitignoreChanged: boolean }>} 计划。
  */
 export async function planGit(runner, workspace, nowTree, targetTree, signal) {
-  const raw = await diffRaw(runner, workspace, nowTree, targetTree, signal)
-  const skipped = raw.filter(isGitlink).map(entry => ({ path: entry.path, reason: 'submodule' }))
+  const raw = [], skipped = []
+  for (const entry of await diffRaw(runner, workspace, nowTree, targetTree, signal)) {
+    // 不同的 Git 文件名可能被解码成同一路径，不能用它定位写入或删除目标。
+    if (entry.path.includes('\uFFFD')) skipped.push({ path: entry.path, reason: 'unsafe-path' })
+    else raw.push(entry)
+  }
+  for (const entry of raw) if (isGitlink(entry)) skipped.push({ path: entry.path, reason: 'submodule' })
   const submodules = raw.filter(isGitlink).map(entry => `${entry.path}/`)
   const sparse = workspace.sparse ?? new Set()
   for (const { path } of raw) if (sparse.has(path)) skipped.push({ path, reason: 'sparse' })
@@ -580,6 +607,21 @@ export async function planGit(runner, workspace, nowTree, targetTree, signal) {
   }
 }
 
+// 只有完整的 NUL 分隔输出才能用于核对过滤器。
+function filterFields(result, command) {
+  const { stdout, truncated } = ok(result, command)
+  if (truncated || incompleteRead(result) || (stdout && !stdout.endsWith('\0'))) {
+    throw codedError('git-index-unverified', '无法核对完整的 Git 索引')
+  }
+  return stdout ? stdout.slice(0, -1).split('\0') : []
+}
+
+// 子进程把无法解码的字节替换为 U+FFFD。不能拿替换后的名字去读属性文件或查询 Git。
+function filterCandidates(result, command) {
+  const paths = filterFields(result, command)
+  return result.stdout.includes('\uFFFD') ? paths.filter(path => !path.includes('\uFFFD')) : paths
+}
+
 /**
  * 路径列表里有没有 git 会用它改写内容的过滤器（LFS、.gitattributes 的 filter）。
  * `git check-attr -z filter --stdin` 逐个路径问 filter 属性，值不是 unspecified/unset 的算有。
@@ -591,14 +633,20 @@ export async function planGit(runner, workspace, nowTree, targetTree, signal) {
  */
 export async function hasContentFilters(runner, workspace, paths, signal) {
   if (paths.length === 0) return false
-  const result = ok(await runner.run(['check-attr', '-z', 'filter', '--stdin'], {
-    cwd: workspace.root, env: workspace.env, stdin: `${paths.join('\0')}\0`, signal,
-  }), 'git check-attr').stdout
-  // -z 输出按「路径、属性名、值」三段一组，NUL 分隔。
-  const fields = result.split('\0')
-  for (let index = 2; index < fields.length; index += 3) {
-    const value = fields[index]
-    if (value !== undefined && value !== '' && value !== 'unspecified' && value !== 'unset') return true
+  const stdin = paths.join('\0') + '\0'
+  // 保留原来的路径容量。旧树和工作树合并后可能更大，另给每条无过滤器的结果留足属性和值。
+  const maxBytes = Math.max(DEFAULT_OUTPUT_BYTES, Buffer.byteLength(stdin)) + paths.length * Buffer.byteLength('filter\0unspecified\0')
+  const fields = filterFields(await runner.run(['check-attr', '-z', 'filter', '--stdin'], {
+    cwd: workspace.root, env: workspace.env, stdin, maxBytes, signal,
+  }), 'git check-attr')
+  // 每个输入都必须有对应的「路径、属性名、值」。
+  if (fields.length !== paths.length * 3) throw codedError('git-index-unverified', '无法核对完整的 Git 索引')
+  for (let i = 0; i < paths.length; i++) {
+    if (fields[i * 3] !== paths[i] || fields[i * 3 + 1] !== 'filter') {
+      throw codedError('git-index-unverified', '无法核对完整的 Git 索引')
+    }
+    const value = fields[i * 3 + 2]
+    if (value !== 'unspecified' && value !== 'unset') return true
   }
   return false
 }
@@ -645,24 +693,20 @@ function lineSetsFilter(line) {
 }
 
 /**
- * 仓库里有没有内容过滤器（.gitattributes 或 info/attributes 里的 `filter=` 属性，
- * 包括 lfs）。不递归读工作树（每轮开始都跑，大仓库要几百毫秒、还会进 node_modules 这类
- * 被忽略的目录）：只问 git——`ls-files --cached --others --exclude-standard` 加 glob 尊重
- * .gitignore、不进被忽略的目录、一个进程，再逐个读命中的文件（读不到的跳过，比如 index
- * 里有、工作树里删了）。info/attributes 的路径由 locateWorkspace 用 `--git-path` 解析好
- * （链接 worktree 时指到主仓库的公共目录，不是 .git/worktrees/x 下）。
+ * 仓库明确声明了过滤器时继续按文件存。再让 Git 按实际路径解析全局、系统和工作树里
+ * 被忽略的属性文件。打开旧快照时也要核对只在目标树里存在的路径。
  * @param {object} runner 运行器。
  * @param {{ root: string, env: object, infoAttributes: string }} workspace locateWorkspace 的结果。
  * @param {AbortSignal | undefined} signal 取消。
- * @returns {Promise<boolean>} 有 filter= 属性时 true。
+ * @param {string} [tree] 打开已有检查点时的目标树。
+ * @returns {Promise<boolean>} 有过滤器时 true。
  */
-export async function hasFilterAttributes(runner, workspace, signal) {
-  const listed = await runner.run(
-    ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ':(glob)**/.gitattributes'],
-    { cwd: workspace.root, env: workspace.env, signal },
-  )
-  const paths = ok(listed, 'git ls-files').stdout.split('\0').filter(path => path !== '')
+export async function hasFilterAttributes(runner, workspace, signal, tree) {
+  const options = { cwd: workspace.root, env: workspace.env, signal }
+  const listed = await runner.run(['ls-files', '-z', '--cached', '--others', '--exclude-standard'], options)
+  const paths = filterCandidates(listed, 'git ls-files')
   for (const path of paths) {
+    if (path !== '.gitattributes' && !path.endsWith('/.gitattributes')) continue
     let text
     try {
       text = await readFile(join(workspace.root, path), 'utf8')
@@ -673,10 +717,11 @@ export async function hasFilterAttributes(runner, workspace, signal) {
   }
   try {
     const info = await readFile(workspace.infoAttributes, 'utf8')
-    return info.split('\n').some(line => lineSetsFilter(line))
-  } catch {
-    return false
-  }
+    if (info.split('\n').some(line => lineSetsFilter(line))) return true
+  } catch {}
+  if (!tree) return hasContentFilters(runner, workspace, paths, signal)
+  const saved = await runner.run(['ls-tree', '-rz', '--name-only', tree], options)
+  return hasContentFilters(runner, workspace, [...new Set(paths.concat(filterCandidates(saved, 'git ls-tree')))], signal)
 }
 
 /**

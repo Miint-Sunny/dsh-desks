@@ -91,26 +91,14 @@ const STAGE_TEXT = { idle: 'accountSignedOut', starting: 'accountStarting', wait
  * 一行：图标、名字和标签、下面一行、右边。onOpen 给了时整行是一个按钮（盖在下面的透明按钮），线路按钮和登录按钮叠在它上面；
  * 这时看得见的文字不再给读屏，整行按钮的 label 写全名字、标签、说明和状态。
  */
-function ProviderRowShell({ id, index, icon, name, tags, body, side, label, onOpen, disabled, card, active, extras }) {
+function ProviderRowShell({ id, index, icon, name, tags, body, side, label, onOpen, disabled, card, active }) {
   return h('li', { className: card ? 'dms-pv dms-pv-card' : 'dms-pv', 'data-entry': id, 'data-index': index, 'data-active': active ? 'true' : undefined },
     onOpen === undefined ? null : h('button', { type: 'button', className: 'dms-pv-hit', 'aria-label': label, disabled, onClick: onOpen }),
     icon,
     h('span', { className: 'dms-main' },
       h('span', { className: 'dms-name', 'aria-hidden': onOpen === undefined ? undefined : 'true' }, name, (tags ?? []).map(tag => h('span', { key: tag, className: 'dms-tag' }, tag))),
       body),
-    h('span', { className: 'dms-pv-side' }, side),
-    extras === undefined || extras.length === 0 ? null : h('div', { className: 'dms-pv-extension' }, extras))
-}
-
-export function providerCardSlot(renderSlot, row) {
-  if (renderSlot === undefined || row?.entry.settingsNs === undefined || row.entry.settingsNs === '') return null
-  const keyConfigured = row.credential?.configured === true || row.derivedCredential?.configured === true
-    || Object.values(row.credentialChecks ?? {}).some(check => check.configured === true)
-  return renderSlot('settings.models.provider-card', {
-    provider: row.entry,
-    configured: row.configured,
-    keyConfigured,
-  }, { entryKey: row.entry.settingsNs })
+    h('span', { className: 'dms-pv-side' }, side))
 }
 
 /** 状态：正常时只有绿点（文字在整行按钮的 label 里），有问题才写字。 */
@@ -146,13 +134,12 @@ function addedRowData(app, snapshot, row) {
 }
 
 /** 「已添加」里的一行：一条线路，内容照原来的列表卡片。 */
-function AddedRow({ app, snapshot, row, go, index, active, renderSlot }) {
+function AddedRow({ app, snapshot, row, go, index, active }) {
   const { meta, status, tags, line, label } = addedRowData(app, snapshot, row)
   return h(ProviderRowShell, {
     id: row.entry.provider, index, icon: h(Icon, { meta }), name: meta.name, tags, active,
     body: line.length === 0 ? null : h('span', { className: 'dms-meta', 'aria-hidden': 'true' }, line),
     side: h(Fragment, null, h(RowState, { status }), h(Chevron)),
-    extras: [providerCardSlot(renderSlot, row)].filter(Boolean),
     label,
     onOpen: () => go({ page: 'detail', provider: row.entry.provider }),
   })
@@ -173,12 +160,12 @@ function multiEntryData(app, snapshot, entry) {
     const row = variant.added ? snapshot.rows.find(candidate => candidate.entry.provider === variant.provider) : undefined
     const status = row === undefined ? undefined : rowStatusOf(app, snapshot, row)
     const rawLabel = variant.label ?? variant.route
-    const chipText = variant.added ? app.t('variantAdded', { label: rawLabel }) : rawLabel
-    const chipLabel = [entry.name, chipText, status?.text].filter(Boolean).join(' ')
+    const chipText = variant.added ? app.t(row?.disabled ? 'variantDisabled' : 'variantAdded', { label: rawLabel }) : rawLabel
+    const chipLabel = [entry.name, chipText, row?.disabled ? undefined : status?.text].filter(Boolean).join(' ')
     return { variant, status, rawLabel, chipText, chipLabel }
   })
   const addedStatuses = variants.filter(item => item.status !== undefined)
-  const problems = addedStatuses.filter(item => item.status.tone !== 'ok').map(item => ({
+  const problems = addedStatuses.filter(item => item.status.tone !== 'ok' && item.status.key !== 'statusDisabled').map(item => ({
     ...item.status,
     text: app.t('variantStatus', { label: item.rawLabel, status: item.status.text }),
   }))
@@ -187,13 +174,8 @@ function multiEntryData(app, snapshot, entry) {
 }
 
 /** 分类里的一家：一条线路时写说明和状态，几条线路时每条一个按钮。 */
-function EntryRow({ app, snapshot, entry, go, canAdd, index, active, renderSlot }) {
+function EntryRow({ app, snapshot, entry, go, canAdd, index, active }) {
   const meta = { color: entry.family.color, initials: entry.family.initials }
-  const extras = entry.variants.flatMap(variant => {
-    const row = snapshot.rows.find(candidate => candidate.entry.provider === (variant.provider ?? variant.route))
-    const slot = providerCardSlot(renderSlot, row)
-    return slot === null ? [] : [slot]
-  })
   const single = entry.variants.length === 1 ? entry.variants[0] : undefined
   const main = mainVariant(entry)
   const open = () => go(variantRoute(main))
@@ -203,7 +185,6 @@ function EntryRow({ app, snapshot, entry, go, canAdd, index, active, renderSlot 
       id: entry.family.id, index, icon: h(Icon, { meta }), name: entry.name, tags, active,
       body: line.length === 0 ? null : h('span', { className: 'dms-meta', 'aria-hidden': 'true' }, line),
       side: h(Fragment, null, status === undefined ? null : h(RowState, { status }), h(Chevron)),
-      extras,
       label,
       onOpen: open, disabled: !single.added && !canAdd,
     })
@@ -217,7 +198,6 @@ function EntryRow({ app, snapshot, entry, go, canAdd, index, active, renderSlot 
       }, chipText))),
       problems.length === 0 ? null : h('span', { className: 'dms-states', 'aria-hidden': 'true' }, problems.map(status => h(State, { key: status.text, status })))),
     side: h(Chevron),
-    extras,
     label,
     onOpen: open, disabled: !main.added && !canAdd,
   })
@@ -327,7 +307,7 @@ function itemLabel(app, snapshot, item) {
   return multiEntryData(app, snapshot, item.entry).label
 }
 
-function ListPage({ app, snapshot, go, saved, notice, renderSlot }) {
+function ListPage({ app, snapshot, go, saved, notice }) {
   const [category, setCategoryState] = useState(() => app.memory?.category ?? 'common')
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(-1)
@@ -409,7 +389,8 @@ function ListPage({ app, snapshot, go, saved, notice, renderSlot }) {
   const anyUsable = snapshot.rows.some(providerUsable)
   const savedRow = saved === undefined ? undefined : snapshot.rows.find(row => row.entry.provider === saved)
   const rowFor = (item, index) => {
-    const shared = { key: item.row?.entry.provider ?? item.entry?.family.id ?? 'custom', app, go, index, active: focused && index === current, renderSlot }
+    const key = item.row ? `added:${item.row.entry.provider}` : item.custom ? 'custom' : `${item.entry.kind}:${item.entry.family.id}`
+    const shared = { key, app, go, index, active: focused && index === current }
     if (item.row !== undefined) return h(AddedRow, { ...shared, snapshot, row: item.row })
     if (item.custom) return h(CustomEntryRow, { ...shared, canAdd })
     if (item.entry.family.id === 'deepseek-account') return h(AccountRow, { ...shared, entry: item.entry, account })
@@ -418,6 +399,9 @@ function ListPage({ app, snapshot, go, saved, notice, renderSlot }) {
   return h(Fragment, null,
     title,
     snapshot.writable ? null : h('p', { className: 'dms-note dms-warn' }, app.t('readOnly')),
+    snapshot.providerReadError ? h('div', { className: 'dms-row' },
+      h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t('providerReadFailed')),
+      h('button', { type: 'button', className: 'dms-link', onClick: () => { void app.store.load() } }, app.t('retry'))) : null,
     savedRow === undefined ? null : h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, app.t('saved', { provider: metaOf(app, savedRow).name })),
     capNotice === undefined ? null : h('p', { className: `dms-note ${capNotice.ok ? 'dms-ok' : 'dms-err'}`, role: capNotice.ok ? 'status' : 'alert', 'aria-live': 'polite' }, capNotice.text),
     notice === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, notice),
@@ -439,6 +423,5 @@ function ListPage({ app, snapshot, go, saved, notice, renderSlot }) {
           ? h('div', { className: 'dms-empty' },
             h('p', { className: 'dms-intro' }, app.t('noMatch', { query: query.trim() })),
             h(ui.Button, { variant: 'outline', size: 'sm', disabled: !canAdd, onClick: () => go({ page: 'custom', name: query.trim() }) }, app.t('addWithCustom')))
-          : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))),
-    renderSlot?.('settings.models.footer', {}))
+          : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))))
 }

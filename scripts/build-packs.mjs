@@ -7,9 +7,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, posix, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Script } from 'node:vm'
 import { gunzipSync } from 'node:zlib'
-import { officialRowGrant } from '../lib/official-rows.js'
+import { CLIENT_ORDER, bundleClient } from './client-bundle.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const fullName = '@miint-sunny/dsh-workbench'
@@ -48,13 +47,10 @@ function bundlePatchHeader(name, rootId, modules = name, group = 'cordis:group')
 `
 }
 
-/** 组外等本包许可的 DSH 自带行：一段只有 `- id: <行>` 和 `inject: [dsh-workbench.<行>-allowed]` 两行（official-rows.js）。 */
-const officialSegment = /^- id: ([\w-]+)\n {2}inject: \[dsh-workbench\.\1-allowed\]\n/gm
-
 /**
- * 读整包补丁：功能组里的行，和组外等许可的 DSH 自带行。别的写法一律报错。
+ * 读整包补丁里功能组的行；组外的行和别的写法一律报错。
  * @param {string} text 整包的 cordis.patch.yml。
- * @returns {{rows: Map<string, {id: string, module: string, flags?: string}>, official: string[]}} 功能行（含根行），和组外等许可的 DSH 自带行的 id。
+ * @returns {Map<string, {id: string, module: string, flags?: string}>} 功能行（含根行）。
  */
 function readRows(text) {
   const header = bundlePatchHeader(fullName, rowPrefix)
@@ -67,24 +63,8 @@ function readRows(text) {
     if (rows.has(id)) throw new Error(`duplicate source row: ${id}`)
     rows.set(id, { id, module, flags })
   }
-  const rest = children.replace(pattern, '')
-  const official = [...rest.matchAll(officialSegment)].map(match => match[1])
-  if (rest.replace(officialSegment, '').trim() || rows.size === 1) throw new Error('unsupported Workbench patch structure')
-  for (const id of official) if (official.indexOf(id) !== official.lastIndexOf(id)) throw new Error(`duplicate official row: ${id}`)
-  return { rows, official }
-}
-
-/**
- * 核对组外等许可的 DSH 自带行和清单 `officialRows`（功能行 → 它顶替的 DSH 自带行）一一对上。
- * @param {string[]} official readRows 读出的 DSH 自带行。
- * @param {Map<string, object>} rows 功能行。
- * @param {Record<string, string[]>} officialRows 清单里的对应。
- */
-function checkOfficialRows(official, rows, officialRows) {
-  for (const feature of Object.keys(officialRows)) {
-    if (!rows.has(`${rowPrefix}-${feature}`)) throw new Error(`official rows for unknown row: ${feature}`)
-  }
-  exactCoverage(official, Object.values(officialRows).flat(), 'official row')
+  if (children.replace(pattern, '').trim() || rows.size === 1) throw new Error('unsupported Workbench patch structure')
+  return rows
 }
 
 function exactCoverage(actual, claimed, kind) {
@@ -114,84 +94,14 @@ function checkRowLocales(features, full) {
   }
 }
 
-function clientOrder() {
-  const body = read('scripts/build-client.mjs').match(/^const ORDER = \[\n([\s\S]*?)^\]\n/m)?.[1]
-  if (!body) throw new Error('whole-package client order has moved')
-  return body.trimEnd().split('\n').map(line => {
-    const path = line.match(/^  '([^']+)',$/)?.[1]
-    if (!path) throw new Error('unsupported whole-package client order')
-    return path
-  })
-}
-
-function extractHelpers(sources, locations) {
-  const helpers = []
-  for (const [path, names] of Object.entries(locations)) {
-    let source = sources.get(path)
-    for (const name of names) {
-      if (!/^\w+$/u.test(name)) throw new Error(`invalid client helper: ${name}`)
-      const pattern = new RegExp(`^(?:export )?(?:async )?function ${name}\\([^\\n]*\\) \\{\\n[\\s\\S]*?^\\}\\n`, 'gm')
-      const matches = [...source.matchAll(pattern)]
-      if (matches.length !== 1) throw new Error(`cannot locate client helper ${name} in ${path}`)
-      const [match] = matches
-      const doc = source.slice(0, match.index).match(/\/\*\*(?:(?!\*\/)[\s\S])*\*\/\n$/)?.[0] ?? ''
-      const segment = doc + match[0]
-      helpers.push(segment.trimEnd())
-      source = source.replace(segment, '')
-    }
-    sources.set(path, source)
-  }
-  return helpers.join('\n\n')
-}
-
-function clientMain(source, rows, code, name) {
-  const definitions = new Set([...code.matchAll(/^(?:export )?const ([A-Z][\w]*_(?:INJECT|ZH|EN))\s*=/gm)].map(match => match[1]))
-  const ui = /^const FEATURE_UI = \{\n([\s\S]*?)^\}/m
-  if (!ui.test(source)) throw new Error('whole-package feature UI has moved')
-  return source.replace(ui, (_, body) => {
-    const kept = body.trimEnd().split('\n').filter(line => {
-      const id = line.match(/^  (?:'([\w-]+)'|([\w-]+)):/)?.slice(1).find(Boolean)
-      if (!id) throw new Error('unsupported feature UI entry')
-      return rows.includes(id)
-    })
-    return `const FEATURE_UI = {\n${kept.join('\n')}\n}`
-  }).replace(/\.\.\.([A-Z][\w]*_(?:INJECT|ZH|EN))(?:,[ \t]*)?/g, (spread, id) => definitions.has(id) ? spread : '')
-    .replaceAll("'@miint-sunny/dsh-workbench'", `'${name}'`)
-}
-
-function clientBundle(order, sources, pack, name, helpers) {
-  const files = order.filter(path => pack.client.has(path))
-  const declarations = files.filter(path => path !== 'src/client/main.js').map(path => sources.get(path)).join('\n')
-  const parts = files.map(path => {
-    let source = sources.get(path)
-    if (path === 'src/client/main.js') source = clientMain(source, pack.rows, declarations, name)
-    return [path, source.replaceAll('api/dsh-workbench.features', `api/${bundleId(name)}.features`)
-      .replaceAll("style.dataset.plugin = 'dsh-workbench'", `style.dataset.plugin = '${bundleId(name)}-shared'`)
-      .replaceAll("locale: '@miint-sunny/dsh-workbench'", `locale: '${name}'`)
-      .replaceAll("entry.module !== '@miint-sunny/dsh-workbench'", `entry.module !== '${name}'`)
-      .replaceAll("'@miint-sunny/dsh-workbench#", `'${name}#`)]
-  })
-  parts.unshift(['shared helpers', helpers])
-  const body = parts.map(([path, source]) => `  // ---- ${path} ----\n${source.split('\n')
-    .filter(line => !/^import\s.+\sfrom\s.+$/.test(line))
-    .map(line => line.replace(/^export\s+(?=(async\s+)?function\b|const\b|let\b|class\b)/, ''))
-    .map(line => line ? '  ' + line : '').join('\n')}`).join('\n')
-  const output = `/** ${name} 的浏览器端：由 scripts/build-packs.mjs 从 src/client 生成，不要手改。 */
-window.__ModuleLoader__.load({
-  id: '${name}',
-  factory: require => {
-  'use strict'
-  const React = require('react')
-  const ReactDOM = require('react-dom')
-  const ui = require('@deepseek-ai/dsh-client-ui-primitives')
-  const { createElement: h, Fragment, useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore } = React
-${body}
-  return { inject: INJECT, apply: applyClient }
-  },
-})
-`
-  new Script(output, { filename: name + '/lib/client.js' })
-  return output
+/** 四个台和整包的网页源码只有包名不同，包名只在 src/client/package.js 里写一次。 */
+function clientBundle(pack, name) {
+  const parts = CLIENT_ORDER.filter(path => pack.client.has(path)).map(path => [path, read(path)])
+  const own = parts.find(([path]) => path === 'src/client/package.js')
+  const line = `export const PACKAGE_NAME = '${fullName}'\n`
+  if (!own?.[1].includes(line)) throw new Error('src/client/package.js no longer declares PACKAGE_NAME')
+  own[1] = own[1].replace(line, `export const PACKAGE_NAME = '${name}'\n`)
+  return bundleClient({ id: name, note: `${name} 的浏览器端：由 scripts/build-packs.mjs 从 src/client 生成，不要手改。`, parts })
 }
 
 function staticImports(source) {
@@ -212,7 +122,7 @@ function hostFiles(pack, full, name) {
   for (const path of pack.lib) {
     // .mjs：会话迁移的小进程和核对脚本，由宿主另起进程运行，不经 import
     if (!/^lib\/(?:[\w-]+\/)*[\w-]+\.m?js$/u.test(path)) throw new Error(`invalid lib path: ${path}`)
-    let source = read(path)
+    const source = read(path)
     for (const spec of [...staticImports(source), ...dynamicImports(source)]) {
       if (spec.startsWith('.')) {
         const target = posix.normalize(posix.join(posix.dirname(path), spec))
@@ -221,8 +131,6 @@ function hostFiles(pack, full, name) {
         peers.add(spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/'))
       }
     }
-    if (path === 'lib/index.js') source = source.replace("name = '@miint-sunny/dsh-workbench'", `name = '${name}'`)
-      .replaceAll('/api/dsh-workbench.features', `/api/${bundleId(name)}.features`)
     assets.set(path, source)
   }
   const peerDependencies = Object.fromEntries([...peers].map(peer => {
@@ -268,7 +176,7 @@ function checkExports(name, assets, exports, files) {
 
 // DSH 按 id 和 name 判断行是否仍在使用。分组和功能行共用 id，合集用同一模块的另一个名字。
 // 根行必须用裸包名才能加载网页，单装另用一个 id。Loader 只挂载最后一个同 id 分组里的根行。
-function deskPatches(pack, rows, officialRows, exports) {
+function deskPatches(pack, rows, exports) {
   const name = pack.package
   const id = bundleId(name)
   const modules = name + '/collection'
@@ -284,15 +192,10 @@ function deskPatches(pack, rows, officialRows, exports) {
     single.push(entry(name))
     collection.push(entry(modules))
   }
-  // 顶替 DSH 自带行的功能行在这个包里时，组外照整包让那一行等许可，许可用这个包自己的名字。
-  const grants = []
-  for (const [feature, ids] of Object.entries(officialRows)) {
-    if (pack.rows.includes(feature)) for (const row of ids) grants.push(`- id: ${row}\n  inject: [${officialRowGrant(id, row)}]\n`)
-  }
-  return { single: single.concat(grants).join(''), collection: collection.concat(grants).join('') }
+  return { single: single.join(''), collection: collection.join('') }
 }
 
-function createDesk(pack, { rows, full, order, sources, helpers, officialRows, shared }) {
+function createDesk(pack, { rows, full, shared }) {
   const name = pack.package
   const internal = pack.internal ?? []
   for (const row of pack.disabled ?? []) if (!pack.rows.includes(row)) throw new Error(`${name} disables a row it does not carry: ${row}`)
@@ -300,7 +203,7 @@ function createDesk(pack, { rows, full, order, sources, helpers, officialRows, s
   if (!full.license) throw new Error('the whole package has no license')
   const build = { ...pack, lib: new Set([...shared.lib, ...pack.lib]), client: new Set([...shared.client, ...pack.client]) }
   const { assets, peerDependencies, peerDependenciesMeta } = hostFiles(build, full, name)
-  assets.set('lib/client.js', clientBundle(order, sources, build, name, helpers))
+  assets.set('lib/client.js', clientBundle(build, name))
   const owned = new Set([...pack.rows, ...internal])
   const exports = Object.fromEntries(Object.entries(full.exports).filter(([key]) =>
     packageExports.includes(key) || owned.has(key.split('/')[1])))
@@ -312,7 +215,7 @@ function createDesk(pack, { rows, full, order, sources, helpers, officialRows, s
       exports['./collection/' + feature + suffix] = exports['./' + feature + suffix]
     }
   }
-  const patches = deskPatches(pack, rows, officialRows, exports)
+  const patches = deskPatches(pack, rows, exports)
   addPackageDocuments(assets, pack)
   for (const value of Object.values(exports)) {
     const path = (value.default ?? value).slice(2)
@@ -385,8 +288,8 @@ function writeProducts(products, output) {
   }
 }
 
-function checkClientCoverage(order, manifest, groups) {
-  const all = new Set(order)
+function checkClientCoverage(manifest, groups) {
+  const all = new Set(CLIENT_ORDER)
   const pending = new Set(all)
   const exclusive = new Set()
   const claim = (item, allowSharedLib) => {
@@ -417,19 +320,14 @@ function checkClientCoverage(order, manifest, groups) {
 export function buildPacks({ output, manifest = readJson('scripts/packs.json'), patch = read('cordis.patch.yml') }) {
   if (!output) throw new Error('buildPacks needs an output directory')
   const full = readJson('package.json')
-  const { rows, official } = readRows(patch)
-  const officialRows = manifest.officialRows ?? {}
-  checkOfficialRows(official, rows, officialRows)
-  const order = clientOrder()
+  const rows = readRows(patch)
   const groups = Object.entries(manifest.packs)
   const features = groups.flatMap(([, pack]) => pack.rows)
   exactCoverage(rows.keys(), [...manifest.shared.rows, ...features.map(row => rowPrefix + '-' + row)], 'row')
   // lib/* 纯共享模块允许被多个台同时带上；src/client 下的文件只归一个台。
-  checkClientCoverage(order, manifest, groups)
+  checkClientCoverage(manifest, groups)
   checkRowLocales(features, full)
-  const sources = new Map(order.map(path => [path, read(path)]))
-  const helpers = extractHelpers(sources, manifest.shared.helpers)
-  const context = { rows, full, order, sources, helpers, officialRows, shared: manifest.shared }
+  const context = { rows, full, shared: manifest.shared }
   for (const entry of [...groups.map(([, pack]) => pack), manifest.collection]) {
     if (!/^[a-z0-9-]+$/u.test(entry.package)) throw new Error(`invalid package name: ${entry.package}`)
   }

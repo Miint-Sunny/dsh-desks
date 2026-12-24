@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import {
   DISCOVERY_TOOL, discoveryConfig, discoveryDescription, discoveryResult, foldDiscovery,
-  discoveryCatalog, parseDiscoveryState, previewDiscoverySchemas, registerDiscoveryPreview, visibleDefinitions,
+  parseDiscoveryState, visibleDefinitions,
 } from '../lib/tool-discovery-state.js'
 
 const tools = [
@@ -206,10 +206,9 @@ const fullPreset = 'dsh-workbench-full'
 
 // Apply uses the new per-Agent registry API; the fixture models its public getAll/restrict/include contract.
 const sdk = {
+  '@deepseek-ai/dsh-scope': 'export const scopeParentOf = agent => agent.ctx.presetKey',
   '@deepseek-ai/dsh-tools': `
     export const defineTool = spec => ({ ...spec, parameters: { type: 'object', properties: spec.parameters } })
-    export const projectToolSchema = ({ name, description, parameters, deferLoading }) =>
-      ({ name, description, parameters, ...(deferLoading === true ? { deferLoading } : {}) })
   `,
   '@deepseek-ai/dsh-tools/pipeline': `
     export class AgentToolRegistry {
@@ -244,21 +243,21 @@ async function discoveryHost({ preset = 'standard', completedTurns = 0, header =
   let currentState = structuredClone(state)
   let currentPreset = preset
   let closed = false
-  const masks = new WeakMap()
+  const masks = new Set()
   const agent = { id: session.id, session }
   const emitHost = (name, ...args) => {
     for (const listener of listeners.get(name) ?? []) listener(...args)
   }
   const notifyTools = () => emitHost('tools/change')
   const definitionsFor = subject => {
-    const denied = masks.get(subject) ?? new Set()
+    const denied = name => subject === agent && [...masks].some(mask => mask.has(name))
     return [
-      ...definitions.filter(tool => !denied.has(tool.name)),
+      ...definitions.filter(tool => !denied(tool.name) && !(tool.agentOnly && subject === agent.ctx.presetKey)),
       ...[...providers].flatMap(registry => registry.getAll(subject)),
     ]
   }
   agent.ctx = {
-    modules,
+    modules, presetKey: {}, fiber: { uid: 1 },
     tools: {
       include(registry) {
         providers.add(registry)
@@ -266,10 +265,11 @@ async function discoveryHost({ preset = 'standard', completedTurns = 0, header =
         return () => { providers.delete(registry); notifyTools() }
       },
       restrict({ deny }) {
-        const previous = masks.get(agent) ?? new Set()
-        masks.set(agent, new Set([...previous, ...deny]))
+        assert.notEqual(agent.ctx.fiber.uid, null, '不能在处置中的作用域挂限制')
+        const mask = new Set(deny)
+        masks.add(mask)
         notifyTools()
-        return () => { masks.set(agent, previous); notifyTools() }
+        return () => { masks.delete(mask); notifyTools() }
       },
     },
     on(name, listener) {
@@ -315,6 +315,8 @@ async function discoveryHost({ preset = 'standard', completedTurns = 0, header =
     selected(value) { currentPreset = value; return event('agent-preset/selected', { agentPreset: value }) },
     turn() { completedTurns++; return event('turn/start', { turn: completedTurns }) },
     addDefinition(tool) { definitions.push(tool); notifyTools() },
+    removeDefinition(name) { definitions.splice(definitions.findIndex(t => t.name === name), 1); notifyTools() },
+    releaseScope() { agent.ctx.fiber.uid = null; masks.clear(); notifyTools() },
     result(meta, isError = false) { return event('tool/result', { meta, message: { isError } }) },
     disposeAgent() { emitHost('agent/disposed', { agent }) },
     async preStep() {
@@ -378,6 +380,62 @@ test('the discovery tool selects definitions for the next request and refreshes 
   assert.deepEqual(host.names(), [...standard, 'late_plugin_tool'].sort())
 })
 
+test('稳定步骤、纯查询和重复选择不重复挂载限制', async () => {
+  const host = await discoveryHost({ preset: codePreset, completedTurns: 1 })
+  let changes = 0
+  host.ctx.on('tools/change', () => changes++)
+  await host.preStep()
+  host.result({ workbenchToolDiscovery: [] })
+  assert.equal(changes, 0)
+  host.result({ workbenchToolDiscovery: ['schedule_list'] })
+  assert.ok(host.names().includes('schedule_list'))
+  const after = changes
+  host.result({ workbenchToolDiscovery: ['schedule_list'] })
+  await host.preStep()
+  assert.equal(changes, after)
+  await host.disable()
+})
+
+test('按需工具刷新和切换选择时，每次工具变更通知都看不到其他隐藏项', async () => {
+  const host = await discoveryHost({ preset: codePreset, completedTurns: 1 })
+  const events = []
+  host.ctx.on('tools/change', () => events.push(host.names()))
+  const search = () => host.schemas().find(t => t.name === DISCOVERY_TOOL).execute({ query: 'plugin_manager' }, { agent: host.agent })
+  host.result({ workbenchToolDiscovery: ['schedule_list'] })
+  host.addDefinition({ name: 'late', description: 'added' })
+  assert.ok(search().matches.length)
+  host.removeDefinition('plugin_manager')
+  assert.deepEqual(search().matches, [])
+  host.addDefinition({ name: 'plugin_manager', description: 'updated' })
+  assert.deepEqual(search().matches, ['plugin_manager — updated'])
+  assert.ok(events.length > 0)
+  for (const names of events) {
+    assert.ok(!names.includes('plugin_manager'), names.join(', '))
+    assert.ok(!names.includes('schedule_create'), names.join(', '))
+  }
+  assert.deepEqual(host.names(), [...coding, 'schedule_list'].sort())
+  await host.disable()
+})
+
+test('宿主先释放作用域再通知会话销毁时，不再向旧作用域注册工具', async () => {
+  const host = await discoveryHost({ preset: codePreset, completedTurns: 1 })
+  host.releaseScope()
+  host.disposeAgent()
+  await host.disable()
+})
+
+test('按会话提供的工具没有发出变更事件时，下一步仍能发现，刷新后仍可搜索', async () => {
+  const host = await discoveryHost({ preset: codePreset, completedTurns: 1, options: { residentTools: ['read'] } })
+  const late = { name: 'late_conditional', description: 'Conditional agent tool', agentOnly: true }
+  host.definitions.push(late)
+  await host.preStep()
+  assert.ok(!host.names().includes(late.name))
+  host.addDefinition({ name: 'other', description: 'Other tool' })
+  const tool = host.schemas().find(t => t.name === DISCOVERY_TOOL)
+  assert.deepEqual(tool.execute({ query: late.name }, { agent: host.agent }).matches, ['late_conditional — Conditional agent tool'])
+  await host.disable()
+})
+
 test('the captured discovery definition remains the same object through pre-step and registry refresh', async () => {
   const host = await discoveryHost({ preset: codePreset, completedTurns: 1 })
   const captured = host.schemas().find(tool => tool.name === DISCOVERY_TOOL)
@@ -405,56 +463,28 @@ test('disposing the Agent removes its discovery entry and filter', async () => {
   await host.disable()
 })
 
-test('preview reads the active row and restored selections without changing the live tool table', async () => {
+test('实际挂接遵守自定义目标、已选工具和保存的首份说明', async () => {
   const host = await discoveryHost({
     options: { residentTools: ['read'], presets: [fullPreset] },
     state: { selected: ['schedule_list'], description: 'Saved catalog' },
   })
-  const scope = { modules: [] }
-  const schemas = host.definitions.map(schema => Object.freeze({ ...schema, ...(schema.name === 'read' ? { deferLoading: true } : {}) }))
-  const preview = () => previewDiscoverySchemas(host.ctx, fullPreset, host.agent.session, schemas, scope)
-  assert.equal(previewDiscoverySchemas(host.ctx, codePreset, host.agent.session, schemas, scope), schemas)
-  const result = preview()
-  assert.deepEqual(result.map(tool => tool.name).sort(), ['read', 'schedule_list', DISCOVERY_TOOL].sort())
-  assert.equal(result.find(tool => tool.name === 'read').deferLoading, true)
-  const discovery = result.find(tool => tool.name === DISCOVERY_TOOL)
-  assert.equal(discovery.description, 'Saved catalog')
-  assert.equal(discovery.parameters.properties.select.items.type, 'string')
   assert.deepEqual(host.names(), standard)
   host.selected(fullPreset)
   host.turn()
-  const liveDiscovery = host.schemas().find(tool => tool.name === DISCOVERY_TOOL)
-  assert.equal(liveDiscovery.description, discovery.description)
-  assert.deepEqual(liveDiscovery.parameters, discovery.parameters)
-  assert.deepEqual(host.names(), result.map(tool => tool.name).sort())
+  const discovery = host.schemas().find(tool => tool.name === DISCOVERY_TOOL)
+  assert.equal(discovery.description, 'Saved catalog')
+  assert.equal(discovery.parameters.properties.select.items.type, 'string')
+  assert.deepEqual(host.names(), ['read', 'schedule_list', DISCOVERY_TOOL].sort())
   await host.disable()
-  assert.equal(preview(), schemas)
 })
 
-test('a preview respects the target composition and session type and reports unavailable state', async () => {
-  const host = await discoveryHost()
-  const { ctx, agent: { session }, definitions } = host
-  const native = { modules: [] }
-  const preview = (owner, scope) => previewDiscoverySchemas(ctx, codePreset, owner, definitions, scope)
-  assert.equal(preview(session, { modules: [{ moduleName: '@deepseek-ai/dsh-tool-registry-ptc' }] }), definitions)
-  const topLevel = preview(session, native)
-  for (const header of [{ origin: 'subagent' }, { origin: 'side', parentSession: 'parent' }]) {
-    assert.deepEqual(preview({ header }, native), topLevel)
+test('PTC 组合和没有投影的会话不挂搜索入口或限制', async () => {
+  for (const options of [{ modules: [{ moduleName: '@deepseek-ai/dsh-tool-registry-ptc' }] }, { state: null }]) {
+    const host = await discoveryHost({ preset: codePreset, ...options })
+    host.turn()
+    assert.deepEqual(host.names(), standard)
+    await host.disable()
   }
-  for (const header of [{ origin: 'rewind', parentSession: 'parent' }, { parentSession: 'historical-source' }]) {
-    assert.deepEqual(preview({ header }, native), topLevel)
-  }
-  const off = await discoveryHost({ options: { subagents: false } })
-  assert.equal(previewDiscoverySchemas(off.ctx, codePreset, { header: { origin: 'subagent' } }, off.definitions, native), off.definitions)
-  for (const header of [{ origin: 'side', parentSession: 'parent' }, { origin: 'rewind', parentSession: 'parent' }, { parentSession: 'historical-source' }]) {
-    assert.deepEqual(previewDiscoverySchemas(off.ctx, codePreset, { header }, off.definitions, native), topLevel)
-  }
-  assert.equal(preview(session, undefined), null)
-  assert.equal(previewDiscoverySchemas({ [Symbol.for('cordis.root')]: {} }, codePreset, session, definitions, native), definitions)
-  const unavailable = await discoveryHost({ state: null })
-  assert.equal(previewDiscoverySchemas(unavailable.ctx, codePreset, unavailable.agent.session, definitions, native), null)
-  const result = preview(session, native)
-  assert.match(result.find(tool => tool.name === DISCOVERY_TOOL).description, /Other hidden groups: Plugins, Schedules/)
 })
 
 test('subagent sessions follow the subagents option; side conversations keep the tools of their source, rewind and historical forks remain ordinary', async () => {
@@ -482,14 +512,4 @@ test('subagents must be a boolean', () => {
   assert.throws(() => discoveryConfig({ subagents: 'yes' }), /subagents must be a boolean/)
   assert.equal(discoveryConfig({}).subagents, true)
   assert.equal(discoveryConfig({ subagents: false }).subagents, false)
-})
-
-test('preview retains the registered Agent catalog independently of the registry mask', () => {
-  const root = {}, agent = {}, catalog = [{ name: 'hidden_plugin_tool', description: 'A provider entry.' }]
-  const ctx = { [Symbol.for('cordis.root')]: root }
-  const dispose = registerDiscoveryPreview(ctx, () => [], subject => subject === agent ? catalog : undefined)
-  assert.equal(discoveryCatalog(ctx, agent), catalog)
-  assert.equal(discoveryCatalog(ctx, {}), undefined)
-  dispose()
-  assert.equal(discoveryCatalog(ctx, agent), undefined)
 })

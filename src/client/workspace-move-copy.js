@@ -1,7 +1,7 @@
 /**
- * 更换工作区文件夹（feat#187）的界面文字，照样稿 docs/mocks/2026-11-19-更换工作区文件夹.html（11-19 定稿）。
+ * 更换工作区文件夹的界面文字。
  * 用语查过 dsh-terms：更换（「更换安装源」）、撤销、恢复、重新检查、稍后、取消、关闭、在文件夹显示、侧边栏、已归档、分叉会话、
- * 子智能体都是 DSH 的词；「不存在」是 11-19 定的用词（DSH 侧栏文件页写「这个目录不在了」，不照它）。
+ * 子智能体都是 DSH 的词；「不存在」是自定的用词（DSH 侧栏文件页写「这个目录不在了」，不照它）。
  * 退出并迁移、退出并撤销、退出并恢复、开始迁移、迁移的内容、不迁移的内容是 DSH 没有的新词。
  * 英文没有单复数机制，数量照工作台其他英文写成「Sessions: 3」。
  */
@@ -52,6 +52,7 @@ export const WORKSPACE_MOVE_ZH = {
   'move.oldPaths': '会话记录中的原路径不会更新；继续这些会话时，模型需按新路径查找文件。',
   'move.quitTip': '迁移需要退出 DSH：DSH 关闭后开始迁移，完成后自动重新打开。迁移前自动备份，完成后可撤销。',
   'move.quitTip.terminal': '迁移需要退出 DSH：在终端中退出后开始迁移，完成后需要重新启动 DSH。迁移前自动备份，完成后可撤销。',
+  'move.quitTip.manual': '请手动退出 DSH，迁移完成后重新启动 DSH。迁移前会自动备份，完成后可撤销。',
   'move.recheck': '重新检查',
   'move.start': '退出并迁移',
   'move.start.terminal': '开始迁移',
@@ -71,6 +72,7 @@ export const WORKSPACE_MOVE_ZH = {
   'move.quitting': '正在退出 DSH…',
   'move.quitManual': 'DSH 尚未退出。请按 ⌘Q 退出，退出后开始“{verb}”。',
   'move.quitTerminal': '请在终端中退出 DSH，退出后开始“{verb}”。',
+  'move.quitDesktop': '请手动退出 DSH，退出后开始“{verb}”。',
   'move.result.moved': '{source} 已迁移到 {target}，共 {count} 个会话。',
   'move.result.undone': '已撤销迁移，{source} 已回到 {target}。',
   'move.result.recovered': '上次未完成的迁移已恢复，{source} 已回到 {target}。',
@@ -94,6 +96,7 @@ export const WORKSPACE_MOVE_ZH = {
   'move.undoTitle': '撤销此次迁移？',
   'move.undoBody': '将退出 DSH，把 {count} 个会话移回原位置，并还原迁移改过的工作区设置，然后重新打开。文件夹中的文件不受影响；原文件夹不存在时，撤销后工作区显示“此文件夹不存在”。',
   'move.undoBody.terminal': '需要在终端中退出 DSH，把 {count} 个会话移回原位置，并还原迁移改过的工作区设置，完成后需要重新启动 DSH。文件夹中的文件不受影响。',
+  'move.undoBody.manual': '请手动退出 DSH。系统将把 {count} 个会话移回原位置，还原迁移改过的工作区设置。文件夹中的文件不受影响。完成后请重新启动 DSH。',
   'move.undoKeeps': '迁移后会话里新写的内容一起保留，随会话回到原位置。',
   'move.undoConfirm': '退出并撤销',
   'move.undoConfirm.terminal': '开始撤销',
@@ -117,6 +120,7 @@ export const WORKSPACE_MOVE_ZH = {
   'move.recoverTitle': '上次迁移未完成',
   'move.recoverBody': '{source} 迁移到 {target} 时中断。部分会话可能已在新位置。恢复到迁移前的状态需要退出 DSH，完成后自动重新打开。恢复前请勿继续这些会话。',
   'move.recoverBody.terminal': '{source} 迁移到 {target} 时中断。请先在终端中退出 DSH，待恢复完成后重新启动 DSH。恢复前请勿继续这些会话。',
+  'move.recoverBody.manual': '{source} 迁移到 {target} 时中断。部分会话可能已在新位置。请手动退出 DSH，待恢复完成后重新启动 DSH。恢复前请勿继续这些会话。',
   'move.recoverLater': '稍后',
   'move.recoverConfirm': '退出并恢复',
   'move.recoverConfirm.terminal': '开始恢复',
@@ -170,6 +174,7 @@ export const WORKSPACE_MOVE_EN = {
   'move.oldPaths': 'Paths written in session logs are not updated. When you continue these sessions, the model has to find files at the new path.',
   'move.quitTip': 'Moving requires quitting DSH: the move starts after DSH closes, and DSH reopens when it finishes. A backup is made first, and the move can be undone.',
   'move.quitTip.terminal': 'Moving requires quitting DSH: quit it in the terminal to start the move, then start DSH again when it finishes. A backup is made first, and the move can be undone.',
+  'move.quitTip.manual': 'Quit DSH manually to start the move. A backup is made first so you can undo the move. Start DSH again when the move finishes.',
   'move.recheck': 'Check again',
   'move.start': 'Quit and move',
   'move.start.terminal': 'Start move',
@@ -189,6 +194,7 @@ export const WORKSPACE_MOVE_EN = {
   'move.quitting': 'Quitting DSH…',
   'move.quitManual': 'DSH has not quit. Press ⌘Q to quit. Then start “{verb}”.',
   'move.quitTerminal': 'Quit DSH in the terminal. Then start “{verb}”.',
+  'move.quitDesktop': 'Quit DSH manually to start “{verb}”.',
   'move.result.moved': '{source} moved to {target}. Sessions: {count}.',
   'move.result.undone': 'Move undone. {source} is back at {target}.',
   'move.result.recovered': 'The unfinished move was restored. {source} is back at {target}.',
@@ -212,6 +218,7 @@ export const WORKSPACE_MOVE_EN = {
   'move.undoTitle': 'Undo this move?',
   'move.undoBody': 'DSH will quit and return {count} sessions to their original location. It will restore the workspace settings changed by the move, then reopen. Files in the folders are not affected. If the old folder no longer exists, the workspace will show “This folder does not exist”.',
   'move.undoBody.terminal': 'Quit DSH in the terminal to return {count} sessions to their original location and restore the workspace settings changed by the move, then start DSH again. Files in the folders are not affected.',
+  'move.undoBody.manual': 'Quit DSH manually to return {count} sessions to their original location and restore the workspace settings changed by the move. Files in the folders are not affected. Start DSH again when the undo finishes.',
   'move.undoKeeps': 'Content written in these sessions since the move is kept and goes back with them.',
   'move.undoConfirm': 'Quit and undo',
   'move.undoConfirm.terminal': 'Start undo',
@@ -235,6 +242,7 @@ export const WORKSPACE_MOVE_EN = {
   'move.recoverTitle': 'The last move did not finish',
   'move.recoverBody': 'Moving {source} to {target} was interrupted. Some sessions may already be at the new location. Restoring requires quitting DSH, and DSH reopens when it finishes. Do not continue these sessions before restoring.',
   'move.recoverBody.terminal': 'Moving {source} to {target} was interrupted. Quit DSH in the terminal, then start DSH again after the restore finishes. Do not continue these sessions before restoring.',
+  'move.recoverBody.manual': 'Moving {source} to {target} was interrupted. Some sessions may already be at the new location. Quit DSH manually, then start it again after the restore finishes. Do not continue these sessions before restoring.',
   'move.recoverLater': 'Later',
   'move.recoverConfirm': 'Quit and restore',
   'move.recoverConfirm.terminal': 'Start restore',

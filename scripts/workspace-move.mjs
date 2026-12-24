@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 会话迁移（feat#187）的命令行入口：DSH App 退出时，把一个工作区整组搬到另一个文件夹，或撤回。
+ * 会话迁移的命令行入口：DSH App 退出时，把一个工作区整组搬到另一个文件夹，或撤回。
  *
  *   node scripts/workspace-move.mjs plan  --from <工作区 id 或文件夹> --to <文件夹> [--home <DSH_HOME>] [--memory-max-bytes <字节数>] [--json]
  *   node scripts/workspace-move.mjs apply --from … --to … --yes [--home …] [--memory-max-bytes <字节数>]
@@ -14,9 +14,9 @@
  * 退出码：0 成功；1 出错；2 有阻碍或没加 --yes（什么都没改）。
  */
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { compareAppChecks, runAppCheck } from '../lib/workspace-move-check.js'
+import { dshHomeDir } from '../lib/data-dir.js'
 import { parseMemoryConfig } from '../lib/memory-store.js'
 import { applyWorkspaceMove, planWorkspaceMove, undoWorkspaceMove } from '../lib/workspace-move.js'
 
@@ -41,7 +41,7 @@ for (let i = 0; i < rest.length; i++) {
     options[name] = value
   }
 }
-const home = options.home ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
+const home = options.home ?? dshHomeDir()
 const say = text => process.stdout.write(`${text}\n`)
 const kb = bytes => `${Math.ceil(bytes / 1024)} KB`
 
@@ -66,11 +66,12 @@ function describe(plan) {
   say(`搬后：「${plan.result.title}」，${plan.result.sessionIds.length} 个会话`)
   const memory = { move: '搬过去', none: '没有', conflict: '新位置已有一份，不合并', unreadable: '开头对不上，不搬' }[plan.workbench.memory.action]
   const trust = { replace: '改成新路径', 'drop-source': '去掉旧路径', none: '不涉及' }[plan.workbench.trust.action]
-  const fields = plan.workbench.checkpoints.reduce((sum, item) => sum + item.fields, 0)
-  say(`工作台：检查点 ${plan.workbench.checkpoints.length} 个会话 ${fields} 处路径；记忆：${memory}；工作区信任：${trust}`)
+  const retained = plan.warnings.find(item => item.code === 'checkpoints-retained')
+  say(retained?.message ?? '原文件夹保留 0 个检查点。')
+  say(`项目记忆：${memory}，工作区信任：${trust}`)
   for (const item of plan.workbench.untouched) say(`不会跟过去：${item.file}（${item.mentions} 处提到旧路径）`)
   for (const item of plan.blockers) say(`阻碍：${item.message}`)
-  for (const item of plan.warnings) say(`提醒：${item.message}`)
+  for (const item of plan.warnings) if (item !== retained) say(`提醒：${item.message}`)
 }
 
 
@@ -113,7 +114,7 @@ async function main() {
       say(`App 核对不通过，已自动撤回：${problem}`)
       return 1
     }
-    say(`App 核对通过：${plan.sessions.length} 个会话按 App 的读法事件一条不差，都能以写方式打开。`)
+    say(`App 核对通过。已核对 ${plan.sessions.length} 个会话的内容和工作区归属，所有会话均已通过写锁检查。`)
     return 0
   }
   if (command === 'undo') {

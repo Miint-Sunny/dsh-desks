@@ -1,4 +1,4 @@
-/** feat#338「按人民币合计」：只在页面点了才向 Frankfurter 取一次中国外汇交易中心的美元兑人民币中间价，当天缓存；测试全部用替身，不联网。 */
+/** 「按人民币合计」：只在页面点了才向 Frankfurter 取一次中国外汇交易中心的美元兑人民币中间价，当天缓存；测试全部用替身，不联网。 */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -168,12 +168,12 @@ test('路由 GET /api/dsh-workbench.usage.rate：答汇率，不带参数；带�
   assert.equal(registered.length, 0)
 })
 
-test('FW1-41 汇率日期拒绝月末溢出，闰年二月可用', () => {
+test('汇率日期拒绝月末溢出，闰年二月可用', () => {
   for (const date of ['2026-02-31', '2026-02-29', '2026-04-31']) assert.throws(() => parseUsdCnyRate({ ...OK, date }))
   assert.equal(parseUsdCnyRate({ ...OK, date: '2024-02-29' }).date, '2024-02-29')
 })
 
-test('feat#389.5 同一天并发要汇率只出网一次，各调用方拿到同一条；一个调用方中途断开不影响别的调用方', async t => {
+test('同一天并发要汇率只出网一次，各调用方拿到同一条；一个调用方中途断开不影响别的调用方', async t => {
   const dir = await lab(t)
   const gate = Promise.withResolvers()
   const { calls, fetchImpl } = spy(() => gate.promise.then(() => respond(OK)))
@@ -192,7 +192,7 @@ test('feat#389.5 同一天并发要汇率只出网一次，各调用方拿到同
   assert.equal(first.rate, OK.rate)
 })
 
-test('feat#389.5 直接读汇率的路由默认 4 秒超时', async t => {
+test('直接读汇率的路由默认 4 秒超时', async t => {
   const dir = await lab(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const registered = []

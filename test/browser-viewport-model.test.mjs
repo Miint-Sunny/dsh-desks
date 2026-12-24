@@ -1,5 +1,5 @@
 /**
- * 浏览器视口尺寸（feat#161）的纯逻辑：尺寸预设、横竖对调、自定义的范围检查、缩放比例的计算，
+ * 浏览器视口尺寸的纯逻辑：尺寸预设、横竖对调、自定义的范围检查、缩放比例的计算，
  * 以及套在网页框上的样式。界面和 DOM 的部分见 browser-viewport-client.test.mjs。
  */
 import { test } from 'node:test'
@@ -71,7 +71,7 @@ test('自定义：宽和高都是 240 到 3840 的整数，边界值算对；输
 test('自定义：超出范围、不是整数的输入不改尺寸，错误按宽、高分别给出', () => {
   assert.deepEqual(browserViewportCustom('239', '812'), { ok: false, errors: { width: 'range' } })
   assert.deepEqual(browserViewportCustom('375', '3841'), { ok: false, errors: { height: 'range' } })
-  assert.deepEqual(browserViewportCustom('120', '900'), { ok: false, errors: { width: 'range' } }, '样稿 5 的例子')
+  assert.deepEqual(browserViewportCustom('120', '900'), { ok: false, errors: { width: 'range' } }, '宽度低于下限')
   assert.deepEqual(browserViewportCustom('120', '5000'), { ok: false, errors: { width: 'range', height: 'range' } })
   assert.deepEqual(browserViewportCustom('99999999999999999999', '812'), { ok: false, errors: { width: 'range' } })
   for (const text of ['', '   ', 'abc', '375.5', '3e2', '-300', '+400', '37 5', '١٢٣']) {
@@ -85,7 +85,7 @@ test('自定义：超出范围、不是整数的输入不改尺寸，错误按�
 test('缩放比例：按卡片内容区去掉留白后放得下为准，取宽、高里更紧的那个，最大 100%', () => {
   assert.equal(BROWSER_VIEWPORT_MARGIN, 16)
   const phone = browserViewportPreset('phone')
-  // 样稿 3 的情形：手机 375 × 812 放进 422 × 600 的内容区，高更紧：(600 - 16) / 812。
+  // 手机 375 × 812 放进 422 × 600 的内容区，高更紧：(600 - 16) / 812。
   near(browserViewportFit(phone, { width: 422, height: 600 }), 584 / 812)
   near(browserViewportFit(browserViewportPreset('tablet'), { width: 422, height: 600 }), 406 / 768, '平板：宽更紧')
   near(browserViewportFit(browserViewportPreset('desktop'), { width: 422, height: 600 }), 406 / 1280)

@@ -1,11 +1,11 @@
 /**
- * 会话迁移（feat#187）：把一个工作区整组搬到另一个文件夹。目标还没登记成工作区时，保留原工作区
+ * 会话迁移：把一个工作区整组搬到另一个文件夹。目标还没登记成工作区时，保留原工作区
  * （同一个 id）只改路径；目标已是另一个工作区时，会话并进去，旧登记删掉。改会话头和仍指向原工作区的
  * 最后一次目录选择，再把会话目录挪到新 cwd 对应的项目目录；分叉、子代理和归档的会话一起搬。
  * 检查点和撤销记录保留原路径。记忆和工作区信任按路径迁移，按工作区 id 存的文件夹设置在合并时并过去。
  *
  * 只在 DSH App 退出时做：App 运行时登记表以内存为准，正在用的会话按内存里的会话头追加日志，外面改了
- * 会被覆盖或写到旧位置（依据见 docs/research/2026-11-19-会话迁移设计.md）。每次搬都在
+ * 会被覆盖或写到旧位置。每次搬都在
  * `$DSH_HOME/dsh-workbench/workspace-moves/<moveId>/` 留下 plan.json、journal.json、after.json 和
  * before/（被替换文件的原样副本、挪出来的原会话目录和旧记忆）。中途失败按 journal 倒着回到原样；
  * 撤回时保留登记表中的无关字段、检查点和续写的记忆。整个过程不删除任何东西：撤掉的新文件挪进 discarded/。
@@ -13,7 +13,7 @@
  * lib/workspace-move-appcheck.mjs。
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, copyFile, cp, lstat, mkdir, readdir, readFile, realpath, rename, rmdir, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, cp, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { workbenchDataDir } from './data-dir.js'
@@ -50,14 +50,15 @@ export class WorkspaceMoveError extends Error {
 }
 
 /**
- * macOS 上的 App 主进程或桌面宿主是否正在使用默认数据目录 `~/.dsh`。
+ * macOS 上的 App 主进程或桌面宿主是否正在使用待迁移的数据目录。
  * @param {string} home DSH_HOME。
+ * @param {(path: string) => boolean | Promise<boolean>} [usesHome] 检查哪个真实目录被占用。
  * @returns {Promise<boolean>} App 正在用它时 true。
  */
-export async function dshAppRunning(home) {
+export async function dshAppRunning(home, usesHome = desktopUsesHome) {
   if (process.platform !== 'darwin') return false
-  const defaultHome = await realpathOrUndefined(join(homedir(), '.dsh'))
-  return defaultHome !== undefined && await realpathOrUndefined(home) === defaultHome && await desktopUsesHome(defaultHome)
+  const root = await realpathOrUndefined(home)
+  return root !== undefined && usesHome(root)
 }
 
 const locations = (home) => {
@@ -176,6 +177,27 @@ export function registryProblems(data) {
   return problems
 }
 
+// 会话头可能跨块。读到首行或首帧就停，只有需要迁移的会话才另行读取完整日志。
+async function scanHeader(path, compression) {
+  const file = await open(path, 'r')
+  try {
+    let buf = Buffer.allocUnsafe(8192), size = 0
+    for (;;) {
+      const { bytesRead } = await file.read(buf, size, buf.length - size)
+      size += bytesRead
+      const header = readHeader(buf.subarray(0, size), compression, bytesRead !== 0)
+      if (header !== undefined) return header
+      if (size === buf.length) {
+        const larger = Buffer.allocUnsafe(size * 2)
+        buf.copy(larger)
+        buf = larger
+      }
+    }
+  } finally {
+    await file.close()
+  }
+}
+
 /** 读 sessions/ 下每个会话目录：日志文件（最新的在前）和最新那份的会话头。 */
 async function scanSessions(root) {
   const found = []
@@ -201,7 +223,7 @@ async function scanSessions(root) {
       let error
       try {
         if (!children.find(child => child.name === logs[0].name).isFile()) throw new Error('日志不是普通文件')
-        header = readHeader(await readFile(join(dir, logs[0].name)), logs[0].compression)
+        header = await scanHeader(join(dir, logs[0].name), logs[0].compression)
       } catch (cause) {
         error = cause
       }
@@ -371,6 +393,7 @@ async function planWorkbench({ data, source, targetReal, sessionIds, merge, tabl
   }
 
   const skip = new Set([MOVES_DIR, 'memory', TRUST_FILE, FOLDERS_FILE, ...sessionIds.map(id => join('checkpoints', id))])
+  const checkpoints = join(data, 'checkpoints')
   const needles = [source.path, policyHash(source.path)]
   const untouched = []
   const walk = async (dir) => {
@@ -384,8 +407,10 @@ async function planWorkbench({ data, source, targetReal, sessionIds, merge, tabl
     for (const entry of entries) {
       const path = join(dir, entry.name)
       if (skip.has(relative(data, path))) continue
-      if (entry.isDirectory()) await walk(path)
-      else if (entry.isFile() && (await stat(path)).size <= SCAN_LIMIT_BYTES) {
+      if (entry.isDirectory()) {
+        if (dirname(dir) === checkpoints && (entry.name === 'objects' || entry.name === 'captures')) continue
+        await walk(path)
+      } else if (entry.isFile() && (await stat(path)).size <= SCAN_LIMIT_BYTES) {
         const text = (await readFile(path)).toString('utf8')
         const mentions = needles.reduce((sum, needle) => sum + text.split(needle).length - 1, 0)
         if (mentions > 0) untouched.push({ file: relative(data, path), mentions })
@@ -399,7 +424,6 @@ async function planWorkbench({ data, source, targetReal, sessionIds, merge, tabl
 
 /**
  * 预览一次迁移（只读）：要搬的会话、搬后的分组、工作台数据要改什么、有什么挡着。
- * 返回结构见 docs/research/2026-11-19-会话迁移设计.md「预览的返回结构」。
  * @param {object} options 参数。
  * @param {string} options.home DSH_HOME。
  * @param {string} options.workspaceId 要搬的工作区。
@@ -453,12 +477,21 @@ export async function planWorkspaceMove({ home, workspaceId, targetPath, memoryM
   const fingerprintFiles = {}
   let subfolderSessions = 0
   for (const item of scanned) {
+    const sourceCandidate = item.project === sourceProject || registeredDirs.has(item.dirName)
     if (item.error !== undefined || typeof item.header?.cwd !== 'string') {
-      if (item.project === sourceProject || registeredDirs.has(item.dirName)) block('log-format', `无法辨认会话 ${item.dirName} 的日志。`, { sessionId: item.dirName })
+      if (sourceCandidate) block('log-format', `无法辨认会话 ${item.dirName} 的日志。`, { sessionId: item.dirName })
       continue
     }
     const cwd = item.header.cwd
-    const matches = cwd === source.path || (await realpathOrUndefined(cwd)) === source.path
+    let matches = cwd === source.path
+    if (!matches) {
+      try {
+        matches = await realpathOrUndefined(cwd) === source.path
+      } catch (error) {
+        // 无关旧目录的上级已变成文件时，它不可能是源目录的别名。源会话仍须核实。
+        if (sourceCandidate || error.code !== 'ENOTDIR') throw error
+      }
+    }
     if (!matches) {
       if (cwd.startsWith(source.path + sep)) subfolderSessions++
       continue
@@ -1331,11 +1364,13 @@ async function verifyMoved(home, plan, moveDir) {
   problems.push(...registryProblems(registry))
   const record = registry.tables.workspaces[plan.result.workspaceId]
   const headers = new Map(scanned.filter(item => item.header).map(item => [item.header.id, item.header]))
+  const moved = new Set(plan.sessions.map(item => item.id))
   for (const sessionId of record?.sessionIds ?? []) {
+    if (!moved.has(sessionId)) continue
     const header = headers.get(sessionId)
     if (header?.cwd === undefined) continue
     const real = await realpathOrUndefined(header.cwd)
-    if (real !== undefined && real !== record.path && plan.sessions.some(item => item.id === sessionId)) problems.push(`会话 ${sessionId} 的目录和工作区路径对不上`)
+    if (real !== undefined && real !== record.path) problems.push(`会话 ${sessionId} 的目录和工作区路径对不上`)
   }
   if (problems.length > 0) throw new WorkspaceMoveError('verify-failed', problems.slice(0, 5).join('；'), { problems })
 }
@@ -1364,12 +1399,13 @@ async function afterHashes(home, entries, moveDir) {
  * @param {object} options 参数。
  * @param {string} options.home DSH_HOME。
  * @param {object} options.plan planWorkspaceMove 的结果。
+ * @param {(moveId: string) => Promise<void>} [options.onRecord] 发布首份迁移日志前把迁移号写入请求状态，便于中断后关联。
  * @param {(home: string) => boolean | Promise<boolean>} [options.appRunning] App 是否正在用这个 DSH_HOME（默认 dshAppRunning）。
  * @param {{ writeFile?: typeof writeFile, rename?: typeof rename }} [options.io] 写文件和改名用的函数（测试用来模拟写失败和进程半路被结束）。
  * @returns {Promise<{ moveId: string, moveDir: string }>} 这次迁移的记录。
  * @throws {WorkspaceMoveError} 有阻碍、预览过期、自查不过时；做到一半出错时先倒回原样，再抛原来的错误。
  */
-export async function applyWorkspaceMove({ home, plan, appRunning = dshAppRunning, io = {} }) {
+export async function applyWorkspaceMove({ home, plan, appRunning = dshAppRunning, io = {}, onRecord }) {
   home = resolve(home)
   const fsio = { writeFile: io.writeFile ?? writeFile, rename: io.rename ?? rename }
   // 传进来的预览里那条 app-running 不算：在 App 里预览时它总在；动手前重新预览会按现在的情况再查一次。
@@ -1392,6 +1428,7 @@ export async function applyWorkspaceMove({ home, plan, appRunning = dshAppRunnin
   const before = join(moveDir, 'before')
   await mkdir(where.moves, { recursive: true, mode: 0o700 })
   await mkdir(moveDir, { mode: 0o700 })
+  await onRecord?.(moveId)
   await mkdir(before, { mode: 0o700 })
   await writeFile(join(moveDir, 'plan.json'), `${JSON.stringify(fresh, null, 2)}\n`)
   const journal = createJournal(moveDir)

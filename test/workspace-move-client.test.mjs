@@ -1,5 +1,5 @@
 /**
- * 更换工作区文件夹（feat#187）的网页端：文案拼法（阻碍、预览、结果），工作区设置里的迁移面板和记录那一行，
+ * 更换工作区文件夹的网页端：文案拼法（阻碍、预览、结果），工作区设置里的迁移面板和记录那一行，
  * 对话框外的结果提示、撤销确认和恢复对话框。对话框的测试接真的宿主路由（lib/workspace-folders.js、lib/workspace-move-route.js），
  * 用 App 自己的代码造 DSH_HOME（没有 App 时跳过）；起小进程用替身（写下请求文件、记下参数），进度由测试写进 status.json。
  * 真实的样子（深浅色、窄宽度、官方组件的外观）要在浏览器里看，这里只锁行为。
@@ -58,7 +58,7 @@ test('预览的第一句：改用新文件夹（名字跟着改时写出新名�
     '此文件夹已是工作区“work”（1 个会话）。dsh_work 的会话将并入 work，两组各自的会话顺序保留。dsh_work 将从侧边栏移除，其文件夹设置合并到 work。')
 })
 
-test('迁移的内容和不迁移的内容：和样稿一样的几行；没有的项不写', () => {
+test('迁移的内容和不迁移的内容：没有的项不写', () => {
   assert.deepEqual(moveSummaryLines(t, PREVIEW), {
     moves: ['5 个会话（已归档 1 个、分叉会话 1 个）', '1 个子智能体会话', CARRIES],
     stays: ['不迁移的项目：MCP 项目规则、审批规则和网页发布。需要时可在迁移后手动修改。'],
@@ -708,7 +708,7 @@ test('撤销前检查和退出后的结果都说明冲突，中英文显示新�
   }
 })
 
-test('FW4-37 取消添加或选择器报错都保留已检查好的迁移', async ctx => {
+test('取消添加或选择器报错都保留已检查好的迁移', async ctx => {
   const ui = timedClient(), picks = ['/new/', null]
   ctx.after(() => ui.react.unmount())
   const app = { ctx: { uiWorkspace: { pickDirectory: async () => {
@@ -727,7 +727,7 @@ test('FW4-37 取消添加或选择器报错都保留已检查好的迁移', asyn
   }
 })
 
-test('FW4-38 关闭首个中断确认后继续显示下一项，按展示顺序确认', async ctx => {
+test('关闭首个中断确认后继续显示下一项，按展示顺序确认', async ctx => {
   const ui = timedClient(), acks = []
   const interrupted = [pendingMove, { ...pendingMove, moveId: 'm2', source: { title: 'second' } }]
   const results = interrupted.map(item => ({ requestId: item.moveId, moveId: item.moveId, outcome: 'interrupted' }))
@@ -749,7 +749,7 @@ test('FW4-38 关闭首个中断确认后继续显示下一项，按展示顺序�
   assert.equal(ui.react.all(n => n.type === 'ui.Toast' || n.type === 'ui.Modal').length, 0)
 })
 
-test('FW4-39 显示记录查无请求或断线时给出可见反馈', async ctx => {
+test('显示记录查无请求或断线时给出可见反馈', async ctx => {
   const ui = timedClient()
   ctx.after(() => ui.react.unmount())
   let calls = 0
@@ -762,5 +762,69 @@ test('FW4-39 显示记录查无请求或断线时给出可见反馈', async ctx 
     ui.react.fire(ui.react.one(n => n.type === 'ui.Button' && textOf(n) === '在文件夹显示'), 'onClick')
     await ui.react.settle()
     assert.match(textOf(ui.react.one(n => n.props.role === 'alert')), message)
+  }
+})
+
+test('预览合并后成功改名、修改可写设置和移除子工作区都要刷新计划，启动只用最后一份', async ctx => {
+  const ui = timedClient()
+  ctx.after(() => ui.react.unmount())
+  const calls = []
+  const app = { t, ctx: {
+    uiWorkspace: { pickDirectory: async () => '/new/' },
+    workspaces: {
+      list: { getSnapshot: () => ({ items: [] }) },
+      rename: async () => calls.push('rename'), delete: async () => calls.push('remove'),
+    },
+  } }
+  const data = { ok: true, workspace: { title: 'old', display: '/old/' }, externals: [],
+    subfolders: [{ id: 'sub', title: 'child', display: '/old/child/', writable: false }] }
+  const client = { load: async () => data, setWritable: async () => { calls.push('grant'); return data } }
+  const preview = { ...PREVIEW, target: { ...PREVIEW.target, kind: 'workspace' } }
+  let count = 0
+  const moves = { titleOf: () => undefined, client: {
+    status: async () => startupStatus,
+    plan: async (_id, path) => { calls.push(path); return { ok: true, kind: 'desktop', planId: 'p' + ++count, preview } },
+    start: async id => { calls.push(id); return { ok: false, reason: 'busy' } },
+  } }
+  ui.mount('WorkspaceFoldersDialog', { app, target: { workspaceId: 'w1', displayTitle: 'old' }, client, moves, close() {} })
+  const click = async label => {
+    ui.react.one(n => ['ui.Button', 'button'].includes(n.type) && (textOf(n) === label || n.props['aria-label'] === label)).props.onClick()
+    await ui.react.settle()
+  }
+  await ui.react.settle()
+  await click(t('move.change'))
+  await click(t('folders.rename'))
+  const editor = () => ui.react.one(n => n.type === 'ui.InlineEditor')
+  editor().props.onChange('renamed')
+  await ui.react.settle()
+  editor().props.onSave()
+  await ui.react.settle()
+  ui.react.one(n => n.type === 'ui.SegmentedControl').props.onChange('writable')
+  await ui.react.settle()
+  await click(t('folders.remove', { name: 'child' }))
+  await click(t('folders.confirmRemove'))
+  await click(t('move.start'))
+  assert.deepEqual(calls, ['/new/', 'rename', '/new/', 'grant', '/new/', 'remove', '/new/', 'p4'])
+})
+
+test('需要手动重开的桌面端在迁移、撤销、恢复和等待时都不承诺自动重开', async ctx => {
+  const ui = timedClient()
+  ctx.after(() => ui.react.unmount())
+  for (const copy of [WORKSPACE_MOVE_ZH, WORKSPACE_MOVE_EN]) {
+    const translate = (key, params = {}) => copy[key]?.replace(/\{(\w+)\}/g, (_, name) => params[name] ?? '')
+    const client = { undoCheck: async () => ({ ok: true, undoable: true }), progress: async () => ({ running: true }) }
+    const props = { t: translate, client, kind: 'manual', target: { ...pendingMove, sessions: 1 }, close() {} }
+    for (const name of ['MovePanel', 'MoveUndoDialog', 'MoveRecoverDialog']) {
+      ui.mount(name, { ...props, move: { kind: 'manual', preview: PREVIEW } })
+      await ui.react.settle()
+      const body = ui.react.all(n => n.type === 'p').map(textOf).join(' ')
+      assert.match(body, /手动|manually/i)
+      assert.doesNotMatch(body, /自动重新|终端|terminal|reopens|automatically/i)
+    }
+    ui.mount('MoveWait', { ...props, requestId: 'r1', action: 'move', onResult() {} })
+    await ui.advance(10000)
+    const message = textOf(ui.react.one(n => n.props.role === 'status'))
+    assert.match(message, /退出 DSH|quit DSH/i)
+    assert.doesNotMatch(message, /⌘Q|终端|terminal/i)
   }
 })

@@ -1,12 +1,12 @@
 /**
- * 新会话卡片（feat#160，dsh-workbench/session-cards 行）的纯函数：propose_session 的参数
+ * 新会话卡片的纯函数：propose_session 的参数
  * 校验、一轮三张和不重复的规矩、用户原话的核对、开始时的默认选项、workbenchSessionCards
  * 投影的折叠。不 import 任何 @deepseek-ai 包，`node --test` 直接可跑；网页端也拼进同一份，
  * 默认选项的算法两边一致。
  *
- * 投影只读会话日志里已有的东西：propose_session 的 tool/call 和 tool/result（结果的 meta
+ * 投影从日志还原原生调用和 PTC 子调用（结果的 meta
  * 带着宿主核对、解析过的卡片）、工作台的插件记录 plugin:dsh-workbench/session-card（开始、
- * 在当前会话处理、关闭）、来源是 workbench-session-report 的回报消息和本会话最近一轮的起止事件。
+ * 在当前会话处理、关闭、撤回、过期）、来源是 workbench-session-report 的回报消息和本会话最近一轮的起止事件。
  */
 
 /** 模型提议新会话的工具。 */
@@ -175,7 +175,7 @@ function breaksAt(text, at) {
 }
 
 /**
- * 这一处要求在它的小句里是不是真的要求：前面没有「不要」之类，小句也不是问句（问号结束或以「吗」「么」「呢」结尾）。
+ * 核对所在小句，排除引述、询问，以及出现在动作前后的明确否定。
  * @param {string} text 规范化以后的整段话。
  * @param {number} start 要求的起点。
  * @param {number} end 要求的终点。
@@ -185,14 +185,15 @@ function plainAsk(text, start, end) {
   let from = start
   while (from > 0 && !breaksAt(text, from - 1)) from -= 1
   const prefix = text.slice(from, start)
-  if (REFUSAL.test(prefix) || MENTION.test(prefix)) return false
+  if (REFUSAL.test(prefix) || MENTION.test(prefix) || /能否|是否|可否|能不能|可不可以|\b(?:should|shall|could|can)\s+(?:we|you|i)\s*$/u.test(prefix)) return false
   for (const segment of text.matchAll(QUOTED_TEXT)) {
     if (segment.index < start && end <= segment.index + segment[0].length) return false
   }
   let to = end
   while (to < text.length && !breaksAt(text, to)) to += 1
   const suffix = text.slice(end, to).trim()
-  return text[to] !== '?' && !/[吗么呢]$/u.test(suffix) && !LABEL_AFTER_ASK.test(suffix)
+  if (/^(?:这件事|的话)?(?:就|先|暂时|还是)?(?:不必|没必要|不用|不需要|无需|不要|算了|不行)|^(?:is |was )?(?:not (?:needed|necessary)|unnecessary)\b/u.test(suffix)) return false
+  return text[to] !== '?' && !/(?:[吗么呢]|好不好|行不行|是否合适|可不可以|怎么样)$/u.test(suffix) && !LABEL_AFTER_ASK.test(suffix)
 }
 
 /**
@@ -285,7 +286,7 @@ const FALLBACK_PERMISSIONS = ['workspace-write', 'read-only']
 const FALLBACK_PRESET = 'standard'
 
 /**
- * 开始时用的选项（11-17 定的规则）：模型在提议时定了的照它的（用户在对话里说过的，模型照用户说的定）；
+ * 开始时用的选项：模型在提议时定了的照它的（用户在对话里说过的，模型照用户说的定）；
  * 模型没定模型时，第一次用当前会话的模型，以后用上一次选的模型（它已不在模型目录里时用当前会话的）；
  * 其余没定的和当前会话一样。
  * 工作树默认不用。给了 choices 时，当前会话的权限（custom、取不到）、Agent 预设、工作区不在可选
@@ -391,10 +392,12 @@ export function resolveProposedOptions(options, choices) {
   let modelInfo
   if (options.model !== undefined) {
     const want = foldName(options.model)
-    modelInfo = choices.models.find(item => foldName(`${item.provider}/${item.model}`) === want)
-      ?? choices.models.find(item => foldName(item.model) === want)
-      ?? choices.models.find(item => foldName(item.name) === want)
-    if (modelInfo === undefined) throw unknownOption('model', options.model, choices.models.map(item => `${item.provider}/${item.model}`))
+    const fullName = item => `${item.provider}/${item.model}`
+    let hits = choices.models.filter(item => foldName(fullName(item)) === want)
+    if (!hits.length) hits = choices.models.filter(item => foldName(item.model) === want)
+    if (!hits.length) hits = choices.models.filter(item => foldName(item.name) === want)
+    if (hits.length !== 1) throw unknownOption('model', options.model, (hits.length ? hits : choices.models).map(fullName))
+    modelInfo = hits[0]
     resolved.model = { provider: modelInfo.provider, model: modelInfo.model }
   }
   if (options.reasoningEffort !== undefined) {
@@ -552,14 +555,18 @@ export function cardsFold(state, event) {
     case 'tool/call':
       if (data?.name !== PROPOSE_TOOL || typeof data.callId !== 'string') return state
       return { ...state, calls: { ...state.calls, [data.callId]: { turn: data.turn } } }
+    case 'tool/ptc-dispatch':
     case 'tool/result': {
-      const callId = data?.message?.toolCallId ?? data?.message?.source?.callId
-      if (typeof callId !== 'string' || !Object.hasOwn(state.calls, callId)) return state
-      const { turn } = state.calls[callId]
-      const calls = { ...state.calls }
-      delete calls[callId]
-      const meta = data.message?.isError === true ? undefined : cardOfMeta(data.meta)
-      if (meta === undefined) return { ...state, calls }
+      // PTC 结果自己带工具名和子调用号，在所属轮次内提交。只还原元数据，不执行动作。
+      const ptc = event.type === 'tool/ptc-dispatch'
+      const message = ptc ? data : data?.message
+      const callId = ptc ? data?.subCallId : message?.toolCallId ?? message?.source?.callId
+      if (typeof callId !== 'string' || (ptc ? data.name !== PROPOSE_TOOL : !Object.hasOwn(state.calls, callId))) return state
+      const turn = ptc ? state.lastTurn : state.calls[callId].turn
+      const calls = ptc ? state.calls : { ...state.calls }
+      if (!ptc) delete calls[callId]
+      const meta = message.isError || data.error !== undefined ? undefined : cardOfMeta(data.meta)
+      if (meta === undefined) return ptc ? state : { ...state, calls }
       const order = state.cards.filter(card => card.turn === turn).length
       const isAsk = meta.kind === 'ask'
       const card = {

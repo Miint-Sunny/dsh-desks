@@ -45,10 +45,7 @@ function protocolFor(configured, catalog) {
   if (catalog === undefined || catalog === null || catalog.missing === true) return undefined
   if (catalog.shared && catalog.api !== undefined) return LISTABLE.has(catalog.api) ? { api: catalog.api, acceptsUnlisted: true } : undefined
   const apis = catalog.apis ?? []
-  // 目录里协议不统一、但有 OpenAI 兼容协议的（OpenRouter、Fireworks、OpenCode 等）：按 OpenAI Chat Completions 问，
-  // DSH 的 discovery.ts 对它走 `GET {baseURL}/models` 加 Bearer（discovery.ts:126-129、:376-380）。两种 OpenAI 协议的列表接口相同。
-  // 目录外的模型 DSH 只能用「目录里共同的协议」，没有共同协议时它会报「needs an api」，整家配置出错（catalog.ts:688-692、:917-922）；
-  // 模型配置又不能给单个模型写协议（PiAiModelProfile 只有 id、name、容量、input、reasoningEfforts、compat，catalog.ts:604-620），所以这些行只列出、不能添加。
+  // 两种 OpenAI 协议共用列表接口。仅在没有指定线路协议且目录协议不统一时，目录外模型才需要另选协议。
   if (apis.some(api => api === 'openai-completions' || api === 'openai-responses')) return { api: 'openai-completions', acceptsUnlisted: false }
   return undefined
 }
@@ -163,7 +160,6 @@ const LOOKUP = {
  * 找到 DSH 安装的 pi-ai 目录模块。插件是 link 进来的，不能直接 import DSH 内部的包（不是插件的 peer，会报 ERR_MODULE_NOT_FOUND）。
  * pi-ai 是 `@deepseek-ai/dsh-llm-pi-ai` 的依赖，所以先从插件能 resolve 的 peer `@deepseek-ai/dsh-llm` 的位置找到 dsh-llm-pi-ai，
  * 再从 dsh-llm-pi-ai 的位置找 pi-ai 的 package.json，按 pi-ai 自己 exports 里 `./providers/*` 的 import 路径拼出文件；不靠它恰好被提升安装。
- * 2026-11-13 在本机 App 0.2.2-rc.2 的 app.asar 里只读地解析过：两步都找得到，落在 dsh/node_modules/@earendil-works/pi-ai（1.3.0）。
  * @param {typeof LOOKUP} [deps] 依赖。
  * @returns {Promise<string | undefined>} 模块的 file URL；任何一步找不到时 undefined。
  */
@@ -240,6 +236,7 @@ export async function runCatalogProtocols(deps, request) {
   const profile = typeof stored === 'object' && stored !== null ? stored : {}
   const models = await deps.catalogModels(request.provider)
   if (!Array.isArray(models)) return { ok: false, reason: 'noCatalog' }
+  // mixed 只描述安装目录。页面要结合生效的线路协议判断是否需要伴随条目。
   const mixed = new Set(models.map(model => model.api)).size > 1
   // 地址给目录本身的；原提供商在自定义设置里写的地址由页面套上（它可能这次刚改）。
   const { usable, unusable } = protocolInfo(models)

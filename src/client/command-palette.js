@@ -1,6 +1,6 @@
-import { paletteGroups, paletteDefaultSelection, paletteShortcutEnabled, paletteHasMainSession, createPaletteController } from './command-palette-model.js'
+import { paletteSessionRows, paletteGroups, paletteDefaultSelection, paletteShortcutEnabled, paletteHasMainSession, createPaletteController } from './command-palette-model.js'
 import { PALETTE_FILTERS, paletteCapacity, paletteKeyCapture, paletteSearchableCommands, paletteShortcutInvocation, paletteShortcutItems } from './command-palette-model.js'
-import { USAGE_PALETTE_SLOT, sessionStatusKey } from './features.js'
+import { USAGE_PALETTE_SLOT, sessionStatusKey, defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 
 const PALETTE_INJECT = [
@@ -145,6 +145,58 @@ const PaletteKeyboardIcon = () => h(
   h('path', { d: 'M4.25 6.25h.01M6.75 6.25h.01M9.25 6.25h.01M11.75 6.25h.01M5.5 9.75h5' }),
 )
 
+function PaletteResultRow({ row, index, selected, shortcut, disabled, point, controller, t }) {
+  const metadata = (row) => {
+    if (row.kind === 'session') {
+      if (row.status) return h('span', { className: 'dwb-cmd-meta dwb-cmd-waiting' }, t(row.status))
+      const time = organizeTimeParts(row.updatedAt, Date.now())
+      return h(
+        'span',
+        { className: 'dwb-cmd-meta' },
+        time.kind === 'today'
+          ? `${time.hh}:${time.mm}`
+          : time.kind === 'yesterday'
+            ? t('organize.time.yesterday')
+            : t('organize.time.date', { month: time.month, day: time.day }),
+      )
+    }
+    if (row.kind === 'command') return h('span', { className: 'dwb-cmd-meta' }, `/${row.name}`)
+    if (row.shortcut?.keys?.length) {
+      return h(ui.ShortcutKeys, { keys: row.shortcut.keys, className: 'dwb-cmd-meta' })
+    }
+    return row.kind === 'shortcut'
+      ? h('span', { className: 'dwb-cmd-meta' }, t('palette.shortcutUnbound'))
+      : null
+  }
+  return h(
+    ui.Button,
+    {
+      id: `dwb-cmd-result-${index}`,
+      variant: 'ghost',
+      type: 'button',
+      role: 'option',
+      tabIndex: -1,
+      'aria-selected': selected,
+      'data-dwb-cmd-id': row.id,
+      className: 'dwb-cmd-row',
+      disabled,
+      onMouseMove: () => {
+        if (selected) return
+        point(row.id)
+      },
+      onClick: () => controller.choose(row.id),
+    },
+    shortcut ? null : h(
+      'span',
+      { className: 'dwb-cmd-icon', 'aria-hidden': true },
+      h(paletteIcon(row), { size: 16 }),
+    ),
+    h('span', { className: 'dwb-cmd-name' }, row.label),
+    shortcut ? null : h('span', { className: 'dwb-cmd-detail' }, row.detail),
+    metadata(row),
+  )
+}
+
 function PaletteDialog({ controller, app, editShortcuts }) {
   const t = app.t
   const snapshot = React.useSyncExternalStore(controller.subscribe, controller.getSnapshot)
@@ -158,22 +210,29 @@ function PaletteDialog({ controller, app, editShortcuts }) {
   const input = useRef(null),
     list = useRef(null),
     pointerMoved = useRef(false)
+  const locale = app.ctx.locale.getSnapshot().active
+  const ResultRow = useMemo(() => React.memo(PaletteResultRow), [])
+  const point = useCallback(id => { pointerMoved.current = true; setSelected(id) }, [])
+  const includeShortcuts = kind === 'all' && query.trim() !== '' && !query.trimStart().startsWith('/')
+  const searchable = useMemo(() => includeShortcuts
+    ? [...snapshot.items, ...paletteSearchableCommands(snapshot.shortcuts, snapshot.items)]
+    : snapshot.items, [snapshot.items, snapshot.shortcuts, includeShortcuts])
   const effectiveKind = !shortcut && query.trimStart().startsWith('/') ? 'command' : kind
   const groups = useMemo(
     () => paletteGroups(
       shortcut
         ? paletteShortcutItems(snapshot.shortcuts, snapshot.fixed, captured, held)
-        : [...snapshot.items, ...(query.trim() ? paletteSearchableCommands(snapshot.shortcuts, snapshot.items) : [])],
+        : searchable,
       query, kind, expanded, paletteCapacity(window.innerHeight),
     ),
-    [snapshot.items, snapshot.shortcuts, snapshot.fixed, shortcut, captured, held, query, kind, expanded],
+    [searchable, snapshot.shortcuts, snapshot.fixed, shortcut, captured, held, query, kind, expanded],
   )
-  const rows = groups.flatMap((group) => group.items)
-  const indices = new Map(rows.map((row, index) => [row.id, index]))
-  const activeId = rows.some((row) => row.id === selected)
-    ? selected
-    : paletteDefaultSelection(groups, query, kind)
-  const active = rows.find((row) => row.id === activeId)
+  const { rows, indices, defaultId } = useMemo(() => {
+    const rows = groups.flatMap(group => group.items)
+    return { rows, indices: new Map(rows.map((row, index) => [row.id, index])), defaultId: paletteDefaultSelection(groups, query, kind) }
+  }, [groups, query, kind])
+  const activeId = indices.has(selected) ? selected : defaultId
+  const active = rows[indices.get(activeId)]
   useEffect(() => {
     if (snapshot.open) {
       setQuery('')
@@ -238,7 +297,7 @@ function PaletteDialog({ controller, app, editShortcuts }) {
     if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      const index = rows.findIndex((row) => row.id === activeId)
+      const index = indices.get(activeId) ?? -1
       if (rows.length)
         setSelected(
           rows[(index + (event.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length].id,
@@ -262,28 +321,6 @@ function PaletteDialog({ controller, app, editShortcuts }) {
       event.preventDefault()
       controller.compose(query)
     }
-  }
-  const metadata = (row) => {
-    if (row.kind === 'session') {
-      if (row.status) return h('span', { className: 'dwb-cmd-meta dwb-cmd-waiting' }, t(row.status))
-      const time = organizeTimeParts(row.updatedAt, Date.now())
-      return h(
-        'span',
-        { className: 'dwb-cmd-meta' },
-        time.kind === 'today'
-          ? `${time.hh}:${time.mm}`
-          : time.kind === 'yesterday'
-            ? t('organize.time.yesterday')
-            : t('organize.time.date', { month: time.month, day: time.day }),
-      )
-    }
-    if (row.kind === 'command') return h('span', { className: 'dwb-cmd-meta' }, `/${row.name}`)
-    if (row.shortcut?.keys?.length) {
-      return h(ui.ShortcutKeys, { keys: row.shortcut.keys, className: 'dwb-cmd-meta' })
-    }
-    return row.kind === 'shortcut'
-      ? h('span', { className: 'dwb-cmd-meta' }, t('palette.shortcutUnbound'))
-      : null
   }
   const hint = (keys, label, className = '') =>
     h('span', { className: `dwb-cmd-hint ${className}` }, h(ui.ShortcutKeys, { keys }), label)
@@ -414,35 +451,10 @@ function PaletteDialog({ controller, app, editShortcuts }) {
               h('span', { className: 'dwb-cmd-count' }, group.total),
             ),
             group.items.map((row) =>
-              h(
-                ui.Button,
-                {
-                  key: row.id,
-                  id: `dwb-cmd-result-${indices.get(row.id)}`,
-                  variant: 'ghost',
-                  type: 'button',
-                  role: 'option',
-                  tabIndex: -1,
-                  'aria-selected': activeId === row.id,
-                  'data-dwb-cmd-id': row.id,
-                  className: 'dwb-cmd-row',
-                  disabled: row.kind === 'command' && loading,
-                  onMouseMove: () => {
-                    if (activeId === row.id) return
-                    pointerMoved.current = true
-                    setSelected(row.id)
-                  },
-                  onClick: () => choose(row),
-                },
-                shortcut ? null : h(
-                  'span',
-                  { className: 'dwb-cmd-icon', 'aria-hidden': true },
-                  h(paletteIcon(row), { size: 16 }),
-                ),
-                h('span', { className: 'dwb-cmd-name' }, row.label),
-                shortcut ? null : h('span', { className: 'dwb-cmd-detail' }, row.detail),
-                metadata(row),
-              ),
+              h(ResultRow, {
+                key: row.id, row, index: indices.get(row.id), selected: activeId === row.id, shortcut,
+                disabled: row.kind === 'command' && loading, point, controller, t, locale,
+              }),
             ),
             group.total > group.items.length
               ? h(
@@ -661,6 +673,8 @@ const PALETTE_CSS = `
   font-variant-numeric: tabular-nums;
 }
 .dwb-cmd-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: 34px;
   display: flex !important;
   align-items: center;
   justify-content: flex-start !important;
@@ -863,19 +877,30 @@ export function applyCommandPalette(app) {
         ? ctx.uiWorkspace.startSession()
         : ctx.uiWorkspace.startSession(undefined, { prompt, whenDraftExists: 'append' }),
     )
+  const directories = new WeakMap()
+  let directory
+  const sessionRows = () => {
+    const byId = ctx.sessions.list.getSnapshot().byId
+    const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds
+    const statuses = ctx.uiSession.sessionStatus.getSnapshot()
+    const cached = directories.get(byId)
+    if (cached && cached.archived === archived && cached.statuses === statuses) directory = cached
+    else {
+      const previous = new Map((cached ?? directory)?.rows.map(row => [row.name, row]))
+      const rows = paletteSessionRows(Object.values(byId), archived, row => sessionStatusKey(row, statuses.get(row.id)), previous)
+      directory = { archived, statuses, rows }
+      directories.set(byId, directory)
+    }
+    return directory.rows
+  }
   const controller = createPaletteController({
     target: currentTarget,
     entries: () => {
       const catalog = shortcuts.catalog.getSnapshot()
       const shortcut = (id) => catalog.find((row) => row.id === id)
-      const statuses = ctx.uiSession.sessionStatus.getSnapshot()
       return {
         shortcuts: catalog,
-        sessions: Object.values(ctx.sessions.list.getSnapshot().byId).map((row) => ({
-          ...row,
-          status: sessionStatusKey(row, statuses.get(row.id)),
-        })),
-        archivedIds: ctx.workspaces.list.getSnapshot().archivedSessionIds,
+        sessionRows: sessionRows(),
         actions: ['session.new', 'sidebar.left.toggle', 'sidebar.right.toggle'].flatMap((id) => {
           const entry = shortcut(id)
           return entry
@@ -923,6 +948,7 @@ export function applyCommandPalette(app) {
       ]
       return () => {
         for (const dispose of disposers.reverse()) dispose()
+        directory = undefined
       }
     },
     commands: (target, signal) =>
@@ -1077,3 +1103,5 @@ export function applyCommandPalette(app) {
     for (const dispose of disposers.reverse()) dispose()
   }
 }
+
+defineFeature('command-palette', { inject: PALETTE_INJECT, zh: PALETTE_ZH, en: PALETTE_EN, mount: applyCommandPalette })

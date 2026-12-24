@@ -1,4 +1,4 @@
-/** 模型设置（从 dsh-model-settings 的 test/add-client.test.mjs 搬来，feat#217）。 添加自定义提供商（CustomStep）：写配置成功、存密钥失败后，页面因设置推送重读，新建的提供商出现在列表里，这时还要能重试保存密钥。在替身 React 里跑构建好的 lib/client.js。 */
+/** 模型设置。 添加自定义提供商（CustomStep）：写配置成功、存密钥失败后，页面因设置推送重读，新建的提供商出现在列表里，这时还要能重试保存密钥。在替身 React 里跑构建好的 lib/client.js。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { loadClient, textOf } from './react-harness.mjs'

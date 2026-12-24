@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
 import test from 'node:test'
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { presetHost, presetHostAvailable } from './helpers/preset-host.mjs'
+import { lspDependencies, presetHost, presetHostAvailable } from './helpers/preset-host.mjs'
 import { buildPacks } from '../scripts/build-packs.mjs'
 
 const ids = ['dsh-workbench-coding', 'dsh-workbench-full']
@@ -22,8 +23,6 @@ function mcpExport(dir, config) {
   writeFileSync(file, JSON.stringify({ version: 1, target: 'dsh-desktop', servers: [{ name: '@deepseek-ai/dsh-mcp-client', config }] }))
   return file
 }
-const lspDependencies = () => Object.fromEntries(['dsh-lsp', 'dsh-lsp-stdio', 'dsh-tool-lsp'].map(name =>
-  ['@deepseek-ai/' + name, join(process.env.DSH_LSP_FIXTURES, 'lsp-0.2.2-rc.3/node_modules/@deepseek-ai', name)]))
 const reconcile = `
   const { pathToFileURL } = await import('node:url')
   const profile = ctx.get('profileContext')
@@ -31,7 +30,7 @@ const reconcile = `
   const base = structuredClone(loader.resolve('include').options.config.patches)
 `
 
-test('chore138 preset names and descriptions follow live DSH language', host, async () => {
+test('preset names and descriptions follow live DSH language', host, async () => {
   const result = await presetHost({ rows: [{ id: 'locale', config: { preference: 'en' } }], inspect: `
     const states = [await registry.list()]
     for (const preference of ['zh', 'en']) {
@@ -51,7 +50,7 @@ test('chore138 preset names and descriptions follow live DSH language', host, as
   }
 })
 
-test('chore138 explicit preset locale overrides the DSH language', host, async () => {
+test('explicit preset locale overrides the DSH language', host, async () => {
   const result = await presetHost({ rows: [{ id: 'locale', config: { preference: 'en' } },
     { id: 'dsh-workbench-presets', config: { locale: 'zh' } }],
     inspect: `await ctx.get('settings').update('locale', { preference: 'en' }); return { roster: await registry.list() }` })
@@ -59,20 +58,20 @@ test('chore138 explicit preset locale overrides the DSH language', host, async (
   for (const row of result.extra.roster.filter(row => ids.includes(row.id))) assert.match(row.name, /[\u3400-\u9fff]/)
 })
 
-test('chore138 unrelated row toggles keep both presets present and retain MCP processes', host, async t => {
+test('unrelated row toggles keep both presets present and retain MCP processes', host, async t => {
   const dir = scratch(t), starts = join(dir, 'starts.jsonl')
   const fixture = join(dir, 'mcp.mjs')
   const original = readFileSync(fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url)), 'utf8')
   writeFileSync(fixture, `import { appendFileSync } from 'node:fs'; appendFileSync(${JSON.stringify(starts)}, JSON.stringify(process.pid)+'\\n');\n` + original)
   const file = mcpExport(dir, { serverName: 'fixture', transport: 'stdio', command: process.execPath, args: [fixture] })
   const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } },
-    { insert: [{ id: 'chore138-unrelated', name: './unrelated.mjs', disabled: true }] }],
+    { insert: [{ id: 'unrelated-row', name: './unrelated.mjs', disabled: true }] }],
     files: { 'unrelated.mjs': `export async function apply() { await new Promise(r => setTimeout(r, 80)) }` }, inspect: `
       ${reconcile}
       const { readFileSync } = await import('node:fs')
       const started = () => readFileSync(${JSON.stringify(starts)}, 'utf8').trim().split('\\n').map(Number).sort()
       const pluginManager = ctx.get('pluginManager')
-      const entry = (await pluginManager.listPlugins()).find(row => row.patchId === 'chore138-unrelated')
+      const entry = (await pluginManager.listPlugins()).find(row => row.patchId === 'unrelated-row')
       const before = started(), missing = [], reads = []
       const timer = setInterval(() => { for (const id of ${JSON.stringify(ids)}) reads.push(registry.resolve(id).catch(() => missing.push(id))) }, 1)
       try {
@@ -94,13 +93,13 @@ test('chore138 unrelated row toggles keep both presets present and retain MCP pr
   for (const id of ids) assert(result.toolNames[id].includes('mcp__fixture__probe'))
 })
 
-test('chore138 throwing disabled expressions are treated as disabled without losing modes', host, async () => {
+test('throwing disabled expressions are treated as disabled without losing modes', host, async () => {
   const result = await presetHost({ rows: [{ insert: [{ id: 'invalid-expression', name: 'cordis:group', group: true,
     disabled: { __jsExpr: 'missingVariable.value' }, config: [] }] }] })
   healthy(result)
 })
 
-test('chore138 presets row exposes bilingual plugin metadata through the official manager', host, async () => {
+test('presets row exposes bilingual plugin metadata through the official manager', host, async () => {
   const result = await presetHost({ inspect: `return { bundles: await ctx.get('pluginManager').listBundles() }` })
   const row = result.extra.bundles.find(b => b.name === '@miint-sunny/dsh-workbench').rows.find(r => r.rowId === 'dsh-workbench-presets')
   for (const lang of ['zh', 'en']) {
@@ -110,22 +109,48 @@ test('chore138 presets row exposes bilingual plugin metadata through the officia
   }
 })
 
-test('chore138 directories in any language server path omit LSP without breaking either preset',
+test('根据临时宿主的完整版本选择匹配和不匹配的 LSP 夹具', t => {
+  const app = scratch(t), fixtures = join(app, 'fixtures')
+  let version = '0.3.0-rc.5'
+  t.mock.method(childProcess, 'execFileSync', (command, args) => {
+    assert.equal(command, join(app, 'Contents/Resources/runtime/cli/bin/dsh'))
+    assert.deepEqual(args, ['--version'])
+    return version + '\n'
+  })
+  mkdirSync(join(fixtures, 'lsp-0.3.0-rc.5'), { recursive: true })
+  assert.equal(lspDependencies({ app, fixtures, match: false }), undefined)
+  version = '0.3.0-rc.4'
+  assert.equal(lspDependencies({ app, fixtures }), undefined)
+  version = '0.3.0-rc.5'
+  mkdirSync(join(fixtures, 'lsp-0.3.0-rc.4'))
+  for (const [match, expected] of [[true, 'lsp-0.3.0-rc.5'], [false, 'lsp-0.3.0-rc.4']]) {
+    const dependencies = lspDependencies({ app, fixtures, match })
+    for (const name of ['@deepseek-ai/dsh-lsp', '@deepseek-ai/dsh-lsp-stdio', '@deepseek-ai/dsh-tool-lsp']) {
+      assert.equal(dependencies[name], join(fixtures, expected, 'node_modules', name))
+    }
+  }
+  version = '0.3.0-rc.4'
+  assert.equal(lspDependencies({ app, fixtures })['@deepseek-ai/dsh-lsp'], join(fixtures, 'lsp-0.3.0-rc.4/node_modules/@deepseek-ai/dsh-lsp'))
+})
+
+test('directories in any language server path omit LSP without breaking either preset',
   { ...host, skip: !(presetHostAvailable() && process.env.DSH_LSP_CONFIG && process.env.DSH_LSP_FIXTURES) && 'requires cached LSP fixtures' }, async t => {
+    const dependencies = lspDependencies()
+    if (!dependencies) return t.skip('requires LSP fixtures matching the disposable DSH host')
     const dir = scratch(t), { lsp } = JSON.parse(readFileSync(process.env.DSH_LSP_CONFIG, 'utf8'))
     for (const key of ['nodePath', 'serverPath', 'typescriptPath']) {
-      const result = await presetHost({ dependencies: lspDependencies(), rows: [{ id: 'dsh-workbench-presets', config: { lsp: { ...lsp, [key]: dir } } }] })
+      const result = await presetHost({ dependencies, rows: [{ id: 'dsh-workbench-presets', config: { lsp: { ...lsp, [key]: dir } } }] })
       healthy(result)
       for (const id of ids) { assert(!result.toolNames[id].includes('lsp'), key); assert.match(result.roster.find(row => row.id === id).description, /not configured|未配置语言服务器/) }
     }
   })
 
 for (const [label, fields] of [
-  ['startup failure', { command: '/nonexistent/chore138-mcp', failOnStartupError: true }],
+  ['startup failure', { command: '/nonexistent/mcp', failOnStartupError: true }],
   ['invalid reconnect', { reconnect: { initialDelayMs: 500, maxDelayMs: 100 } }],
   ['malformed template', { expandTemplates: true, command: '${broken}' }],
   ['missing credential', { expandTemplates: true, env: { TOKEN: '${credential:CHORE138_MISSING}' } }],
-]) test(`chore138 MCP ${label} preserves both modes and reports MCP not loaded`, host, async t => {
+]) test(`MCP ${label} preserves both modes and reports MCP not loaded`, host, async t => {
   const file = mcpExport(scratch(t), { serverName: 'fixture', transport: 'stdio', command: process.execPath,
     args: [fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url))], startupTimeoutMs: 100, reconnect: { enabled: false }, ...fields })
   const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } }] })
@@ -136,7 +161,7 @@ for (const [label, fields] of [
   }
 })
 
-test('chore138 Guard Desk keeps on-demand tool loading on for Code mode', host, async t => {
+test('Guard Desk keeps on-demand tool loading on for Code mode', host, async t => {
   const dir = scratch(t), packageName = 'dsh-guard-desk'
   const source = buildPacks({ output: join(dir, 'packs') }).find(pack => pack.name === packageName).dir
   const result = await presetHost({ packageName, source, inspect: `
@@ -161,7 +186,7 @@ test('chore138 Guard Desk keeps on-demand tool loading on for Code mode', host, 
   assert.match(row.meta.description.en, /Code mode/)
 })
 
-test('chore138 connected MCP disconnects visibly while both base presets stay healthy', host, async t => {
+test('connected MCP disconnects visibly while both base presets stay healthy', host, async t => {
   const dir = scratch(t), starts = join(dir, 'starts.jsonl'), fixture = join(dir, 'mcp.mjs')
   writeFileSync(fixture, `import { appendFileSync } from 'node:fs'; appendFileSync(${JSON.stringify(starts)}, JSON.stringify(process.pid)+'\\n');\n` +
     readFileSync(fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url)), 'utf8'))
@@ -188,7 +213,7 @@ test('chore138 connected MCP disconnects visibly while both base presets stay he
   }
 })
 
-test('chore138 disabling the runtime during MCP handshake leaves no presets or child process', host, async t => {
+test('disabling the runtime during MCP handshake leaves no presets or child process', host, async t => {
   const dir = scratch(t), starts = join(dir, 'starts.jsonl'), fixture = join(dir, 'slow-mcp.mjs')
   let server = readFileSync(fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url)), 'utf8')
   server = server.replace("input.on('line', line =>", "input.on('line', async line =>")

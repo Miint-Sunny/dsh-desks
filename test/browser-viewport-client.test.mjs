@@ -1,5 +1,5 @@
 /**
- * 浏览器视口尺寸（feat#161）的客户端：控制器怎么发现工具栏、每张卡片各记各的、卡片变大小时重新缩放、
+ * 浏览器视口尺寸的客户端：控制器怎么发现工具栏、每张卡片各记各的、卡片变大小时重新缩放、
  * 官方把注入的节点弄丢时补回而不插重、撤销时全部还原；文案、菜单摆放、行的挂载和撤销。
  * 真实 DOM（官方的类名、webview 和 iframe）要在 DSH 里看，这里用页面替身；组件的交互见 browser-viewport-view.test.mjs。
  */
@@ -296,7 +296,7 @@ test('样式：按钮、状态行、留白斜纹、菜单都用 DSH 的变量；
   assert.doesNotMatch(BROWSER_VIEWPORT_CSS, /font-size:\s*(?:[0-9]|10|11)px/, '不用小于 12px 的字')
   assert.match(BROWSER_VIEWPORT_CSS, /\.dwb-bv-menu\{[^}]*z-index:1100;/, '面板和 DSH 自己的菜单同一层级（真实页面里量得 1100），不被右侧栏盖住')
   const menu = BROWSER_VIEWPORT_CSS.match(/\.dwb-bv-menu\{([^}]*)\}/)[1]
-  assert.match(menu, /background:var\(--dsw-alias-bg-layer-2\)/, '面板盖在任意网页上：背景不透明（样稿的 raised），不依赖背后的内容')
+  assert.match(menu, /background:var\(--dsw-alias-bg-layer-2\)/, '面板盖在任意网页上：背景不透明，不依赖背后的内容')
   assert.doesNotMatch(menu, /backdrop-filter/, '不用磨砂：背后是浅色网页时整块发灰，次要文字看不清')
   assert.match(BROWSER_VIEWPORT_CSS, /\.dwb-bv-apply\{[^}]*white-space:nowrap/, '「应用」不折行（236 像素宽的面板里曾被挤成两行竖排）')
   assert.match(BROWSER_VIEWPORT_CSS, /\.dwb-bv-input\[aria-invalid=true\]:focus\{outline-color:var\(--dsw-alias-state-error-primary\)/, '出错的输入框聚焦时轮廓也是红的，不被蓝色轮廓盖住')
@@ -413,7 +413,7 @@ test('没有 occurrence 的工具栏也能在同级网页框迟到时挂载，�
   assert.equal(button, undefined)
 })
 
-test('FW3-35 保留工具栏换容器时重绑固定尺寸与观察器', async t => {
+test('保留工具栏换容器时重绑固定尺寸与观察器', async t => {
   const { browserViewportDom } = await import('../src/client/browser-viewport.js')
   const style = () => ({ setProperty() {}, removeProperty() {} })
   const box = () => {

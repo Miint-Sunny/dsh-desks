@@ -8,8 +8,9 @@
  * 写入都走先写临时文件再改名；同一个 store 实例里的写排队（一条 promise 链），不并发写。
  * 本模块不 import 任何 @deepseek-ai 包，`node --test` 直接可跑。
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { writeFileAtomicSync } from './atomic-file.js'
 import { PagesError } from './pages-error.js'
 
 /** 回收目录里页面保留的天数。 */
@@ -127,17 +128,6 @@ export function createPagesStore(dir) {
   }
 
   /**
-   * 原子写：先写临时文件再改名。
-   * @param {string} path 目标文件。
-   * @param {string} text 内容。
-   */
-  const writeAtomic = (path, text) => {
-    const temp = `${path}.tmp`
-    writeFileSync(temp, text)
-    renameSync(temp, path)
-  }
-
-  /**
    * 读一个页面的 meta；目录不在、meta 坏了都返回 undefined（listPages 另有损坏标记）。
    * @param {string} id 页面 id。
    * @returns {{ meta?: object, corrupt?: boolean }} meta 或损坏标记。
@@ -162,7 +152,7 @@ export function createPagesStore(dir) {
    * @param {{ title: string, sessionId: string, path: string, html: string, assets: { scripts: number, styles: number, images: number }, now?: number }} input 新页面。
    * @returns {Promise<{ meta: object }>} 建好的 meta（第 1 版）。
    */
-  const createPage = ({ title, sessionId, path, html, assets, sourceRevision, signal, now = Date.now() }) => enqueue(() => {
+  const createPage = ({ title, sessionId, path, html, assets, signal, now = Date.now() }) => enqueue(() => {
     signal?.throwIfAborted()
     const base = slugOfTitle(title)
     indexTrash()
@@ -175,11 +165,11 @@ export function createPagesStore(dir) {
       createdAt: now,
       updatedAt: now,
       source: { sessionId, path },
-      versions: [{ n: 1, createdAt: now, size: Buffer.byteLength(html), assets, ...(sourceRevision ? { sourceRevision } : {}) }],
+      versions: [{ n: 1, createdAt: now, size: Buffer.byteLength(html), assets }],
     }
     try {
-      writeAtomic(join(dir, id, 'v1.html'), html)
-      writeAtomic(join(dir, id, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`)
+      writeFileAtomicSync(join(dir, id, 'v1.html'), html)
+      writeFileAtomicSync(join(dir, id, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`)
     } catch (error) {
       rmSync(join(dir, id), { recursive: true, force: true })
       throw error
@@ -194,19 +184,19 @@ export function createPagesStore(dir) {
    * @param {{ sessionId: string, path: string, html: string, assets: { scripts: number, styles: number, images: number }, title?: string, now?: number }} input 这一版。
    * @returns {Promise<{ meta: object }>} 加完的 meta。
    */
-  const addVersion = (id, { sessionId, path, html, assets, title, sourceRevision, signal, now = Date.now() }) => enqueue(() => {
+  const addVersion = (id, { sessionId, path, html, assets, title, signal, now = Date.now() }) => enqueue(() => {
     signal?.throwIfAborted()
     if (!ID_PATTERN.test(id)) throw new PagesError('invalid-page', { key: 'invalid-page-id', params: { id } })
     const { meta, corrupt } = readMeta(id)
     if (corrupt === true) throw new PagesError('page-corrupt', { params: { id } })
     if (meta === undefined) throw new PagesError('page-missing', { params: { id } })
     const n = (meta.versions[meta.versions.length - 1]?.n ?? 0) + 1
-    writeAtomic(join(dir, id, `v${n}.html`), html)
+    writeFileAtomicSync(join(dir, id, `v${n}.html`), html)
     meta.source = { sessionId, path }
     if (title !== undefined && title !== '') meta.title = title
-    meta.versions.push({ n, createdAt: now, size: Buffer.byteLength(html), assets, ...(sourceRevision ? { sourceRevision } : {}) })
+    meta.versions.push({ n, createdAt: now, size: Buffer.byteLength(html), assets })
     meta.updatedAt = now
-    try { writeAtomic(join(dir, id, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`) }
+    try { writeFileAtomicSync(join(dir, id, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`) }
     catch (error) { rmSync(join(dir, id, `v${n}.html`), { force: true }); throw error }
     return { meta }
   })
@@ -245,6 +235,24 @@ export function createPagesStore(dir) {
     return { pages }
   }
 
+  // 版本先查登记，再查文件。中断写入留下的孤立正文不对外提供。
+  const versionInfo = (id, n) => {
+    if (!ID_PATTERN.test(id) || !Number.isSafeInteger(n) || n < 1) return undefined
+    const { meta } = readMeta(id)
+    if (meta?.versions.some(version => version.n === n)) return { meta, path: join(dir, id, `v${n}.html`) }
+  }
+
+  const hasVersion = (id, n) => {
+    const found = versionInfo(id, n)
+    if (!found) return false
+    try {
+      accessSync(found.path, constants.R_OK)
+      return statSync(found.path).isFile()
+    } catch {
+      return false
+    }
+  }
+
   /**
    * 读某一版的 HTML。
    * @param {string} id 页面 id。
@@ -252,11 +260,10 @@ export function createPagesStore(dir) {
    * @returns {{ html: string, meta: object } | undefined} 内容和 meta；页面或版本不存在时 undefined。
    */
   const readVersion = (id, n) => {
-    if (!ID_PATTERN.test(id) || !Number.isSafeInteger(n) || n < 1) return undefined
-    const { meta } = readMeta(id)
-    if (!meta?.versions.some(version => version.n === n)) return undefined
+    const found = versionInfo(id, n)
+    if (!found) return undefined
     try {
-      return { html: readFileSync(join(dir, id, `v${n}.html`), 'utf8'), meta }
+      return { html: readFileSync(found.path, 'utf8'), meta: found.meta }
     } catch {
       return undefined
     }
@@ -356,5 +363,5 @@ export function createPagesStore(dir) {
     return removed
   }
 
-  return { createPage, addVersion, listPages, readVersion, deletePage, restorePage, purgeTrash, dir }
+  return { createPage, addVersion, listPages, readVersion, hasVersion, deletePage, restorePage, purgeTrash, dir }
 }

@@ -1,5 +1,5 @@
 /**
- * 工作区文件夹和权限（dsh-workbench/workspace-folders，feat#159）的网页端：侧边栏工作区那一行的右键菜单加「工作区设置…」，
+ * 工作区文件夹和权限（dsh-workbench/workspace-folders）的网页端：侧边栏工作区那一行的右键菜单加「工作区设置…」，
  * 打开一个对话框（版式照 Antigravity 的项目设置）：名字（就地改名，用官方 workspaces.rename）和说明，文件夹列表，最后一行「添加文件夹」。
  * - 子文件夹：主文件夹里面另登记的工作区。添加用官方 workspaces.create，移除用官方 workspaces.delete（先确认，说明照官方删除工作区），
  *   「只读 / 可写」存到宿主端。
@@ -7,6 +7,9 @@
  * 选文件夹：桌面端用它的选择文件夹窗口（preload 的 __DSH_DIRECTORY_PICKER__），浏览器里请宿主打开（官方 uiWorkspace.pickDirectory），
  * 和官方「添加工作区」的原生做法一样。选好以后由宿主端解析真实路径并分类（lib/workspace-folders.js）。
  */
+import { WORKSPACE_MOVE_EN, WORKSPACE_MOVE_ZH } from './workspace-move-copy.js'
+import { WORKSPACE_FOLDERS_EN, WORKSPACE_FOLDERS_ZH } from './workspace-folders-copy.js'
+import { defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 import { createMoveClient, createMoveNotices, MOVE_OVERLAY, MovePanel, moveTime, moveTitles } from './workspace-move.js'
 
@@ -95,7 +98,7 @@ const foldersLeaf = path => path.replace(/[/\\]+$/, '').split(/[/\\]/).at(-1) ||
 /**
  * 工作区设置对话框。
  * @param {{ app: { ctx: object, t: Function }, target: { workspaceId: string, displayTitle: string }, client: object, moves?: { client: object, notices: object, titleOf: Function }, close: () => void }} props
- *   moves 是更换文件夹（feat#187）要的：迁移的路由、对话框外的撤销和恢复、会话标题；没有时主文件夹那一行不显示「更换文件夹…」。
+ *   moves 是更换文件夹要的：迁移的路由、对话框外的撤销和恢复、会话标题；没有时主文件夹那一行不显示「更换文件夹…」。
  * @returns {object} React 元素。
  */
 function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
@@ -166,8 +169,10 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
   /** 宿主端改完设置的回答：成功时换成新的列表。 */
   const adopt = (value) => {
     if (!live.current) return
-    if (value.ok === true) setData(value)
-    else setError(failed(value.reason))
+    if (value.ok === true) {
+      setData(value)
+      if (move?.preview?.target.kind === 'workspace') refreshMove()
+    } else setError(failed(value.reason))
   }
 
   const startRename = () => {
@@ -201,6 +206,7 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
       if (!live.current) return
       setName(title)
       setEditing(false)
+      refreshMove()
     })
   }
   // 官方对话框在 document 上听 Esc，看到 defaultPrevented 就不关：改名时 Esc 只取消改名。
@@ -282,6 +288,10 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
       if (live.current) setMove({ path, error: foldersReason(reason) })
     }
   }
+  // 改过登记表或即将合并的设置后，原计划在退出时一定会过期。
+  const refreshMove = () => {
+    if (live.current && move?.planId && !move.waiting) void planMove(move.path)
+  }
   /** 「退出并迁移」：宿主起小进程，小进程请 DSH 退出；DSH 没退出时面板里显示进度和结果。 */
   const startMove = async () => {
     const current = move
@@ -312,6 +322,7 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
   const removeExternal = row => perform(async () => { adopt(await client.removeExternal(workspaceId, row.path)) })
   const removeSubfolder = row => perform(async () => {
     await ctx.workspaces.delete(row.id)
+    refreshMove()
     if (live.current) setConfirming(null)
     await reload()
   })
@@ -353,7 +364,7 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
         h('p', { className: 'dwb-wf-alert' }, t('move.recoverInline')),
         h('div', { className: 'dwb-wf-btns' },
           h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: () => { openOutside({ type: 'recover', target: stuck }) } },
-            t(moveStatus.kind === 'terminal' ? 'move.recoverConfirm.terminal' : 'move.recoverConfirm')))))
+            t(moveStatus.kind === 'terminal' || moveStatus.kind === 'manual' ? 'move.recoverConfirm.terminal' : 'move.recoverConfirm')))))
     }
     if (move !== null) {
       rows.push(h(MovePanel, {
@@ -437,11 +448,11 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
 }
 
 /**
- * 样式。尺寸照样稿：对话框 560 像素宽，行内 13 像素字、说明 12 像素；颜色都取 DSH 的深浅色变量。
+ * 样式。对话框 560 像素宽，行内 13 像素字、说明 12 像素；颜色都取 DSH 的深浅色变量。
  * 文件夹卡片的圆角 = DSH 对话框的 28 像素 − 内边距 22 像素 = 6 像素（套在里面的圆角跟着外面的走）。
  * 「只读 / 可写」用官方的 SegmentedControl，格子压到 20 像素高（连官方 4 像素的内边距共 28 像素；它本来是设置页的 36 像素）。
  * 官方对话框自带 24 像素的下边距，这里的内容自己留边，去掉它。「添加文件夹」那一行和选好后的说明用文字色调出的 4% 叠色，
- * 深色下略亮、浅色下略暗，和样稿的 --surface 同向（DSH 对话框本身已经是抬高一层的颜色）。窄到 422 像素左右时，右边的标签和切换换到路径下面。
+ * 深色下略亮、浅色下略暗（DSH 对话框本身已经是抬高一层的颜色）。窄到 422 像素左右时，右边的标签和切换换到路径下面。
  */
 const WORKSPACE_FOLDERS_STYLE = `
 .dwb-wf-modal { width: min(560px, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
@@ -543,3 +554,5 @@ export function applyWorkspaceFolderSettings(app, options = {}) {
     for (const dispose of disposers.reverse()) dispose?.()
   }
 }
+
+defineFeature('workspace-folders', { inject: WORKSPACE_FOLDERS_INJECT, zh: { ...WORKSPACE_FOLDERS_ZH, ...WORKSPACE_MOVE_ZH }, en: { ...WORKSPACE_FOLDERS_EN, ...WORKSPACE_MOVE_EN }, mount: app => applyWorkspaceFolderSettings(app) })

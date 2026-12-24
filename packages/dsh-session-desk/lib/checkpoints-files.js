@@ -1,7 +1,7 @@
 /**
  * 检查点的 files 种类（不在 git 里的目录）：文件工具（写入、编辑、应用补丁、删除）改一个
  * 文件之前，把这一轮第一次碰到的路径整份捕获（照官方 dsh-workspace-changes 的 captureFile，
- * G 调研 Q3「非 git 目录」），按内容 SHA-1 存进 `captures/`；恢复到第 N 轮开始前时，对第 N
+ * 非 git 目录），按内容 SHA-1 存进 `captures/`；恢复到第 N 轮开始前时，对第 N
  * 轮及以后碰过的每个路径取最早那一轮的「改动前」捕获写回，`absent` 就删。命令行改的文件
  * 不经过文件工具，不记。预览和恢复共用一个恢复计划（planFilesRestore）：目录符号链接出
  * 工作区的跳过（unsafe-path）、现在超过上限的文件不改不删（oversized）、副本内容对不上
@@ -175,9 +175,12 @@ export async function planFilesRestore(root, capturesDir, targets, maxBytes) {
   const plan = []
   // root 先按符号链接解析成规范拼法再比（macOS 的临时目录就在 /var → /private/var 上）。
   const base = await canonicalPath(root)
-  for (const [path, target] of [...targets.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+  // 只把本次能删除的普通文件视作可让出的父路径。发布时还会重新核对它是否真的已让出。
+  const deletes = new Set()
+  const ordered = [...targets].sort(([, x], [, y]) => Number(y.kind === 'absent') - Number(x.kind === 'absent'))
+  for (const [path, target] of ordered) {
     const absolute = join(base, path)
-    const boundary = await parentBoundary(base, path)
+    const boundary = await parentBoundary(base, path, deletes, target.kind === 'absent')
     if (boundary && boundary !== 'absent') {
       plan.push({ path, target, action: 'skip', reason: boundary })
       continue
@@ -186,7 +189,7 @@ export async function planFilesRestore(root, capturesDir, targets, maxBytes) {
       plan.push({ path, target, action: 'skip', reason: 'oversized' })
       continue
     }
-    const current = await readBounded(absolute, maxBytes)
+    const current = boundary === 'absent' ? { kind: 'absent' } : await readBounded(absolute, maxBytes)
     if (current?.kind === 'unsafe') {
       plan.push({ path, target, action: 'skip', reason: 'unsafe-path' })
       continue
@@ -197,6 +200,7 @@ export async function planFilesRestore(root, capturesDir, targets, maxBytes) {
     }
     if (target.kind === 'absent') {
       if (current === undefined || current.kind === 'absent') continue
+      deletes.add(path)
       plan.push({ path, target, action: 'delete', current })
       continue
     }
@@ -214,12 +218,12 @@ export async function planFilesRestore(root, capturesDir, targets, maxBytes) {
     if (current?.kind === 'file' && sha1Of(current.bytes) === target.sha1 && current.mode === target.mode) continue
     plan.push({ path, target, action: 'restore', current, wanted })
   }
-  return plan
+  const order = { delete: 0, restore: 1, skip: 2 }
+  return plan.sort((a, b) => order[a.action] - order[b.action] || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 }
 
 /**
- * 预览：按计划列出会变的文件，先列删除、再列恢复、最后列跳过，和恢复
- * 做的事一字不差。
+ * 预览沿用执行顺序，先删除再恢复，最后列跳过的项。
  * @param {string} root 会话工作目录。
  * @param {string} capturesDir captures/ 目录。
  * @param {Map<string, object>} targets restoreTargets 的结果。
@@ -228,40 +232,10 @@ export async function planFilesRestore(root, capturesDir, targets, maxBytes) {
  */
 export async function previewFiles(root, capturesDir, targets, maxBytes, prepared) {
   const plan = prepared ?? await planFilesRestore(root, capturesDir, targets, maxBytes)
-  const files = []
-  const rowsOf = item => {
-    const now = item.current?.kind === 'file' ? item.current.bytes : null
-    const target = item.action === 'delete' ? null : (item.wanted ?? null)
-    return lineCounts(now, target)
-  }
-  for (const item of plan) {
-    if (item.action === 'delete') files.push({ path: item.path, action: 'delete', ...rowsOf(item) })
-  }
-  for (const item of plan) {
-    if (item.action === 'restore') files.push({ path: item.path, action: 'restore', ...rowsOf(item) })
-  }
-  for (const item of plan) {
-    if (item.action === 'skip') files.push({ path: item.path, action: 'skip', added: 0, deleted: 0, binary: false, reason: item.reason })
-  }
-  return files
-}
-
-/**
- * 把这些路径各捕获一份此刻的内容（恢复前的撤销点）。不是普通文件的路径（目录等）不记。
- * @param {string} root 会话工作目录。
- * @param {string} capturesDir captures/ 目录。
- * @param {Iterable<string>} paths 相对路径。
- * @param {number} maxBytes 单个文件的字节上限。
- * @returns {Promise<Record<string, object>>} 路径 → 捕获。
- * @throws 有路径读不了、副本写不进时（存不下现在的内容，恢复整次不做）。
- */
-export async function captureNow(root, capturesDir, paths, maxBytes) {
-  const captures = Object.create(null)
-  for (const path of paths) {
-    const capture = await captureFile(join(root, path), capturesDir, maxBytes)
-    if (capture !== undefined) captures[path] = capture
-  }
-  return { ...captures }
+  return plan.map(({ path, action, reason, current, wanted }) => {
+    if (action === 'skip') return { path, action, added: 0, deleted: 0, binary: false, reason }
+    return { path, action, ...lineCounts(current?.kind === 'file' ? current.bytes : null, wanted ?? null) }
+  })
 }
 
 /** 清单和日志只记录类型、内容摘要及权限，文件正文留在本机。 */
@@ -279,13 +253,16 @@ const conflict = () => Object.assign(codedError('file-changed', '文件已变化
 const missing = error => error.code === 'ENOENT' || error.code === 'ENOTDIR'
 
 /** 逐级查到文件的父目录。.git 目录、链接工作树的 .git 文件都划定独立的写入范围。 */
-async function parentBoundary(root, path, deletes) {
+async function parentBoundary(root, path, deletes, wantAbsent = false) {
   if (!safeRelative(path)) return 'unsafe-path'
   let parent = root
   for (const segment of path.split('/').slice(0, -1)) {
     parent = join(parent, segment)
     try {
-      if (!(await lstat(parent)).isDirectory()) {
+      const info = await lstat(parent)
+      // 普通文件下不可能还有子路径，删除目标已满足。链接不能作此推断。
+      if (wantAbsent && info.isFile()) return 'absent'
+      if (!info.isDirectory()) {
         return deletes?.has(relativeInside(root, parent)) ? 'absent' : 'unsafe-path'
       }
     } catch (error) {

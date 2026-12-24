@@ -199,3 +199,16 @@ test('parseAskState：折叠出来的状态原样读回；形状不对的存档�
     { entries: [{ callId: 'c', questions: [one], state: 'answered', answers: [{ id: 'q1' }] }] },
   ]) assert.throws(() => parseAskState(bad), /workbenchAsk/, JSON.stringify(bad))
 })
+
+test('无关工具结果不读正文，提问结果只解析一次', () => {
+  let reads = 0
+  const event = result('other', { answers: batch })
+  const block = event.data.message.content[0]
+  event.data.message.content = [{ type: 'text', get text() { reads++; return block.text } }]
+  const opened = fold([call('c1', { questions: [one, two] })])
+  assert.equal(askFold(opened, event), opened)
+  assert.equal(reads, 0)
+  event.data.message.toolCallId = 'c1'
+  assert.equal(askFold(opened, event).entries[0].state, 'answered')
+  assert.equal(reads, 1)
+})

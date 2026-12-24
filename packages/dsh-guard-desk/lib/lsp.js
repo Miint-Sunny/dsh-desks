@@ -1,4 +1,4 @@
-/** Coding-preset-only LSP composition. Paths are explicit and packages follow the current App. */
+/** 代码模式和全开模式各自挂载 LSP，沿用显式路径和当前宿主的包版本。 */
 import {scopeOf} from '@deepseek-ai/dsh-scope'
 import {assertLspAdmission} from './lsp-config.js'
 import {probeLspStatus} from './lsp-status.js'

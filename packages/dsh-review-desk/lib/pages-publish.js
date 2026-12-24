@@ -5,10 +5,8 @@
  * 本模块不 import 任何 @deepseek-ai 包。
  */
 import { posix, normalize } from 'node:path'
-import { createHash } from 'node:crypto'
-import { realpath } from 'node:fs/promises'
 import { applyPageHardening } from './pages-csp.js'
-import { PagesError, pagesCopyText } from './pages-error.js'
+import { PagesError, pagesCopyText, PUBLISH_WARNINGS_SHOWN } from './pages-error.js'
 import { inlineHtml, MAX_PAGE_BYTES } from './pages-inline.js'
 import { readWorkspaceAsset, readWorkspaceHtml, sameSourcePath, titleOfHtml } from './pages-read.js'
 
@@ -17,9 +15,6 @@ export const PUBLISH_PAGE_DESCRIPTION = [
   '用户要一个能直接看的网页、报告或图表时调用：先在工作区里写好完整的 HTML 文件（脚本、样式、图片放在旁边的相对路径），再用这个工具把它发布成页面。不要用它存放普通文件，也不要在没有写 HTML 的情况下调用。',
   '预览默认不运行脚本。把正文、表格和图表的数据直接写进 HTML，让用户打开就能看到，脚本只做交互。发布时会内联支持的相对路径资源（单个资源最多 4 MiB，每版资源合计最多 16 MiB、64 个），并返回未内联的警告。预览会拦截 fetch、表单提交和外部图片。资源策略允许从 cdnjs.cloudflare.com、cdn.jsdelivr.net、unpkg.com 加载脚本和样式，从 Google Fonts 加载样式和字体。用户点「运行脚本」后，页面可以跳转到其他网站并把页面内容带过去。',
 ].join('\n')
-
-/** 工具结果里最多列出多少条内联警告。 */
-const PUBLISH_WARNINGS_SHOWN = 10
 
 /**
  * publish_page 给模型的结果文字：已发布的页面，加上内联时的警告（读不到的资源、没有内联的引用），
@@ -53,17 +48,13 @@ export async function publishHtml(store, { sessionId, path, workspaceRoot, title
   // inlineHtml 给出的资源路径相对 HTML 所在的目录，读文件的根是工作区根：HTML 不在根目录时要拼上它的目录。
   const htmlDir = posix.dirname(path.replace(/\\/g, '/'))
   const workspacePathOf = (assetPath) => (htmlDir === '.' ? assetPath : posix.join(htmlDir, assetPath))
-  const digest = value => createHash('sha256').update(value).digest('hex')
-  const sourceFiles = new Map([[path, digest(read.html)]])
-  const { html, assets, warnings } = await inlineHtml(
-    read.html, async (assetPath) => { const localPath = workspacePathOf(assetPath); const asset = await readWorkspaceAsset(localPath, workspaceRoot, { signal }); sourceFiles.set(localPath, digest(asset.bytes)); return asset }, { signal, locale })
+  const { html, assets, warnings } = await inlineHtml(read.html,
+    assetPath => readWorkspaceAsset(workspacePathOf(assetPath), workspaceRoot, { signal }), { signal, locale })
   signal?.throwIfAborted()
   const hardened = applyPageHardening(html)
   if (Buffer.byteLength(hardened) > MAX_PAGE_BYTES) throw new PagesError('page-too-large', { key: 'published-too-large' })
   const counts = { scripts: assets.scripts.length, styles: assets.styles.length, images: assets.images.length }
-  const sourceRevision = { root: await realpath(workspaceRoot), source: { sessionId, path }, files: [...sourceFiles].map(([path, hash]) => ({ path, hash })) }
-  signal?.throwIfAborted()
-  const input = { signal, sessionId, path, html: hardened, assets: counts, title: settledTitle, sourceRevision }
+  const input = { signal, sessionId, path, html: hardened, assets: counts, title: settledTitle }
 
   let meta
   if (pageId !== undefined && pageId !== null && pageId !== '') {

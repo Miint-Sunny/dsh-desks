@@ -1,5 +1,5 @@
 /**
- * 更换工作区文件夹（feat#187，dsh-workbench/workspace-folders 行）的网页端，样稿 docs/mocks/2026-11-19-更换工作区文件夹.html。
+ * 更换工作区文件夹（dsh-workbench/workspace-folders 行）的网页端。
  * 宿主端见 lib/workspace-move-route.js。
  * - 工作区设置对话框里（src/client/workspace-folders.js 调用）：选好新位置后的迁移面板（MovePanel）、做完的迁移那一行（「撤销」）、
  *   停在中途的迁移的提示（「退出并恢复」）。
@@ -346,6 +346,7 @@ function MoveWait({ t, client, requestId, hostId, kind, action, onResult }) {
   const verb = t(`move.verb.${action}`)
   let message = 'move.quitting'
   if (reopened) message = 'move.readingResult'
+  else if (kind === 'manual') message = 'move.quitDesktop'
   else if (kind === 'terminal' || (manual && kind === 'command')) message = 'move.quitTerminal'
   else if (manual) message = 'move.quitManual'
   const text = t(message, { verb })
@@ -399,7 +400,7 @@ export function MovePanel({ t, client, titleOf, move, busy, reveal, onRechoose, 
       h('div', { className: 'dwb-wf-btns' }, h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: onRechoose }, t('folders.rechoose'))))
   }
   const { preview } = move
-  const terminal = move.kind === 'terminal'
+  const manual = move.kind === 'manual' || move.kind === 'terminal'
   const blockers = []
   const unnamed = new Map()
   for (const item of preview.blockers) {
@@ -417,7 +418,7 @@ export function MovePanel({ t, client, titleOf, move, busy, reveal, onRechoose, 
     : h('div', { className: 'dwb-wf-btns' },
       h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: onRechoose }, t('folders.rechoose')),
       blockers.length > 0 ? h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: onRecheck }, t('move.recheck')) : null,
-      h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy || blockers.length > 0, onClick: onStart }, t(terminal ? 'move.start.terminal' : 'move.start')))
+      h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy || blockers.length > 0, onClick: onStart }, t(manual ? 'move.start.terminal' : 'move.start')))
   if (blockers.length > 0) {
     return h('div', { className: 'dwb-wf-panel' }, line,
       h('p', { ...focusTarget, className: 'dwb-wf-kind' }, moveKindText(t, preview)),
@@ -431,7 +432,7 @@ export function MovePanel({ t, client, titleOf, move, busy, reveal, onRechoose, 
     lines.stays.length > 0 ? h('div', null, h('h4', { className: 'dwb-mv-head' }, t('move.stays')), list(lines.stays)) : null,
     ...lines.tips.map(text => h('p', { key: text, className: 'dwb-mv-tip' }, text)),
     h('p', { className: 'dwb-mv-tip' }, t('move.oldPaths')),
-    h('p', { className: 'dwb-mv-tip' }, t(terminal ? 'move.quitTip.terminal' : 'move.quitTip')),
+    h('p', { className: 'dwb-mv-tip' }, t(move.kind === 'manual' ? 'move.quitTip.manual' : manual ? 'move.quitTip.terminal' : 'move.quitTip')),
     buttons)
 }
 
@@ -471,7 +472,8 @@ function MoveUndoDialog({ t, client, titleOf, target, kind, reveal, close }) {
     if (!restarted && view.requestId !== undefined) void client.ack(view.requestId).catch(() => {}) // 已在这里显示过；记不下时下次打开再提示一遍
     if (live.current) setState({ phase: 'result', view })
   }
-  const terminal = (state.kind ?? kind) === 'terminal'
+  const mode = state.kind ?? kind
+  const undoBody = mode === 'manual' ? 'move.undoBody.manual' : mode === 'terminal' ? 'move.undoBody.terminal' : 'move.undoBody'
   const refusal = (check) => {
     if (check.reason !== 'changed-since-move') return t('move.undoRefused.gone')
     if (check.conflict) return t(`move.conflict.${check.conflict.code}`, check.conflict)
@@ -491,15 +493,15 @@ function MoveUndoDialog({ t, client, titleOf, target, kind, reveal, close }) {
     case 'confirm':
     case 'starting':
       body = h(Fragment, null,
-        h('p', null, t(terminal ? 'move.undoBody.terminal' : 'move.undoBody', { count: target.sessions })),
+        h('p', null, t(undoBody, { count: target.sessions })),
         state.keeps ? h('p', null, t('move.undoKeeps')) : null)
       buttons = [
         h(ui.Button, { key: 'cancel', variant: 'outline', disabled: state.phase === 'starting', onClick: close }, t('move.cancel')),
-        h(ui.Button, { key: 'go', variant: 'primary', disabled: state.phase === 'starting', onClick: () => { void confirm() } }, t(terminal ? 'move.undoConfirm.terminal' : 'move.undoConfirm')),
+        h(ui.Button, { key: 'go', variant: 'primary', disabled: state.phase === 'starting', onClick: () => { void confirm() } }, t(mode === 'manual' || mode === 'terminal' ? 'move.undoConfirm.terminal' : 'move.undoConfirm')),
       ]
       break
     case 'waiting':
-      body = h(Fragment, null, h('p', null, t(terminal ? 'move.undoBody.terminal' : 'move.undoBody', { count: target.sessions })),
+      body = h(Fragment, null, h('p', null, t(undoBody, { count: target.sessions })),
         h(MoveWait, { t, client, requestId: state.requestId, hostId: state.hostId, kind: state.kind ?? kind, action: 'undo', onResult: finished }))
       buttons = [h(ui.Button, { key: 'close', variant: 'outline', onClick: close }, t('move.close'))]
       break
@@ -543,7 +545,7 @@ function MoveRecoverDialog({ t, client, target, kind, reveal, close, requestIds 
   useEffect(() => {
     for (const id of requestIds ?? []) void client.ack(id).catch(() => {})
   }, [client, requestIds])
-  const terminal = (state.kind ?? kind) === 'terminal'
+  const mode = state.kind ?? kind
   const confirm = async () => {
     setState({ phase: 'starting' })
     try {
@@ -558,11 +560,12 @@ function MoveRecoverDialog({ t, client, target, kind, reveal, close, requestIds 
     if (!restarted && view.requestId !== undefined) void client.ack(view.requestId).catch(() => {}) // 已在这里显示过；记不下时下次打开再提示一遍
     if (live.current) setState({ phase: 'result', view })
   }
-  const text = t(terminal ? 'move.recoverBody.terminal' : 'move.recoverBody', { source: target.source.title, target: target.target.display })
+  const recoverBody = mode === 'manual' ? 'move.recoverBody.manual' : mode === 'terminal' ? 'move.recoverBody.terminal' : 'move.recoverBody'
+  const text = t(recoverBody, { source: target.source.title, target: target.target.display })
   let body = h('p', null, text)
   let buttons = [
     h(ui.Button, { key: 'later', variant: 'outline', disabled: state.phase === 'starting', onClick: close }, t('move.recoverLater')),
-    h(ui.Button, { key: 'go', variant: 'primary', disabled: state.phase === 'starting', onClick: () => { void confirm() } }, t(terminal ? 'move.recoverConfirm.terminal' : 'move.recoverConfirm')),
+    h(ui.Button, { key: 'go', variant: 'primary', disabled: state.phase === 'starting', onClick: () => { void confirm() } }, t(mode === 'manual' || mode === 'terminal' ? 'move.recoverConfirm.terminal' : 'move.recoverConfirm')),
   ]
   if (state.phase === 'waiting') {
     body = h(Fragment, null, body, h(MoveWait, { t, client, requestId: state.requestId, hostId: state.hostId, kind: state.kind ?? kind, action: 'recover', onResult: finished }))
@@ -606,7 +609,7 @@ function MoveToast({ t, client, view, reveal, onUndo, onDone }) {
   })
 }
 
-/** 迁移面板、确认框和记录那一行的样式。尺寸照样稿；颜色取 DSH 的深浅色变量，和工作区设置对话框（dwb-wf-）同一套。 */
+/** 迁移面板、确认框和记录那一行的样式。颜色取 DSH 的深浅色变量，和工作区设置对话框（dwb-wf-）同一套。 */
 const WORKSPACE_MOVE_STYLE = `
 .dwb-mv-head { margin: 0; font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-primary); }
 .dwb-mv-list { margin: 2px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; color: var(--dsw-alias-label-secondary); }

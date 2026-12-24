@@ -1,5 +1,5 @@
 /**
- * 新会话卡片（dsh-workbench/session-cards 的网页部分，feat#160；feat#365 改成和 DSH 文件卡同一个样子）：
+ * 新会话卡片（dsh-workbench/session-cards 的网页部分），样子和 DSH 文件卡相同：
  * 模型调 propose_session 后，这一轮末尾（conversation.chat.turnTail，收尾卡之前）出一张卡片。卡片 B 是提议；
  * 卡片 A（ask: true）问要不要另开会话。两种用同一个组件，只有这几处不同：
  * - 卡片 A 右上角是「不再询问」菜单，卡片 B 是「关闭」；卡片 A 还认 Esc（session-ask.js）。
@@ -20,8 +20,9 @@
  * 换成「查看会话」。卡片和决定都在投影 workbenchSessionCards 里，动作走宿主的
  * /api/dsh-workbench.session-cards.act。
  */
+import { defineFeature } from './features.js'
 import { ChoiceCard, ChoiceDesc, ChoiceFailure, ChoiceQuestion, mountChoiceStyle } from './choice.js'
-import { linksRequestReload, linksWatchOutcomes } from './session-links.js'
+import { linksRequestReload, linksWatchOutcomes, SESSION_LINKS_EN, SESSION_LINKS_INJECT, SESSION_LINKS_ZH } from './session-links.js'
 import { linksChildState } from './session-links-model.js'
 
 const SESSION_CARDS_INJECT = ['uiWorkspace', 'uiSession', 'remote.agentPresets']
@@ -269,8 +270,12 @@ const CARD_CONTEXT_TTL = 15_000
 
 /** 读这个会话的选项资料（当前会话的选项、上一次选的模型、能选的）。宿主答错误时抛出的错误带宿主的 error.code。 */
 function loadCardContext(app, sessionId, fresh = false) {
+  const now = Date.now()
+  for (const [id, context] of cardContexts) {
+    if (now - context.at >= CARD_CONTEXT_TTL) cardContexts.delete(id)
+  }
   const cached = cardContexts.get(sessionId)
-  if (!fresh && cached !== undefined && Date.now() - cached.at < CARD_CONTEXT_TTL) return cached.promise
+  if (!fresh && cached !== undefined) return cached.promise
   const promise = (async () => {
     const response = await fetch(`api/dsh-workbench.session-cards.context?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
     const body = await response.json()
@@ -284,7 +289,9 @@ function loadCardContext(app, sessionId, fresh = false) {
     }
     return { ...body.value, presetNames }
   })()
-  cardContexts.set(sessionId, { at: Date.now(), promise })
+  cardContexts.delete(sessionId)
+  if (cardContexts.size >= 50) cardContexts.delete(cardContexts.keys().next().value)
+  cardContexts.set(sessionId, { at: now, promise })
   promise.catch(() => { if (cardContexts.get(sessionId)?.promise === promise) cardContexts.delete(sessionId) })
   return promise
 }
@@ -293,6 +300,15 @@ function loadCardContext(app, sessionId, fresh = false) {
 function cardNamesOf(app, context) {
   const t = app.t
   const choices = context?.choices
+  const modelNames = new Map()
+  for (const item of choices?.models ?? []) {
+    const label = item.name ?? item.model
+    modelNames.set(label, (modelNames.get(label) ?? 0) + 1)
+  }
+  const modelLabel = item => {
+    const label = item.name ?? item.model
+    return modelNames.get(label) > 1 ? `${label} · ${item.providerName ?? item.provider}` : label
+  }
   return {
     workspace: id => {
       const workspace = choices?.workspaces.find(item => item.id === id)
@@ -303,7 +319,8 @@ function cardNamesOf(app, context) {
     worktree: () => t('scard.worktree.new'),
     // 内置预设的名字由 DSH 界面按 id 查词典（照 presetDisplayText），这里一样；自定义预设用它自己的名字。
     preset: id => (BUILTIN_PRESETS.includes(id) ? t(`scard.presetName.${id}`) : context?.presetNames?.[id] ?? choices?.presets.find(item => item.id === id)?.name ?? id),
-    model: model => choices?.models.find(item => item.provider === model.provider && item.model === model.model)?.name ?? model.model,
+    model: model => modelLabel(choices?.models.find(item => item.provider === model.provider && item.model === model.model) ?? model),
+    modelLabel,
     effort: (model, effort) => {
       const name = choices?.models.find(item => item.provider === model?.provider && item.model === model?.model)?.efforts?.find(item => item.id === effort)?.name ?? effort
       return `${t('scard.effort')} ${name}`
@@ -399,7 +416,7 @@ function SessionCardOptions({ app, context, options, onChange, onFullAccess, ack
     }),
     h(WorkbenchSelect, {
       label: t('scard.model'), value: options.model === undefined ? undefined : modelId(options.model), disabled,
-      options: choices.models.map(item => ({ id: modelId(item), label: item.name ?? item.model })),
+      options: choices.models.map(item => ({ id: modelId(item), label: names.modelLabel(item) })),
       onChange: (id) => {
         const next = choices.models.find(item => modelId(item) === id)
         if (next !== undefined) onChange({ model: { provider: next.provider, model: next.model }, reasoningEffort: fitEffort(options.reasoningEffort, next) })
@@ -569,7 +586,7 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
     },
     h('span', null, t('scard.options')),
     h(optionsOpen ? ui.IconChevronUpOutlineRegular : ui.IconChevronDownOutlineRegular, { size: 14 })),
-    onAnswer: ({ indexes }) => { void (indexes[0] === 0 ? requestStart() : act('here')) },
+    onAnswer: index => { void (index === 0 ? requestStart() : act('here')) },
   })
   const noteLine = note === undefined ? null : h('p', { className: 'dwb-wrapup-note', role: 'status' }, note)
   if (!pending) {
@@ -612,8 +629,8 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
       ? optionsOpen
         ? h(SessionCardOptions, { app, context, options, acknowledged, disabled: !idle, onChange: editOptions, onFullAccess: () => setConfirming({ why: 'select' }) })
         : h('p', { className: 'dwb-scard-summary' }, cardSummaryOf(options, names))
-      : ask ? null : h('p', { className: 'dwb-scard-summary' }, loadError === undefined ? t('scard.loading') : t('scard.loadFailed', { reason: loadError })),
-    loadError !== undefined && options === undefined && !ask ? h('button', {
+      : ask && loadError === undefined ? null : h('p', { className: 'dwb-scard-summary' }, loadError === undefined ? t('scard.loading') : t('scard.loadFailed', { reason: loadError })),
+    loadError !== undefined && options === undefined ? h('button', {
       type: 'button', className: 'dwb-ch-link', disabled: !idle,
       onClick: () => { setLoadError(undefined); setReadAttempt(n => n + 1) },
     }, t('choice.retry')) : null,
@@ -734,7 +751,7 @@ function applySessionCards(app) {
       { name: 'tool.call.toolview', key: 'propose_session' },
       (props) => h(SessionCardToolRow, { app, ...props }))),
     applySessionAsk(app),
-    // 关联会话（feat#367.3）：会话面板分栏、「来自」行、侧边栏标记和缩进，用这一行的父子记录。
+    // 关联会话：会话面板分栏、「来自」行、侧边栏标记和缩进，用这一行的父子记录。
     applySessionLinks(app),
   ]
   return () => {
@@ -742,3 +759,5 @@ function applySessionCards(app) {
     for (const dispose of disposers.reverse()) dispose()
   }
 }
+
+defineFeature('session-cards', { inject: [...SESSION_CARDS_INJECT, ...SESSION_LINKS_INJECT], zh: { ...SESSION_CARDS_ZH, ...SESSION_LINKS_ZH }, en: { ...SESSION_CARDS_EN, ...SESSION_LINKS_EN }, mount: applySessionCards })

@@ -11,7 +11,7 @@ import { M_PLAN_SITES } from './minimax-m-plan.js'
 
 /**
  * 火山方舟：三种都是 OpenAI Chat Completions，按 Agent Plan、Coding Plan、API 排。
- * 地址、获取 API 密钥的页面和模型名照方舟文档（2026-11-19 核对，docs/research/03-火山方舟.md）；两种套餐的地址没有模型列表接口，所以预先填 ark-code-latest。
+ * 地址、获取 API 密钥的页面和模型名照方舟文档（2026-11-19 核对）；两种套餐的地址没有模型列表接口，所以预先填 ark-code-latest。
  */
 const ARK_PRESETS = [
   { label: 'Agent Plan', name: '火山方舟 Agent Plan', nameEn: 'Volcengine Ark Agent Plan', route: 'ark-agent-plan', baseURL: 'https://ark.cn-beijing.volces.com/api/plan/v3', api: 'openai-completions',
@@ -59,7 +59,7 @@ export const FAMILIES = [
       { route: 'moonshotai', label: '国际', labelEn: 'International', tag: '国际', tagEn: 'International', domain: 'api.moonshot.ai' },
       { route: 'kimi-coding', label: 'Kimi Coding', tag: 'Kimi Coding', domain: 'api.kimi.com' },
     ] },
-  // M Plan 和按量计费用同一套 API 地址，只是密钥不同，所以订阅 Key 也填在这两条线路上；获取 API 密钥指向套餐详情页（feat#277）。
+  // M Plan 和按量计费用同一套 API 地址，只是密钥不同，所以订阅 Key 也填在这两条线路上；获取 API 密钥指向套餐详情页。
   { id: 'minimax', name: 'MiniMax', keywords: ['minimax', 'm plan', 'mplan', '稀宇'], category: 'domestic', color: '#d1475d', initials: 'M', variantLabel: '站点', variantLabelEn: 'Region',
     variantNote: 'M Plan 的 API 密钥（套餐详情页里的订阅 Key，以 sk-cp- 开头）也在这里填写。它与按量计费的 API 密钥不通用，每个站点只能填写其中一种。',
     variantNoteEn: 'Also enter M Plan API keys here (the Subscription Key on the plan details page, which starts with sk-cp-). They do not work interchangeably with pay-as-you-go API keys, and each region takes only one of the two.',
@@ -135,7 +135,7 @@ const BUILT_IN = {
 export const CATEGORIES = ['common', 'added', 'domestic', 'intl', 'aggregator', 'cloud', 'all']
 
 /**
- * 「常用」的条目和顺序（feat#190），「自定义模型 API」由页面放在最前面。字符串是条目的 ID；带 routes 的只列这几条线路，
+ * 「常用」的条目和顺序，「自定义模型 API」由页面放在最前面。字符串是条目的 ID；带 routes 的只列这几条线路，
  * 可以借别家的线路（Gemini 借 Vertex AI，Vertex AI 同时还在「云服务」里）。目录里没有的跳过。
  */
 export const COMMON = [
@@ -365,8 +365,10 @@ export function categoriesOf(entries) {
 export function entriesIn(entries, category) {
   if (category === 'all') return entries
   if (category === 'common') {
-    const byId = new Map(entries.map(entry => [entry.family.id, entry]))
-    const variants = entries.flatMap(entry => entry.variants)
+    // 自定义线路的 Provider ID 可能与产品 ID 同名，常用只从内置产品和预设选线路。
+    const products = entries.filter(entry => entry.kind !== 'custom' && entry.kind !== 'other')
+    const byId = new Map(products.map(entry => [entry.family.id, entry]))
+    const variants = products.flatMap(entry => entry.variants)
     return COMMON.flatMap((spec) => {
       const { id, routes } = typeof spec === 'string' ? { id: spec, routes: undefined } : spec
       const home = byId.get(id)

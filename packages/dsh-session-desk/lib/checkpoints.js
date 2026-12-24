@@ -12,17 +12,16 @@ import { createHash, randomUUID } from 'node:crypto'
 import { dirname, isAbsolute, join } from 'node:path'
 import { mkdir } from 'node:fs/promises'
 import { lstatSync, realpathSync, statSync } from 'node:fs'
-import { registerFeature } from './features.js'
 import { SESSION_ID_PATTERN, plainJsonResponse as json, workbenchDataDir } from './data-dir.js'
-import { createCheckpointsStore, recordPublished } from './checkpoints-store.js'
+import { createCheckpointsStore, movingSessions, recordPublished, storedSessionDirs } from './checkpoints-store.js'
 import {
   DAY_MS, eligibility, fullBy, legacyDirectories, parseCheckpointsConfig, readCheckpointsConfig, sessionExpired,
   writeCheckpointsConfig,
 } from './checkpoints-state.js'
 import {
-  canonicalPath, createGitRunner, diffNumstat, diffRaw, hasContentFilters, hasFilterAttributes,
+  canonicalPath, createGitRunner, diffNumstat, diffRaw, dirNotRemovable, hasFilterAttributes,
   hasLineEndingRewrites, ignoredPaths, indexFlags, isInside, isGitlink, locateWorkspace, planGit,
-  resolveGitExecutable, snapshotTree, treeComplete,
+  resolveGitExecutable, snapshotTree, treeComplete, withTemporaryObjects,
 } from './checkpoints-git.js'
 import {
   captureFile, clearStaged, describe, diskFile, gitFiles, gitTarget, identity, matches, planFilesRestore, previewFiles,
@@ -31,7 +30,7 @@ import {
 
 export const name = '@miint-sunny/dsh-workbench/checkpoints'
 
-/** preview 的文件列表最多列多少条（接口文档：files 最多 50 条，total 是全量）。 */
+/** preview 的文件列表最多列多少条（files 最多 50 条，total 是全量）。 */
 const PREVIEW_FILES_CAP = 50
 
 /** 一 MiB 的字节数。 */
@@ -80,7 +79,7 @@ const newerCheckpoint = (point, entries) => (point.latestSeq === undefined
   : latestSeqOf(entries) !== point.latestSeq)
 
 /**
- * 会话 ID 和轮次号的基本校验，出错给接口文档 bad-request 的 message。
+ * 会话 ID 和轮次号的基本校验，出错给 bad-request 的 message。
  * @param {string} sessionId 会话 ID。
  * @param {number} [turn] 轮次号。
  * @returns {string | undefined} 不合法时的原因；合法时 undefined。
@@ -106,7 +105,7 @@ async function keepDirsOf(root, cwd) {
 const notInRepo = cwd => json({ ok: false, reason: 'not-in-repo', cwd, message: `工作目录 ${cwd} 已不在 git 仓库中。` }, 409)
 
 const previewVersion = (...fields) => createHash('sha256').update(JSON.stringify(fields)).digest('hex')
-// 不同会话、不同服务实例也不能同时修改同一个规范根。
+// 跨会话和服务实例共用，同根或互相包含的目录不能同时写回。
 const writingRoots = new Set()
 const busy = () => json({ ok: false, reason: 'busy', message: '此目录正在恢复或撤销，请稍后重试。' }, 409)
 const unverifiedRoot = () => json({ ok: false, reason: 'root-unverified', message: '无法确认检查点的原目录，未更改文件。' }, 409)
@@ -152,16 +151,17 @@ const manifestOf = items => items.map(({ path, before, after }) => ({ path, befo
 const versionOf = ({ entry, directory }, manifest) =>
   previewVersion(directory, entry.seq, entry.root, entry.tree, manifest)
 
-async function prepareGit({ entry, git, workspace }, preview) {
+async function prepareGit({ entry, git, workspace: saved }, workspace, preview) {
   const now = await snapshotTree(git, workspace, undefined, true)
   const plan = await planGit(git, workspace, now, entry.tree)
-  const items = await gitFiles(git, workspace, plan)
+  // 目标正文只从保存时的对象库读取，当前树仅参与差异计算。
+  const items = await gitFiles(git, saved, plan)
   if (!preview) return { items, skipped: plan.skipped }
   const counts = new Map((await diffNumstat(git, workspace, now, entry.tree)).map(row => [row.path, row]))
   const notes = []
   if (plan.gitignoreChanged) notes.push('gitignore-changed')
   const paths = plan.raw.map(item => item.path)
-  if (await hasContentFilters(git, workspace, paths) || await hasLineEndingRewrites(git, workspace, paths)) {
+  if (await hasLineEndingRewrites(git, workspace, paths)) {
     notes.push('lfs-or-filters')
   }
   const files = [...items, ...plan.skipped].map(({ path, after, reason }) => {
@@ -214,7 +214,9 @@ function selectConfirmed(opened, plan, version, manifest) {
  * @param {{ processPath: (target: object) => string }} [options.fs] 把文件工具的目标换成进程路径（files 种类用）。
  * @param {{ get: (id: string) => { status?: string } | undefined }} options.agents 会话运行态。
  * @param {{ get: Function, host?: Function }} options.workingDirectory 宿主的实时工作目录。
- * @param {{ list: () => Promise<{ header: { id: string } }[]> }} [options.sessionPersistence] 持久会话清单（对账清理用）。
+ * @param {(session: object) => string | null | undefined} [options.presetForSession] 会话当前选用的预设。
+ * @param {{ list: Function, stat?: Function, root?: string, rootPath?: string }} [options.sessionPersistence] 持久会话清单与单项查询。
+ * @param {() => string[] | undefined} [options.archivedSessionIds] 当前工作区的归档会话。
  * @param {string} options.dataRoot 检查点根目录（`$DSH_HOME/dsh-workbench/checkpoints`）。
  * @param {string} [options.configDir] 配置目录；缺省是 dataRoot 的上一层（workbenchDataDir）。
  * @param {() => number} [options.clock] 时间戳，测试注入固定的。
@@ -269,7 +271,7 @@ export function createCheckpointsService(options) {
     chainTask(sessionId, task).catch(error => {
       logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点没存上：${String(error?.stack ?? error)}`)
     })
-  // 会话头：turn/start 时记下，list / restore 判断合格性用；会话释放时放掉。
+  // 轮次开始时记下会话头和实际选用的预设，供列表和恢复判断未存档原因。
   const headers = new Map()
   // 每个活动轮次按实际目录保留第一份快照和各自的文件捕获，切回时沿用。
   const turns = new Map()
@@ -280,7 +282,7 @@ export function createCheckpointsService(options) {
   // 宿主把同一会话的 set / ensure 串行化。与恢复锁互斥，避免 Git 子进程写入期间切换。
   const changing = new Set()
   // 占用大小只在检查点存完后算，缓存到下一次存：会话 ID → { bytes, gen }。gen 是这个会话存储目录的
-  // 变更序号：检查点存储以外的写入（预览快照写对象、恢复/撤销、捕获文件、写元信息）和存到一半
+  // 变更序号：检查点存储以外的写入（恢复/撤销、捕获文件、写元信息）和存到一半
   // 失败都让序号前进（storeChanged），记着的字节数随之作废、下次现算。
   const sizes = new Map()
   const generations = new Map()
@@ -305,7 +307,7 @@ export function createCheckpointsService(options) {
     }
   }
 
-  // get 读取已提交的目录。ensure 会在目录丢失时切回原项目，这里不能调用。
+  // 只读已提交的目录。只有放行工具前才能请求宿主自动切回原项目。
   const localCwd = session => {
     try {
       if (!session || workingDirectory.host?.(session) != null) return
@@ -334,8 +336,8 @@ export function createCheckpointsService(options) {
       const { cwd } = directory
       const config = configOf()
       const meta = await store.readMeta(sessionId)
-      // 大小只在写入后重算：这一轮先按缓存（重启后第一次现算一次；预览、恢复、写元信息之后作废）
-      // 判断，满了不再存新的，但要把 full 记进 meta（上限调小后 list 也要能答出已满）。
+      // 大小只在写入后重算。恢复、捕获文件或写元信息会使缓存失效。
+      // 超过上限后只更新 meta 的 full 标记，让列表反映调低后的上限。
       const gen = generations.get(sessionId) ?? 0
       const cached = sizes.get(sessionId)
       const size = cached?.gen === gen ? cached.bytes : await store.sizeBytes(sessionId)
@@ -373,7 +375,12 @@ export function createCheckpointsService(options) {
         root = workspace.root
         const binding = repositoryAt(workspace)
         if (!binding) return
+        if (state.released) return
         const tree = await snapshotTree(git, workspace)
+        if (state.released) {
+          storeChanged(sessionId)
+          return
+        }
         if (directoryAt(cwd)?.directoryId !== directory.directoryId ||
           JSON.stringify(repositoryAt(workspace)) !== JSON.stringify(binding)) return
         sameTree = lastTrees.get(sessionId) === tree
@@ -438,14 +445,26 @@ export function createCheckpointsService(options) {
     return state
   }
 
+  // 只保留已落地但写日志失败的增量。正常写盘期间，列表仍应显示本轮和更早的检查点。
+  const unsaved = new Map()
+  const incomplete = (id, item) => item.kind === 'files' && unsaved.size > 0 && [...unsaved].some(([entry, batch]) =>
+    batch.id === id && item.root === entry.root && item.turn <= entry.turn)
+  const appendFiles = async (id, entry, { captures, pendingCapture } = {}) => {
+    const previous = unsaved.get(entry)
+    const batch = captures ? { id, captures: { ...previous?.captures, ...captures } } : previous
+    if (!batch && !pendingCapture) return
+    storeChanged(id)
+    try {
+      await store.appendEntry(id, { ...entry, captures: batch?.captures ?? {}, pendingCapture })
+    } catch (error) {
+      if (batch) unsaved.set(entry, batch)
+      throw error
+    }
+    unsaved.delete(entry)
+  }
+
   /**
-   * files 种类：这一轮第一次碰到一个路径时捕获它改之前的内容，追加一条只带这个路径的
-   * 增量记录（读记录时同一轮的合起来：整张表每个文件抄一遍会翻倍增长）。
-   * 不是 files 种类的会话、工作目录外的路径不记。
-   * @param {string} sessionId 会话 ID。
-   * @param {string} path 文件工具要改的进程路径。
-   * @param {object} files 这一轮此目录的记录和捕获表。
-   * @returns {Promise<void>}
+   * 补丁预检也会发写入意图。先保存原件，待工具确认实际改动后才追加可恢复的增量。
    */
   const captureTarget = async (sessionId, path, files) => {
     if (!files) return
@@ -455,9 +474,26 @@ export function createCheckpointsService(options) {
     if (rel === undefined || captures[rel] !== undefined) return
     const capture = await captureFile(join(entry.root, rel), store.capturesDir(sessionId), configOf().maxFileMB * MIB)
     if (capture === undefined) return
-    captures[rel] = capture
-    storeChanged(sessionId)
-    await store.appendEntry(sessionId, { ...entry, captures: { [rel]: capture } })
+    await appendFiles(sessionId, entry, { pendingCapture: { [rel]: capture } })
+    return { rel, capture }
+  }
+
+  // 宿主同步派发逐项结果。移动可能只写成目标，不能以整批工具的成败代替每个路径的结果。
+  const onFsObserved = (target, observation, actor) => {
+    const mutation = mutations.get(actor)
+    const candidate = mutation?.pending.get(target.targetKey)
+    if (!candidate) return
+    mutation.pending.delete(target.targetKey)
+    const { rel, capture, event } = candidate
+    const { sessionId, state: { files } } = mutation
+    if (files.captures[rel] !== undefined) return
+    if (observation.kind === 'absent') {
+      // 移动源发编辑意图。编辑不存在的文件失败也会报告 absent。
+      if (capture.kind === 'absent' || !(event === 'fs/delete-intent' ||
+        (event === 'fs/edit-intent' && actor.name === 'apply_patch'))) return
+    } else if (observation.kind !== 'present' || observation.version === undefined || event === 'fs/delete-intent') return
+    files.captures[rel] = capture
+    return enqueue(sessionId, () => appendFiles(sessionId, files.entry, { captures: { [rel]: capture } }))
   }
 
   /**
@@ -469,6 +505,9 @@ export function createCheckpointsService(options) {
    */
   const onSessionEvent = (session, event) => {
     if (event.type === 'turn/end') {
+      for (const { files } of turns.get(session.id)?.directories.values() ?? []) {
+        if (files) enqueue(session.id, () => appendFiles(session.id, files.entry))
+      }
       turns.delete(session.id)
       return
     }
@@ -478,7 +517,9 @@ export function createCheckpointsService(options) {
       return
     }
     if (event.type !== 'turn/start') return
-    const header = session?.header
+    // 空白会话改选预设不会修改创建时的会话头。
+    const preset = options.presetForSession?.(session)
+    const header = preset === undefined ? session.header : { ...session.header, agentPreset: preset }
     headers.set(session.id, header)
     if (!eligibility(header, configOf()).eligible) {
       turns.delete(session.id)
@@ -494,7 +535,7 @@ export function createCheckpointsService(options) {
    * 存完，最多 waitSeconds 秒，超时放行并记一条日志。这个会话正在恢复/撤销时一直等到做完
    * （恢复锁，不受 waitSeconds 限制：恢复进行中放行写工具，恢复会把它写
    * 的覆盖掉）；必须 return next()。
-   * @param {{ agent?: { session?: { id: string } } }} exec 工具执行请求。
+   * @param {{ agent?: { session?: { id: string } }, signal?: AbortSignal, host?: object }} exec 工具执行请求。
    * @param {Function} next 链上下一个监听器。
    * @returns {Promise<*>} next() 的决定。
    */
@@ -503,10 +544,20 @@ export function createCheckpointsService(options) {
     if (sessionId !== undefined && headers.has(sessionId)) {
       const lock = restoreLocks.get(sessionId)
       if (lock !== undefined) await lock
+      // 工具内部才切回会漏掉第一笔写入。等宿主提交目录变化，再按新目录登记和等待。
+      const session = exec.agent.session
+      const cwd = exec.host == null && turns.get(sessionId)?.session === session && localCwd(session)
+      if (cwd && !directoryAt(cwd)) {
+        try {
+          await workingDirectory.ensure(exec.agent, exec.signal)
+        } catch {
+          // 原项目也不可用时，仍由工具处理目录错误。
+        }
+      }
       const active = turns.get(sessionId)
       const state = active && trackDirectory(active)
       // 已存为 Git 树的轮次无需再关联文件意图。
-      if (state?.pending || state?.files) mutations.set(exec, { sessionId, active, state })
+      if (state?.pending || state?.files) mutations.set(exec, { sessionId, active, state, pending: new Map() })
       // 队列已空时本轮检查点已落盘，直接放行，免去每次工具调用同步读配置与建/清定时器。
       const pending = queues.get(sessionId)
       if (pending !== undefined) {
@@ -518,7 +569,11 @@ export function createCheckpointsService(options) {
         })
         const late = await Promise.race([pending.then(() => false), timedOut])
         clearTimeout(timer)
-        if (late) logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点 ${waitSeconds} 秒内没存完，先放行工具执行`)
+        if (late) {
+          // 工具可以改到同仓其他目录。放行前还没取得的树不能再证明轮前状态。
+          for (const dir of active?.directories.values() ?? []) if (dir.pending) dir.released = true
+          logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点 ${waitSeconds} 秒内没存完，先放行工具执行`)
+        }
       }
     }
     return next()
@@ -533,14 +588,16 @@ export function createCheckpointsService(options) {
    * @param {object} target 文件工具的目标（FsTarget）。
    * @param {object | undefined} actor tools/pre-execute 收到的同一个 exec。
    * @param {Function} next 链上下一个监听器。
+   * @param {string} event 意图类型。
    * @returns {Promise<*>} next() 给的 intent。
    */
-  const onFsIntent = async (target, actor, next) => {
+  const onFsIntent = async (target, actor, next, event) => {
     const intent = await next()
     const mutation = mutations.get(actor)
-    if (!mutation || fs === undefined) return intent
+    if (!mutation || actor.host != null || fs === undefined || !target.targetKey) return intent
+    mutation.pending.delete(target.targetKey)
     const { sessionId, active, state } = mutation
-    if (turns.get(sessionId) !== active || (!state.files && !state.pending)) return intent
+    if (turns.get(sessionId) !== active || (!state.files && !state.pending) || state.missed?.has(target.targetKey)) return intent
     // 新工作树可能嵌在上一个目录中。只检查路径前缀会把迟到的意图记进上级目录。
     if (active.paths.get(localCwd(active.session)) !== state) return intent
     let path
@@ -553,6 +610,8 @@ export function createCheckpointsService(options) {
     }
     const waitSeconds = configOf().waitSeconds
     const deadline = clock() + waitSeconds * 1000
+    const miss = () => { (state.missed ??= new Set()).add(target.targetKey) }
+    let candidate
     let timer
     const timedOut = new Promise(resolve => {
       timer = setTimeout(() => resolve(true), waitSeconds * 1000)
@@ -561,15 +620,19 @@ export function createCheckpointsService(options) {
     const late = await Promise.race([
       chainTask(sessionId, async () => {
         if (clock() > deadline) {
+          miss()
           logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的捕获没赶上（排队的检查点超过 ${waitSeconds} 秒），没记这一条`)
           return
         }
-        await captureTarget(sessionId, path, state.files)
+        candidate = await captureTarget(sessionId, path, state.files)
       }).then(() => false),
       timedOut,
     ])
     clearTimeout(timer)
-    if (late) logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的捕获 ${waitSeconds} 秒内没排上，先放行文件工具`)
+    if (late) {
+      miss()
+      logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的捕获 ${waitSeconds} 秒内没排上，先放行文件工具`)
+    } else if (candidate) mutation.pending.set(target.targetKey, { ...candidate, event })
     return intent
   }
 
@@ -586,13 +649,15 @@ export function createCheckpointsService(options) {
   const list = async sessionId => {
     const problem = badCoordinate(sessionId)
     if (problem !== undefined) return json({ ok: false, reason: 'bad-request', message: problem }, 400)
+    // 无工具调用的轮次可能先结束。等已排队的存档结算再答复这一次列表刷新。
+    if (!turns.has(sessionId)) await queues.get(sessionId)
     const meta = await store.readMeta(sessionId)
     let invalid = false
     const cannotVerify = () => { invalid = true }
     const entries = await store.readEntries(sessionId, cannotVerify, cannotVerify)
     const header = headers.get(sessionId)
-    // 会话活着按它的头判断；重启后没头但有 meta（存过检查点）也当合格，否则答不合格。
-    const eligible = header !== undefined ? eligibility(header, configOf()).eligible : meta !== undefined
+    // 后来排除预设只停止新存档，旧检查点和撤销点仍可用。
+    const eligible = meta !== undefined || (header !== undefined && eligibility(header, configOf()).eligible)
     const restorePoint = await store.readRestore(sessionId)
     const stale = restorePoint !== undefined && (invalid || !restorePoint.root || newerCheckpoint(restorePoint, entries))
     const undo = restorePoint !== undefined && !stale ? { time: restorePoint.time, turn: restorePoint.turn, undoId: restorePoint.undoId } : null
@@ -600,7 +665,7 @@ export function createCheckpointsService(options) {
       ok: true,
       eligible,
       full: meta?.full === true,
-      entries: entries.map(({ turn, seq, time, kind, cwd }) => ({ turn, seq, time, kind, cwd })),
+      entries: entries.filter(item => !incomplete(sessionId, item)).map(({ turn, seq, time, kind, cwd }) => ({ turn, seq, time, kind, cwd })),
       undo,
     })
   }
@@ -612,9 +677,12 @@ export function createCheckpointsService(options) {
     const currentPath = localCwd(session)
     const current = directoryAt(currentPath)
     const history = legacyDirectories(session)
+    // 迁移会改写会话头。旧 Git 点只记仓库根，同仓不同工作目录要用旧元数据交叉核实。
+    const legacyMeta = entries.some(item => item.legacy) ? await store.readMeta(id, true) : undefined
     const savedCwd = item => {
       if (item.cwd !== undefined) return item.directoryId ? item.cwd : undefined
       if (!item.legacy || item.directoryId !== undefined || !history) return
+      if (legacyMeta ? legacyMeta.cwd !== history.original : item.kind === 'git' || item.tree) return
       if (undo) {
         if (!history.unchanged || !entries.some(e => e.legacy && e.turn === item.turn && e.root === item.root
           && e.cwd === undefined && history.turns.get(e.seq) === e.turn)) return
@@ -695,6 +763,7 @@ export function createCheckpointsService(options) {
     const opened = await openDirectory(id, candidates, entries, requestedCwd)
     if (opened.response) return opened
     const { entry, directory, savedCwd } = opened
+    if (incomplete(id, entry)) return { response: json({ ok: false, reason: 'failed', errorCode: 'backup-incomplete' }, 409) }
     if (entry.kind === 'files') {
       const related = entries.filter(item => item.kind === 'files' && item.turn >= turn && item.root === entry.root)
       if (related.some(item => savedCwd(item) !== directory.cwd ||
@@ -703,18 +772,23 @@ export function createCheckpointsService(options) {
       opened.targets = restoreTargets(related, turn)
     } else if (!await treeComplete(opened.git, opened.workspace, entry.tree)) {
       return { response: json({ ok: false, reason: 'expired', message: '检查点内容已被清理。' }, 410) }
+    } else if (await hasFilterAttributes(opened.git, opened.workspace, undefined, entry.tree)) {
+      // 旧 Git 点保存后可能切换了分支。预览和确认都要在 git add 前检查，逐项撤销不需要新建树。
+      return { response: json({ ok: false, reason: 'content-filter', message: '仓库使用内容过滤器，无法从此检查点恢复文件。' }, 409) }
     }
     return opened
   }
 
-  const prepare = (opened, preview) => opened.git ? prepareGit(opened, preview) : prepareFiles(opened, preview)
+  const prepare = (opened, preview) => opened.git
+    ? withTemporaryObjects(opened.workspace, workspace => prepareGit(opened, workspace, preview))
+    : prepareFiles(opened, preview)
   const preview = async (sessionId, turn) => {
     const problem = badCoordinate(sessionId, turn)
     if (problem) return json({ ok: false, reason: 'bad-request', message: problem }, 400)
+    if (!turns.has(sessionId)) await queues.get(sessionId)
     const opened = await openForRestore(sessionId, turn)
     if (opened.response) return opened.response
-    if (opened.git) storeChanged(sessionId)
-    const { items, files, notes } = await prepare(opened, true).finally(() => { if (opened.git) storeChanged(sessionId) })
+    const { items, files, notes } = await prepare(opened, true)
     const conflict = opened.check()
     if (conflict) return conflict
     const manifest = manifestOf(items)
@@ -768,7 +842,9 @@ export function createCheckpointsService(options) {
   const withRoot = async (opened, work) => {
     if (opened.response) return opened.response
     const root = opened.entry.root
-    if (writingRoots.has(root)) return busy()
+    for (const other of writingRoots) {
+      if (isInside(other, root) || isInside(root, other)) return busy()
+    }
     writingRoots.add(root)
     try { return await work() } finally { writingRoots.delete(root) }
   }
@@ -780,13 +856,37 @@ export function createCheckpointsService(options) {
     if (previous?.interrupted && previous.kind === entry.kind && previous.root === entry.root
       && Object.keys(directory).every(key => previous[key] === directory[key]) && !newerCheckpoint(previous, entries)) {
       await settlePending(opened, previous)
+      const created = new Set(), masked = new Set()
       for (const [path, before] of Object.entries(previous.captures)) {
         const expected = previous.afterCaptures[path]
         const current = await diskFile(entry.root, path, maxBytes).catch(() => undefined)
-        if (current && (current.kind === 'nested-repo' || matches(describe(current), expected))) {
+        const same = current && matches(describe(current), expected)
+        if (same && before.kind === 'absent' && expected.kind !== 'absent') created.add(path)
+        if (expected?.kind === 'absent' && (!current || current.kind === 'directory')) masked.add(path)
+        if (same || current?.kind === 'nested-repo') {
           captures[path] = before
           afterCaptures[path] = expected
         }
+      }
+      // 互换后，已删的子路径被父文件挡住，或已删的父文件变成了目录。
+      // 必须由同批收据中仍匹配的另一侧证明，不能仅凭现在的路径类型推断。
+      const directories = new Set()
+      for (const path of Object.keys(previous.captures)) {
+        for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1)) {
+          const parent = path.slice(0, i)
+          if (!Object.hasOwn(previous.captures, parent)) continue
+          const removedParent = previous.afterCaptures[parent]?.kind === 'absent'
+          const removed = removedParent ? parent : path
+          if (previous.afterCaptures[removed]?.kind !== 'absent' || !created.has(removedParent ? path : parent)) return
+          if (removedParent) directories.add(parent)
+          captures[removed] = previous.captures[removed]
+          afterCaptures[removed] = previous.afterCaptures[removed]
+          masked.delete(removed)
+        }
+      }
+      if (masked.size) return
+      for (const path of directories) {
+        if (await dirNotRemovable(join(entry.root, path), created, path)) return
       }
     }
     return { captures, afterCaptures }
@@ -811,10 +911,12 @@ export function createCheckpointsService(options) {
     const changed = [], failures = [...(plan.conflicts ?? [])]
     const skipped = plan.skipped ?? []
     const operation = undo ? 'undo' : 'restore'
+    const backups = undo ? previous : await retained(opened, previous)
+    if (!backups) return previewChanged()
     const point = {
       time: clock(), turn: entry.turn, seq: entry.seq, kind, root, ...directory,
       latestSeq: latestSeqOf(entries), undoId: undo ? previous.undoId : randomUUID(),
-      ...(undo ? { captures: previous.captures, afterCaptures: previous.afterCaptures } : await retained(opened, previous)),
+      captures: backups.captures, afterCaptures: backups.afterCaptures,
       interrupted: operation,
     }
     if (!undo && opened.git) {
@@ -842,6 +944,13 @@ export function createCheckpointsService(options) {
     }
     for (const [index, item] of plan.items.entries()) {
       const { path } = item
+      // 文件与目录互换时，预览要求先删掉的路径即使被人移走了，也不能补写依赖它的路径。
+      const blocksWrite = ({ path: other }) => typeof other === 'string' &&
+        (path.startsWith(other + '/') || other.startsWith(path + '/'))
+      if (item.after.kind !== 'absent' && (failures.some(blocksWrite) || skipped.some(blocksWrite))) {
+        failures.push({ path, reason: undo ? 'changed-since-restore' : 'changed-since-preview' })
+        continue
+      }
       try {
         checkScope()
         if (!started) {
@@ -975,6 +1084,8 @@ export function createCheckpointsService(options) {
           items = Object.entries(point.captures).map(([path, after]) => ({ path, before: point.afterCaptures[path], after }))
         }
         if (items.some(item => !item.before || item.before.kind === 'unknown')) return staleUndo()
+        // 多次恢复之间曾短暂出现的文件，两端都不存在，不需要撤销它。
+        items = items.filter(({ before, after }) => before.kind !== 'absent' || after.kind !== 'absent')
         // 文件和目录互换时先删后建。撤销的候选项只能来自逐文件收据。
         items.sort((a, b) => Number(b.after.kind === 'absent') - Number(a.after.kind === 'absent'))
         const skipped = []
@@ -1004,7 +1115,7 @@ export function createCheckpointsService(options) {
     })
   }
 
-  /** config 路由的处理：GET 读、POST 校验后写，回答 `{ ok, config }`（照接口文档）。 */
+  /** config 路由的处理：GET 读、POST 校验后写，回答 `{ ok, config }`。 */
   const configFetch = async request => {
     if (request.method === 'GET') return json({ ok: true, config: readCheckpointsConfig(configDir) })
     let body
@@ -1041,10 +1152,31 @@ export function createCheckpointsService(options) {
     return json({ ok: true, config })
   }
 
+  const currentArchive = () => {
+    try {
+      const ids = options.archivedSessionIds?.()
+      if (Array.isArray(ids)) return ids
+    } catch { /* 工作区尚未就绪，保留原计时，不据此删除。 */ }
+  }
+  const reconcileArchive = (archived, sessions, ids) => {
+    const current = new Set(ids)
+    for (const id of sessions) if (current.has(id)) archived[id] ??= clock()
+    for (const id of Object.keys(archived)) if (!current.has(id)) delete archived[id]
+  }
+
+  // 两份日志都不存在时才允许仅凭目录时间清空残留目录。读失败或坏行可能掩盖新记录。
+  const expiredAt = async (id, now, keepDays) => {
+    let complete = true
+    const entries = await store.readEntries(id, () => { complete = false }, error => {
+      if (error.code !== 'ENOENT') complete = false
+    })
+    return complete && sessionExpired(entries, now, keepDays, await store.sessionMtime(id))
+  }
+
   /**
-   * 清理：启动时一次，之后每天一次（照 lib/review/index.js 的做法）。①检查点都超过
+   * 启动时和每天清理一次。①检查点都超过
    * keepDays 的会话目录整个删（「列表是空的」不算过期，按目录修改时间判）；
-   * ②归档满 keepDays 天的再删（归档时间由 domain/changed 记在 archived.json）；③对账
+   * ②核对当前归档集合后，清理持续归档满 keepDays 天的会话；③对账
    * sessionPersistence，会话不在了的目录删。删一个会话的目录要走这个会话自己的写队列，
    * 到队头再核一遍——不然清理撞上正在存的检查点（第一次快照 jsonl 还没落盘）会把目录
    * 连着新检查点一起删掉。占用上限不在这里管（存的时候置 full）。
@@ -1054,25 +1186,34 @@ export function createCheckpointsService(options) {
     const config = configOf()
     const now = clock()
     const sessions = await store.listSessionIds()
-    const archived = await store.readArchived()
+    const keep = await store.readArchived()
     const live = sessionPersistence === undefined ? null : new Set((await sessionPersistence.list()).map(item => item.header.id))
-    const keep = { ...archived }
+    const moving = await movingSessions(configDir)
+    const active = id => agents.get(id)?.session || turns.has(id) || restoreLocks.has(id)
+    let stored
+    const ids = currentArchive()
+    if (ids) reconcileArchive(keep, sessions, ids)
     for (const sessionId of sessions) {
-      const entries = await store.readEntries(sessionId)
-      const expired = sessionExpired(entries, now, config.keepDays, await store.sessionMtime(sessionId))
-      const archivedOld = keep[sessionId] !== undefined && now - keep[sessionId] >= config.keepDays * DAY_MS
-      const gone = live !== null && !live.has(sessionId)
-      if (!expired && !archivedOld && !gone) continue
-      // 到这个会话的写队列队头再删：正在存的检查点排在删除前面，删的时候按最新状态
-      // 重新核一遍，不误删（gone 的不用核，会话已经不在了）。
+      if (moving.has(sessionId) || active(sessionId)) continue
+      const expired = await expiredAt(sessionId, now, config.keepDays)
+      const archivedOld = ids && keep[sessionId] !== undefined && now - keep[sessionId] >= config.keepDays * DAY_MS
+      const missing = live !== null && !live.has(sessionId) && typeof sessionPersistence.stat === 'function'
+      if (!expired && !archivedOld && !missing) continue
       await chainTask(sessionId, async () => {
-        const stillExpired = sessionExpired(await store.readEntries(sessionId), clock(), config.keepDays, await store.sessionMtime(sessionId))
-        if (gone || stillExpired || archivedOld) {
-          await store.removeSession(sessionId)
-          delete keep[sessionId]
-          storeChanged(sessionId)
-          lastTrees.delete(sessionId)
+        const stillExpired = expired && await expiredAt(sessionId, clock(), config.keepDays)
+        if (!stillExpired && !(archivedOld && currentArchive()?.includes(sessionId))) {
+          if (!missing || await sessionPersistence.stat(sessionId) !== undefined) return
+          // SQLite 仍会查旧 JSONL。只有旧根允许不存在，扫描中断时保留整批检查点。
+          const root = sessionPersistence.root || sessionPersistence.rootPath || join(configDir, '..', 'sessions')
+          stored ??= storedSessionDirs(root, !sessionPersistence.root).catch(() => undefined)
+          const dirs = await stored
+          if (!dirs || dirs.has(sessionId)) return
         }
+        if (active(sessionId)) return
+        await store.removeSession(sessionId)
+        delete keep[sessionId]
+        storeChanged(sessionId)
+        lastTrees.delete(sessionId)
       }).catch(error => {
         logger.warn?.(`dsh-workbench/checkpoints: 清 ${sessionId} 没删成：${String(error?.stack ?? error)}`)
       })
@@ -1081,26 +1222,23 @@ export function createCheckpointsService(options) {
   })
 
   /**
-   * domain/changed 钩子：归档、取消归档都从 workspace 域的全局记录看（G 调研 Q4），记下
+   * domain/changed 钩子：归档、取消归档都从 workspace 域的全局记录看，记下
    * 每个会话被归档的时间，满 keepDays 天的由清理删。
    * @param {{ domain?: string, table?: string, operation?: string, value?: { archivedSessionIds?: string[] } }} change 域变化。
    * @returns {void | Promise<void>} workspace 全局归档列表的写入完成时兑现，其余变化直接返回。
    */
   const onDomainChanged = change => {
     if (change?.domain !== 'workspace' || change?.table !== '' || change?.operation !== 'put') return
-    const ids = change.value?.archivedSessionIds
+    return syncArchive(change.value?.archivedSessionIds)
+  }
+
+  const syncArchive = ids => {
     if (!Array.isArray(ids)) return
     return queueArchive(async () => {
       try {
         const sessions = await store.listSessionIds()
         const archived = await store.readArchived()
-        for (const id of sessions) {
-          if (ids.includes(id) && archived[id] === undefined) archived[id] = clock()
-        }
-        // 取消归档的把时间记号去掉（下次再归档重新起算）。
-        for (const id of Object.keys(archived)) {
-          if (!ids.includes(id)) delete archived[id]
-        }
+        reconcileArchive(archived, sessions, ids)
         await store.writeArchived(archived)
       } catch (error) {
         logger.warn?.(`dsh-workbench/checkpoints: 记归档时间没成：${String(error?.stack ?? error)}`)
@@ -1125,8 +1263,9 @@ export function createCheckpointsService(options) {
 
   return {
     list, preview, restore, undo, configFetch,
-    onSessionEvent, onPreExecute, onFsIntent, onSessionDisposed, onDomainChanged, onDirectoryAccess,
-    cleanup, dispose,
+    onSessionEvent, onPreExecute, onFsIntent, onFsObserved, onToolResult: exec => { mutations.delete(exec) },
+    onSessionDisposed, onDomainChanged, onDirectoryAccess,
+    syncArchive: () => syncArchive(currentArchive()), cleanup, dispose,
   }
 }
 
@@ -1201,7 +1340,9 @@ export function applyCheckpoints(ctx) {
       fs: scope.fs,
       agents: scope.agents,
       workingDirectory: scope.workingDirectory,
+      presetForSession: session => scope.get('agentPresets')?.presetForSession(session),
       sessionPersistence: scope.sessionPersistence,
+      archivedSessionIds: () => scope.get('workspaceRegistry')?.archivedSessionIds,
       dataRoot: join(workbenchDataDir(process.env), 'checkpoints'),
       logger: scope.logger,
     })
@@ -1209,9 +1350,15 @@ export function applyCheckpoints(ctx) {
     scope.on('working-directory/access', service.onDirectoryAccess)
     scope.on('tools/pre-execute', service.onPreExecute)
     // 放到最外层（prepend）：先 await next() 拿放行的 intent，再在改文件之前捕获。
-    for (const event of FS_INTENTS) scope.on(event, service.onFsIntent, { prepend: true })
+    for (const event of FS_INTENTS) {
+      scope.on(event, (target, actor, next) => service.onFsIntent(target, actor, next, event), { prepend: true })
+    }
+    scope.on('fs/observed', (target, observation, actor) => { void service.onFsObserved(target, observation, actor) })
+    scope.on('tools/result', service.onToolResult)
     scope.on('session/disposed', session => service.onSessionDisposed(session?.id))
     scope.on('domain/changed', service.onDomainChanged)
+    // 登记表可能比检查点行晚就绪，先记下当时的集合，再按通知顺序对账。
+    scope.inject(['workspaceRegistry'], () => service.syncArchive())
     scope.effect(() => () => service.dispose(), '@miint-sunny/dsh-workbench/checkpoints: release memory state')
     // 行启动时清一次，之后每天一次；清理尽力而为，失败不影响别的。
     const prune = () => {
@@ -1233,6 +1380,5 @@ export function applyCheckpoints(ctx) {
  * @param {import('@deepseek-ai/cordis').Context} ctx 插件上下文。
  */
 export function apply(ctx) {
-  ctx.effect(() => registerFeature('checkpoints'), '@miint-sunny/dsh-workbench/checkpoints: feature registration')
   applyCheckpoints(ctx)
 }

@@ -1,4 +1,4 @@
-/** 模型设置的「检查连接」（从 dsh-model-settings 的 test/check.test.mjs 搬来，feat#217）：失败归类、推理档位、请求体校验和一次检查。 */
+/** 模型设置的「检查连接」：失败归类、推理档位、请求体校验和一次检查。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { checkRequestOf, cheapestEffort, classifyFailure, innerMessage, runCheck, statusFromText } from '../lib/model-settings/check.js'
@@ -70,7 +70,7 @@ test('流结束带错误时按错误归类', async () => {
   assert.deepEqual(await runCheck(llm, { createUserMessage: m => m, BlockAssembler }, { provider: 'p', model: 'm' }), { ok: false, reason: 'auth', status: 401 })
 })
 
-test('FW2-17 流结束缺终态不算成功，正常的长度限制算成功', async () => {
+test('流结束缺终态不算成功，正常的长度限制算成功', async () => {
   for (const kind of [undefined, 'stop', 'length']) {
     const llm = { async prepareCall() { return { async *stream() {} } } }
     class BlockAssembler { get finish() { return kind ? { kind } : undefined } }
@@ -79,7 +79,7 @@ test('FW2-17 流结束缺终态不算成功，正常的长度限制算成功', a
   }
 })
 
-test('FW2-20 逆序档位也取最便宜的已声明值', () => {
+test('逆序档位也取最便宜的已声明值', () => {
   for (const efforts of [['max', 'high', 'low'], [{ id: 'high' }, { id: 'low' }]]) {
     assert.deepEqual(cheapestEffort({ reasoning: { efforts } }), { reasoningEffort: 'low' })
   }

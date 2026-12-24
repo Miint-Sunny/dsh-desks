@@ -3,7 +3,7 @@ import { createCheckpointsStore } from '../lib/checkpoints-store.js'
  * 检查点的路由和整条链路（lib/checkpoints.js 的 createCheckpointsService + 路由注册）：
  * 真 git 临时仓库里 turn/start 存档 → 改文件 → preview 列差异 → restore 恢复 → undo 撤销，
  * 每一步前后的树对得上；list / config、bad-request、no-checkpoint、not-eligible、
- * running、busy、expired（gc 之后）各按接口文档的状态码答。
+ * running、busy、expired（gc 之后）各答各的状态码。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -255,6 +255,34 @@ test('routes：list 按头判合格性（预设被排除、没有工作目录）
   }
 })
 
+test('后来排除预设只停止新存档，旧检查点和撤销入口在释放会话前后都可用', async t => {
+  const scene = await serviceScenario()
+  const { service, repo, routes } = scene
+  t.after(async () => { await service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const { checkpointsEntryView } = await import('../src/client/checkpoints.js')
+  const session = { id: 's1', header: { cwd: repo, agentPreset: 'coding' } }
+  await write(join(repo, 'a'), 'before')
+  await startTurn(service, session.id, 1, repo, session.header)
+  await service.onPreExecute({ agent: { session } }, () => true)
+  await write(join(repo, 'a'), 'after')
+  service.onSessionEvent(session, { type: 'turn/end', seq: 11, data: { turn: 1, reason: { kind: 'completed' } } })
+  const restored = await (await service.restore(session.id, 1)).json()
+  assert.ok(restored.undoId)
+  const config = routes.get('/api/dsh-workbench.checkpoints.config')
+  const { config: base } = await (await config.fetch(new Request('http://dsh/api'))).json()
+  assert.equal((await post(config, { base, config: { ...base, skipPresets: ['coding'] } })).status, 200)
+  await startTurn(service, session.id, 2, repo, session.header)
+  await service.onPreExecute({ agent: { session } }, () => true)
+  service.onSessionEvent(session, { type: 'turn/end', seq: 21, data: { turn: 2, reason: { kind: 'completed' } } })
+  for (const released of [false, true]) {
+    if (released) service.onSessionDisposed(session.id)
+    const value = await (await service.list(session.id)).json()
+    assert.deepEqual(value.entries.map(entry => entry.turn), [1])
+    assert.equal(value.undo?.undoId, restored.undoId)
+    assert.equal(checkpointsEntryView({ value }, { turn: 1, seq: 10, running: false }).ok, true)
+  }
+})
+
 test('routes：config 读写（GET 默认、POST 校验保存、坏体 400）', async () => {
   const scene = await serviceScenario()
   try {
@@ -286,7 +314,7 @@ test('routes：config 读写（GET 默认、POST 校验保存、坏体 400）', 
   }
 })
 
-test('chore#106 routes：处理函数抛错时答 500 failed 加错误码，原始报错只进日志', async () => {
+test('routes：处理函数抛错时答 500 failed 加错误码，原始报错只进日志', async () => {
   const routes = new Map()
   const scope = {
     effect: fn => { const dispose = fn(); return () => dispose() },
@@ -326,7 +354,7 @@ test('预览后 Git 工作区变化不覆盖，重新预览后可恢复', async 
   assert.equal(await readFile(file, 'utf8'), '0')
 })
 
-test('FW3-11 两页分别保存保留天数和文件上限，冲突时不覆盖', async t => {
+test('两页分别保存保留天数和文件上限，冲突时不覆盖', async t => {
   const s = await serviceScenario()
   t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
   const route = s.routes.get('/api/dsh-workbench.checkpoints.config')
@@ -341,7 +369,7 @@ test('FW3-11 两页分别保存保留天数和文件上限，冲突时不覆盖'
   assert.equal((await b.write({ ...second, keepDays: 5 }, second)).ok, false)
 })
 
-test('FW1-2 原工作目录变成独立仓库后不回放父仓库的树', async t => {
+test('原工作目录变成独立仓库后不回放父仓库的树', async t => {
   const s = await serviceScenario()
   t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
   const { mkdir } = await import('node:fs/promises')
@@ -366,7 +394,7 @@ test('FW1-2 原工作目录变成独立仓库后不回放父仓库的树', async
   assert.equal((await s.service.preview('s1', 2)).status, 200)
 })
 
-test('FW3-2 补 Git 旧请求漏传版本不能覆盖预览后新改动的第二个文件', async t => {
+test('Git 旧请求漏传版本不能覆盖预览后新改动的第二个文件', async t => {
   const s = await serviceScenario()
   t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
   const a = join(s.repo, 'a'), b = join(s.repo, 'b')
@@ -386,7 +414,7 @@ test('FW3-2 补 Git 旧请求漏传版本不能覆盖预览后新改动的第二
   }
 })
 
-test('FW1-2 补 缺根目录的旧树不借用子仓库下一轮的元信息', async t => {
+test('缺根目录的旧树不借用子仓库下一轮的元信息', async t => {
   const s = await serviceScenario()
   t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
   const { mkdir } = await import('node:fs/promises')
@@ -413,7 +441,7 @@ test('FW1-2 补 缺根目录的旧树不借用子仓库下一轮的元信息', a
   assert.equal((await s.service.preview('s1', 2)).status, 200)
 })
 
-test('FW1-2 补 无法确认归属的旧撤销树不能使用会话元信息补根', async t => {
+test('无法确认归属的旧撤销树不能使用会话元信息补根', async t => {
   const s = await serviceScenario()
   t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
   const file = join(s.repo, 'a')

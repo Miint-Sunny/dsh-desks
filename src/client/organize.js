@@ -1,5 +1,5 @@
 /**
- * 会话整理（dsh-workbench/organize 的网页部分，计划第 9 项，样稿「会话整理」A–D）：
+ * 会话整理（dsh-workbench/organize 的网页部分）：
  * 给会话打颜色标签、标为未读，侧边栏多一个「会话」页（按日期或标签分组、筛选、批量打
  * 标签、改标签名字）。数据存宿主（organize.json，路由 /api/dsh-workbench.organize），
  * 这里是缓存加订阅：写走 POST 用回答更新；窗口重新获得焦点、连接重置时重读一次。
@@ -19,13 +19,14 @@
  * 共用同一个作用域，所以本模块的顶层名字都带 Organize/ORGANIZE 标记，不能和别的模块
  * 重名（test/client-bundle.test.mjs 查这一条）。
  */
-import { listedSessions, mainViewSessionId, mountWindowFocusReload, sessionStatusKey, sessionWorkspaceName } from './features.js'
+import { PACKAGE_NAME } from './package.js'
+import { listedSessions, mainViewSessionId, mountWindowFocusReload, sessionStatusKey, sessionWorkspaceName, defineFeature } from './features.js'
 import { ORGANIZE_DEFAULT_NAMES, ORGANIZE_LABEL_IDS, defaultOrganizeState } from '../../lib/organize-defaults.js'
 import { mountModuleStyle } from './style.js'
 import { createOrganizeStatusStore } from './organize-unread.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）；名字都在 0.2.2-rc.1 上验证过存在。 */
-const ORGANIZE_INJECT = ['contextMenus', 'layout', 'uiWorkspace', 'shortcuts', 'workspaces', 'remoteAccess']
+const ORGANIZE_INJECT = ['contextMenus', 'layout', 'uiWorkspace', 'shortcuts', 'workspaces', 'remoteAccess', 'conversation']
 
 /** 本功能的中文界面文字；键以 `organize.` 开头。有 DSH 叫法的照 DSH 写（搜索会话、
  * 未分组、取消全选、无匹配会话、取消筛选、全选、完成、全部），DSH 没有的
@@ -89,6 +90,7 @@ const ORGANIZE_ZH = {
   'organize.label.green': '绿色',
   'organize.label.blue': '蓝色',
   'organize.label.purple': '紫色',
+  'organize.error.unread': '未能切换已读状态，请稍后重试',
   'organize.error.storage': '无法读取或保存整理设置。',
   'organize.error.batch': '一次最多设置 200 个会话。',
   'organize.error.sessions': '整理记录的会话数超过上限（5000 个）。',
@@ -155,6 +157,7 @@ const ORGANIZE_EN = {
   'organize.label.green': 'Green',
   'organize.label.blue': 'Blue',
   'organize.label.purple': 'Purple',
+  'organize.error.unread': 'Could not change the read status. Try again later.',
   'organize.error.storage': 'Could not read or save organizer settings.',
   'organize.error.batch': 'You can update up to 200 sessions at a time.',
   'organize.error.sessions': 'The organizer can track up to 5000 sessions.',
@@ -231,6 +234,17 @@ export function organizeStateOk(value) {
     && Array.isArray(value.unread)
 }
 
+// 在下一次宿主补读到达前，只展示与当前轮次和提议投影仍相符的状态。
+function organizeCurrentStatus(status, official, entry, list) {
+  if (!status || (official?.running ?? entry?.running)) return undefined
+  if (!status.proposalId) return status
+  const cards = list?.projectionsBySession?.[entry?.id]?.values?.workbenchSessionCards?.cards
+  const card = cards?.find(item => item.id === status.proposalId)
+  if (!card || card.state === 'pending') return status
+  const { waiting, ...rest } = status
+  return rest
+}
+
 /**
  * 会话条目并上标签和未读（之后分组、筛选、画点都只看行对象）。
  * @param {object[]} entries listedSessions 的结果。
@@ -240,8 +254,8 @@ export function organizeStateOk(value) {
 export function organizeRows(entries, state, officialStatus, statusState, sessionList) {
   const assignments = state?.assignments ?? {}
   return entries.map(entry => {
-    const status = statusState?.[entry.id] ?? {}
     const official = officialStatus?.get?.(entry.id)
+    const status = organizeCurrentStatus(statusState?.[entry.id], official, entry, sessionList) ?? {}
     const children = sessionList?.projectionsBySession?.[entry.id]?.values?.subagentCatalog
     const panelDotKind = organizePanelDotKind(status, official, entry, children, officialStatus, false, entry.blank === true, sessionList?.byId)
     const runningChild = organizeRunningFlags(official, entry, children, officialStatus, sessionList?.byId).child
@@ -260,6 +274,10 @@ export function organizeRows(entries, state, officialStatus, statusState, sessio
  * @typedef {{kind: 'all' | 'unread' | 'none'} | {kind: 'label', labelId: string}} OrganizeFilter
  */
 
+export function organizeSearchMatch(title, cwd, needle) {
+  return !needle || (title ?? '').toLowerCase().includes(needle) || sessionWorkspaceName(cwd).toLowerCase().includes(needle)
+}
+
 /**
  * 搜索词加 chip 之后的可见行。搜索先筛（chip 上的数量按搜索后的集合算），chip 再筛。
  * @param {object[]} rows organizeRows 的结果。
@@ -269,10 +287,7 @@ export function organizeRows(entries, state, officialStatus, statusState, sessio
 export function organizeVisible(rows, { query, filter = { kind: 'all' }, attentionIds = new Set() } = {}) {
   const needle = typeof query === 'string' && query.trim() !== '' ? query.trim().toLowerCase() : ''
   return rows.filter(row => {
-    if (needle !== '') {
-      const title = typeof row.displayTitle === 'string' ? row.displayTitle.toLowerCase() : ''
-      if (!title.includes(needle) && !sessionWorkspaceName(row.cwd).toLowerCase().includes(needle)) return false
-    }
+    if (!organizeSearchMatch(row.displayTitle, row.cwd, needle)) return false
     if (filter.kind === 'label') return row.labelId === filter.labelId
     if (filter.kind === 'unread') return row.unread === true
     if (filter.kind === 'waiting') return row.waiting === true || attentionIds.has(row.id)
@@ -294,11 +309,12 @@ export function organizeAttentionRows(rows, attentionRows, { childTitle = 'Subag
       attentionKind: pending.kind,
       attentionReceivedAt: pending.receivedAt,
       attentionUnconfirmed: pending.unconfirmed === true,
-      attentionUnavailable: unavailable,
+      attentionUnavailable: unavailable || pending.unconfirmed === true,
     } : entry
   })
   const children = attentionRows.filter(row => row.child && !known.has(row.id)).map(row => ({
     id: row.id,
+    child: true,
     displayTitle: row.title ?? childTitle,
     cwd: row.cwd,
     updatedAt: row.receivedAt ?? 0,
@@ -314,7 +330,7 @@ export function organizeAttentionRows(rows, attentionRows, { childTitle = 'Subag
     attentionKind: row.kind,
     attentionReceivedAt: row.receivedAt,
     attentionUnconfirmed: row.unconfirmed === true,
-    attentionUnavailable: unavailable,
+    attentionUnavailable: unavailable || row.unconfirmed === true,
   }))
   return [...annotated, ...children]
 }
@@ -451,7 +467,7 @@ export function organizeMenuActions(state, t, sessionId, apply) {
     id: `label-${label.id}`,
     label: organizeLabelText(t, label),
     icon: { key: `dsh-workbench.label.${label.id}`, ...(label.id === current ? { current: true } : {}) },
-    run: () => { if (label.id !== current) apply({ op: 'setLabel', sessionIds: [sessionId], labelId: label.id }) },
+    run: () => { if (label.id !== current) return apply({ op: 'setLabel', sessionIds: [sessionId], labelId: label.id }) },
   }))
   children.push({
     id: 'clear-label',
@@ -459,7 +475,7 @@ export function organizeMenuActions(state, t, sessionId, apply) {
     icon: { key: 'dsh-workbench.organize.clear' },
     separatorBefore: true,
     ...(current === null ? { disabled: true } : {}),
-    run: () => { apply({ op: 'setLabel', sessionIds: [sessionId], labelId: null }) },
+    run: () => apply({ op: 'setLabel', sessionIds: [sessionId], labelId: null }),
   })
   return [{
     id: 'set-label',
@@ -490,17 +506,16 @@ export function createOrganizeStore(fetchJson = organizeFetchJson) {
   let error = undefined
   let snapshot = { state, error }
   // 重连发出新请求或写入成功后，先前的读取都失效。
-  let inFlight, requested = 0, loaded = false
+  let inFlight, writing, requested = 0
   const listeners = new Set()
-  const publish = initialWrite => {
+  const publish = () => {
     const next = { state, error }
     if (next.state === snapshot.state && Object.is(next.error, snapshot.error)) return
     snapshot = next
-    for (const listener of listeners) listener(initialWrite)
+    for (const listener of listeners) listener()
   }
   return {
     getSnapshot: () => snapshot,
-    loaded: () => loaded,
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
@@ -518,8 +533,7 @@ export function createOrganizeStore(fetchJson = organizeFetchJson) {
           const { status, body } = await fetchJson('api/dsh-workbench.organize', { method: 'GET' })
           if (mine !== requested) return
           if (body?.ok === true && organizeStateOk(body.state)) {
-            state = body.state
-            loaded = true
+            if (JSON.stringify(state) !== JSON.stringify(body.state)) state = body.state
             error = undefined
           } else if (body?.ok === false && body.reason === 'corrupt' && organizeStateOk(body.state)) {
             state = body.state
@@ -540,25 +554,31 @@ export function createOrganizeStore(fetchJson = organizeFetchJson) {
       pending.then(settled, settled)
       return pending
     },
-    async apply(op) {
-      try {
-        const { status, body } = await fetchJson('api/dsh-workbench.organize', {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(op),
-        })
-        if (body?.ok === true && organizeStateOk(body.state)) {
-          state = body.state
-          error = undefined
-          // 写之前发出的读取晚回来，也不能把写入结果盖掉。
-          ++requested
-          const initialWrite = loaded ? undefined : op
-          loaded = true
-          publish(initialWrite)
-          return { ok: true }
+    apply(op) {
+      // 每次写返回完整状态。同一窗口按序发送，避免晚到的旧响应盖住新标签。
+      const send = async () => {
+        try {
+          const { status, body } = await fetchJson('api/dsh-workbench.organize', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(op),
+          })
+          if (body?.ok === true && organizeStateOk(body.state)) {
+            state = body.state
+            error = undefined
+            // 写之前发出的读取晚回来，也不能把写入结果盖掉。
+            ++requested
+            publish()
+            return { ok: true }
+          }
+          return { ok: false, ...(body?.code === undefined ? {} : { code: body.code }), message: body?.message ?? `HTTP ${status}` }
+        } catch (caught) {
+          return { ok: false, message: caught instanceof Error ? caught.message : String(caught) }
         }
-        return { ok: false, ...(body?.code === undefined ? {} : { code: body.code }), message: body?.message ?? `HTTP ${status}` }
-      } catch (caught) {
-        return { ok: false, message: caught instanceof Error ? caught.message : String(caught) }
       }
+      const next = writing ? writing.then(send, send) : send()
+      writing = next
+      const done = () => { if (writing === next) writing = undefined }
+      next.then(done, done)
+      return next
     },
   }
 }
@@ -571,7 +591,7 @@ export function createOrganizeStore(fetchJson = organizeFetchJson) {
  * @param {object} officialStatus 官方 uiSession.sessionStatus。
  * @returns {(context: object) => {status: string, run?: () => void}} 快捷键的 resolve。
  */
-function organizeUnreadResolve(ctx, officialStatus) {
+function organizeUnreadResolve(ctx, officialStatus, t) {
   return context => {
     if (context?.modal != null) return { status: 'pass' }
     if (ctx.layout?.panelInfo?.getSnapshot?.().activePanelId != null) return { status: 'pass' }
@@ -592,8 +612,11 @@ function organizeUnreadResolve(ctx, officialStatus) {
       const response = await fetch('api/dsh-workbench.session-unread.toggle', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         credentials: 'same-origin', body: JSON.stringify({ sessionId: entry.id }),
-      })
-      if (!response.ok) return
+      }).catch(() => undefined)
+      if (!response?.ok) {
+        const binding = ctx.sessions.binding(entry.id)
+        if (binding) ctx.conversation.input.for(binding.ctx).notify('error', t('organize.error.unread'))
+      }
     } }
   }
 }
@@ -655,7 +678,7 @@ function OrganizeDot({ color }) {
 }
 
 /**
- * 行首圆点（样稿 A）：有标签画标签色点，没有标签不画。
+ * 行首圆点：有标签画标签色点，没有标签不画。
  * DSH 在行上有状态点时自己占这个格子、不渲染本插槽，标签点自动藏起来。
  * @param {{sessionId: string}} props 行首插槽属性。
  * @returns {unknown} React 节点。
@@ -682,7 +705,8 @@ function OrganizeRowDot({ sessionId }) {
   const entry = sessions.byId?.[sessionId]
   const children = sessions.projectionsBySession?.[sessionId]?.values?.subagentCatalog
   const archived = workspaces.archivedSessionIds?.includes(sessionId) === true
-  const kind = organizeWorkbenchKind(statusSnapshot.sessions[sessionId], official, entry, children, officialSnapshot, archived, entry?.blank === true, sessions.byId)
+  const status = organizeCurrentStatus(statusSnapshot.sessions[sessionId], official, entry, sessions)
+  const kind = organizeWorkbenchKind(status, official, entry, children, officialSnapshot, archived, entry?.blank === true, sessions.byId)
   if (kind !== undefined) return h('span', { className: 'dwb-og-state-lead' }, h(OrganizeStateDot, { kind }))
   if (labelId === undefined || archived || entry?.blank === true) return null
   return h('span', { className: 'dwb-og-lead' },
@@ -699,7 +723,8 @@ function OrganizeRowStateMarker({ sessionId }) {
   const entry = sessions.byId?.[sessionId]
   const children = sessions.projectionsBySession?.[sessionId]?.values?.subagentCatalog
   const archived = workspaces.archivedSessionIds?.includes(sessionId) === true
-  const kind = organizeWorkbenchKind(statusSnapshot.sessions[sessionId], official, entry, children, officialSnapshot, archived, entry?.blank === true, sessions.byId)
+  const status = organizeCurrentStatus(statusSnapshot.sessions[sessionId], official, entry, sessions)
+  const kind = organizeWorkbenchKind(status, official, entry, children, officialSnapshot, archived, entry?.blank === true, sessions.byId)
   if (kind === undefined) return null
   return h('span', { className: 'dwb-og-row-state', 'data-dwb-og-kind': kind, 'aria-hidden': 'true' })
 }
@@ -739,7 +764,7 @@ export function organizeRunningFlags(official, entry, children, allOfficial, ses
 }
 
 /**
- * 悬停卡片里的一两行（样稿 A）：有标签写「标签：红色」（带圆点），没有标签不画。
+ * 悬停卡片里的一两行：有标签写「标签：红色」（带圆点），没有标签不画。
  * @param {{sessionId: string}} props 悬停插槽属性。
  * @returns {unknown} React 节点。
  */
@@ -747,7 +772,9 @@ function OrganizeRowHover({ sessionId }) {
   const { state } = organizeUseStore()
   const statusSnapshot = organizeUseStatusStore()
   const labelId = state.assignments[sessionId]
-  const status = statusSnapshot.sessions[sessionId]
+  const sessions = organizeUseSessionList()
+  const official = organizeUseOfficialStatus()
+  const status = organizeCurrentStatus(statusSnapshot.sessions[sessionId], official.get(sessionId), sessions.byId?.[sessionId], sessions)
   if (labelId === undefined && status === undefined) return null
   return h(Fragment, null,
     labelId === undefined ? null : h('div', { className: 'dwb-og-hover' },
@@ -810,7 +837,7 @@ function OrganizeMenuLabelIcon({ icon, color }) {
 }
 
 /**
- * 「会话」页（样稿 C、D）。搜索、分组方式、筛选 chip、批量打标签、管理标签；点一行
+ * 「会话」页。搜索、分组方式、筛选 chip、批量打标签、管理标签；点一行
  * （不点复选框）在主对话区打开这个会话。读取失败只影响标签，会话列表照常显示。
  * @param {object} props `main` 插槽属性（useSessions、useSessionStatus、useWorkspaces 等全局钩子）。
  * @returns {unknown} React 节点。
@@ -853,7 +880,7 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
   const searchableRows = useMemo(() => organizeVisible(rows, { query }), [rows, query])
   const rowsWithAttention = useMemo(() => organizeAttentionRows(rows, attentionRows, {
     childTitle: attentionFilter?.childTitle ?? 'Subagent request',
-    unavailable: attentionSnapshot?.phase !== 'ready',
+    unavailable: !['ready', 'syncing'].includes(attentionSnapshot?.phase),
   }), [rows, attentionRows, attentionFilter, attentionSnapshot?.phase])
   const searched = useMemo(() => organizeVisible(rowsWithAttention, { query }), [rowsWithAttention, query])
   const matchingAttentionIds = useMemo(
@@ -862,10 +889,8 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
   )
   const visibleRows = filter.kind === 'waiting' ? searched : searchableRows
   const visible = useMemo(() => organizeVisible(visibleRows, { filter, attentionIds: matchingAttentionIds }), [visibleRows, filter, matchingAttentionIds])
-  const selected = useMemo(() => {
-    const shown = new Set(visible.map(entry => entry.id))
-    return new Set([...selection].filter(id => shown.has(id)))
-  }, [visible, selection])
+  const selectable = useMemo(() => new Set(visible.filter(entry => !entry.child && !entry.attentionUnavailable).map(entry => entry.id)), [visible])
+  const selected = useMemo(() => new Set([...selection].filter(id => selectable.has(id))), [selectable, selection])
   useEffect(() => {
     if (selected.size !== selection.size) {
       setSelected(selected)
@@ -890,20 +915,21 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
     setNameProblems({})
     setManaging(true)
   }
-  const rename = async (labelId, name) => {
-    const draft = drafts?.[labelId]
-    if (!draft) return
+  const savingNames = useRef(new WeakMap())
+  const [finishing, setFinishing] = useState(false)
+  const saveName = async (labelId, draft) => {
+    const name = draft.value
     const clear = () => setDrafts(current => current[labelId] === draft ? { ...current, [labelId]: undefined } : current)
     if (draft.base === name.trim()) {
       clear()
       setNameProblems(current => ({ ...current, [labelId]: undefined }))
-      return
+      return true
     }
     // 和其他标签存着的名字、显示出来的名字都不能相同。
     const shown = state.labels.map(label => ({ id: label.id, name: organizeLabelText(t, label) }))
     const problem = organizeRenameProblem(name, [...state.labels, ...shown], labelId)
     setNameProblems(current => ({ ...current, [labelId]: problem }))
-    if (problem !== undefined) return
+    if (problem !== undefined) return false
     // 输入的是当前语言下的默认名时存默认中文名，换语言后名字照常跟着走。
     const stored = name.trim() === t(`organize.label.${labelId}`) ? ORGANIZE_DEFAULT_NAMES[labelId] : name
     const result = await organizeStore.apply({ op: 'renameLabel', labelId, name: stored, expectedName: draft.stored })
@@ -911,7 +937,7 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
     if (result.code === 'name.changed') {
       setNameProblems(current => ({ ...current, [labelId]: 'organize.page.nameChanged' }))
       await organizeStore.load({ fresh: true })
-      return
+      return false
     }
     if (result.ok !== true) {
       const key = result.code === 'name.empty' ? 'organize.page.nameEmpty'
@@ -920,8 +946,25 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
       setNameProblems(current => ({ ...current, [labelId]: key ?? { message: organizeFailureText(t, result) } }))
       if (key === undefined) console.warn(`dsh-workbench/organize: 改名失败：${result.code ?? result.message}`)
     }
+    return result.ok
+  }
+  const rename = labelId => {
+    const draft = drafts?.[labelId]
+    if (!draft) return true
+    const pending = savingNames.current.get(draft)
+    if (pending) return pending
+    const saving = saveName(labelId, draft).finally(() => savingNames.current.delete(draft))
+    savingNames.current.set(draft, saving)
+    return saving
+  }
+  const finishManage = async () => {
+    setFinishing(true)
+    const results = await Promise.all(ORGANIZE_LABEL_IDS.map(rename))
+    setFinishing(false)
+    if (results.every(Boolean)) setManaging(false)
   }
   const runBatch = async (op) => {
+    if (!op.sessionIds.every(id => selectable.has(id))) return
     setBatchFailed(undefined)
     setBatchRetry(undefined)
     const result = await organizeStore.apply(op)
@@ -931,6 +974,7 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
     }
   }
   const toggle = (id) => {
+    if (!selectable.has(id)) return
     setSelected(current => {
       const next = new Set(current)
       if (next.has(id)) next.delete(id)
@@ -970,7 +1014,7 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
       onKeyDown: (event) => { if (!entry.attentionUnavailable && event.key === 'Enter') openSession(entry.id) },
     },
     h('input', {
-      type: 'checkbox', className: 'dwb-og-check', checked: selected.has(entry.id), disabled: entry.attentionUnavailable,
+      type: 'checkbox', className: 'dwb-og-check', checked: selected.has(entry.id), disabled: !selectable.has(entry.id),
       'aria-label': entry.displayTitle, tabIndex: -1,
       onClick: (event) => { event.stopPropagation() },
       onChange: () => { toggle(entry.id); setBatchFailed(undefined) },
@@ -1015,7 +1059,7 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
       h('div', { className: 'dwb-og-bar' },
         h('h4', null, t('organize.page.manage')),
         h('span', { className: 'dwb-og-grow' }),
-        h(ui.Button, { variant: 'primary', size: 'sm', onClick: () => { setManaging(false) } }, t('organize.page.manageDone'))),
+        h(ui.Button, { variant: 'primary', size: 'sm', disabled: finishing, onClick: finishManage }, t('organize.page.manageDone'))),
       h('div', { className: 'dwb-og-manage-rows' }, state.labels.map(label => h('div', { key: label.id, className: 'dwb-og-manage-row' },
         h(OrganizeDot, { color: ORGANIZE_LABEL_COLORS[label.id] }),
         h('input', {
@@ -1028,12 +1072,15 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
             setDrafts(current => ({ ...current, [label.id]: { ...(nameProblems[label.id] === 'organize.page.nameChanged' ? latest : current[label.id] ?? latest), value } }))
             setNameProblems(current => ({ ...current, [label.id]: undefined }))
           },
-          onBlur: (event) => { void rename(label.id, event.target.value) },
+          readOnly: finishing,
+          'aria-invalid': nameProblems[label.id] !== undefined || undefined,
+          'aria-describedby': nameProblems[label.id] === undefined ? undefined : 'dwb-og-problem-' + label.id,
+          onBlur: () => { void rename(label.id) },
           onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); event.target.blur() } },
         }),
         h('span', { className: 'dwb-og-manage-count' }, t('organize.page.manageCount', { n: String(counts[label.id]) })),
         nameProblems[label.id] === undefined ? null
-          : h('span', { className: 'dwb-og-manage-problem', role: 'alert' }, typeof nameProblems[label.id] === 'string'
+          : h('span', { className: 'dwb-og-manage-problem', id: 'dwb-og-problem-' + label.id, role: 'alert' }, typeof nameProblems[label.id] === 'string'
             ? t(nameProblems[label.id])
             : t('organize.page.writeFailed', nameProblems[label.id]))))),
       h('p', { className: 'dwb-og-hint' }, t('organize.page.manageHint'))) : null,
@@ -1054,9 +1101,9 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
         : null) : null,
     selected.size > 0 && !managing ? h('div', { className: 'dwb-og-batch' },
       h('input', {
-        type: 'checkbox', className: 'dwb-og-check', checked: visible.every(entry => selected.has(entry.id)),
+        type: 'checkbox', className: 'dwb-og-check', checked: selectable.size === selected.size,
         'aria-label': t('organize.selectAll'),
-        onChange: (event) => { setSelected(event.target.checked ? new Set(visible.map(entry => entry.id)) : new Set()) },
+        onChange: (event) => { setSelected(event.target.checked ? new Set(selectable) : new Set()) },
       }),
       h('span', null, t('organize.page.selected', { n: String(selected.size) })),
       h('span', { className: 'dwb-og-grow' }),
@@ -1099,9 +1146,6 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
 /** 本模块自己的样式（style.js 是共用文件，别的分支同时在改，不往里加）。 */
 const ORGANIZE_CSS = `
 .dwb-og-dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}
-.dwb-og-dot-unread{background:var(--dsw-alias-state-success-primary)}
-.dwb-og-dot-warning{background:var(--dsw-alias-state-warn-primary)}
-.dwb-og-dot-error{background:var(--dsw-alias-state-error-primary)}
 .dwb-og-micon{display:inline-flex;align-items:center;gap:1px}
 .dwb-og-lead{display:inline-flex;width:16px;height:20px;align-items:center;justify-content:center}
 .dwb-og-state-lead{display:inline-flex;width:16px;height:20px;align-items:center;justify-content:center}
@@ -1217,10 +1261,13 @@ export function applyOrganize(app) {
     target: 'session',
     // 排在官方「分叉」（300）后面、「复制 Session ID」（450）前面；标签或语言变了重算。
     order: 320,
-    observe: () => [store, ctx.locale, ...(officialStatus === undefined ? [] : [officialStatus, officialStatus.readingReady])],
+    observe: () => [store, ctx.locale],
     resolve: ({ sessionId }) => organizeMenuActions(
       store.getSnapshot().state, organizeT, sessionId,
-      op => { void store.apply(op) },
+      async op => {
+        const result = await store.apply(op)
+        if (!result.ok) throw new Error(organizeFailureText(app.t, result))
+      },
     ),
   }), '@miint-sunny/dsh-workbench/organize: session menu'))
   keep(ctx.effect(() => ctx.slots.inject('contextMenu.icon', function* () {
@@ -1238,50 +1285,57 @@ export function applyOrganize(app) {
       (props) => h(ui.IconCloseOutlineRegular, props))
   }), '@miint-sunny/dsh-workbench/organize: menu icons'))
   keep(ctx.effect(() => ctx.slots.inject('sidebar.session.row.leading', () => ctx.slots.register(
-    { name: 'sidebar.session.row.leading', id: 'dsh-workbench-organize', order: 50, locale: '@miint-sunny/dsh-workbench' },
+    { name: 'sidebar.session.row.leading', id: 'dsh-workbench-organize', order: 50, locale: PACKAGE_NAME },
     OrganizeRowDot)), '@miint-sunny/dsh-workbench/organize: row dot'))
   keep(ctx.effect(() => ctx.slots.inject('sidebar.session.row.hover', () => ctx.slots.register(
-    { name: 'sidebar.session.row.hover', id: 'dsh-workbench-organize', order: 50, locale: '@miint-sunny/dsh-workbench' },
+    { name: 'sidebar.session.row.hover', id: 'dsh-workbench-organize', order: 50, locale: PACKAGE_NAME },
     OrganizeRowHover)), '@miint-sunny/dsh-workbench/organize: row hover'))
   keep(ctx.effect(() => ctx.slots.inject('sidebar.workspaces.session.row.action', () => ctx.slots.register(
-    { name: 'sidebar.workspaces.session.row.action', id: 'dsh-workbench-organize-status', order: 50, locale: '@miint-sunny/dsh-workbench' },
+    { name: 'sidebar.workspaces.session.row.action', id: 'dsh-workbench-organize-status', order: 50, locale: PACKAGE_NAME },
     OrganizeRowStateMarker)), '@miint-sunny/dsh-workbench/organize: row state marker'))
   keep(ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
-    { name: 'sidebar.panellist', id: ORGANIZE_PANEL_ID, order: 20, locale: '@miint-sunny/dsh-workbench', label: () => organizeT('organize.panel') },
+    { name: 'sidebar.panellist', id: ORGANIZE_PANEL_ID, order: 20, locale: PACKAGE_NAME, label: () => organizeT('organize.panel') },
     OrganizePanelIcon)), '@miint-sunny/dsh-workbench/organize: panel button'))
   keep(ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register(
-    { name: 'main', key: ORGANIZE_PANEL_ID, locale: '@miint-sunny/dsh-workbench' },
+    { name: 'main', key: ORGANIZE_PANEL_ID, locale: PACKAGE_NAME },
     OrganizePage)), '@miint-sunny/dsh-workbench/organize: sessions page'))
   keep(ctx.effect(() => ctx.on('connection/reset', refetch), '@miint-sunny/dsh-workbench/organize: refetch on reconnect'))
-  // Running and unread already come from the official stores. Refresh the workbench projection when a turn or actionable status changes.
-  const statusRefreshKey = () => {
-    const list = ctx.sessions.list.getSnapshot()
-    const sessions = Object.values(list.byId ?? {}).map(item => [item.id, item.blank]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
-    const statuses = officialStatus === undefined ? [] : [...officialStatus.getSnapshot()]
-      .map(([id, value]) => [id, value.pendingInteraction?.kind, value.completionFailed])
-      .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
-    return JSON.stringify({ sessions, archived: ctx.workspaces?.list?.getSnapshot?.().archivedSessionIds ?? [], statuses })
-  }
-  let lastStatusRefreshKey = statusRefreshKey()
-  const runningSessionIds = () => {
-    const running = new Set(Object.values(ctx.sessions.list.getSnapshot().byId ?? [])
-      .filter(entry => entry.running === true).map(entry => entry.id))
-    if (officialStatus !== undefined) {
-      for (const [id, value] of officialStatus.getSnapshot()) {
-        if (value.running === true) running.add(id)
+  // 官方快照不可变。只比较影响补读的字段，避免每条通知都给整张表排序、序列化。
+  const facts = () => ({
+    list: ctx.sessions.list.getSnapshot(),
+    statuses: officialStatus?.getSnapshot() ?? new Map(),
+    archived: ctx.workspaces?.list?.getSnapshot?.().archivedSessionIds ?? [],
+  })
+  const running = (snapshot, id) => snapshot.list.byId?.[id]?.running || snapshot.statuses.get(id)?.running
+  const cardsOf = (list, id) => list.projectionsBySession?.[id]?.values?.workbenchSessionCards?.cards
+  const changed = (before, after) => {
+    if (before.archived !== after.archived && (before.archived.length !== after.archived.length
+      || after.archived.some((id, i) => id !== before.archived[i]))) return true
+    if (before.list !== after.list) {
+      const old = before.list.byId ?? {}, rows = after.list.byId ?? {}
+      if (Object.keys(old).length !== Object.keys(rows).length) return true
+      for (const id in rows) {
+        if (!old[id] || old[id].blank !== rows[id].blank || (running(before, id) && !running(after, id))) return true
+        const left = cardsOf(before.list, id), right = cardsOf(after.list, id)
+        if (left !== right && (left?.length !== right?.length || left?.some((card, i) =>
+          card.id !== right[i].id || card.state !== right[i].state))) return true
       }
     }
-    return running
+    if (before.statuses !== after.statuses) {
+      if (before.statuses.size !== after.statuses.size) return true
+      for (const [id, status] of after.statuses) {
+        const old = before.statuses.get(id)
+        if (!old || old.pendingInteraction?.kind !== status.pendingInteraction?.kind || old.completionFailed !== status.completionFailed
+          || (running(before, id) && !running(after, id))) return true
+      }
+    }
+    return false
   }
-  let previouslyRunning = runningSessionIds()
+  let previous = facts()
   const scheduleStatusRefresh = () => {
-    const key = statusRefreshKey()
-    const currentlyRunning = runningSessionIds()
-    const turnEnded = [...previouslyRunning].some(id => !currentlyRunning.has(id))
-    previouslyRunning = currentlyRunning
-    if (key === lastStatusRefreshKey && !turnEnded) return
-    lastStatusRefreshKey = key
-    statusStore.scheduleRefresh()
+    const current = facts()
+    if (changed(previous, current)) statusStore.scheduleRefresh()
+    previous = current
   }
   // 读取完成时也核对一次，覆盖快照已变、订阅通知尚未送达的情况。
   keep(statusStore.subscribe(scheduleStatusRefresh))
@@ -1300,7 +1354,7 @@ export function applyOrganize(app) {
       'desktop:windows': { code: 'KeyU', modifiers: ['primary', 'alt'] },
     },
     regions: ['page', 'editable'], modals: [],
-    resolve: organizeUnreadResolve(ctx, officialStatus),
+    resolve: organizeUnreadResolve(ctx, officialStatus, app.t),
   }), '@miint-sunny/dsh-workbench/organize: shortcut'))
   keep(mountOrganizeFocusReload(reload))
   reload()
@@ -1314,3 +1368,5 @@ export function applyOrganize(app) {
     organizeT = undefined
   }
 }
+
+defineFeature('organize', { inject: ORGANIZE_INJECT, zh: ORGANIZE_ZH, en: ORGANIZE_EN, mount: applyOrganize })

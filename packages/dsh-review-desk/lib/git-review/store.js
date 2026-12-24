@@ -24,6 +24,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { writeFileAtomic } from '../atomic-file.js'
 import { isInside } from '../checkpoints-git.js'
 import { assertPathInsideRepo, safeRelativePath } from './git.js'
 
@@ -314,19 +315,7 @@ export function createGitReviewStore(root, { clock = Date.now } = {}) {
 
   return {
     async save(record) {
-      const file = fileOf(record.undoId)
-      await mkdir(root, { recursive: true })
-      const temp = `${file}.${randomUUID()}.tmp`
-      try {
-        await writeFile(temp, `${JSON.stringify({ ...record, savedAt: clock() }, null, 2)}\n`, {
-          encoding: 'utf8',
-          mode: 0o600,
-          flag: 'wx',
-        })
-        await rename(temp, file)
-      } finally {
-        await unlink(temp).catch(() => {})
-      }
+      await writeFileAtomic(fileOf(record.undoId), `${JSON.stringify({ ...record, savedAt: clock() }, null, 2)}\n`, { mode: 0o600 })
     },
 
     async load(undoId) {

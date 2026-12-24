@@ -29,7 +29,7 @@ function setup({ config = {} } = {}) {
     inbox: a => a.inbox,
     lastTurn: a => a.lastTurn,
     activity: async a => a.activity,
-    measure: a => ({ total: a.used, compactable: a.compactable, nodes: a.nodes, firstIndex: 0, balancedBefore: () => true, window: 1_000_000, output: 384_000, official: 550_464 }),
+    measure: a => ({ total: a.used, compactable: a.compactable }),
     prune: a => { calls.push({ op: 'prune', id: a.id }); if (a.afterPrune !== undefined) a.used = a.afterPrune },
     compactNow: (a, signal) => { calls.push({ op: 'now', id: a.id, signal }); return a.onCompact ? a.onCompact(signal) : Promise.resolve({ shadowedTokenCount: 100_000 }) },
   }
@@ -43,7 +43,7 @@ function setup({ config = {} } = {}) {
     logger: { warn: message => logged.push(message) },
   })
   const add = (id, patch = {}) => {
-    const agent = { id, root: true, preset: 'standard', status: 'idle', used: 350_000, inbox: 0, activity: [], compactable: 250_000, nodes: [{ seq: 0, tokens: 100_000 }, { seq: 1, tokens: 100_000 }, { seq: 2, tokens: 100_000 }, { seq: 3, tokens: 50_000 }], lastTurn: { kind: 'completed', at: clock.now }, ...patch }
+    const agent = { id, root: true, preset: 'standard', status: 'idle', used: 350_000, inbox: 0, activity: [], compactable: 250_000, lastTurn: { kind: 'completed', at: clock.now }, ...patch }
     agents.set(id, agent)
     return agent
   }
@@ -223,6 +223,35 @@ test('429 时全局停 30 分钟，别的会话到点也不压', async t => {
   assert.equal(nowCalls(s).length, 1)
   assert.equal(s.service.view('b').runtime.state, 'cooldown')
 })
+
+for (const outcome of ['rate', 'timeout', 'cancelled']) {
+  test(`官方摘要错误包装 429 时，排队会话按本次结果决定是否冷却（${outcome}）`, async t => {
+    const s = setup(); t.after(s.cleanup)
+    const pending = Promise.withResolvers()
+    s.add('a', { onCompact: () => pending.promise })
+    const b = s.add('b')
+    for (const id of ['a', 'b']) s.service.setSession(id, { idle: 100_000 })
+    await s.advance(30 * MIN)
+    assert.equal(s.service.view('b').runtime.state, 'queued')
+    if (outcome === 'cancelled') s.service.cancel('a')
+    if (outcome === 'timeout') await s.advance(2 * MIN)
+    const failure = { code: 'RATE_LIMIT', status: 429, message: 'busy' }
+    const cause = Object.assign(new Error(failure.message), { name: 'LlmError', code: failure.code, failure })
+    pending.reject(Object.assign(new Error('manual compaction could not produce a smaller summary', { cause }),
+      { name: 'ManualCompactionError', code: 'summary' }))
+    await s.settle()
+    const runtime = s.service.view('a').runtime
+    assert.equal(runtime.code ?? runtime.state, outcome)
+    assert.equal(s.service.view('b').runtime.state, outcome === 'rate' ? 'cooldown' : 'done')
+    assert.deepEqual(nowCalls(s).map(c => c.id), outcome === 'rate' ? ['a'] : ['a', 'b'])
+    if (outcome === 'rate') {
+      b.lastTurn = { kind: 'completed', at: s.clock.now }
+      s.service.status(b, 'idle')
+      await s.advance(30 * MIN)
+      assert.equal(s.service.view('b').runtime.state, 'done')
+    }
+  })
+}
 
 test('几个会话同时到点：一次一个，前一个结束再轮到下一个', async t => {
   const s = setup(); t.after(s.cleanup)
@@ -465,7 +494,7 @@ test('闲时设置仍继承父会话的分钟值，重置后重新跟随', async
   assert.equal(s.service.view('b').settings.idle, 100000)
 })
 
-test('FW1-8 调整父会话后继承的分叉重新排定，旧定时器不压缩', async t => {
+test('调整父会话后继承的分叉重新排定，旧定时器不压缩', async t => {
   const s = setup()
   t.after(s.cleanup)
   s.add('a')
@@ -480,7 +509,7 @@ test('FW1-8 调整父会话后继承的分叉重新排定，旧定时器不压�
   assert.equal(s.service.view('b').runtime.state, 'off')
 })
 
-test('FW1-9 读取活动失败终止当前计划并记录错误', async t => {
+test('读取活动失败终止当前计划并记录错误', async t => {
   const s = setup()
   t.after(s.cleanup)
   const a = s.add('a')

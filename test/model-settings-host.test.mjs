@@ -1,12 +1,16 @@
 /**
- * 模型设置并进工作台后的宿主端（feat#217）：model-settings 这一行向功能登记处报到、撤下时除名；
- * 四个接口挂在工作台的路由前缀 /api/dsh-workbench.model-settings.* 下，不再注册独立插件的 /api/dsh-model-settings.*；
+ * 模型设置并进工作台后的宿主端：model-settings 这一行向功能登记处报到、撤下时除名；
+ * 接口挂在工作台的路由前缀 /api/dsh-workbench.model-settings.* 下，不再注册独立插件的 /api/dsh-model-settings.*；
  * OpenCode 会话 ID 是单独的一行 @miint-sunny/dsh-workbench/opencode-session。
  * lib/model-settings/index.js 依赖的 DSH 包（@deepseek-ai/dsh-llm 的消息构造和流累积）用 module.registerHooks 换成替身。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { registerHooks } from 'node:module'
+import { registerHooks, syncBuiltinESMExports } from 'node:module'
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { registerRoutes } from '../lib/model-settings/routes.js'
 
 const STUBS = {
   '@deepseek-ai/dsh-llm': 'export const createUserMessage = message => message; export class BlockAssembler {}',
@@ -19,10 +23,8 @@ registerHooks({
 })
 const modelSettings = await import('../lib/model-settings/index.js')
 const opencodeSession = await import('../lib/model-settings/opencode-session.js')
-const { apply: applyRoot } = await import('../lib/index.js')
-const { enabledFeatures } = await import('../lib/features.js')
 
-const ROUTES = ['catalog-protocols', 'check', 'default-model', 'discover']
+const ROUTES = ['catalog-protocols', 'check', 'default-model', 'discover', 'providers']
 const CAPABILITY_ROUTES = ['/api/dsh-workbench.model-capabilities', '/api/dsh-workbench.model-capabilities/refresh', '/api/dsh-workbench.model-capabilities/open']
 
 /** 假的插件上下文：effect 收下注销函数，inject 直接给出带 connection 的作用域；disposeAll 对应插件页关掉这一行。 */
@@ -49,22 +51,6 @@ function fakeContext(services = {}) {
   }
   return { ctx, routes }
 }
-
-const featureIds = () => enabledFeatures().map(feature => feature.id)
-
-test('模型设置这一行：apply 后 /api/dsh-workbench.features 列出 model-settings，撤下这一行后不再列出', async () => {
-  const root = fakeContext()
-  applyRoot(root.ctx)
-  const row = fakeContext()
-  modelSettings.apply(row.ctx)
-  const listed = async () => (await (await root.routes.get('/api/dsh-workbench.features').fetch(new Request('http://x/api/dsh-workbench.features'))).json()).features.map(feature => feature.id)
-  assert.ok(featureIds().includes('model-settings'))
-  assert.ok((await listed()).includes('model-settings'))
-  row.ctx.disposeAll()
-  assert.equal(featureIds().includes('model-settings'), false)
-  assert.equal((await listed()).includes('model-settings'), false)
-  root.ctx.disposeAll()
-})
 
 test('模型设置的接口挂在 /api/dsh-workbench.model-settings.* 与 /api/dsh-workbench.model-capabilities* 下，独立插件的 /api/dsh-model-settings.* 不再注册；撤下这一行时一起撤掉', async () => {
   const { ctx, routes } = fakeContext({ llm: undefined })
@@ -99,9 +85,221 @@ test('两行的包内名字：模型设置 @miint-sunny/dsh-workbench/model-sett
   assert.equal(opencodeSession.name, '@miint-sunny/dsh-workbench/opencode-session')
 })
 
-test('OpenCode 会话 ID 这一行不报到：没有界面，网页端不按功能清单挂它（照 git-commands）', () => {
+test('OpenCode 会话 ID 这一行只听请求头事件', () => {
   const seen = []
   opencodeSession.apply({ on: (event, listener) => seen.push([event, listener]), get: () => undefined })
   assert.deepEqual(seen.map(([event]) => event), ['llm-pi-ai/request-headers'])
-  assert.equal(featureIds().includes('opencode-session'), false)
+})
+
+function storageDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'providers-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+/** 模拟配置编辑器在锁内同步配置、提交更改。停用文件和原子替换使用真实临时目录。 */
+function providerHost(t, providers, { catalog = [], base = {}, defaults, dir = storageDir(t), name = 'lab' } = {}) {
+  const file = join(dir, 'disabled-providers', name + '.json')
+  const pi = { options: { id: 'llm-pi-ai', config: { providers: structuredClone(providers), other: true } } }
+  const own = { options: { id: 'dsh-workbench-model-settings', config: { capabilitiesRefreshDays: 0 } } }
+  const saved = () => existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).providers : {}
+  const live = () => pi.options.config.providers
+  const writes = []
+  let revision = 1
+  const editor = {
+    configuration: () => [pi, own].map(entry => ({ entry, override: entry.options.config, inherited: {} })),
+    async edit(entry, change) {
+      await editor.before?.(entry)
+      const next = change(structuredClone(entry.options.config), {})
+      if (editor.fail === entry) throw new Error('disk')
+      if (entry === own) assert.ok(modelSettings.Config['~standard'].validate(next).value)
+      entry.options.config = next
+      if (entry === pi) revision++
+      writes.push(entry.options.id)
+      editor.after?.(entry)
+    },
+  }
+  const settings = { describe: () => [{ ns: pi.options.id, revision, user: pi.options.config, value: pi.options.config, base: { providers: base } }] }
+  const llm = { listConfigurableProviders: () => [...new Set([...catalog, ...Object.keys(live())])].map(provider =>
+    ({ provider, settingsNs: pi.options.id, settingsPath: ['providers', provider], declared: !catalog.includes(provider) })) }
+  const { ctx, routes } = fakeContext({ settings, llm, profileContext: { name }, configEditor: editor, agentDefaultModel: { currentSelection: () => defaults } })
+  registerRoutes(ctx, {}, { capabilitiesOptions: { dir } })
+  t.after(ctx.disposeAll)
+  const send = async body => (await routes.get('/api/dsh-workbench.model-settings.providers').fetch(new Request('http://local/api', {
+    method: 'POST', body: JSON.stringify(body),
+  }))).json()
+  const list = async () => (await send({ action: 'list' })).saved
+  const act = async (provider, action, extra = {}) => {
+    const prior = (await list()).find(item => item.provider === provider)
+    return send({ action, revision, provider, stamp: prior?.stamp, ...extra })
+  }
+  return { pi, own, live, saved, writes, editor, act, list, send, file }
+}
+
+const companion = { displayName: 'Go (Anthropic Messages)', api: 'anthropic-messages', apiKeyEnv: 'GO_API_KEY',
+  baseURL: 'https://example.invalid/v1', models: [{ id: 'extra', contextWindow: 8192, compat: { supportsStrictTools: false } }] }
+
+test('停用只搬用户原值，目录、自定义和带覆盖与附属线路的提供商都能完整恢复', async t => {
+  for (const [id, routes] of [
+    ['zai-coding-cn', { 'zai-coding-cn': { apiKeyEnv: 'ZAI_CODING_CN_API_KEY' } }],
+    ['custom', { custom: { ...companion, displayName: 'My API', retryPolicy: { mode: 'normal', maxRetries: 0 } } }],
+    ['go', { go: { modelOverrides: { a: { name: 'A', reasoningEfforts: { high: null } } } }, 'go--anthropic': companion }],
+  ]) {
+    const initial = { before: {}, ...routes, 'go--openai': { api: 'openai-completions', displayName: 'Other' }, after: {} }
+    const host = providerHost(t, initial, { catalog: ['zai-coding-cn', 'go'] })
+    assert.equal((await host.act(id, 'disable')).ok, true)
+    assert.deepEqual(host.saved()[id].routes, routes)
+    assert.deepEqual(Object.keys(host.live()), ['before', 'go--openai', 'after'])
+    assert.equal((await host.act(id, 'enable')).ok, true)
+    assert.deepEqual(host.live(), initial)
+    assert.deepEqual(Object.keys(host.live()), Object.keys(initial))
+    assert.equal(host.pi.options.config.other, true)
+    assert.deepEqual(host.own.options.config, { capabilitiesRefreshDays: 0 })
+    assert.deepEqual(host.writes, ['llm-pi-ai', 'llm-pi-ai'])
+  }
+})
+
+test('第二步写入失败时不丢配置，重复停用采用最新值，恢复后能重试清理', async t => {
+  const host = providerHost(t, { mine: { displayName: 'A' } })
+  host.editor.fail = host.pi
+  assert.equal((await host.act('mine', 'disable')).ok, false)
+  assert.deepEqual(host.saved().mine.routes, host.live())
+  host.live().mine.displayName = 'B'
+  host.editor.fail = null
+  assert.equal((await host.act('mine', 'disable')).ok, true)
+  assert.equal(host.saved().mine.routes.mine.displayName, 'B')
+  // 只让清理文件的原子替换失败，检查磁盘原值和已写回的配置都还在。
+  const original = readFileSync(host.file)
+  const rename = fs.renameSync
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === host.file) throw new Error('disk')
+    return rename(from, to)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.equal((await host.act('mine', 'enable')).ok, false)
+    assert.deepEqual(host.live(), host.saved().mine.routes)
+    assert.deepEqual(readFileSync(host.file), original)
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.equal((await host.act('mine', 'enable')).ok, true)
+  assert.deepEqual(host.saved(), {})
+  assert.deepEqual(host.live(), { mine: { displayName: 'B' } })
+})
+
+test('写锁内复核版本、继承和两份内容，别处先改过就不删', async t => {
+  const host = providerHost(t, { mine: {}, inherited: {} }, { base: { inherited: {} } })
+  for (const [id, revision] of [['mine', 0], ['inherited', 1], ['deepseek-official', 1]]) {
+    assert.equal((await host.act(id, 'disable', { revision })).ok, false)
+  }
+  assert.deepEqual(host.writes, [])
+  host.editor.before = () => { writeFileSync(host.file, JSON.stringify({ version: 1, providers: {} })) }
+  assert.equal((await host.act('mine', 'disable')).ok, false)
+  assert.ok(host.live().mine)
+  host.editor.before = null
+  assert.equal((await host.act('mine', 'disable')).ok, true)
+  host.editor.after = () => { delete host.live().mine }
+  assert.equal((await host.act('mine', 'enable')).ok, false)
+  assert.ok(host.saved().mine)
+  assert.equal((await host.act('mine', 'delete', { stamp: 'stale' })).ok, false)
+  assert.equal((await host.act('mine', 'delete')).ok, true)
+  assert.deepEqual(host.saved(), {})
+})
+
+test('默认模型在附属线路上也必须确认，恢复时不覆盖同名线路，清单不泄露其他字段', async t => {
+  const route = 'go--anthropic'
+  const host = providerHost(t, { go: { headers: { hidden: 'private-data' } }, [route]: companion },
+    { catalog: ['go'], defaults: { provider: route, model: 'extra' } })
+  assert.equal((await host.act('go', 'disable')).reason, 'conflict')
+  assert.deepEqual(host.writes, [])
+  assert.equal((await host.act('go', 'disable', { confirmedModel: 'extra' })).ok, true)
+  assert.ok(!JSON.stringify(await host.list()).includes('private-data'))
+  host.live()[route] = { displayName: 'New' }
+  assert.equal((await host.act('go', 'enable')).reason, 'conflict')
+  assert.deepEqual(host.live()[route], { displayName: 'New' })
+  assert.deepEqual(host.saved().go.routes[route], companion)
+})
+
+test('模型设置行沿用原配置，停用只写每个 profile 自己的私有文件，换装后还能恢复', async t => {
+  const validate = modelSettings.Config['~standard'].validate
+  assert.ok(validate({ disabledProviders: {} }).issues)
+  assert.deepEqual(validate({}).value, modelSettings.DEFAULT_MODEL_SETTINGS_CONFIG)
+  const dir = storageDir(t)
+  const first = providerHost(t, { mine: { displayName: 'A' } }, { dir, name: 'first' })
+  const other = providerHost(t, { mine: { displayName: 'B' } }, { dir, name: 'second' })
+  assert.ok((await first.act('mine', 'disable')).ok)
+  assert.deepEqual(first.own.options.config, { capabilitiesRefreshDays: 0 })
+  assert.deepEqual(await other.list(), [])
+  assert.equal(statSync(first.file).mode & 0o777, 0o600)
+  assert.ok((await other.act('mine', 'disable')).ok)
+  const bundle = providerHost(t, {}, { dir, name: 'first' })
+  bundle.own.options.name = 'dsh-usage-desk/collection/model-settings'
+  assert.equal((await bundle.list())[0].provider, 'mine')
+  assert.ok((await bundle.act('mine', 'enable')).ok)
+  assert.deepEqual(bundle.live(), { mine: { displayName: 'A' } })
+  assert.deepEqual(other.saved().mine.routes, { mine: { displayName: 'B' } })
+  assert.ok((await bundle.act('mine', 'disable')).ok)
+  assert.ok((await other.act('mine', 'delete')).ok)
+  assert.deepEqual(first.saved().mine.routes, { mine: { displayName: 'A' } })
+  assert.deepEqual(other.saved(), {})
+})
+
+test('停用文件损坏或不能读取时不覆盖，仍保留正在使用的设置', async t => {
+  const host = providerHost(t, { mine: {} })
+  mkdirSync(dirname(host.file))
+  for (const bad of ['{', 'null', '{}', '{"version":2,"providers":{}}', '{"version":1,"providers":{"foo":{"routes":{}}}}']) {
+    writeFileSync(host.file, bad)
+    assert.equal((await host.send({ action: 'list' })).ok, false)
+    assert.equal((await host.send({ action: 'disable', provider: 'mine', revision: 1 })).ok, false)
+    assert.equal(readFileSync(host.file, 'utf8'), bad)
+  }
+  rmSync(host.file)
+  mkdirSync(host.file)
+  assert.equal((await host.send({ action: 'disable', provider: 'mine', revision: 1 })).ok, false)
+  assert.ok(statSync(host.file).isDirectory())
+  assert.deepEqual(host.live(), { mine: {} })
+  assert.deepEqual(host.writes, [])
+})
+
+test('同一 profile 写入排队，第二次在锁内发现旧版本可重试，其他 profile 不受阻', async t => {
+  const dir = storageDir(t)
+  const host = providerHost(t, { a: {}, b: {} }, { dir })
+  const other = providerHost(t, { a: {} }, { dir, name: 'other' })
+  let entered = 0
+  const gate = Promise.withResolvers()
+  host.editor.before = async () => { entered++; await gate.promise }
+  const first = host.act('a', 'disable')
+  const second = host.act('b', 'disable')
+  await new Promise(resolve => setImmediate(resolve))
+  try {
+    assert.equal(entered, 1)
+    assert.ok((await other.act('a', 'disable')).ok)
+  } finally {
+    gate.resolve()
+  }
+  assert.ok((await first).ok)
+  assert.equal((await second).reason, 'conflict')
+  assert.ok((await host.act('b', 'disable')).ok)
+  assert.deepEqual(Object.keys(host.saved()), ['a', 'b'])
+  assert.deepEqual(Object.keys(other.saved()), ['a'])
+})
+
+test('换装期间不同模块实例也共用文件锁，排队后读到前一次的写入', async t => {
+  const dir = storageDir(t)
+  const module = '../lib/model-settings/capabilities-store.js'
+  const ctx = { get: () => ({ name: 'lab' }) }
+  const single = (await import(module + '?single')).disabledProviderStore(ctx, dir)
+  const bundle = (await import(module + '?bundle')).disabledProviderStore(ctx, dir)
+  const observed = []
+  const add = (store, id) => store.run(async () => {
+    const current = store.read()
+    observed.push(Object.keys(current))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    store.write({ ...current, [id]: { routes: { [id]: {} }, positions: { [id]: 0 } } })
+  })
+  await Promise.all([add(single, 'one'), add(bundle, 'two')])
+  assert.deepEqual(observed, [[], ['one']])
+  assert.deepEqual(Object.keys(single.read()), ['one', 'two'])
 })

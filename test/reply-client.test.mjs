@@ -156,6 +156,7 @@ test('reply action 注册到官方 selection-actions 子插槽，保留「回复
       inputActions: { insertQuote: text => { insertions.push(text); return true } },
       useSession: select => select({ removed: false, subagent: null }),
       useSessionStatus: select => select(new Map()),
+      useInput: select => select({ phase: 'plain' }),
       sessionId: 'session-1',
     }))
     const buttons = client.react.all(node => node.type === 'button' && node.props.className === 'dwb-reply-action')
@@ -177,4 +178,38 @@ test('能不能回复：照 0.2.2-rc.2 官方引用按钮，主会话和可续�
   assert.equal(reply.replyEnabled({ removed: false, subagent: { address: { mode: 'unknown' } } }), false)
   assert.equal(reply.replyEnabled({ removed: true, subagent: null }), false)
   assert.equal(reply.replyEnabled({ removed: true, subagent: { address: { mode: 'continuable' } } }), false)
+})
+
+test('输入框在编辑命令时添加回复保留文字和选区，不切换焦点', async t => {
+  const moves = []
+  const editor = { focus() { moves.push('focus') } }
+  const range = {
+    startContainer: { isConnected: true, parentElement: { closest: () => ({ querySelector: () => editor }), getBoundingClientRect: () => ({}) } },
+    getBoundingClientRect: () => ({ left: 0, right: 300, top: 50, bottom: 80 }),
+  }
+  const document = {
+    body: {}, createElement: () => ({ dataset: {}, remove() {} }), head: { appendChild() {} },
+    getSelection: () => ({ rangeCount: 1, getRangeAt: () => ({ cloneRange: () => range }), removeAllRanges() {}, addRange() {} }),
+    createRange: () => ({ selectNodeContents() {}, collapse() {} }),
+    dispatchEvent: e => moves.push(e.type), addEventListener() {}, removeEventListener() {},
+  }
+  const client = loadClient(CLIENT, { document, getComputedStyle: () => ({}), ResizeObserver: class { observe() {} disconnect() {} } })
+  const { react } = client
+  const dispose = client.get('applyReply')({ ctx: { effect: f => f(), slots: { inject: () => () => {} } }, t: k => k })
+  t.after(() => { react.unmount(); dispose() })
+  react.mount(react.React.createElement(client.get('ReplySelection'), {
+    sessionId: 's', useSession: f => f({ subagent: null }), useSessionStatus: f => f(new Map()),
+    useInput: f => f({ phase: 'claimed', draft: '/goal ' }), readText: () => 'quote', dismiss: () => moves.push('dismiss'),
+    inputActions: { insertQuote: () => false },
+  }))
+  react.fire(react.all(n => n.props.className === 'dwb-reply-action')[0], 'onClick')
+  await react.settle()
+  const input = react.one(n => n.type === 'textarea')
+  react.fire(input, 'onChange', { target: { value: '保留这条回复' } })
+  await react.settle()
+  react.fire(input, 'onKeyDown', { key: 'Enter', nativeEvent: {} })
+  await react.settle()
+  assert.deepEqual(moves, [])
+  assert.equal(input.props.value, '保留这条回复')
+  assert.equal(textOf(react.one(n => n.props.role === 'alert')), 'reply.addFailed')
 })

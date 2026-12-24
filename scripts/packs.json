@@ -5,27 +5,22 @@
     ],
     "lib": [
       "lib/index.js",
+      "lib/atomic-file.js",
       "lib/bundle-guard.js",
+      "lib/data-dir.js",
       "lib/features.js",
       "lib/legacy-plugins.js",
-      "lib/official-rows.js",
+      "lib/package.js",
       "lib/preset-locale.js"
     ],
     "client": [
+      "src/client/package.js",
       "src/client/features.js",
       "src/client/style.js",
       "src/client/copy.js",
       "src/client/controls.js",
       "src/client/main.js"
-    ],
-    "helpers": {
-      "src/client/next-step.js": [
-        "composerIsEmpty"
-      ],
-      "src/client/review.js": [
-        "fetchJson"
-      ]
-    }
+    ]
   },
   "collection": {
     "package": "dsh-desks",
@@ -98,7 +93,7 @@
         "lib/checkpoints.js",
         "lib/choice-answer.js",
         "lib/command-palette.js",
-        "lib/data-dir.js",
+        "lib/file-lock.js",
         "lib/find.js",
         "lib/keep-awake-state.js",
         "lib/keep-awake.js",
@@ -196,7 +191,6 @@
       "lib": [
         "lib/browser-viewport.js",
         "lib/checkpoints-git.js",
-        "lib/data-dir.js",
         "lib/git-commands.js",
         "lib/git-review/commit-message.js",
         "lib/git-review/config.js",
@@ -288,7 +282,7 @@
         "lib/context-stats.js",
         "lib/context-store.js",
         "lib/context.js",
-        "lib/data-dir.js",
+        "lib/file-lock.js",
         "lib/minimax-m-plan.js",
         "lib/model-key.js",
         "lib/model-settings/capabilities-generated.js",
@@ -304,6 +298,7 @@
         "lib/model-settings/index.js",
         "lib/model-settings/key-ref.js",
         "lib/model-settings/opencode-session.js",
+        "lib/model-settings/provider-config.js",
         "lib/model-settings/routes.js",
         "lib/model-switch.js",
         "lib/provider-catalog.js",
@@ -327,9 +322,6 @@
         "lib/model-key.js",
         "lib/model-settings/capabilities-generated.js",
         "lib/model-settings/capabilities.js",
-        "lib/model-settings/capabilities-prices.js",
-        "lib/usage-holidays.js",
-        "lib/usage-api-cost.js",
         "lib/usage-money.js",
         "src/client/context-copy.js",
         "src/client/context-model.js",
@@ -407,6 +399,7 @@
         "workspace-trust"
       ],
       "lib": [
+        "lib/approval-call.js",
         "lib/approval-explanation.js",
         "lib/approval-rules-executable.js",
         "lib/approval-rules-manager.js",
@@ -415,7 +408,7 @@
         "lib/approval-rules.js",
         "lib/approval-session-scope.js",
         "lib/approval-session-store.js",
-        "lib/data-dir.js",
+        "lib/file-lock.js",
         "lib/lsp-config.js",
         "lib/lsp-status.js",
         "lib/lsp.js",
@@ -461,6 +454,7 @@
       "client": [
         "src/client/mcp-copy.js",
         "src/client/mcp.js",
+        "lib/approval-call.js",
         "src/client/approval-card-copy.js",
         "src/client/approval-card-model.js",
         "src/client/approval-card.js",

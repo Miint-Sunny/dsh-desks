@@ -291,7 +291,7 @@ test('工具的说明文字（lib/pages-tool.js 只差 defineTool 包装，那�
   assert.doesNotMatch(PUBLISH_PAGE_DESCRIPTION, /\u4e3b\u4eba/)
   assert.match(PUBLISH_PAGE_DESCRIPTION, /cdnjs\.cloudflare\.com/)
   assert.match(PUBLISH_PAGE_DESCRIPTION, /unpkg\.com/)
-  // fix#173：页面让预览框跳走拦不住，说明不能写「其他请求都会被拦」；要告诉模型脚本默认不运行。
+  // 页面让预览框跳走拦不住，说明不能写「其他请求都会被拦」；要告诉模型脚本默认不运行。
   assert.match(PUBLISH_PAGE_DESCRIPTION, /跳转|跳到/)
   assert.match(PUBLISH_PAGE_DESCRIPTION, /正文.*HTML/)
   assert.match(PUBLISH_PAGE_DESCRIPTION, /默认不运行脚本/)
@@ -356,7 +356,7 @@ test('publishResultText：警告很多时只列前 10 条，写明还有几条',
   assert.ok(text.length < 2000)
 })
 
-test('FW1-23 定位后同一文件增长仍遵守资源和 HTML 上限', async t => {
+test('定位后同一文件增长仍遵守资源和 HTML 上限', async t => {
   const { truncateSync } = await import('node:fs')
   const dir = dirOf()
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -367,7 +367,7 @@ test('FW1-23 定位后同一文件增长仍遵守资源和 HTML 上限', async t
   }
 })
 
-test('FW1-28 父目录等价来源归一，旧拼法和新拼法只建一个页面', async t => {
+test('父目录等价来源归一，旧拼法和新拼法只建一个页面', async t => {
   const dir = dirOf()
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   mkdirSync(join(dir, 'sub'))
@@ -427,4 +427,20 @@ test('英文界面下 publish_page 的报错、警告和结果文字不带汉字
   for (const text of chinese) assert.match(text, han)
   // 两种语言列出的警告条数相同。
   assert.deepEqual(english.map(text => text.split('\n').length), chinese.map(text => text.split('\n').length))
+})
+
+test('发布工具的结果和展示数据包含实际的资源计数', async t => {
+  const root = dirOf()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const store = createPagesStore(join(root, 'pages'))
+  let tool
+  registerPublishPageTool({ tools: { register: value => { tool = value } } }, {
+    store, locale: () => 'zh', workspaceRootOf: () => root,
+  })
+  writeFileSync(join(root, 'report.html'), '<link rel="stylesheet" href="a.css"><script src="a.js"></script><img src="a.png"><img src="a.png">')
+  for (const name of ['a.js', 'a.css', 'a.png']) writeFileSync(join(root, name), 'test')
+  const result = await tool.execute({ path: 'report.html' }, { agent: { session: { id: 's' } } })
+  assert.deepEqual(result.assets, { scripts: 1, styles: 1, images: 2 })
+  assert.deepEqual(tool.output.presentationMeta({}, result).assets, result.assets)
+  assert.equal(tool.output.schema.properties.assets.properties.images.type, 'integer')
 })

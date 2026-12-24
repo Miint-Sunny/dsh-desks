@@ -1,4 +1,4 @@
-/** 模型设置（从 dsh-model-settings 的 test/fix147-client.test.mjs 搬来，feat#217）。 fix#147：模型页拖动排序的落点和整行预览照官方；行的键跟着模型走（AnimatedRows 靠它做移动动画）；按行校验推理等级。 */
+/** 模型设置。 模型页拖动排序的落点和整行预览照官方；行的键跟着模型走（AnimatedRows 靠它做移动动画）；按行校验推理等级。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { validateReasoningByRow } from '../src/client/model-settings/models.js'
@@ -7,7 +7,7 @@ import { loadClient, textOf } from './react-harness.mjs'
 
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
-test('按行校验推理等级：每行用自己协议的档位，Gemini API 的行只收四档；没有档位的行不校验', () => {
+test('按行校验推理等级，Gemini API 不接受 off，没有档位的行不校验', () => {
   const levelsFor = model => protocolReasoningLevels(model.api, LEVELS)
   const rows = [
     { id: 'a', api: 'anthropic-messages', reasoningEfforts: { off: null, high: 'high' } },

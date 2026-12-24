@@ -1,7 +1,7 @@
 /**
  * 模型 ID 的查表键：能力数据（lib/model-settings/capabilities.js）和用量价目（lib/usage-config.js 查官方价目表）用同一套规则，
  * 同一个模型经别的提供商、带「厂商/」前缀、版本号写成连字符或带中转站标记时都查到同一条。
- * 网页端和宿主端共用：构建时拼进 lib/client.js（scripts/build-client.mjs 的 ORDER），「设置」和「用量」两个小包都带这个文件。
+ * 网页端和宿主端共用：构建时拼进 lib/client.js（scripts/client-bundle.mjs 的 CLIENT_ORDER），「设置」和「用量」两个小包都带这个文件。
  */
 
 /** 小写，去掉「厂商/」前缀。 */

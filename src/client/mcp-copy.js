@@ -1,5 +1,5 @@
 /** MCP 可见性和观测区间文案，不给插件状态冒充连接状态。 */
-const MCP_ZH = {
+export const MCP_ZH = {
   'mcp.title': 'MCP',
   'mcp.guide': '工具可见性与本次启动后的调用统计',
   'mcp.refresh': '刷新',
@@ -66,7 +66,7 @@ const MCP_ZH = {
   'mcp.unverifiedError': '服务器归属无法核实，请按完整工具名操作。',
   'mcp.invalid-input': '请求参数无效，请刷新后重试。',
 }
-const MCP_EN = {
+export const MCP_EN = {
   'mcp.title': 'MCP',
   'mcp.guide': 'Tool visibility and calls observed since startup',
   'mcp.refresh': 'Refresh',

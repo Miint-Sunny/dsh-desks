@@ -1,5 +1,5 @@
 /** 审批规则：人工应答与官方自动审查的边界保持明确。 */
-const RULES_ZH = {
+export const RULES_ZH = {
   'rules.sandbox': '沙箱模式',
   'rules.mode.read-only': '仅可查看',
   'rules.mode.workspace-write': '工作区内修改',
@@ -13,7 +13,7 @@ const RULES_ZH = {
   'rules.fixed': '固定参数',
   'rules.optional': '允许的末尾参数',
   'rules.noOptional': '不允许其他参数',
-  'rules.scope': '仅在上面的项目和工作目录生效。程序、PATH 或沙箱模式改变后，需要重新审批。',
+  'rules.scope': '规则仅适用于此工作目录及其所属项目。程序、PATH 或沙箱模式改变后，需要重新审批。',
   'rules.enabled': '已启用',
   'rules.disabled': '已停用',
   'rules.enable': '启用',
@@ -49,7 +49,7 @@ const RULES_ZH = {
   'rules.invalid-options': '可选参数不符合当前请求，请刷新后核对。',
   'rules.invalid-input': '请求参数无效，请刷新后重试。',
 }
-const RULES_EN = {
+export const RULES_EN = {
   'rules.sandbox': 'Sandbox mode',
   'rules.mode.read-only': 'Read only',
   'rules.mode.workspace-write': 'Workspace write',
@@ -64,7 +64,7 @@ const RULES_EN = {
   'rules.optional': 'Allowed trailing options',
   'rules.noOptional': 'No other arguments are allowed',
   'rules.scope':
-    'Applies only to this project and working directory. Changes to the program, PATH or sandbox mode require new approval.',
+    'This rule applies only in this working directory within its current project. Changes to the program, PATH or sandbox mode require new approval.',
   'rules.enabled': 'Enabled',
   'rules.disabled': 'Disabled',
   'rules.enable': 'Enable',

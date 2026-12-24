@@ -1,7 +1,37 @@
 /** 页面数据：提供商目录、设置命名空间、凭据状态和模型目录拼成一份快照，再加上这次打开设置后的检查结果。读取顺序照 DSH 内置模型页（MIT，见 NOTICE）。 */
 
+/** 只补目录和凭据引用，不能把停用设置合进可写的 llm-pi-ai 快照。 */
+function withDisabledProviders(directory, namespace, { saved = [], order = [] }) {
+  const entries = [...directory]
+  const profiles = new Map()
+  const groups = new Map()
+  const live = namespace?.value.providers ?? {}
+  for (const group of saved) {
+    groups.set(group.provider, group)
+    if (Object.hasOwn(live, group.provider)) continue
+    for (const profile of group.routes) {
+      const { provider, displayName, baseURL } = profile
+      if (Object.hasOwn(live, provider)) continue
+      profiles.set(provider, profile)
+      const index = entries.findIndex(item => item.provider === provider)
+      if (index >= 0) {
+        const entry = entries[index]
+        entries[index] = { ...entry, displayName: displayName ?? entry.displayName }
+      } else {
+        // 自定义线路在官方目录中按配置顺序排在内置目录后面。
+        const next = entries.findIndex(item => item.declared && order.indexOf(item.provider) > order.indexOf(provider))
+        entries.splice(next < 0 ? entries.length : next, 0, {
+          provider, displayName: displayName ?? provider, defaultBaseURL: baseURL, declared: true,
+          settingsNs: 'llm-pi-ai', settingsPath: ['providers', provider],
+        })
+      }
+    }
+  }
+  return { entries, profiles, groups }
+}
+
 /**
- * 建一份页面数据。所有读写都走 DSH 自己的接口，插件不另存任何东西。
+ * 建一份页面数据。停用的线路由宿主按 profile 单独保存。
  * @param {object} ctx 客户端上下文（需要 remote、configForms、settingsSchema）。
  * @returns {object} 快照、订阅、刷新和写入操作。
  */
@@ -15,6 +45,7 @@ function createModelsStore(ctx) {
     for (const listener of listeners) listener()
   }
   let generation = 0
+  let dirty = false
   let credentialVersion = 0
   let capabilityVersion = 0
   let pending = []
@@ -29,33 +60,39 @@ function createModelsStore(ctx) {
 
   async function read(current) {
     if (state.status !== 'ready') publish({ status: 'loading', error: null })
-    const [registered, declared] = await Promise.all([ctx.remote.llm.listProviders(), ctx.remote.llm.listConfigurableProviders(), describe.ensure()])
+    const [registered, declared, stored] = await Promise.all([
+      ctx.remote.llm.listProviders(), ctx.remote.llm.listConfigurableProviders(),
+      post('providers', { action: 'list' }), describe.ensure(),
+    ])
     if (current !== generation) return
     if (!registered.ok) return fail(registered.error.message)
     if (!declared.ok) return fail(declared.error.message)
     const mirrored = describe.getSnapshot()
     if (mirrored.view === undefined) return fail(mirrored.error ?? 'settings unavailable')
     const namespaces = new Map(mirrored.view.namespaces.map(view => [view.ns, view]))
-    let rows = joinDirectory(registered.value, declared.value).map((entry) => {
+    const piAi = namespaces.get('llm-pi-ai')
+    const { entries, profiles, groups } = withDisabledProviders(declared.value, piAi, stored.ok ? stored : {})
+    let rows = joinDirectory(registered.value, entries).map((entry) => {
       const namespace = namespaces.get(entry.settingsNs)
-      const profile = namespace === undefined ? undefined : schema.getPath(namespace.value, entry.settingsPath)
+      const disabled = profiles.has(entry.provider)
+      const profile = disabled ? profiles.get(entry.provider) : namespace && schema.getPath(namespace.value, entry.settingsPath)
       const ref = entry.provider === 'deepseek-account' || typeof profile !== 'object' || profile === null ? undefined : profile.apiKeyEnv
       const baseURL = typeof profile === 'object' && profile !== null && typeof profile.baseURL === 'string' ? profile.baseURL : undefined
       const api = typeof profile === 'object' && profile !== null && typeof profile.api === 'string' ? profile.api : undefined
       return {
         // 手工声明的路由没有目录给的默认地址，卡片的域名从它自己的 API 地址来。
         entry: baseURL === undefined || entry.defaultBaseURL !== undefined ? entry : { ...entry, defaultBaseURL: baseURL },
+        disabled, savedGroup: groups.get(entry.provider),
         configured: namespace !== undefined && (entry.settingsPath.length === 0 || profile !== undefined),
         removable: namespace !== undefined && entry.settingsPath.length > 0
-          && schema.hasPath(namespace.user, entry.settingsPath) && !schema.hasPath(namespace.base, entry.settingsPath),
+          && (disabled || schema.hasPath(namespace.user, entry.settingsPath)) && !schema.hasPath(namespace.base, entry.settingsPath),
         apiKeyEnv: typeof ref === 'string' && ref.length > 0 ? ref : undefined,
         // 协议：Gemini API 没有密钥不能用，列表状态要按它判断。
         ...api === undefined ? {} : { api },
       }
     })
     // 协议混合的提供商的伴随条目：列表上并进原提供商，凭据名的判断视同原提供商。
-    const piAi = namespaces.get('llm-pi-ai')
-    rows = markCompanions(rows, route => (piAi === undefined ? undefined : schema.getPath(piAi.value, ['providers', route])))
+    rows = markCompanions(rows, route => profiles.get(route) ?? (piAi && schema.getPath(piAi.value, ['providers', route])))
     const catalogAnswer = await ctx.remote.models.catalog()
     if (current !== generation) return
     const catalog = catalogAnswer.ok ? catalogAnswer.value : undefined
@@ -99,11 +136,12 @@ function createModelsStore(ctx) {
       const previous = state.checks.get(provider)
       if (previous && previous.input === row.checkInput && !credentialError) checks.set(provider, previous)
     }
-    publish({ status: 'ready', error: null, credentialError, writable: mirrored.view.writable, rows, namespaces, catalog, checks })
+    publish({ status: 'ready', error: null, credentialError, providerReadError: !stored.ok, writable: mirrored.view.writable, rows, namespaces, catalog, checks })
   }
 
   /** 刷新一次；同时在等的调用都在最新一次读完后结束。 */
   function load() {
+    dirty = false
     const current = ++generation
     return new Promise((resolve, reject) => {
       pending.push({ resolve, reject })
@@ -126,7 +164,7 @@ function createModelsStore(ctx) {
     } catch (error) { return { ok: false, reason: 'other', message: message(error) } }
   }
   /**
-   * 能力数据的两个接口（feat#301）：GET 读当前生效的数据，永远不联网；POST 现抓一次（models.dev 和 OpenRouter）。
+   * 能力数据的两个接口：GET 读当前生效的数据，永远不联网；POST 现抓一次（models.dev 和 OpenRouter）。
    * 失败时带上原因（上游原话或 HTTP 状态码），不抛错；现抓失败不会动原来的缓存。
    * @param {string} path 接口地址。
    * @param {'GET' | 'POST'} method 请求方法。
@@ -196,6 +234,11 @@ function createModelsStore(ctx) {
         return response.ok ? { kind: 'found', models: response.value } : { kind: 'refused', message: response.error.message }
       } catch (error) { return { kind: 'refused', message: message(error) } }
     },
+    async changeProvider(request) {
+      const answer = await post('providers', request)
+      await describe.load?.()
+      return answer
+    },
     check: (provider, model) => post('check', { provider, model }),
     /** 目录里的提供商向提供商请求一次模型列表。只传 Provider ID：地址、协议和密钥都由宿主端从已保存的配置和凭据里取，密钥不到浏览器。 */
     discoverLive: provider => post('discover', { provider }),
@@ -211,16 +254,10 @@ function createModelsStore(ctx) {
     getSnapshot: () => state,
     subscribe(listener) {
       listeners.add(listener)
+      if (dirty) void load()
       return () => { listeners.delete(listener) }
     },
     load,
-    /** 页面打开时读一次当前生效的能力数据（不联网）：「获取可用模型」新加的行按它预填。读不到时快照里没有，照随包的那一份。 */
-    async loadCapabilities() {
-      const mine = ++capabilityVersion
-      const answer = await operations.capabilities()
-      if (mine === capabilityVersion && answer.ok) publish({ capabilities: answer.data })
-      return answer
-    },
     /** 每次打开页面通知宿主一次；是否过期、是否抓取由宿主决定，失败继续用已有数据。 */
     async openCapabilities() {
       const mine = ++capabilityVersion
@@ -231,10 +268,12 @@ function createModelsStore(ctx) {
     },
     /** 现抓成功后换成新数据。 */
     setCapabilities(capabilities) { capabilityVersion++; publish({ capabilities }) },
-    /** 这次打开设置后再刷新时才读；还没打开过的页面不因为后台变动去读。 */
+    /** 模型页关闭时只记变化。合并同批推送，写入前后的主动读取始终立即执行。 */
     refreshIfLoaded(credentialsChanged = false) {
       if (credentialsChanged) credentialVersion++
-      if (state.status !== 'idle') void load()
+      if (dirty || state.status === 'idle') return
+      dirty = true
+      if (listeners.size) queueMicrotask(() => { if (dirty && listeners.size) void load() })
     },
     setCheck(provider, result) {
       const checks = new Map(state.checks)

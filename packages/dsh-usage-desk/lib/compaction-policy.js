@@ -60,32 +60,19 @@ export function officialLine({ window, output, thresholdRatio, headroomTokens })
 }
 
 /**
- * 选要压的范围，规则和官方 selectCompactableRange 相同：留够尾部，切点不拆工具调用。
- * @param {{nodes: {seq: number, tokens: number}[], firstIndex: number, retain: number, balancedBefore: function(number): boolean}} input 计过价的节点、第一个可压的下标、尾部大小和切点检查。
- * @returns {{start: number, end: number}|null} 要压的第一个和最后一个 seq，压不出东西时是 null。
- */
-export function selectRegion({ nodes, firstIndex, retain, balancedBefore }) {
-  if (nodes.length === 0) return null
-  let accumulated = 0
-  let keepFrom = nodes.length
-  for (let index = nodes.length - 1; index >= 0; index -= 1) {
-    accumulated += nodes[index].tokens
-    keepFrom = index
-    if (accumulated >= retain) break
-  }
-  if (keepFrom <= firstIndex) return null
-  while (keepFrom > firstIndex && !balancedBefore(nodes[keepFrom].seq)) keepFrom -= 1
-  if (keepFrom <= firstIndex) return null
-  return { start: nodes[firstIndex].seq, end: nodes[keepFrom - 1].seq }
-}
-
-/**
  * 判断压缩失败是不是限流。限流要全局冷却，其它失败只影响这个会话。
  * @param {unknown} error 官方 compactNow 抛出的错误或 compaction/end 带的错误。
  * @returns {'rate'|'other'} 分类。
  */
 export function classifyFailure(error) {
-  if (error?.status === 429) return 'rate'
-  const text = String(error?.message ?? '')
-  return /\b429\b|overload|capacity|rate.?limit|too many requests/i.test(text) ? 'rate' : 'other'
+  // compactNow 把模型错误放在 cause，模型返回的状态码在 failure 中。
+  const seen = new Set()
+  for (let item = error; item && seen.size < 8 && !seen.has(item); item = item.cause) {
+    seen.add(item)
+    for (const detail of [item, item.failure]) {
+      if (detail?.status === 429 || detail?.code === 'RATE_LIMIT') return 'rate'
+      if (/\b429\b|overload|capacity|rate.?limit|too many requests/i.test(detail?.message ?? '')) return 'rate'
+    }
+  }
+  return 'other'
 }

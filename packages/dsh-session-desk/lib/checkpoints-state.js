@@ -27,7 +27,7 @@ export function defaultCheckpointsConfig() {
 
 /**
  * 校验并规范化网页端交来的配置（HTTP 请求体，要校验）。数字都要是正整数（waitSeconds 另
- * 有 1–60 的上限：更大的值会让 setTimeout 溢出成 1 毫秒，第 40 件 #9），skipPresets 是去
+ * 有 1–60 的上限：更大的值会让 setTimeout 溢出成 1 毫秒），skipPresets 是去
  * 重过的非空字符串数组。
  * @param {unknown} value 请求体里的配置。
  * @returns {{ keepDays: number, maxStoreMB: number, skipPresets: string[], waitSeconds: number, maxFileMB: number }} 规范化后的配置。
@@ -112,7 +112,7 @@ export function legacyDirectories(session) {
 
 /**
  * 一个会话的检查点是不是过了保留天数（清理①：整个会话目录删）。列表是空的（第一次快照
- * 还没写完）不算过期：没有条目就判不了，按目录修改时间判（第 40 件 #14）。有条目时两边
+ * 还没写完）不算过期：没有条目就判不了，按目录修改时间判。有条目时两边
  * 都要旧——目录新说明最近还有活动（恢复、撤销都会碰目录），不删。
  * @param {{ time: number }[]} entries 检查点记录（带 time）。
  * @param {number} now 现在的毫秒时间戳。

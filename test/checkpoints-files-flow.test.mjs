@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, fileToolChange, runGit } from './checkpoints-spawn.mjs'
 
 /**
  * 搭一套 files 种类的场景：临时目录 work/ 不在任何 git 仓库里（tmpdir 下）。
@@ -71,17 +71,149 @@ async function startTurn(service, sessionId, turn, cwd) {
  */
 async function toolWrites(service, exec, path, text, event = 'write') {
   let nextCalls = 0
-  const intent = await service.onFsIntent({ path }, exec, async () => {
+  const intent = await fileToolChange(service, exec, path, text, async () => {
     nextCalls += 1
     return { version: 7, event }
   })
   assert.equal(nextCalls, 1, 'next 只调一次')
-  if (text === null) await rm(path, { force: true })
-  else await writeFile(path, text)
   return intent
 }
 
 const post = (service, method, body) => service[method](body.sessionId, body.turn)
+
+for (const [before, after] of [['a', 'a/b'], ['a/b', 'a']]) {
+  test(`文件与目录互换 ${before} → ${after}，预览、恢复与撤销都先删后写，保留后续修改`, async t => {
+    const { work, cwd, service } = await filesScenario()
+    t.after(async () => { await service.dispose(); await rm(work, { recursive: true, force: true }) })
+    const original = join(cwd, before), current = join(cwd, after)
+    if (before === 'a/b') await mkdir(join(cwd, 'a'))
+    await writeFile(original, 'before')
+    const exec = await startTurn(service, 's1', 1, cwd)
+    await toolWrites(service, exec, original, null)
+    if (after === 'a/b') await mkdir(join(cwd, 'a'))
+    else await fs.rmdir(join(cwd, 'a'))
+    await toolWrites(service, exec, current, 'after')
+    const preview = await (await service.preview('s1', 1)).json()
+    assert.deepEqual(preview.files.map(x => [x.path, x.action]), [[after, 'delete'], [before, 'restore']])
+    const confirm = () => service.restore('s1', 1, preview.version, preview.cwd, preview.manifest)
+    await writeFile(current, 'manual')
+    assert.equal((await confirm()).status, 409)
+    assert.equal(await readFile(current, 'utf8'), 'manual')
+    await rm(current)
+    if (after === 'a/b') await fs.rmdir(join(cwd, 'a'))
+    assert.equal((await confirm()).status, 409)
+    assert.equal(existsSync(original), false)
+    if (after === 'a/b') await mkdir(join(cwd, 'a'))
+    await writeFile(current, 'after')
+    const result = await (await confirm()).json()
+    assert.equal(result.restored, 2)
+    assert.equal(await readFile(original, 'utf8'), 'before')
+    assert.equal((await service.undo('s1', result.undoId)).status, 200)
+    assert.equal(await readFile(current, 'utf8'), 'after')
+  })
+}
+
+for (const again of [false, true]) {
+  test('普通文件下本应不存在的子路径不妨碍恢复父文件（' + (again ? '恢复后手改' : '同轮换回') + '）', async t => {
+    const s = await edits(t, { a: 'before' })
+    const exec = await startTurn(s.service, 's1', 1, s.cwd)
+    const write = (name, text) => toolWrites(s.service, exec, s.file(name), text)
+    await write('a', null)
+    await mkdir(s.file('a'))
+    await write('a/b', 'child')
+    if (!again) {
+      await write('a/b', null)
+      await fs.rmdir(s.file('a'))
+      await write('a', 'latest')
+    }
+    s.service.onSessionEvent({ id: 's1', header: { cwd: s.cwd } }, { type: 'turn/end', seq: 11, data: { turn: 1 } })
+    if (again) {
+      assert.equal((await s.restore()).status, 200)
+      assert.equal(await s.read('a'), 'before')
+      await s.write('a', 'latest')
+    }
+    const p = await (await s.service.preview('s1', 1)).json()
+    const result = await s.service.restore('s1', 1, p.version, p.cwd, p.manifest)
+    assert.equal(result.status, 200)
+    assert.deepEqual(p.files.map(item => [item.path, item.action]), [['a', 'restore']])
+    assert.deepEqual((await result.json()).skipped, [])
+    assert.equal(await s.read('a'), 'before')
+  })
+}
+
+test('父级链接和嵌套仓库下的子路径仍须跳过，不能判定为已删除', async t => {
+  const s = await edits(t, {})
+  await mkdir(s.file('a'))
+  const exec = await startTurn(s.service, 's1', 1, s.cwd)
+  await toolWrites(s.service, exec, s.file('a/b'), 'child')
+  const check = async reason => {
+    const p = await (await s.service.preview('s1', 1)).json()
+    assert.deepEqual(p.files.map(item => [item.path, item.reason]), [['a/b', reason]])
+  }
+  await fs.rename(s.file('a'), s.file('original'))
+  await symlink(s.file('original'), s.file('a'))
+  await check('unsafe-path')
+  await rm(s.file('a'))
+  await fs.rename(s.file('original'), s.file('a'))
+  await mkdir(s.file('a/.git'))
+  await check('nested-repo')
+  assert.equal(await s.read('a/b'), 'child')
+})
+
+test('补丁预检没有提交时，恢复不能删除后来手工创建的同名文件', async t => {
+  const { work, cwd, service, store } = await filesScenario()
+  t.after(async () => { await service.dispose(); await rm(work, { recursive: true, force: true }) })
+  const exec = await startTurn(service, 's1', 1, cwd)
+  exec.name = 'apply_patch'
+  const path = join(cwd, 'draft')
+  const target = { path, targetKey: path, displayPath: 'draft' }
+  await service.onFsIntent(target, exec, () => ({ kind: 'createIfAbsent' }), 'fs/write-intent')
+  // 另一项预检不匹配，整批没有 fs/observed。
+  service.onSessionEvent({ id: 's1', header: { cwd } }, { type: 'turn/end', seq: 11, data: { turn: 1 } })
+  await writeFile(path, 'manual')
+  const preview = await (await service.preview('s1', 1)).json()
+  assert.deepEqual(preview.files, [])
+  assert.equal((await (await service.restore('s1', 1)).json()).restored, 0)
+  assert.equal(await readFile(path, 'utf8'), 'manual')
+  const lines = (await readFile(join(store.sessionDir('s1'), 'checkpoints-v2.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+  assert.equal(lines.at(-1).pendingCapture.draft.kind, 'absent')
+  assert.ok(lines.every(line => !Object.hasOwn(line.captures, 'draft')))
+})
+
+test('补丁移动只确认已落地的路径，失败的观察和其他工具的读取不占用本轮首份备份', async t => {
+  const { work, cwd, service, store } = await filesScenario()
+  t.after(async () => { await service.dispose(); await rm(work, { recursive: true, force: true }) })
+  const exec = await startTurn(service, 's1', 1, cwd)
+  exec.name = 'apply_patch'
+  const target = name => ({ path: join(cwd, name), displayPath: name, targetKey: name })
+  const from = target('from'), to = target('to'), other = target('other')
+  await writeFile(from.path, 'before')
+  await service.onFsIntent(from, exec, () => ({ version: '1' }), 'fs/edit-intent')
+  await service.onFsIntent(to, exec, () => ({ kind: 'createIfAbsent' }), 'fs/write-intent')
+  await writeFile(to.path, 'copied')
+  await service.onFsObserved(to, { kind: 'present', version: '2' }, exec)
+  await service.onFsObserved(from, { kind: 'present', version: '1' }, { ...exec })
+  service.onToolResult(exec, { isError: true })
+  await service.onFsObserved(from, { kind: 'absent' }, exec)
+  assert.deepEqual(Object.keys((await store.readEntries('s1'))[0].captures), ['to'])
+
+  const edit = { agent: exec.agent, name: 'str_replace_editor' }
+  await service.onPreExecute(edit, () => ({ kind: 'allow' }))
+  await service.onFsIntent(other, edit, () => undefined, 'fs/edit-intent')
+  await service.onFsObserved(other, { kind: 'absent' }, edit)
+  await writeFile(other.path, 'manual')
+  await writeFile(from.path, 'manual')
+  const retry = { ...exec }
+  await service.onPreExecute(retry, () => ({ kind: 'allow' }))
+  await service.onFsIntent(from, retry, () => ({ version: '3' }), 'fs/edit-intent')
+  await rm(from.path)
+  await service.onFsObserved(from, { kind: 'absent' }, retry)
+  const result = await (await service.restore('s1', 1)).json()
+  assert.equal(result.restored, 2)
+  assert.equal(await readFile(from.path, 'utf8'), 'manual')
+  assert.equal(await readFile(other.path, 'utf8'), 'manual')
+  assert.equal(existsSync(to.path), false)
+})
 
 test('files 种类：存 → 文件工具改 → preview → restore → undo，intent 原样交回', async () => {
   const scene = await filesScenario()
@@ -199,7 +331,7 @@ test('files 种类：git 仓库里的会话不走 files 种类，fs 钩子不捕
   }
 })
 
-test('files 种类：processPath 对非本地目标抛错时，钩子照样交回 intent（第 40 件阶段三）', async () => {
+test('files 种类：processPath 对非本地目标抛错时，钩子照样交回 intent', async () => {
   const scene = await filesScenario()
   try {
     // fs 服务对非本地目标（比如远程会话的 fs）解析不了进程路径，会抛。
@@ -219,7 +351,7 @@ test('files 种类：processPath 对非本地目标抛错时，钩子照样交�
       logger: { warn: () => {}, info: () => {} },
     })
     const exec = await startTurn(service, 's1', 1, scene.cwd)
-    const intent = await service.onFsIntent({ remote: true }, exec, async () => ({ version: 3 }))
+    const intent = await service.onFsIntent({ remote: true, targetKey: 'remote' }, exec, async () => ({ version: 3 }), 'fs/write-intent')
     assert.deepEqual(intent, { version: 3 }, 'intent 原样交回，钩子不抛')
     const entries = await scene.store.readEntries('s1')
     assert.deepEqual(entries[entries.length - 1].captures, {}, '抛错的路径什么都不记')
@@ -611,7 +743,7 @@ test('按预览清单恢复，跳过刚改的项并保留清单外的新编辑',
   assert.equal(await s.read('z'), '额外编辑')
 })
 
-test('FW1-5 特殊名字均能捕获、恢复和撤销', async t => {
+test('特殊名字均能捕获、恢复和撤销', async t => {
   const s = await filesScenario()
   t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
   const names = ['ordinary', 'constructor', 'toString', '__proto__', '..local']
@@ -629,7 +761,7 @@ test('FW1-5 特殊名字均能捕获、恢复和撤销', async t => {
   for (const name of names) assert.equal(await readFile(join(s.cwd, name), 'utf8'), 'after')
 })
 
-test('FW3-2 补 文件模式旧客户端漏传版本不写回任何文件', async t => {
+test('文件模式旧客户端漏传版本不写回任何文件', async t => {
   const { registerCheckpointsRoutes } = await import('../lib/checkpoints.js')
   const s = await filesScenario()
   t.after(async () => { await s.service.dispose(); await rm(s.work, { recursive: true, force: true }) })
@@ -652,7 +784,7 @@ test('FW3-2 补 文件模式旧客户端漏传版本不写回任何文件', asyn
 })
 
 for (const variant of ['replace', 'delete', 'create', 'mode', 'oversized', 'partial']) {
-  test('FW1-3 备份发布后保留最新编辑 ' + variant, async t => {
+  test('备份发布后保留最新编辑 ' + variant, async t => {
     const partial = variant === 'partial'
     const before = variant === 'delete' ? {} : { b: 'before' }
     const s = await edits(t, partial ? { a: 'zero', ...before } : before,
@@ -687,3 +819,118 @@ for (const variant of ['replace', 'delete', 'create', 'mode', 'oversized', 'part
     }
   })
 }
+
+test('确认增量写盘期间，运行中的会话列表保留本轮和更早的检查点', async t => {
+  const s = await edits(t, { a: 'original' }, { a: 'first' })
+  s.service.onSessionEvent({ id: 's1', header: { cwd: s.cwd } }, { type: 'turn/end', seq: 11, data: { turn: 1 } })
+  const exec = await startTurn(s.service, 's1', 2, s.cwd)
+  const turns = async () => (await (await s.service.list('s1')).json()).entries.map(item => item.turn)
+  const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  let during
+  await withIO('appendFile', async (append, path, line, ...rest) => {
+    if (path === log && JSON.parse(line).captures?.a) during = await turns()
+    return append(path, line, ...rest)
+  }, () => toolWrites(s.service, exec, s.file('a'), 'second'))
+  assert.deepEqual(during, [1, 2])
+  assert.deepEqual(await turns(), [1, 2])
+})
+
+for (const when of ['下次追加', '轮次结束', '轮次结束仍失败']) {
+  test('确认增量首次写盘失败，保留首份原件且不把未落地的意图当成改动（' + when + '）', async t => {
+    const s = await edits(t, { a: 'original' })
+    const end = turn => s.service.onSessionEvent({ id: 's1', header: { cwd: s.cwd } },
+      { type: 'turn/end', seq: turn * 10 + 1, data: { turn } })
+    await startTurn(s.service, 's1', 1, s.cwd)
+    end(1)
+    const exec = await startTurn(s.service, 's1', 2, s.cwd)
+    const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+    const draft = { path: s.file('draft'), targetKey: 'draft', displayPath: 'draft' }
+    await s.service.onFsIntent(draft, exec, () => ({ kind: 'createIfAbsent' }), 'fs/write-intent')
+    await s.write('draft', 'manual')
+    let attempts = 0
+    await withIO('appendFile', async (append, path, line, ...rest) => {
+      if (path === log && JSON.parse(line).captures?.a) {
+        attempts++
+        if (attempts === 1 || when === '轮次结束仍失败') throw ioError('ENOSPC')
+      }
+      return append(path, line, ...rest)
+    }, async () => {
+      await toolWrites(s.service, exec, s.file('a'), 'one')
+      assert.equal(attempts, 1)
+      await toolWrites(s.service, exec, s.file('a'), 'two')
+      if (when === '下次追加') {
+        await toolWrites(s.service, exec, s.file('b'), 'created')
+        assert.equal(attempts, 2)
+      }
+      end(2)
+      const list = await (await s.service.list('s1')).json()
+      if (when === '轮次结束仍失败') {
+        assert.deepEqual(list.entries, [])
+        for (const response of [await s.service.preview('s1', 2), await s.restore(2), await s.restore(1)]) {
+          assert.equal(response.status, 409)
+          assert.equal((await response.json()).errorCode, 'backup-incomplete')
+        }
+        assert.equal(await s.read('a'), 'two')
+        assert.equal(await s.point(), undefined)
+      } else {
+        assert.deepEqual(list.entries.map(item => item.turn), [1, 2])
+        await s.restart()
+        const result = await (await s.restore(2)).json()
+        assert.equal(result.restored, when === '下次追加' ? 2 : 1)
+        assert.equal(await s.read('a'), 'original')
+        assert.equal(existsSync(s.file('b')), false)
+      }
+      assert.equal(attempts, 2)
+      assert.equal(await s.read('draft'), 'manual')
+    })
+  })
+}
+
+test('轮次结束早于确认写盘时，在同一队列补写首份原件', async t => {
+  const s = await edits(t, { a: 'original' })
+  const exec = await startTurn(s.service, 's1', 1, s.cwd)
+  const target = { targetKey: 'a', path: s.file('a') }
+  await s.service.onFsIntent(target, exec, () => ({ version: '1' }), 'fs/write-intent')
+  await s.write('a', 'changed')
+  let attempts = 0
+  await withIO('appendFile', async (append, path, line, ...rest) => {
+    if (path === join(s.dataRoot, 's1', 'checkpoints-v2.jsonl') && JSON.parse(line).captures?.a && ++attempts === 1) {
+      throw ioError('ENOSPC')
+    }
+    return append(path, line, ...rest)
+  }, async () => {
+    s.service.onFsObserved(target, { kind: 'present', version: '2' }, exec)
+    s.service.onSessionEvent({ id: 's1', header: { cwd: s.cwd } }, { type: 'turn/end', seq: 11, data: { turn: 1 } })
+    await s.service.list('s1')
+  })
+  assert.equal(attempts, 2)
+  assert.equal((await (await s.restore()).json()).restored, 1)
+  assert.equal(await s.read('a'), 'original')
+})
+
+test('轮次刚结束时，列表刷新和首次预览都等最后一项确认写完', async t => {
+  const s = await edits(t, { a: 'old-a', z: 'old-z' })
+  const exec = await startTurn(s.service, 's1', 1, s.cwd)
+  await toolWrites(s.service, exec, s.file('a'), 'new-a')
+  const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  let refresh, preview, earlyRead = false
+  await withIO('appendFile', async (append, path, line, ...rest) => {
+    if (path === log && JSON.parse(line).captures?.z) {
+      s.service.onSessionEvent({ id: 's1', header: { cwd: s.cwd } }, { type: 'turn/end', seq: 11, data: { turn: 1 } })
+      // 在确认行落盘前从已缓存的入口打开预览，两次请求都不能提前读旧记录。
+      await withIO('readFile', (read, ...args) => { earlyRead = true; return read(...args) }, () => {
+        refresh = s.service.list('s1')
+        preview = s.service.preview('s1', 1)
+      })
+    }
+    return append(path, line, ...rest)
+  }, () => toolWrites(s.service, exec, s.file('z'), 'new-z'))
+  const [list, first] = await Promise.all([refresh, preview])
+  assert.equal(earlyRead, false)
+  assert.equal(list.status, 200)
+  const p = await first.json()
+  assert.deepEqual(p.files.map(file => file.path).sort(), ['a', 'z'])
+  const result = await s.service.restore('s1', 1, p.version, p.cwd, p.manifest)
+  assert.equal((await result.json()).restored, 2)
+  assert.deepEqual(await Promise.all([s.read('a'), s.read('z')]), ['old-a', 'old-z'])
+})

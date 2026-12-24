@@ -203,7 +203,7 @@ export const USAGE_CSS = `
 .dwb-us-mr{display:grid;grid-column:1/-1;grid-template-columns:subgrid;gap:0 8px;align-items:center;min-height:23px;border-top:.5px solid var(--dwb-us-b1);font-size:12px;line-height:18px;color:var(--dwb-us-t3)}
 .dwb-us-mr .ml{overflow-wrap:anywhere;color:var(--dwb-us-t3)}
 .dwb-us-mr .bars{width:100%;height:18px;display:block}
-/* 监控里金额那一项没有汇率时每个币种一条并排的柱子，左边一个币种符号（feat#338 补充）。 */
+/* 监控里金额那一项没有汇率时每个币种一条并排的柱子，左边一个币种符号。 */
 .dwb-us-ms{display:flex;align-items:center;gap:4px;min-width:0}
 .dwb-us-ms .bars{flex:1 1 auto;min-width:0}
 .dwb-us-mc{font-style:normal;font-size:10px;line-height:1;color:var(--dwb-us-t3);font-variant-numeric:tabular-nums;flex:none}
@@ -262,7 +262,7 @@ button.dwb-us-card:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-us-pd{grid-column:1/-1;font-size:12px;line-height:18px;color:var(--dwb-us-t3)}
 .dwb-us-pd code{color:var(--dwb-us-t2)}
 
-/* feat#338 补充：这一块不留大块空白——左栏上下放两块，右栏一块占两行，表整行。 */
+/* 这一块不留大块空白——左栏上下放两块，右栏一块占两行，表整行。 */
 .dwb-us-pan{display:grid;gap:2px;align-content:start}
 .dwb-us-pan h6{margin:0 0 3px;font-size:13px;line-height:20px;font-weight:500;color:var(--dwb-us-t1)}
 .dwb-us-pan h6 span{font-weight:400;font-size:12px;color:var(--dwb-us-cap);margin-left:8px}
@@ -279,7 +279,7 @@ button.dwb-us-card:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-us-gt{display:block;height:6px;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-bg-layer-2);overflow:hidden}
 .dwb-us-gt i{display:block;height:100%}
 
-/* 等价的 API 费用（feat#338）：占第四个面板的位置，整行宽。每一行都是同一套四列网格（提供商或模型、模型请求、Token、按官方 API 价），
+/* 等价的 API 费用：占第四个面板的位置，整行宽。每一行都是同一套四列网格（提供商或模型、模型请求、Token、按官方 API 价），
    外层每家一行和展开的模型一行上下对齐；数字右对齐、等宽。行线照上面的表格（--dwb-us-b1、--dwb-us-b2），表头和合计行的底色照 DSH 统计页。 */
 
 .dwb-us-scroll{overflow-x:auto;max-width:100%;overscroll-behavior-x:contain;scrollbar-width:thin}

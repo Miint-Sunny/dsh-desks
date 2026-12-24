@@ -1,5 +1,5 @@
 /**
- * 模型设置并进工作台后的网页端（feat#217）：功能清单里有 model-settings 时，FEATURE_UI 在子 fiber 里注入模型设置独有的服务，
+ * 模型设置并进工作台后的网页端：功能清单里有 model-settings 时，FEATURE_UI 在子 fiber 里注入模型设置独有的服务，
  * 跑原来独立插件的入口；撤下这一行就 dispose 子 fiber，设置页、样式、导航去重和推送刷新的监听一起撤掉。
  * 在替身 React 里跑构建好的 lib/client.js；下面的假客户端上下文照 cordis 的 effect / inject 写：
  * 每个作用域记下自己登记的东西，inject 开一个子作用域（依赖不全时不调用回调），子作用域的 dispose 撤掉它登记的全部东西。
@@ -83,12 +83,12 @@ function fakeClient(available) {
     }
     return self
   }
-  return { root: scope(), sections, listenerCount: name => count(listeners, name), remoteCount: name => count(remote, name) }
+  return { root: scope(), sections, emit: name => { for (const fn of remote.get(name) ?? []) fn() }, listenerCount: name => count(listeners, name), remoteCount: name => count(remote, name) }
 }
 
-const PUSHED = ['settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated', 'llm/adapters-updated']
+const PUSHED = ['settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated', 'llm/adapters-updated', 'llm/models-updated']
 
-test('功能清单有 model-settings 时挂上设置页：复用 DSH 模型页声明的子插槽并盖住页面', () => {
+test('启用模型设置时覆盖同名页面，不重复声明官方子插槽', () => {
   const { globals } = browser()
   const client = loadClient(CLIENT, globals)
   const fake = fakeClient(new Set(client.get('MODEL_SETTINGS_INJECT')))
@@ -100,26 +100,7 @@ test('功能清单有 model-settings 时挂上设置页：复用 DSH 模型页�
   dispose()
 })
 
-test('provider-card extensions dispatch by their settings namespace and receive configured row state', () => {
-  const client = loadClient(CLIENT)
-  const calls = []
-  const renderSlot = (...args) => { calls.push(args); return { type: 'extension', args } }
-  const row = {
-    entry: { provider: 'gateway-route', displayName: 'Gateway', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'gateway-route'] },
-    configured: true,
-    credentialChecks: { GATEWAY_API_KEY: { configured: true } },
-  }
-  const extension = client.get('providerCardSlot')(renderSlot, row)
-  assert.equal(extension.type, 'extension')
-  assert.equal(calls[0][0], 'settings.models.provider-card')
-  assert.equal(calls[0][1].provider, row.entry)
-  assert.equal(calls[0][1].configured, true)
-  assert.equal(calls[0][1].keyConfigured, true)
-  assert.deepEqual(calls[0][2], { entryKey: 'llm-pi-ai' })
-  assert.equal(client.get('providerCardSlot')(renderSlot, { ...row, entry: { provider: 'n/a', settingsNs: '' } }), null)
-})
-
-test('撤下这一行：设置页注销、样式表移除、导航去重的 MutationObserver 断开，四个推送刷新和 connection/reset 的监听都撤掉', () => {
+test('撤下这一行：设置页注销、样式表移除、导航去重的 MutationObserver 断开，推送刷新和 connection/reset 的监听都撤掉', () => {
   const { head, observers, globals } = browser()
   const client = loadClient(CLIENT, globals)
   const fake = fakeClient(new Set(client.get('MODEL_SETTINGS_INJECT')))
@@ -152,6 +133,41 @@ test('模型设置独有的服务只进这一行的子 fiber，不进工作台�
   dispose()
 })
 
+test('目录更新推送合并读取，模型页关闭后只标记变更，再打开补读', async t => {
+  const { globals } = browser()
+  const client = loadClient(CLIENT, { ...globals, fetch: async () => Response.json({ ok: true, saved: [] }) })
+  const fake = fakeClient(new Set())
+  const ctx = fake.root
+  ctx.configForms.describe = () => ({ ensure: async () => {}, getSnapshot: () => ({ view: { namespaces: [], writable: true } }) })
+  const ok = value => ({ ok: true, value })
+  ctx.remote.llm = { listProviders: async () => ok([]), listConfigurableProviders: async () => ok([]) }
+  let reads = 0
+  ctx.remote.models.catalog = async () => ok({ groups: [], revision: ++reads })
+  client.get('applyModelSettingsClient')(ctx)
+  const { react } = client
+  t.after(() => { react.unmount(); ctx.disposeAll() })
+  const page = () => fake.sections[0].render({})
+  const { store } = page().props.app
+  react.mount(page())
+  await react.settle()
+  assert.equal(reads, 1)
+  fake.emit('llm/models-updated')
+  await react.settle()
+  assert.equal(store.getSnapshot().catalog.revision, 2)
+  fake.emit('llm/adapters-updated')
+  fake.emit('settings/document-updated')
+  await react.settle()
+  assert.equal(reads, 3)
+  react.update(null)
+  fake.emit('llm/models-updated')
+  fake.emit('credentials/reference-updated')
+  await react.settle()
+  assert.equal(reads, 3)
+  react.update(page())
+  await react.settle()
+  assert.equal(store.getSnapshot().catalog.revision, 4)
+})
+
 test('重试错误码词典包含 INVALID_TOOL_ARGUMENTS 的中英文标签', () => {
   const client = loadClient(CLIENT)
   assert.equal(client.get('MODEL_SETTINGS_ZH').retryCodeInvalidToolArguments, '工具参数无效')
@@ -178,7 +194,7 @@ test('页面的接口调用走 /api/dsh-workbench.model-settings.*，凭据名�
   assert.equal(client.get('deriveKeyRef')('minimax-cn'), 'MINIMAX_CN_API_KEY')
 })
 
-test('FW3-46 导航首项消失后恢复剩余项原样式', () => {
+test('导航首项消失后恢复剩余项原样式', () => {
   const first = { textContent: 'Models', style: {}, dataset: {} }
   const last = { ...first, style: { display: 'flex' }, dataset: {} }
   const buttons = [first, last]

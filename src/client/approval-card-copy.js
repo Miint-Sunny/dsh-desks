@@ -1,4 +1,4 @@
-/** 审批卡（feat#364）和“审批规则”页新增部分的界面文字。官方已有的词（等待审批、拒绝、允许一次、标题模板）取官方 approval 词典，不在这里重复。 */
+/** 审批卡和“审批规则”页新增部分的界面文字。官方已有的词（等待审批、拒绝、允许一次、标题模板）取官方 approval 词典，不在这里重复。 */
 export const APCARD_ZH = {
   'apcard.more': '另有 {n} 条审批',
   'apcard.allowSession': '当前会话内允许',
@@ -18,6 +18,7 @@ export const APCARD_ZH = {
   'apcard.perm.workspace-write': '工作区内修改',
   'apcard.perm.read-only': '仅可查看',
   'apcard.cmdMore': '命令未完全显示，可滚动查看',
+  'apcard.modelDescription': '模型说明：{description}',
   'apcard.byModel': '说明由模型填写，实际执行的是以上命令。',
   'apcard.fact.changes': '改动范围',
   'apcard.fact.undo': '能否撤销',
@@ -84,6 +85,7 @@ export const APCARD_EN = {
   'apcard.perm.workspace-write': 'Workspace Write',
   'apcard.perm.read-only': 'Read Only',
   'apcard.cmdMore': 'The command is not fully shown. Scroll to see the rest.',
+  'apcard.modelDescription': 'Model explanation: {description}',
   'apcard.byModel': 'The model wrote this explanation. The command above is what runs.',
   'apcard.fact.changes': 'Affects',
   'apcard.fact.undo': 'Reversible',

@@ -1,6 +1,6 @@
 import { createAttentionStore, attentionNext, attentionNextNotice } from './attention-model.js'
 import { registerOrganizeFilter } from './organize.js'
-import { mainViewSessionId } from './features.js'
+import { mainViewSessionId, defineFeature } from './features.js'
 
 const ATTENTION_INJECT = ['connection', 'workspaces', 'shortcuts', 'uiWorkspace', 'conversation']
 const ATTENTION_ZH = {
@@ -35,10 +35,16 @@ export function applyAttention(app) {
     const id = mainViewSessionId(ctx.sessions.list.getSnapshot().byId), binding = id && ctx.sessions.binding(id)
     if (binding) ctx.conversation.input.for(binding.ctx).notify('info', t(key))
   }
-  const open = id => { store.update(); if (store.getSnapshot().phase === 'ready' && store.getSnapshot().rows.some(row => row.id === id)) ctx.uiWorkspace.openSession(id); else inform('attention.unavailable') }
+  const open = id => {
+    const key = store.getSnapshot().rows.find(row => row.id === id)?.key
+    store.update()
+    const { phase, rows } = store.getSnapshot()
+    if (['ready', 'syncing'].includes(phase) && rows.some(row => row.id === id && row.key === key && !row.unconfirmed)) ctx.uiWorkspace.openSession(id)
+    else inform('attention.unavailable')
+  }
   const next = () => {
     store.update()
-    const id = attentionNext(store.getSnapshot(), mainViewSessionId(ctx.sessions.list.getSnapshot().byId), activeFilter)
+    const id = attentionNext(store.getSnapshot(), mainViewSessionId(ctx.sessions.list.getSnapshot().byId), { ...activeFilter, childTitle: t('attention.child') })
     if (id) open(id); else inform(attentionNextNotice(store.getSnapshot()))
   }
   const disposers = [() => { active = false }]
@@ -58,12 +64,12 @@ export function applyAttention(app) {
   disposers.push(registerOrganizeFilter({
     id: 'attention',
     store,
-    childTitle: t('attention.child'),
+    get childTitle() { return t('attention.child') },
     setOrganizerFilter: ({ active, query }) => { activeFilter = { kind: 'all', query: active ? query : '' } },
   }))
   disposers.push(ctx.effect(() => ctx.shortcuts.register({ id: 'dsh-workbench.attention.next', label: () => t('attention.nextShortcut'), aliases: [],
     // 官方注册时把全部平台的默认键都查一遍，查不过就抛错，所以只声明桌面端的这两个。
-    // 12-08 照 Claude 改成 ⇧⌘J（Windows 上 Ctrl+Shift+J）：原来的 ⌥⌘A 让出来给归档。
+    // ⌥⌘A 留给归档，这里用 ⇧⌘J（Windows 上 Ctrl+Shift+J）。
     defaults: {
       'desktop:macos': { code: 'KeyJ', modifiers: ['primary', 'shift'] },
       'desktop:windows': { code: 'KeyJ', modifiers: ['primary', 'shift'] },
@@ -72,3 +78,5 @@ export function applyAttention(app) {
   }), '@miint-sunny/dsh-workbench/attention: shortcut'))
   return () => { for (const dispose of disposers.reverse()) dispose() }
 }
+
+defineFeature('attention', { inject: ATTENTION_INJECT, zh: ATTENTION_ZH, en: ATTENTION_EN, mount: applyAttention })

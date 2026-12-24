@@ -24,7 +24,7 @@ function privateArchiveBytes(tar, names) {
   return privacyFindings(tar, 'npm archive', { strictHomePaths: true, privateNames: names }).length > 0
 }
 
-test('chore143 archive privacy rejects mixed-case home paths in every raw tar region', () => {
+test('archive privacy rejects mixed-case home paths in every raw tar region', () => {
   const missed = []
   for (const location of ['filename', 'uname', 'gname', 'pax', 'content']) {
     for (const value of ['/uSeRs/example/private', '/HoMe/example/private', 'c:\\uSeRs\\example\\private']) {
@@ -37,14 +37,14 @@ test('chore143 archive privacy rejects mixed-case home paths in every raw tar re
   assert.deepEqual(missed, [])
 })
 
-test('chore143 archive privacy rejects the runtime username without case sensitivity', () => {
+test('archive privacy rejects the runtime username without case sensitivity', () => {
   const username = userInfo().username
   const mixedCase = [...username].map((letter, index) => index % 2 ? letter.toLowerCase() : letter.toUpperCase()).join('')
   assert.equal(privateArchiveBytes(Buffer.from('owner=' + mixedCase), [username]), true)
   assert.equal(privateArchiveBytes(Buffer.alloc(512), [username]), false)
 })
 
-test('chore140 the full, desk and collection archives expose public runtime packages', () => {
+test('the full, desk and collection archives expose public runtime packages', () => {
   assert.deepEqual(packages.map(item => item.name).sort(), Object.keys(baseline).sort())
   for (const item of packages) {
     const pkg = JSON.parse(content(item, 'package.json'))
@@ -61,7 +61,7 @@ test('chore140 the full, desk and collection archives expose public runtime pack
   }
 })
 
-test('chore140 archives preserve every recorded row id', () => {
+test('archives preserve every recorded row id', () => {
   for (const item of packages) {
     const expected = baseline[item.name]
     const actual = [...content(item, 'cordis.patch.yml').matchAll(/^\s*- id: ([\w-]+)$/gm)].map(match => match[1]).sort()
@@ -69,7 +69,7 @@ test('chore140 archives preserve every recorded row id', () => {
   }
 })
 
-test('chore140 actual archive entries contain no personal home path or local username', () => {
+test('actual archive entries contain no personal home path or local username', () => {
   // Extra CI deny names supplement the runtime account; never put personal literals here.
   const hosted = process.env.RUNNER_ENVIRONMENT === 'github-hosted'
   const names = [userInfo().username, ...(process.env.DSH_PACKAGE_PRIVATE_NAMES ?? '').split(',')].map(name => name.trim()).filter(Boolean)
@@ -85,7 +85,7 @@ test('chore140 actual archive entries contain no personal home path or local use
   assert.deepEqual(failures, [])
 })
 
-test('feat217 整包 tgz 装进 node_modules 后，按包名解析模型设置、OpenCode 会话 ID 两行的入口和语言文件；补丁行 id 和包内名字对得上', async () => {
+test('整包 tgz 装进 node_modules 后，按包名解析模型设置、OpenCode 会话 ID 两行的入口和语言文件；补丁行 id 和包内名字对得上', async () => {
   const item = packages.find(entry => entry.name === '@miint-sunny/dsh-workbench')
   const consumer = join(root, 'consumer')
   const installed = join(consumer, 'node_modules/@miint-sunny/dsh-workbench')

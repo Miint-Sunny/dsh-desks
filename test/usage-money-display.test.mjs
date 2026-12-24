@@ -372,7 +372,7 @@ test('G04 今日含美元时只给实际折算的格子加近似号，缺失中�
   }
 })
 
-// 复审 T1、T2。统计时区 UTC，输入单价为每百万 Token 1 元。
+// 统计时区 UTC，输入单价为每百万 Token 1 元。
 const late = Date.parse('2026-12-20T23:15Z')
 function lateSnapshot(rows, rmb = null) {
   const requests = rows.map(([time, input], turn) => ({ ...charge('known', time), input, prompt: input, turn }))

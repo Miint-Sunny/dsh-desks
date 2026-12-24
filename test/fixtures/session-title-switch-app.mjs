@@ -1,5 +1,5 @@
 /**
- * 测试夹具（fix#226）：在 DSH App 自带的 Electron 里（ELECTRON_RUN_AS_NODE）拼一棵真的配置树：
+ * 测试夹具：在 DSH App 自带的 Electron 里（ELECTRON_RUN_AS_NODE）拼一棵真的配置树：
  * DSH 的 Loader、Include（应用补丁）、Group、标题服务（@deepseek-ai/dsh-session-title）、DSH 自带的首条起名
  * （@deepseek-ai/dsh-session-title-first-prompt-llm，基础包里的 session-title-llm 行），再加上工作台补丁里的
  * 守卫、状态行、功能组、会话标题这一行和组外那一段。补丁取自仓库里的 cordis.patch.yml，只留会话标题这一行

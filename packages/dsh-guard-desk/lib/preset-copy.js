@@ -2,8 +2,8 @@
 const copy = {
   zh: {
     names: { coding: '代码模式', full: '全开模式' },
-    coding: '标准模式的工具，常用工具直接可用，其他工具按需加载。',
-    full: '标准模式的工具，所有工具定义从一开始加载。',
+    coding: '默认先加载标准模式中的常用工具，其他工具按需加载。',
+    full: '默认从一开始就加载标准模式的全部工具定义。',
     lsp: '已启用 LSP',
     missing: 'LSP 未启用（未安装对应包）',
     mismatch: 'LSP 未启用（包版本与 DSH 不一致）',
@@ -15,8 +15,8 @@ const copy = {
   },
   en: {
     names: { coding: 'Code mode', full: 'Full mode' },
-    coding: 'Standard mode tools; common tools are ready immediately and others load on demand.',
-    full: 'Standard mode tools; all tool definitions load from the start.',
+    coding: 'By default, Code mode loads common Standard mode tools first and other tools on demand.',
+    full: 'By default, Full mode loads all Standard mode tool definitions from the start.',
     lsp: 'LSP enabled',
     missing: 'LSP disabled (packages not installed)',
     mismatch: 'LSP disabled (package version mismatch)',

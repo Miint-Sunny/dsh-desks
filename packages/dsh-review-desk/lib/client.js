@@ -7,34 +7,35 @@ window.__ModuleLoader__.load({
   const ReactDOM = require('react-dom')
   const ui = require('@deepseek-ai/dsh-client-ui-primitives')
   const { createElement: h, Fragment, useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore } = React
-  // ---- shared helpers ----
+  // ---- src/client/package.js ----
+  /** 网页端用到的包名。整包用这里的值；四个台打包时，scripts/build-packs.mjs 把 PACKAGE_NAME 换成各自的包名。 */
+
+  /** 本包的包名：词典的命名空间，也是 DSH 登记插槽时记下的模块名。 */
+  const PACKAGE_NAME = 'dsh-review-desk'
+
+  /** 包名的最后一段，用在接口路径和 style 标记里。 */
+  const PACKAGE_ID = PACKAGE_NAME.split('/').at(-1)
+
+  /** 可能装着某一行的包：本包和合集。装合集时四个台是它的依赖，插件页只列合集。 */
+  const ROW_PACKAGES = [PACKAGE_NAME, 'dsh-desks']
+
   /**
-   * 输入框是不是空的：普通状态（不在发送、不在跑命令），没有文字、附件和引用。只有空格也算有字。
-   * @param {{phase: string, draft: string, attachmentIds: unknown[], occurrences: unknown[]} | undefined} snapshot DSH 输入框的状态。
-   * @returns {boolean} 是空的。
+   * 登记一行在插件页上的配置页。插件页按装上的包名加行 id 找，所以每个可能装着它的包名各登记一次。
+   * @param {object} ctx 客户端上下文。
+   * @param {string} row 行 id，不带 dsh-workbench- 前缀。
+   * @param {Function} component 配置页组件。
+   * @returns {(() => void)[]} 每次登记的撤销函数。
    */
-  function composerIsEmpty(snapshot) {
-    if (snapshot === undefined || snapshot === null) return false
-    return snapshot.phase === 'plain' && snapshot.draft === ''
-      && (snapshot.attachmentIds?.length ?? 0) === 0 && (snapshot.occurrences?.length ?? 0) === 0
+  function registerRowConfig(ctx, row, component) {
+    return ROW_PACKAGES.map(name => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+      { name: 'plugins.row.config', key: `${name}#dsh-workbench-${row}`, locale: PACKAGE_NAME }, component)))
   }
 
-  /** 带登录 cookie 读一个 JSON 路由；回答状态码和解析好的内容。 */
-  async function fetchJson(path) {
-    const response = await fetch(path, { credentials: 'same-origin' })
-    let body
-    try {
-      body = await response.json()
-    } catch {
-      body = undefined
-    }
-    return { status: response.status, ok: response.ok, body }
-  }
   // ---- src/client/features.js ----
-  /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-review-desk.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
+  /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-workbench.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
 
   /** 功能清单接口的文档相对路径（和 DSH 网页端同源，带登录 cookie）。 */
-  const FEATURES_PATH = 'api/dsh-review-desk.features'
+  const FEATURES_PATH = `api/${PACKAGE_ID}.features`
 
   /** 用量主页挂载时发布给命令面板的入口。整包和小包共用这个槽位名。 */
   const USAGE_PALETTE_SLOT = 'dsh-workbench.usage.palette'
@@ -321,142 +322,27 @@ window.__ModuleLoader__.load({
     }
   }
 
+  /** 各功能行的挂载函数，按登记顺序挂上：行 id → 挂载函数。 */
+  const FEATURE_UI = {}
+  /** 各功能要的 DSH 服务和中英文词典，登记时并进来，由入口（main.js）一次注入和注册。 */
+  const FEATURE_INJECT = new Set()
+  const FEATURE_COPY = { zh: {}, en: {} }
+
+  /**
+   * 登记一个功能行的网页部分，写在这个功能最后一个模块的末尾。
+   * @param {string} id 行 id，不带 dsh-workbench- 前缀。
+   * @param {{ mount: (app: object) => () => void, inject?: string[], zh?: Record<string, string>, en?: Record<string, string> }} feature
+   *   挂载函数（返回撤销函数）、要的 DSH 服务、词典。
+   */
+  function defineFeature(id, { mount, inject = [], zh = {}, en = {} }) {
+    FEATURE_UI[id] = mount
+    for (const service of inject) FEATURE_INJECT.add(service)
+    Object.assign(FEATURE_COPY.zh, zh)
+    Object.assign(FEATURE_COPY.en, en)
+  }
+
   /** 仅协调工作台内部的 Esc 处理，保留宿主停止快捷键。 */
   const dismissedPreviewEvents = new WeakSet()
-
-  // ---- lib/review/copy.js ----
-  /**
-   * 改动审阅的回退指代和发给模型的评论消息。消息会出现在对话里，所以跟着界面语言走（locale 缺省中文）。行区间和指代的三个中文说法只写进回退记录；界面按记录里的行区间从词典取字，只有没记行区间的记录原样显示它。
-   */
-
-  const reviewCommentHeader = (scope, count) => `Revise ${scope} according to the ${count === 1 ? 'comment' : 'comments'} below:`
-
-  /** 评论消息的句子。评论原文、路径和行内容原样插进去。 */
-  const MESSAGE_COPY = {
-    zh: {
-      turnHeader: turn => `请按下面的评论修改第 ${turn} 轮的改动：`,
-      scopeHeader: scope => `请按下面的评论修改${scope}：`,
-      line: line => `第 ${line} 行`,
-      oldLine: line => `旧文件第 ${line} 行`,
-      detached: where => `${where}（变更前的位置）`,
-      reverted: (display, what) => `我已经回退了 ${display} ${what}。`,
-      revertedList: '我已经回退了以下改动：',
-      undone: (display, what) => `我撤销了对 ${display} ${what}的回退。`,
-      undoneList: '我撤销了对以下改动的回退，文件已经变回这一轮结束时的样子：',
-      item: (display, what) => `${display} ${what}`,
-      scopes: { unstaged: '未暂存的改动', staged: '已暂存的改动', uncommitted: '未提交的改动' },
-      branch: name => `分支 ${name}`,
-      commit: (where, commits) => `${where} 上提交 ${commits} 的改动`,
-      commits: (where, commits) => `${where} 上提交 ${commits} 的改动`,
-      base: (where, base) => `${where} 相对 ${base} 的改动`,
-      baseWorktree: (where, base) => `${where} 相对 ${base} 的改动（含未提交的修改）`,
-    },
-    en: {
-      turnHeader: (turn, count) => reviewCommentHeader(`the changes from turn ${turn}`, count),
-      scopeHeader: reviewCommentHeader,
-      line: line => `line ${line}`,
-      oldLine: line => `line ${line} of the original file`,
-      detached: where => `${where} (location before the changes)`,
-      reverted: (display, what) => `I rolled back ${display} (${what}).`,
-      revertedList: 'I rolled back these changes:',
-      undone: (display, what) => `I undid the rollback of ${display} (${what}).`,
-      undoneList: 'I undid the rollback of these changes, so the files are back to how they were at the end of this turn:',
-      item: (display, what) => `${display} (${what})`,
-      scopes: { unstaged: 'the unstaged changes', staged: 'the staged changes', uncommitted: 'the uncommitted changes' },
-      branch: name => `branch ${name}`,
-      commit: (where, commits) => `the changes in commit ${commits} on ${where}`,
-      commits: (where, commits) => `the changes in commits ${commits} on ${where}`,
-      base: (where, base) => `the changes on ${where} compared with ${base}`,
-      baseWorktree: (where, base) => `the changes on ${where} compared with ${base} (including uncommitted changes)`,
-    },
-  }
-
-  /**
-   * 某种语言的评论消息句子。
-   * @param {'zh' | 'en'} [locale] 界面语言。
-   * @returns {typeof MESSAGE_COPY.zh} 句子。
-   */
-  function reviewMessageCopy(locale = 'zh') {
-    return MESSAGE_COPY[locale]
-  }
-
-  /**
-   * 行区间的写法：一行是「第 42 行」，多行是「第 3–7 行」（样稿用的长破折号）。
-   * @param {{ start: number, end: number }} range 1 起、含两端的行区间。
-   * @returns {string} 行区间的文字。
-   */
-  function rangeText(range) {
-    return range.start === range.end ? `第 ${range.start} 行` : `第 ${range.start}–${range.end} 行`
-  }
-
-  /**
-   * 一个改动处占的行区间，用来指给用户看。优先用这一轮结束时的行号（审阅页上右栏的行号）；结束时这里是空的（整段被删），用这一轮开始前的行号。
-   * @param {{ oldStart: number, oldLines: number, newStart: number, newLines: number }} hunk 改动处。
-   * @returns {{ start: number, end: number }} 1 起、含两端的行区间。
-   */
-  function hunkRange(hunk) {
-    if (hunk.newLines > 0) return { start: hunk.newStart, end: hunk.newStart + hunk.newLines - 1 }
-    return { start: hunk.oldStart, end: hunk.oldStart + hunk.oldLines - 1 }
-  }
-
-  /**
-   * 回退记录和转告里指代一处回退的说法：整文件是「整个文件」，一处是「第 3–7 行这一处」。
-   * @param {{ oldStart: number, oldLines: number, newStart: number, newLines: number } | null} hunk 改动处；null 表示整个文件。
-   * @returns {string} 指代这处回退的文字。
-   */
-  function describeRevert(hunk) {
-    if (hunk === null) return '整个文件'
-    return `${rangeText(hunkRange(hunk))}这一处`
-  }
-
-  /** @param {{display: string, messagePath?: string, line: number, side?: string, detached?: boolean, snippet: string, text: string}[]} comments 要发送的评论。 @param {'zh' | 'en'} [locale] 界面语言。 */
-  function reviewCommentEntries(comments, locale) {
-    const copy = reviewMessageCopy(locale)
-    const sorted = [...comments].sort((a, b) => (a.display < b.display ? -1 : a.display > b.display ? 1 : a.line - b.line))
-    return sorted.map((comment, at) => {
-      const where = (comment.side === 'old' ? copy.oldLine : copy.line)(comment.line)
-      return [
-        `${at + 1}. ${comment.messagePath ?? comment.display} ${comment.detached ? copy.detached(where) : where}`,
-        `   > ${comment.snippet}`,
-        ...comment.text.split('\n').map(line => `   ${line}`),
-      ].join('\n')
-    }).join('\n\n')
-  }
-
-  /**
-   * 把攒下的评论和回退清单拼成一条用户消息（样稿 E）。评论按文件和行号排好，带上那几行原文；回退过的地方列在最后，模型就知道文件已经变了。之前报给模型、后来又撤销了的回退也写一句，模型才知道文件又变回来了。
-   * @param {object} input 消息的素材。
-   * @param {'zh' | 'en'} [input.locale] 界面语言。
-   * @param {number} input.turn 轮次号，用在开头。
-   * @param {{ display: string, line: number, side?: string, snippet: string, text: string }[]} input.comments 评论：显示路径、行号、差异一侧、那行的原文、评论内容。
-   * @param {{ display: string, description: string }[]} input.reverts 回退过的处：显示路径和指代说法。
-   * @param {{ display: string, description: string }[]} [input.undoneReverts] 之前报给模型、后来又撤销了的回退。
-   * @returns {string | undefined} 消息全文；评论、回退和撤销的回退都为空时是 undefined，调用方不该发。
-   */
-  function composeReviewMessage({ locale, turn, comments = [], reverts = [], undoneReverts = [] }) {
-    const copy = reviewMessageCopy(locale)
-    const listed = items => items.map((r, i) => `${i + 1}. ${copy.item(r.display, r.description)}`)
-    const revertSentences = reverts.length === 0 ? []
-      : reverts.length === 1
-        ? [copy.reverted(reverts[0].display, reverts[0].description)]
-        : [copy.revertedList, ...listed(reverts)]
-    const undoSentences = undoneReverts.length === 0 ? []
-      : undoneReverts.length === 1
-        ? [copy.undone(undoneReverts[0].display, undoneReverts[0].description)]
-        : [copy.undoneList, ...listed(undoneReverts)]
-    // 回退清单和撤销说明各成一段，段间空一行；没有评论时直接从这两段里拼。
-    const sections = [revertSentences, undoSentences].filter(section => section.length > 0)
-    const tail = sections.flatMap((section, at) => (at === 0 ? section : ['', ...section]))
-    if (comments.length === 0) {
-      return tail.length === 0 ? undefined : tail.join('\n')
-    }
-    return [
-      copy.turnHeader(turn, comments.length),
-      '',
-      reviewCommentEntries(comments, locale),
-      ...(tail.length === 0 ? [] : ['', ...tail]),
-    ].join('\n')
-  }
 
   // ---- src/client/style.js ----
   /** dsh-workbench 网页端的样式。颜色用 DSH 的 --dsw-alias-* 变量（跟随深浅色），任务条的位置和宽度照官方 TodoPanel 的算法。 */
@@ -474,8 +360,6 @@ window.__ModuleLoader__.load({
   .dwb-row-summary{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(24px + var(--dsh-content-font-delta,0px))}
   .dwb-row-summary[data-error]{color:var(--dsw-alias-state-error-primary)}
   .dwb-row-suffix{flex:none;display:inline-flex;align-items:center;margin-left:8px}
-  .dwb-row-link{margin:0;padding:0;border:none;background:none;font:inherit;color:inherit;cursor:pointer;text-decoration:underline dotted;text-decoration-thickness:1px;text-underline-offset:3px}
-  .dwb-row-link:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 
   .dwb-wrapup-close{flex:none;margin:-3px -3px -3px 0}
   .dwb-wrapup-other{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;min-width:0;border-radius:var(--dsw-radius-md);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
@@ -520,7 +404,7 @@ window.__ModuleLoader__.load({
   function mountStyle(ctx) {
     ctx.effect(() => {
       const style = document.createElement('style')
-      style.dataset.plugin = 'dsh-review-desk-shared'
+      style.dataset.plugin = PACKAGE_ID + '-shared'
       style.textContent = CSS + ICON_ROW_CSS
       document.head.appendChild(style)
       return () => { style.remove() }
@@ -543,134 +427,27 @@ window.__ModuleLoader__.load({
   }
 
   // ---- src/client/copy.js ----
-  /** 网页端的全部界面文字。中文先写，英文对照；状态词照 DSH 的词典（已完成、进行中、待处理、等待审批、等待回答、计划待审）。 */
-
-  const zh = {
-    'wrap.summary': '这一轮的总结',
-    'wrap.disconnected': '和 DSH 的连接已断开',
-    'wrap.openFailed': '打开失败：{reason}',
-    'wrap.openFailed.unknown': '未知原因',
-    'wrap.toolRow': '收尾',
-    'wrap.close': '关闭',
-    'wrap.other': '输入其他答案',
-    'wrap.send': '发送消息',
-    'next.shortcut': '执行推荐的下一步（输入框为空时）',
-    'notify.state.completed': '已完成',
-    'notify.state.approval': '等待审批',
-    'notify.state.question': '等待回答',
-    'notify.state.planReview': '计划待审',
-    'notify.stateLine': '{state}：{line}',
-    'notify.page.summary': 'DSH 不在前台时发送 macOS 通知；点击通知打开对应会话。',
-    'notify.page.summaryWindows': 'DSH 不在前台时发送系统通知；点击通知打开对应会话。',
-    'notify.page.events': '会话进入这些状态时通知',
-    'notify.page.event.completed': '已完成',
-    'notify.page.event.approval': '等待审批',
-    'notify.page.event.question': '等待回答',
-    'notify.page.event.planReview': '计划待审',
-    'notify.page.presets': '不通知这些预设的会话',
-    'notify.page.other': '其他',
-    'notify.page.notifyForeground': 'DSH 在前台时也发送通知',
-    'notify.page.showFirstLine': '在通知里显示回复的第一句',
-    'notify.page.showFirstLineHint': 'macOS 通知中心会保留通知里的文字。',
-    'notify.page.showFirstLineHintWindows': 'Windows 通知中心会保留通知里的文字。',
-    'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在「系统设置 → 通知 → DeepSeek Harness」中修改。',
-    'notify.page.permissionInfoWindows': '可在「设置 → 系统 → 通知」中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启「请勿打扰」时，通知只进入通知中心，不弹出。',
+  /** 几个功能共用的界面文字：设置表单和会话状态。状态词照 DSH 的词典；各功能自己的文字写在各自的模块里。 */
+  const SHARED_ZH = {
     'form.save': '保存',
     'form.saving': '正在保存…',
     'form.saveFailed': '保存失败：{message}',
     'form.readOnly': '本部署的设置为只读。',
-    'notify.page.retry': '重试',
-    'notify.form.unavailable': '通知设置暂不可用',
-    'review.running': '会话进行中，结束后才能回退。仍可添加评论，发送的消息排在本轮之后。',
-    'review.loading': '正在读取本轮改动…',
-    'review.missingTitle': '本轮改动已不可用',
-    'review.missingBody': 'DSH 重启或会话卸载后，无法再查看或回退本轮改动。',
-    'review.revertedStrip': '已回退：{what}',
-    'review.commentAt': '评论 · 第 {line} 行',
-    'review.commentPlaceholder': '例如：这里改成只在提交时校验',
-    'review.commentAdd': '添加评论',
-    'review.commentSave': '保存',
-    'review.commentCancel': '取消',
-    'review.commentEdit': '编辑',
-    'review.commentDelete': '删除',
-    'review.selectLine': '选择第 {line} 行',
-    'review.commentAria': '在第 {line} 行添加评论',
-    'review.footerComments': '{n} 条评论',
-    'review.toDraft': '添加到输入框',
-    'review.toDraftFailed': '未能添加到输入框：输入框正在发送消息，请稍后重试。',
-    'review.send': '发送消息',
-    'review.queueSend': '排队发送',
-    'review.sendFailed': '发送失败：{reason}',
-    'review.disconnected': '和 DSH 的连接已断开',
     'session.status.running': '进行中',
     'session.status.approval': '等待审批',
     'session.status.planReview': '计划待审',
     'session.status.question': '等待回答',
-    'sessionTitle.retitle': '重新生成标题',
   }
 
-  const en = {
-    'wrap.summary': 'This turn’s summary',
-    'wrap.disconnected': 'the connection to DSH is down',
-    'wrap.openFailed': 'Open failed: {reason}',
-    'wrap.openFailed.unknown': 'unknown reason',
-    'wrap.toolRow': 'Wrap-up',
-    'wrap.close': 'Close',
-    'wrap.other': 'Enter another answer',
-    'wrap.send': 'Send message',
-    'next.shortcut': 'Run the recommended next step (when the composer is empty)',
-    'notify.state.completed': 'Completed',
-    'notify.state.approval': 'Waiting for approval',
-    'notify.state.question': 'Waiting for an answer',
-    'notify.state.planReview': 'Plan review',
-    'notify.stateLine': '{state}: {line}',
-    'notify.page.summary': 'Sends macOS notifications while DSH is not in the foreground. Clicking a notification opens its session.',
-    'notify.page.summaryWindows': 'Sends system notifications while DSH is not in the foreground. Clicking a notification opens its session.',
-    'notify.page.events': 'Notify when a session enters these states',
-    'notify.page.event.completed': 'Completed',
-    'notify.page.event.approval': 'Waiting for approval',
-    'notify.page.event.question': 'Waiting for an answer',
-    'notify.page.event.planReview': 'Plan review',
-    'notify.page.presets': 'Skip sessions on these agent presets',
-    'notify.page.other': 'Other',
-    'notify.page.notifyForeground': 'Also notify while DSH is in the foreground',
-    'notify.page.showFirstLine': 'Show the first line of the reply in the notification',
-    'notify.page.showFirstLineHint': 'macOS Notification Center keeps the text of notifications.',
-    'notify.page.showFirstLineHintWindows': 'Windows keeps the text of notifications in notification center.',
-    'notify.page.permissionInfo': 'macOS asks for notification permission the first time. Change it in System Settings → Notifications → DeepSeek Harness.',
-    'notify.page.permissionInfoWindows': 'Change notification permission in Settings → System → Notifications. DeepSeek Harness is listed there only after it sends its first notification. With Do not disturb on, notifications go to notification center without popping up.',
+  const SHARED_EN = {
     'form.save': 'Save',
     'form.saving': 'Saving…',
     'form.saveFailed': 'Save failed: {message}',
     'form.readOnly': 'This deployment stores settings read-only.',
-    'notify.page.retry': 'Retry',
-    'notify.form.unavailable': 'Notification settings are unavailable',
-    'review.running': 'The session is running; roll back after it finishes. Comments can still be added; sent messages queue after this turn.',
-    'review.loading': 'Reading this turn’s changes…',
-    'review.missingTitle': "This turn's changes are no longer available",
-    'review.missingBody': "After DSH restarts or the session is unloaded, this turn's changes cannot be viewed or rolled back.",
-    'review.revertedStrip': 'Rolled back {what}',
-    'review.commentAt': 'Comment · line {line}',
-    'review.commentPlaceholder': 'e.g. validate on submit instead',
-    'review.commentAdd': 'Add comment',
-    'review.commentSave': 'Save',
-    'review.commentCancel': 'Cancel',
-    'review.commentEdit': 'Edit',
-    'review.commentDelete': 'Delete',
-    'review.selectLine': 'Select line {line}',
-    'review.commentAria': 'Add comment on line {line}',
-    'review.footerComments': '{n} comments',
-    'review.toDraft': 'Add to input',
-    'review.toDraftFailed': 'Could not add it to the input: a message is being sent. Try again shortly.',
-    'review.send': 'Send message',
-    'review.queueSend': 'Queue send',
-    'review.sendFailed': 'Send failed: {reason}',
-    'review.disconnected': 'the connection to DSH is down',
     'session.status.running': 'Running',
     'session.status.approval': 'Waiting for approval',
     'session.status.planReview': 'Plan awaiting review',
     'session.status.question': 'Waiting for answer',
-    'sessionTitle.retitle': 'Regenerate title',
   }
 
   // 占位符后面的数量词组。动词和代词要跟着数量一起变，长词组优先。
@@ -742,6 +519,261 @@ window.__ModuleLoader__.load({
       saveFailed: failed === undefined ? '' : t('form.saveFailed', { message: failed }),
       readOnly: t('form.readOnly'), unavailable: t(unavailableKey),
     }
+  }
+
+  // ---- src/client/controls.js ----
+  /** 设置页同款下拉菜单，选择后恢复触发按钮焦点。触发按钮的读屏名称是设置名加当前选的值。 */
+  function WorkbenchSelect({ label, value, options, onChange, disabled = false }) {
+    const [open, setOpen] = useState(false)
+    const id = React.useId()
+    const valueId = `${id}-value`
+    return h(
+      'div',
+      { className: 'dwb-select-field' },
+      h('span', { id }, label),
+      h(ui.Menu, {
+        open: open && !disabled,
+        onClose: () => setOpen(false),
+        items: options,
+        selectedId: value,
+        onSelect: (next) => {
+          onChange(next)
+          setOpen(false)
+        },
+        portal: true,
+        autoFocus: true,
+        minWidthFromAnchor: true,
+        anchor: h(
+          'button',
+          {
+            type: 'button',
+            className: 'dwb-select-trigger',
+            'aria-labelledby': `${id} ${valueId}`,
+            'aria-haspopup': 'menu',
+            'aria-expanded': open && !disabled,
+            disabled,
+            onClick: () => setOpen((current) => !current),
+          },
+          h('span', { id: valueId }, options.find((option) => option.id === value)?.label ?? value),
+          h(ui.IconChevronDownOutlineRegular, { size: 16 }),
+        ),
+      }),
+    )
+  }
+
+  /** 复用对话日期模板；记录列表保留月日，时间与对话一样使用 24 小时制。 */
+  function workbenchClock(time, t, now = Date.now()) {
+    const date = new Date(time)
+    const params = { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() }
+    const day = t(
+      date.getFullYear() === new Date(now).getFullYear() ? 'clock.md' : 'clock.ymd',
+      params,
+    )
+    const clock = [date.getHours(), date.getMinutes()]
+      .map((value) => String(value).padStart(2, '0'))
+      .join(':')
+    return `${day} ${clock}`
+  }
+
+  /** 使用官方折叠行；Escape 收起当前区块并把焦点放回标题。 */
+  function WorkbenchDisclosure({ title, children, ...props }) {
+    const [open, setOpen] = useState(false)
+    const root = useRef(null)
+    return h(
+      'div',
+      {
+        ref: root,
+        onKeyDown: (event) => {
+          if (event.key !== 'Escape' || !open) return
+          event.stopPropagation()
+          setOpen(false)
+          root.current?.querySelector('[data-disclosure-row]')?.focus()
+        },
+      },
+      h(
+        ui.DisclosureRow,
+        {
+          ...props,
+          title,
+          icon: h(ui.IconChevronRightOutlineRegular, { size: 14 }),
+          open,
+          expandable: true,
+          expandOnRowClick: true,
+          onToggle: () => setOpen((current) => !current),
+        },
+        children,
+      ),
+    )
+  }
+
+  /**
+   * 工具行折叠时标题后面的部分，照 DSH 自己的工具行（rc.3 的 ToolRow、TeamCommandRow）：先一个读屏不念的
+   * 分隔点，再接摘要，摘要过长时省略号截断。摘要为空时整段不出，标题后面也不留分隔点。
+   * @param {unknown} summary 摘要：文字或元素。
+   * @param {{error?: boolean, suffix?: unknown}} [options] error 为真时摘要用出错的颜色；suffix 是摘要后面
+   *   不参与截断的元素（例如「打开」按钮）。
+   * @returns {unknown} 交给 ui.DisclosureRow 的 collapsedContent；摘要为空时是 undefined。
+   */
+  function toolRowSummary(summary, { error = false, suffix } = {}) {
+    if (summary === undefined || summary === null || summary === '') return undefined
+    return h(Fragment, null,
+      h('span', { className: 'dwb-row-sep', 'data-shimmer-decoration': true, 'aria-hidden': true }),
+      h('span', { className: 'dwb-row-summary', 'data-error': error ? '' : undefined }, summary),
+      suffix === undefined ? null : h('span', { className: 'dwb-row-suffix' }, suffix))
+  }
+
+  // ---- lib/review/copy.js ----
+  /**
+   * 改动审阅的回退指代和发给模型的评论消息。消息会出现在对话里，所以跟着界面语言走（locale 缺省中文）。行区间和指代的三个中文说法只写进回退记录；界面按记录里的行区间从词典取字，只有没记行区间的记录原样显示它。
+   */
+
+  /**
+   * 所见改动块的摘要，用来发现预览以后的变化。轮次比较超时会改为全文差异，块下标相同也要核对比较方式、行号和正文。
+   * 从局域网的 http 地址打开的网页没有 Web Crypto，所以自己算一个 64 位的普通摘要，不用来防篡改。
+   */
+  function reviewHunkDigest({ coarse, hunks }, index) {
+    const hunk = hunks[index]
+    if (!hunk) return undefined
+    const { oldStart, oldLines, newStart, newLines, lines } = hunk
+    const text = JSON.stringify([coarse === true, oldStart, oldLines, newStart, newLines, lines])
+    let high = 0xdeadbeef, low = 0x41c6ce57
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i)
+      high = Math.imul(high ^ code, 2654435761)
+      low = Math.imul(low ^ code, 1597334677)
+    }
+    high = Math.imul(high ^ (high >>> 16), 2246822507) ^ Math.imul(low ^ (low >>> 13), 3266489909)
+    low = Math.imul(low ^ (low >>> 16), 2246822507) ^ Math.imul(high ^ (high >>> 13), 3266489909)
+    return [high, low].map(part => (part >>> 0).toString(16).padStart(8, '0')).join('')
+  }
+
+  const reviewCommentHeader = (scope, count) => `Revise ${scope} according to the ${count === 1 ? 'comment' : 'comments'} below:`
+
+  /** 评论消息的句子。评论原文、路径和行内容原样插进去。 */
+  const MESSAGE_COPY = {
+    zh: {
+      turnHeader: turn => `请按下面的评论修改第 ${turn} 轮的改动：`,
+      scopeHeader: scope => `请按下面的评论修改${scope}：`,
+      line: line => `第 ${line} 行`,
+      oldLine: line => `旧文件第 ${line} 行`,
+      detached: where => `${where}（变更前的位置）`,
+      reverted: (display, what) => `我已经回退了 ${display} ${what}。`,
+      revertedList: '我已经回退了以下改动：',
+      undone: (display, what) => `我撤销了对 ${display} ${what}的回退。`,
+      undoneList: '我撤销了对以下改动的回退，文件已经变回这一轮结束时的样子：',
+      item: (display, what) => `${display} ${what}`,
+      scopes: { unstaged: '未暂存的改动', staged: '已暂存的改动', uncommitted: '未提交的改动' },
+      branch: name => `分支 ${name}`,
+      commit: (where, commits) => `${where} 上提交 ${commits} 的改动`,
+      commits: (where, commits) => `${where} 上提交 ${commits} 的改动`,
+      base: (where, base) => `${where} 相对 ${base} 的改动`,
+      baseWorktree: (where, base) => `${where} 相对 ${base} 的改动（含未提交的修改）`,
+    },
+    en: {
+      turnHeader: (turn, count) => reviewCommentHeader(`the changes from turn ${turn}`, count),
+      scopeHeader: reviewCommentHeader,
+      line: line => `line ${line}`,
+      oldLine: line => `line ${line} of the original file`,
+      detached: where => `${where} (location before the changes)`,
+      reverted: (display, what) => `I rolled back ${display} (${what}).`,
+      revertedList: 'I rolled back these changes:',
+      undone: (display, what) => `I undid the rollback of ${display} (${what}).`,
+      undoneList: 'I undid the rollback of these changes, so the files are back to how they were at the end of this turn:',
+      item: (display, what) => `${display} (${what})`,
+      scopes: { unstaged: 'the unstaged changes', staged: 'the staged changes', uncommitted: 'the uncommitted changes' },
+      branch: name => `branch ${name}`,
+      commit: (where, commits) => `the changes in commit ${commits} on ${where}`,
+      commits: (where, commits) => `the changes in commits ${commits} on ${where}`,
+      base: (where, base) => `the changes on ${where} compared with ${base}`,
+      baseWorktree: (where, base) => `the changes on ${where} compared with ${base} (including uncommitted changes)`,
+    },
+  }
+
+  /**
+   * 某种语言的评论消息句子。
+   * @param {'zh' | 'en'} [locale] 界面语言。
+   * @returns {typeof MESSAGE_COPY.zh} 句子。
+   */
+  function reviewMessageCopy(locale = 'zh') {
+    return MESSAGE_COPY[locale]
+  }
+
+  /**
+   * 行区间的写法：一行是「第 42 行」，多行是「第 3–7 行」（用长破折号）。
+   * @param {{ start: number, end: number }} range 1 起、含两端的行区间。
+   * @returns {string} 行区间的文字。
+   */
+  function rangeText(range) {
+    return range.start === range.end ? `第 ${range.start} 行` : `第 ${range.start}–${range.end} 行`
+  }
+
+  /**
+   * 一个改动处占的行区间，用来指给用户看。优先用这一轮结束时的行号（审阅页上右栏的行号）；结束时这里是空的（整段被删），用这一轮开始前的行号。
+   * @param {{ oldStart: number, oldLines: number, newStart: number, newLines: number }} hunk 改动处。
+   * @returns {{ start: number, end: number }} 1 起、含两端的行区间。
+   */
+  function hunkRange(hunk) {
+    if (hunk.newLines > 0) return { start: hunk.newStart, end: hunk.newStart + hunk.newLines - 1 }
+    return { start: hunk.oldStart, end: hunk.oldStart + hunk.oldLines - 1 }
+  }
+
+  /**
+   * 回退记录和转告里指代一处回退的说法：整文件是「整个文件」，一处是「第 3–7 行这一处」。
+   * @param {{ oldStart: number, oldLines: number, newStart: number, newLines: number } | null} hunk 改动处；null 表示整个文件。
+   * @returns {string} 指代这处回退的文字。
+   */
+  function describeRevert(hunk) {
+    if (hunk === null) return '整个文件'
+    return `${rangeText(hunkRange(hunk))}这一处`
+  }
+
+  /** @param {{display: string, messagePath?: string, line: number, side?: string, detached?: boolean, snippet: string, text: string}[]} comments 要发送的评论。 @param {'zh' | 'en'} [locale] 界面语言。 */
+  function reviewCommentEntries(comments, locale) {
+    const copy = reviewMessageCopy(locale)
+    const sorted = [...comments].sort((a, b) => (a.display < b.display ? -1 : a.display > b.display ? 1 : a.line - b.line))
+    return sorted.map((comment, at) => {
+      const where = (comment.side === 'old' ? copy.oldLine : copy.line)(comment.line)
+      return [
+        `${at + 1}. ${comment.messagePath ?? comment.display} ${comment.detached ? copy.detached(where) : where}`,
+        `   > ${comment.snippet}`,
+        ...comment.text.split('\n').map(line => `   ${line}`),
+      ].join('\n')
+    }).join('\n\n')
+  }
+
+  /**
+   * 把攒下的评论和回退清单拼成一条用户消息。评论按文件和行号排好，带上那几行原文；回退过的地方列在最后，模型就知道文件已经变了。之前报给模型、后来又撤销了的回退也写一句，模型才知道文件又变回来了。
+   * @param {object} input 消息的素材。
+   * @param {'zh' | 'en'} [input.locale] 界面语言。
+   * @param {number} input.turn 轮次号，用在开头。
+   * @param {{ display: string, line: number, side?: string, snippet: string, text: string }[]} input.comments 评论：显示路径、行号、差异一侧、那行的原文、评论内容。
+   * @param {{ display: string, description: string }[]} input.reverts 回退过的处：显示路径和指代说法。
+   * @param {{ display: string, description: string }[]} [input.undoneReverts] 之前报给模型、后来又撤销了的回退。
+   * @returns {string | undefined} 消息全文；评论、回退和撤销的回退都为空时是 undefined，调用方不该发。
+   */
+  function composeReviewMessage({ locale, turn, comments = [], reverts = [], undoneReverts = [] }) {
+    const copy = reviewMessageCopy(locale)
+    const listed = items => items.map((r, i) => `${i + 1}. ${copy.item(r.display, r.description)}`)
+    const revertSentences = reverts.length === 0 ? []
+      : reverts.length === 1
+        ? [copy.reverted(reverts[0].display, reverts[0].description)]
+        : [copy.revertedList, ...listed(reverts)]
+    const undoSentences = undoneReverts.length === 0 ? []
+      : undoneReverts.length === 1
+        ? [copy.undone(undoneReverts[0].display, undoneReverts[0].description)]
+        : [copy.undoneList, ...listed(undoneReverts)]
+    // 回退清单和撤销说明各成一段，段间空一行；没有评论时直接从这两段里拼。
+    const sections = [revertSentences, undoSentences].filter(section => section.length > 0)
+    const tail = sections.flatMap((section, at) => (at === 0 ? section : ['', ...section]))
+    if (comments.length === 0) {
+      return tail.length === 0 ? undefined : tail.join('\n')
+    }
+    return [
+      copy.turnHeader(turn, comments.length),
+      '',
+      reviewCommentEntries(comments, locale),
+      ...(tail.length === 0 ? [] : ['', ...tail]),
+    ].join('\n')
   }
 
   // ---- src/client/review.js ----
@@ -1041,6 +1073,17 @@ window.__ModuleLoader__.load({
     }
   }
 
+  /** 带登录 cookie 读一个 JSON 路由；回答状态码和解析好的内容。 */
+  async function fetchJson(path, signal) {
+    const response = await fetch(path, { credentials: 'same-origin', signal })
+    let body
+    try {
+      body = await response.json()
+    } catch {
+      body = undefined
+    }
+    return { status: response.status, ok: response.ok, body }
+  }
 
   /**
    * 把一段文字插进会话输入框的光标处。rc.5 的 `inputActions.insertText(text, span)` 要先用
@@ -1054,1924 +1097,6 @@ window.__ModuleLoader__.load({
     return inputActions.insertText(text, inputActions.captureInsertion())
   }
 
-  // ---- src/client/plan.js ----
-  /**
-   * 计划全文行（dsh-workbench/plan）：把计划全文显示在对话里。待审时（提交计划的事件一落盘）
-   * 全文直接显示在对话流里，无需等待本轮结束。做法照官方 goal 和 user-questions：
-   * `ctx.uiConversation.events.register` 加一个事件定义（认官方 submittedPlan 的三种事件，只带
-   * callId，不自己解析计划正文），`conversation.chat.node` 插槽按节点的 kind 渲染；正文从官方
-   * `turnDataSource(轮次, 'submitted-plan')` 按 callId 取，和官方「打开计划」卡片同一个数据源。
-   * 节点站在轮这一级（groupTree 'turn'），这一轮结束后不会被折叠进「已完成」。待审时按调用号
-   * 让出官方轮尾卡和自动侧栏 opener，仍保留官方的手动打开入口；数据缺失时官方展示照常回退。
-   */
-
-  /** 计划全文行要的 DSH 服务：会话绑定、对话视图（事件定义和聊天快照里的计划节点）。 */
-  const PLAN_INJECT = ['sessions', 'uiConversation']
-
-  /** 本功能的中文界面文字（都是 DSH 词典里已有的叫法）。 */
-  const PLAN_ZH = {
-    'plan.state.pending': '计划待审',
-    'plan.expand': '展开',
-    'plan.collapse': '收起',
-    'plan.copy': '复制',
-    'plan.copied': '已复制',
-    'plan.codeBlock': '代码块',
-    'plan.wrap': '换行',
-    'plan.unwrap': '不换行',
-    'plan.footnotes': '脚注',
-  }
-
-  /** 本功能的英文界面文字，键和 PLAN_ZH 一一对应。 */
-  const PLAN_EN = {
-    'plan.state.pending': 'Plan review',
-    'plan.expand': 'Expand',
-    'plan.collapse': 'Collapse',
-    'plan.copy': 'Copy',
-    'plan.copied': 'Copied',
-    'plan.codeBlock': 'Code block',
-    'plan.wrap': 'Wrap',
-    'plan.unwrap': 'Do not wrap',
-    'plan.footnotes': 'Footnotes',
-  }
-
-  const PLAN_CSS = `
-  .dwb-plan{box-sizing:border-box;width:100%;min-width:0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);overflow:hidden}
-  .dwb-plan+.dwb-plan{margin-top:10px}
-  .dwb-plan-head{display:flex;align-items:center;gap:8px;padding:10px 14px;color:var(--dsw-alias-label-secondary)}
-  .dwb-plan-state{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);white-space:nowrap}
-  .dwb-plan-body{padding:2px 16px 14px;color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.75;overflow-wrap:anywhere}
-  .dwb-plan-body[data-collapsed]{box-sizing:content-box;max-height:176px;overflow-y:auto;overscroll-behavior:contain}
-  .dwb-plan-foot{display:flex;justify-content:center;padding:0 14px 10px}
-  `
-
-  /** 正文高过这个值才收起（CSS 像素）：样稿第一节的短计划实测 404，不收；第四节的长计划要收。收起后限高 176。 */
-  const PLAN_ROLLUP_HEIGHT = 480
-
-  const PLAN_NODE_KIND = 'dsh-workbench-plan'
-  const OFFICIAL_PLAN_MODULE = '@deepseek-ai/dsh-client-ui-plan'
-  const OFFICIAL_PLAN_TAIL = 'conversation.chat.turnTail'
-  const OFFICIAL_PLAN_REVIEW_ACTIONS = 'conversation.plan-review.actions'
-  const OFFICIAL_PLAN_SLOT_ID = OFFICIAL_PLAN_MODULE
-
-  const NO_CHAT_SUBSCRIBE = () => () => {}
-  const NO_CHAT_SNAPSHOT = () => undefined
-  const NO_STATUS_SUBSCRIBE = () => () => {}
-  const EMPTY_STATUS = new Map()
-  const NO_STATUS_SNAPSHOT = () => EMPTY_STATUS
-
-  /**
-   * 一个事件是不是提交计划。照官方 dsh-client-ui-plan 的 submittedPlan 认的三种事件
-   * （tool/call、tool/ptc-dispatch-start、tool/ptc-dispatch，工具名 exit_plan_mode，计划要有
-   * 首个 # 标题）；这里只用来认身份，正文渲染走 turnDataSource，不经过这里。
-   * @param {{type: string, data: object}} event 会话日志事件。
-   * @returns {{callId: string, markdown: string, title: string} | undefined} 认得的计划；别的 undefined。
-   */
-  function submittedPlanOf(event) {
-    if (event.type !== 'tool/call' && event.type !== 'tool/ptc-dispatch-start' && event.type !== 'tool/ptc-dispatch') return undefined
-    const data = event.data
-    if (typeof data !== 'object' || data === null || Array.isArray(data) || data.name !== 'exit_plan_mode') return undefined
-    const callId = event.type === 'tool/call' ? data.callId : data.subCallId
-    if (typeof callId !== 'string' || callId === '') return undefined
-    let args = data.arguments
-    if (event.type === 'tool/call') {
-      if (typeof args !== 'string') return undefined
-      try {
-        args = JSON.parse(args)
-      } catch {
-        return undefined
-      }
-    }
-    if (typeof args !== 'object' || args === null || Array.isArray(args) || typeof args.plan !== 'string') return undefined
-    const title = /^#\s+(\S[^\r\n]*)/.exec(args.plan.trim())?.[1]
-    return title === undefined ? undefined : { callId, markdown: args.plan, title }
-  }
-
-  /**
-   * 这份计划要不要收起。按实际渲染的高度算，窄窗口里同一份计划更高，也算得对。
-   * @param {number} height 正文实际高度。
-   * @param {boolean} expanded 用户点开了。
-   * @returns {{collapsed: boolean, showsToggle: boolean}} 现在收起没有、要不要显示「展开/收起」。
-   */
-  function planRollupState(height, expanded) {
-    const showsToggle = height > PLAN_ROLLUP_HEIGHT
-    return { collapsed: showsToggle && !expanded, showsToggle }
-  }
-
-  /**
-   * 这一次 exit_plan_mode 的结果。一份被要求修改的计划不是「已批准」，所以要看工具结果，
-   * 不能看「现在没在等审阅」。
-   * @param {{locations: {getTurn: Function}, nodes: {get: Function}}} snapshot useChat 的 ChatSnapshot。
-   * @param {number} turn 计划所在的轮次号。
-   * @param {string} callId 工具调用 id。
-   * @returns {'open' | 'closed'} 还没有结果或已经结束（包括这一轮找不到这次调用）。
-   */
-  function planOutcomeOf(snapshot, turn, callId) {
-    for (const key of snapshot.locations.getTurn(turn)) {
-      const node = snapshot.nodes.get(key)
-      const root = node?.kind === 'tool-call' ? node.data.root : undefined
-      if (root === undefined || root.callId !== callId) continue
-      if (root.kind !== 'tool-result') return 'open'
-      return 'closed'
-    }
-    return 'closed'
-  }
-
-  /**
-   * 头部只显示对应调用仍待审的状态。
-   * @param {'open' | 'closed'} outcome planOutcomeOf 的结果。
-   * @param {string | undefined} pendingCallId 当前等待审阅的工具调用号。
-   * @param {string} callId 这份计划的工具调用号。
-   * @returns {{key: string, tone: 'pending'} | undefined} 词典键和样子；没有状态时 undefined。
-   */
-  function planViewState(outcome, pendingCallId, callId) {
-    return outcome === 'open' && pendingCallId === callId
-      ? { key: 'plan.state.pending', tone: 'pending' }
-      : undefined
-  }
-
-  /**
-   * Whether the exact submitted plan already renders as a full-text workbench node.
-   * Unknown snapshots, missing Nodes, unsupported locations, and unavailable plan
-   * projections all preserve the official plan UI.
-   * @param {object | undefined} snapshot Chat snapshot.
-   * @param {string | undefined} callId Submitted-plan invocation identity.
-   * @returns {boolean} Whether the corresponding full-text card can render.
-   */
-  function hasInlinePlan(snapshot, callId) {
-    if (typeof callId !== 'string' || callId === '' || snapshot?.nodes === undefined) return false
-    try {
-      const node = snapshot.nodes.values().find(value => value.kind === PLAN_NODE_KIND && value.id === callId)
-      if (node === undefined || (node.location?.kind !== 'turn' && node.location?.kind !== 'step')) return false
-      const turn = node.location.turn?.turn
-      if (!Number.isInteger(turn)) return false
-      const plans = snapshot.nodes.turnDataSource(turn, 'submitted-plan')?.getSnapshot()
-      return Array.isArray(plans) && plans.some(plan => plan.callId === callId)
-    } catch {
-      return false
-    }
-  }
-
-  /**
-   * Remove only the pending invocation whose full-text card is available.
-   * @param {readonly object[] | undefined} plans Official submitted plans for one turn.
-   * @param {string | undefined} pendingCallId Currently reviewed invocation.
-   * @param {boolean} inlineAvailable Whether its workbench full-text node can render.
-   * @returns {readonly object[] | undefined} Original plans with only the duplicate removed.
-   */
-  function plansAfterReviewDeduplication(plans, pendingCallId, inlineAvailable) {
-    if (!Array.isArray(plans) || !inlineAvailable || typeof pendingCallId !== 'string' || pendingCallId === '') return plans
-    if (!plans.some(plan => plan.callId === pendingCallId)) return plans
-    return plans.filter(plan => plan.callId !== pendingCallId)
-  }
-
-  /** Read the official Chat observable for one Session without touching transcript internals. */
-  function planChat(ctx, sessionId) {
-    try {
-      const binding = ctx.sessions.binding(sessionId)
-      return binding === undefined ? undefined : ctx.uiConversation.binding(binding).target('chat')
-    } catch {
-      return undefined
-    }
-  }
-
-  /** Read a Session-bound official slot registration and its injected capability as a shadow. */
-  function shadowOfficialPlanSlot(ctx, name, componentFactory) {
-    let official
-    let disposeShadow
-    const reconcile = () => {
-      const next = ctx.slots.entries(name).find(entry =>
-        entry.module === OFFICIAL_PLAN_MODULE && entry.options.id === OFFICIAL_PLAN_SLOT_ID)
-      if (next === official) return
-      disposeShadow?.()
-      disposeShadow = undefined
-      official = next
-      // A child declaration belongs to its original entry and cannot be declared twice.
-      if (official === undefined || official.children !== undefined) return
-      const { id, order, label, priority } = official.options
-      disposeShadow = ctx.slots.register({
-        name,
-        id,
-        order,
-        label,
-        priority: (priority ?? 0) - 1,
-        ...(official.locale === undefined ? {} : { locale: official.locale }),
-        ...(official.inject === undefined ? {} : { inject: official.inject }),
-        ...(official.store === undefined ? {} : { store: official.store }),
-      }, componentFactory(ctx, official))
-    }
-    return ctx.slots.inject(name, () => {
-      const unsubscribe = ctx.slots.subscribe(name, reconcile)
-      reconcile()
-      return () => {
-        unsubscribe()
-        disposeShadow?.()
-        disposeShadow = undefined
-        official = undefined
-      }
-    })
-  }
-
-  /** React hook over the Session's plan projection snapshot, used by slot shadows. */
-  function usePlanSnapshot(ctx, sessionId) {
-    const chat = planChat(ctx, sessionId)
-    return React.useSyncExternalStore(
-      chat?.subscribe ?? NO_CHAT_SUBSCRIBE,
-      chat?.getSnapshot ?? NO_CHAT_SNAPSHOT,
-      chat?.getSnapshot ?? NO_CHAT_SNAPSHOT,
-    )
-  }
-
-  /** Wrap the official turn-tail list, omitting just the pending plan already visible inline. */
-  function PlanCardsWithoutInlineDuplicate({ ctx, Original, ...props }) {
-    const snapshot = usePlanSnapshot(ctx, props.sessionId)
-    const statusSource = ctx.uiSession?.sessionStatus
-    const status = React.useSyncExternalStore(
-      statusSource?.subscribe ?? NO_STATUS_SUBSCRIBE,
-      statusSource?.getSnapshot ?? NO_STATUS_SNAPSHOT,
-      statusSource?.getSnapshot ?? NO_STATUS_SNAPSHOT,
-    )
-    const pending = status.get(props.sessionId)?.pendingInteraction
-    const pendingCallId = pending?.kind === 'plan-review' ? pending.callId : undefined
-    const turnKey = String(props.turn.turn)
-    const usePlans = key => {
-      const plans = props.usePlans(key)
-      if (key !== turnKey) return plans
-      return plansAfterReviewDeduplication(plans, pendingCallId, hasInlinePlan(snapshot, pendingCallId))
-    }
-    return h(Original, { ...props, usePlans })
-  }
-
-  /** Keep the official manual plan link while stopping its automatic duplicate sidebar open. */
-  function PlanReviewActionWithoutAutoOpen({ ctx, Original, ...props }) {
-    const snapshot = usePlanSnapshot(ctx, props.sessionId)
-    if (!hasInlinePlan(snapshot, props.review?.callId)) return h(Original, props)
-    const t = props.t
-    return h(ui.Button, {
-      variant: 'ghost',
-      size: 'sm',
-      title: t('preview.open'),
-      'aria-label': t('preview.open'),
-      onClick: () => props.openReview(props.review, props.requestKey),
-    }, t('preview.full'))
-  }
-
-  /** 计划全文的事件定义：提交计划一落盘就在对话流里占一个位置，正文按 callId 现取。 */
-  const planDefinition = {
-    kind: PLAN_NODE_KIND,
-    target: 'chat',
-    match: (event) => {
-      const plan = submittedPlanOf(event)
-      return plan === undefined ? null : {
-        id: plan.callId,
-        role: event.type === 'tool/ptc-dispatch' ? 'update' : 'start',
-      }
-    },
-    start: (_context, match) => ({ callId: submittedPlanOf(match.event).callId }),
-    update: (context) => context.state,
-    buildViewNode: (context) => {
-      const start = context.start ?? context.matches[0]
-      if (start === undefined) return null
-      return {
-        key: context.key,
-        kind: 'dsh-workbench-plan',
-        id: context.id,
-        target: 'chat',
-        // 站在提交计划事件的位置；groupTree 'turn' 让它站在轮这一级，这一轮结束后不折进「已完成」。
-        anchorSeq: start.event.seq,
-        location: start.location,
-        groupTree: 'turn',
-        visibility: 'visible',
-        data: { callId: context.id },
-      }
-    },
-  }
-
-  /** 一份计划的全文卡。样子照 docs/mocks/2026-11-07-计划全文.html。 */
-  function PlanCard({ app, plan, turn, useChat, useSessionStatus, sessionId }) {
-    const { t } = app
-    const outcome = useChat(snapshot => planOutcomeOf(snapshot, turn, plan.callId))
-    const pendingCallId = useSessionStatus(map => {
-      const pending = map.get(sessionId)?.pendingInteraction
-      return pending?.kind === 'plan-review' ? pending.callId : undefined
-    })
-    const [height, setHeight] = useState(0)
-    const [expanded, setExpanded] = useState(false)
-    const content = useRef(null)
-    // 量里面这层：收起时外层被限高，里面这层还是全文的高度。
-    React.useLayoutEffect(() => {
-      const element = content.current
-      const measure = () => { setHeight(element.offsetHeight) }
-      measure()
-      const observer = new ResizeObserver(measure)
-      observer.observe(element)
-      return () => { observer.disconnect() }
-    }, [])
-    // MarkdownText 按 labels 的引用决定要不要重新渲染；代码块和脚注要用它，不传会抛错。
-    const labels = useMemo(() => ({
-      code: {
-        copyLabel: t('plan.copy'),
-        copiedLabel: t('plan.copied'),
-        toolbarLabels: { codeLabel: t('plan.codeBlock'), wrapLabel: t('plan.wrap'), unwrapLabel: t('plan.unwrap') },
-      },
-      footnotes: t('plan.footnotes'),
-    }), [t])
-    const state = planViewState(outcome, pendingCallId, plan.callId)
-    const rollup = planRollupState(height, expanded)
-    return h('article', { className: 'dwb-plan', 'data-plan-full-text': plan.callId },
-      state === undefined ? null : h('div', { className: 'dwb-plan-head' },
-        h('span', { className: 'dwb-plan-state', 'data-tone': state.tone },
-          h(ui.StateDot, { state: 'warning' }), t(state.key))),
-      h('div', { className: 'dwb-plan-body', 'data-collapsed': rollup.collapsed ? '' : undefined },
-        h('div', { ref: content },
-          h(ui.MarkdownText, { text: plan.markdown, labels, textInteractionSource: true }))),
-      rollup.showsToggle
-        ? h('div', { className: 'dwb-plan-foot' },
-          h(ui.Button, {
-            variant: 'outline',
-            size: 'sm',
-            icon: h(rollup.collapsed ? ui.IconChevronDownOutlineRegular : ui.IconChevronUpOutlineRegular, { size: 14 }),
-            'aria-expanded': !rollup.collapsed,
-            onClick: () => { setExpanded(current => !current) },
-          }, t(rollup.collapsed ? 'plan.expand' : 'plan.collapse')))
-        : null)
-  }
-
-  /**
-   * 对话流里的一处计划全文：节点带 callId，正文从官方 turnDataSource 按轮次取（和官方卡片
-   * 同一个来源），快照还没有或这一轮还没有这份计划时不显示。useChat、useSessionStatus 是
-   * DSH 给这个插槽的标准 hook。
-   * @param {object} props 插槽的属性：node（数据只带 callId 和位置），加 DSH 给的 useChat、useSessionStatus 和本行注入的 usePlans、sessionId。
-   * @returns {object | null} 这一份计划的全文卡。
-   */
-  function PlanNodeView({ app, node, sessionId, usePlans, useChat, useSessionStatus }) {
-    const turn = node.location.kind === 'turn' || node.location.kind === 'step' ? node.location.turn.turn : undefined
-    const plans = usePlans(String(turn))
-    const plan = plans?.find(entry => entry.callId === node.data.callId)
-    if (turn === undefined || plan === undefined) return null
-    return h(PlanCard, { app, plan, turn, useChat, useSessionStatus, sessionId })
-  }
-
-  /**
-   * 和官方计划卡片同一个数据源：本会话聊天快照里这一轮的 submitted-plan 节点（开放轮次也
-   * 有，待审时全文就取得到）。快照还没建好时返回 undefined，渲染器按「没有值」处理，行不
-   * 显示，不让这一轮崩掉。sessionId 跟着一起给组件。只在这个插槽真的渲染时才被调用，
-   * 不用官方对话视图的页面不会走到这里。
-   * @param {object} ctx 客户端上下文（要 sessions、uiConversation）。
-   * @param {string} sessionId 会话 id。
-   * @returns {{sessionId: string, keyedHooks: {plans: (turn: string) => object | undefined}}} 插槽的 inject 结果；组件拿到 usePlans。
-   */
-  function planSources(ctx, sessionId) {
-    const binding = ctx.sessions.binding(sessionId)
-    const chat = binding === undefined ? undefined : ctx.uiConversation.binding(binding).target('chat')
-    return {
-      sessionId,
-      keyedHooks: {
-        plans: (turn) => chat?.getSnapshot()?.nodes.turnDataSource(Number(turn), 'submitted-plan'),
-      },
-    }
-  }
-
-  /**
-   * 挂载计划全文行（插件页里这一行开着时调用）。
-   * @param {{ctx: object, t: Function}} app 入口上下文。
-   * @returns {() => void} 撤销函数；撤销后对话里只剩官方的「打开计划」卡片。
-   */
-  function applyPlan(app) {
-    const { ctx } = app
-    const disposers = [mountModuleStyle('dsh-workbench-plan', PLAN_CSS)]
-    disposers.push(ctx.uiConversation.events.register(planDefinition))
-    disposers.push(shadowOfficialPlanSlot(ctx, OFFICIAL_PLAN_TAIL, (context, entry) => {
-      const Original = entry.component
-      return props => h(PlanCardsWithoutInlineDuplicate, { ctx: context, Original, ...props })
-    }))
-    disposers.push(shadowOfficialPlanSlot(ctx, OFFICIAL_PLAN_REVIEW_ACTIONS, (context, entry) => {
-      const Original = entry.component
-      return props => h(PlanReviewActionWithoutAutoOpen, { ctx: context, Original, ...props })
-    }))
-    disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
-      {
-        name: 'conversation.chat.node', key: 'dsh-workbench-plan', locale: 'dsh-review-desk',
-        inject: (sessionId) => planSources(ctx, sessionId),
-      },
-      (props) => h(PlanNodeView, { app, ...props }))))
-    return () => { for (const dispose of disposers) dispose() }
-  }
-
-  // ---- lib/pages-error.js ----
-  /**
-   * 网页发布（dsh-workbench/pages）共用的错误类型、宿主与网页端的中英文句子和字节数写法。错误的
-   * message 会原样交给模型（工具抛错时 DSH 把它作为工具结果给模型），也会显示给用户（对话里的
-   * 工具行、文件预览的「发布为页面」），所以写成完整的一句话：哪个文件、为什么、怎么办。message
-   * 默认是中文；publish_page 按界面语言另取英文（lib/pages-tool.js），网页端按 key 和 params 取
-   * PAGES_ERRORS 里的同一句（src/client/pages.js 的 pages.err.*）。
-   * 本模块不 import 任何 @deepseek-ai 包。
-   */
-
-  /** 带词典键的报错：工具和网页端（词条 pages.err.<键>）共用。`{名字}` 由 params 填。 */
-  const PAGES_ERRORS = {
-    zh: {
-      'not-a-relative-path': '路径 {path} 要是工作区里的相对路径。',
-      'file-missing': '文件 {path} 不存在。',
-      'not-a-file': '文件 {path} 不是普通文件。',
-      'outside-workspace': '文件 {path} 在工作区之外，不能发布。',
-      changed: '文件 {path} 在读取时发生变化，请重试。',
-      'not-html-extension': '文件 {path} 不是 HTML（要 .html 或 .htm）。',
-      'not-html-binary': '文件 {path} 不是 HTML（内容是二进制）。',
-      'html-too-large': '文件 {path} 有 {size}，超过 {limit} 的上限。',
-      'unknown-asset-type': '资源 {path} 的类型不认识，不能内联。',
-      'asset-too-large': '资源 {path} 有 {size}，超过单个资源 {limit} 的上限。压缩它，或改成外链。',
-      'published-too-large': '发布后的页面超过 32 MiB。',
-      'page-too-large': '内联以后整页超过 {limit}（放进 {path} 时到了 {output}）：同一个资源每被引用一次就在页面里放一整份。少引用几次，或把大图改成外链。',
-      'too-many-assets': '这一版引用的资源超过 {max} 个（第 {next} 个是 {path}）。减少引用的数量再发布。',
-      'assets-too-large': '这一版的资源总共超过 {limit} 的上限（添上 {path} 的 {size} 会到 {total}）。减少或压缩资源再发布。',
-      'page-ids-exhausted': '页面编号前缀 {base} 的四位编号已用完。请改用含有其他英文字母或数字的标题。',
-      'invalid-page-id': '页面 id 不合法：{id}',
-      'page-corrupt': '页面 {id} 的 meta.json 损坏，不能加版；先删除它再重新发布。',
-      'page-missing': '页面 {id} 不存在。',
-      'trash-ids-exhausted': '页面 {id} 在这次删除时间下的回收记录已满，请重试删除。',
-      'page-exists': '页面 {id} 已存在，不能恢复成同一个 id',
-    },
-    en: {
-      'not-a-relative-path': 'The path {path} must be a relative path in the workspace.',
-      'file-missing': 'The file {path} does not exist.',
-      'not-a-file': '{path} is not a regular file.',
-      'outside-workspace': 'The file {path} is outside the workspace and cannot be published.',
-      changed: 'The file {path} changed while it was being read. Try again.',
-      'not-html-extension': '{path} is not an HTML file. Use a .html or .htm file.',
-      'not-html-binary': '{path} is not an HTML file: its content is binary.',
-      'html-too-large': 'The file {path} is {size}, over the {limit} limit.',
-      'unknown-asset-type': 'The type of the asset {path} is not recognized, so it cannot be inlined.',
-      'asset-too-large': 'The asset {path} is {size}, over the {limit} limit for one asset. Compress it or link to it instead.',
-      'published-too-large': 'The published page is over 32 MiB.',
-      'page-too-large': 'The page is over {limit} after inlining (it reached {output} while adding {path}). Each reference to an asset adds a full copy of it. Reference it fewer times, or link to large images instead.',
-      'too-many-assets': 'This version references more than {max} assets (number {next} is {path}). Reference fewer assets, then publish again.',
-      'assets-too-large': 'The assets of this version are over the {limit} limit in total (adding {path} at {size} would make {total}). Remove or compress assets, then publish again.',
-      'page-ids-exhausted': 'All four-digit page IDs that start with {base} are used. Use a title with other letters or digits.',
-      'invalid-page-id': 'The page ID is not valid: {id}',
-      'page-corrupt': 'The meta.json file of page {id} is damaged, so no version can be added. Delete the page, then publish again.',
-      'page-missing': 'The page {id} does not exist.',
-      'trash-ids-exhausted': 'The trash has no free name for page {id} at this time. Try deleting it again.',
-      'page-exists': 'The page {id} already exists, so it cannot be restored with the same ID.',
-    },
-  }
-
-  /** 只有宿主用的句子：找不到工作区、内联警告、给模型的结果文字和兜底标题。 */
-  const PAGES_HOST_TEXT = {
-    zh: {
-      'no-workspace': '找不到会话的工作区目录，不能发布。',
-      'default-title': '页面',
-      'result': '已发布页面「{title}」第 {n} 版（页面 id {id}）。用户可以在右侧栏的「页面」标签和侧边栏的「页面」里查看。',
-      'result-warnings': '但有 {count} 处资源没有内联，页面在离线沙箱里可能显示不全：',
-      'result-more': '（还有 {count} 条没有列出。）',
-      'warn-read-failed': '资源 {path} 读取失败（{reason}），页面在沙箱里可能加载不了它。',
-      'warn-css-import': '样式里的 @import（{url}）不支持，没有内联；页面在沙箱里可能加载不了它。',
-      'warn-css-escape': '样式里的 {url} 有 %2f、%5c、%00 这类编码（解码后是路径分隔符或 NUL），没有内联；页面在沙箱里加载不了它。',
-      'warn-css-not-image': '样式里的 {url} 不是相对路径的图片，没有内联；页面在沙箱里可能加载不了它。',
-      'noun-script': '脚本',
-      'noun-style': '样式表',
-      'noun-image': '图片',
-      'warn-query': '{noun} {url} 的地址带 ? 或 #，没有内联；页面在沙箱里可能加载不了它。',
-      'warn-escape': '{noun} {url} 有 %2f、%5c、%00 这类编码（解码后是路径分隔符或 NUL），没有内联；页面在沙箱里加载不了它。',
-      'warn-outside': '{noun} {url} 在 HTML 所在目录之外，没有内联；页面在沙箱里加载不了它。',
-      'warn-image-type': '图片 {url} 的类型不在内联范围（png、jpg、gif、svg、webp、ico），没有内联；页面在沙箱里显示不了它。',
-      'warn-base-href': '页面里有 <base href>，相对路径不按 HTML 所在目录解析，这一版没有内联任何资源；页面在沙箱里可能加载不了它们。',
-      'warn-module': '模块脚本 {url}：里面 import 的相对文件不会被内联；页面在沙箱里可能加载不了它们。',
-      'warn-style-attribute': '元素的行内样式里的 {url} 没有内联；页面在沙箱里可能加载不了它。',
-      'warn-srcset': 'srcset 里的图片（{url}）没有内联；页面在沙箱里可能显示不了它们。',
-      'warn-source': 'source 元素的 src（{url}）没有内联；页面在沙箱里可能加载不了它。',
-      'warn-poster': 'poster 封面图（{url}）没有内联；页面在沙箱里可能显示不了它。',
-    },
-    en: {
-      'no-workspace': 'The workspace folder of the session was not found, so the page cannot be published.',
-      'default-title': 'Page',
-      'result': 'Published page “{title}”, version {n} (page ID {id}). The user can view it in the Pages tab of the right sidebar and under Pages in the sidebar.',
-      'result-warnings': 'Assets not inlined: {count}. The page may be incomplete in the offline sandbox:',
-      'result-more': '({count} more not listed.)',
-      'warn-read-failed': 'Could not read the asset {path} ({reason}). The page may not be able to load it in the sandbox.',
-      'warn-css-import': '@import ({url}) in a style is not supported and was not inlined. The page may not be able to load it in the sandbox.',
-      'warn-css-escape': '{url} in a style contains %2f, %5c or %00 (a path separator or NUL once decoded) and was not inlined. The page cannot load it in the sandbox.',
-      'warn-css-not-image': '{url} in a style is not an image with a relative path and was not inlined. The page may not be able to load it in the sandbox.',
-      'noun-script': 'Script',
-      'noun-style': 'Stylesheet',
-      'noun-image': 'Image',
-      'warn-query': '{noun} {url} has ? or # in its address and was not inlined. The page may not be able to load it in the sandbox.',
-      'warn-escape': '{noun} {url} contains %2f, %5c or %00 (a path separator or NUL once decoded) and was not inlined. The page cannot load it in the sandbox.',
-      'warn-outside': '{noun} {url} is outside the folder of the HTML file and was not inlined. The page cannot load it in the sandbox.',
-      'warn-image-type': 'Image {url} is not a type that can be inlined (png, jpg, gif, svg, webp, ico). The page cannot show it in the sandbox.',
-      'warn-base-href': 'The page has <base href>, so relative paths do not resolve from the folder of the HTML file. No assets were inlined in this version, and the page may not be able to load them in the sandbox.',
-      'warn-module': 'Module script {url}: relative files that it imports are not inlined. The page may not be able to load them in the sandbox.',
-      'warn-style-attribute': '{url} in an inline style attribute was not inlined. The page may not be able to load it in the sandbox.',
-      'warn-srcset': 'Images in srcset ({url}) were not inlined. The page may not be able to show them in the sandbox.',
-      'warn-source': 'The src of a source element ({url}) was not inlined. The page may not be able to load it in the sandbox.',
-      'warn-poster': 'The poster image ({url}) was not inlined. The page may not be able to show it in the sandbox.',
-    },
-  }
-
-  /**
-   * 按语言取一句话：名字以 Bytes 结尾的值是字节数，换算好了插进去掉后缀的占位符。
-   * @param {'zh' | 'en'} locale 语言。
-   * @param {string} key PAGES_ERRORS 或宿主句子的键。
-   * @param {object} [params] 占位符的值。
-   * @returns {string} 句子。
-   */
-  function pagesCopyText(locale, key, params = {}) {
-    const template = PAGES_ERRORS[locale][key] ?? PAGES_HOST_TEXT[locale][key]
-    const bytesText = locale === 'en' ? n => `${n} B` : undefined
-    const values = Object.fromEntries(Object.entries(params).map(([name, value]) => (name.endsWith('Bytes')
-      ? [name.slice(0, -'Bytes'.length), formatBytes(value, bytesText)] : [name, value])))
-    return template.replace(/\{(\w+)\}/g, (_, name) => String(values[name]))
-  }
-
-  /** 网页发布的错误：code 供路由选 HTTP 状态、供测试断言；message 给模型看；key 和 params 按语言取字。 */
-  class PagesError extends Error {
-    /**
-     * @param {string} code 错误种类，如 'not-found'、'outside-workspace'、'asset-too-large'。
-     * @param {string | object} [message] 给模型看的原因；不是字符串时它就是 details，原因按键取词典里的中文。
-     * @param {{size?: number, key?: string, params?: object}} [details] 超限时文件的字节数；词典键（缺省同 code）
-     *   和插进那句话的值，名字以 Bytes 结尾的是字节数。
-     */
-    constructor(code, message, details = {}) {
-      const fromCopy = typeof message !== 'string'
-      if (fromCopy) details = message ?? {}
-      const key = details.key ?? code
-      super(fromCopy ? pagesCopyText('zh', key, details.params) : message)
-      this.name = 'PagesError'
-      this.code = code
-      this.size = details.size
-      this.key = key
-      this.params = details.params
-      /** message 取自词典时为 true，可以换成另一种语言。 */
-      this.fromCopy = fromCopy
-    }
-  }
-
-  const PAGES_KIB = 1024
-  const PAGES_MIB = 1024 * 1024
-
-  /**
-   * 字节数的写法：不到 1 KB 写字节，不到 1 MiB 写 KB，再大写 MiB（样稿里的「182 KB」「6.2 MiB」）。
-   * 宿主与客户端共用同一份实现。
-   * @param {number} bytes 字节数。
-   * @param {(n: number) => string} [bytesText] 不到 1 KB 时的写法；网页端按界面语言传。
-   * @returns {string} 例如「182 KB」「6.2 MiB」「4 MiB」。
-   */
-  function formatBytes(bytes, bytesText = n => `${n} 字节`) {
-    if (!Number.isFinite(bytes) || bytes < 0) return '0 KB'
-    if (bytes < PAGES_KIB) return bytesText(bytes)
-    if (bytes < PAGES_MIB) return `${Math.round(bytes / PAGES_KIB)} KB`
-    const mib = bytes / PAGES_MIB
-    return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`
-  }
-
-  // ---- lib/pages-csp.js ----
-  /**
-   * 网页发布（dsh-workbench/pages）的 CSP：内联后的页面要在沙箱 iframe 里安全地展示，发布时
-   * 叠上自己的 CSP meta（default-src 'none'，只放行几个 CDN），再插一小段脚本把被拦的地址
-   * postMessage 给父窗口，客户端在预览上方出提示条（样稿 E）。
-   *
-   * 页面自己的 CSP meta 不动：多个 meta 时 CSP 逐条叠加、都满足才放行，用户页面想拦得更严
-   * 随它去；想拦得更松拦不过我们这条。
-   * 本模块不 import 任何 @deepseek-ai 包。
-   */
-
-  /** 我们的 CSP：默认全拒，脚本和样式放行内联加三个 CDN，样式另加 Google Fonts 的 css，
-   * 字体放行 data: 和 Google Fonts 的字体文件，图片放行 data: 和 blob:；网络请求和表单全拒。 */
-  const PAGES_CSP = [
-    "default-src 'none'",
-    "script-src 'unsafe-inline' cdnjs.cloudflare.com cdn.jsdelivr.net unpkg.com",
-    "style-src 'unsafe-inline' cdnjs.cloudflare.com cdn.jsdelivr.net unpkg.com fonts.googleapis.com",
-    'font-src data: fonts.gstatic.com',
-    'img-src data: blob:',
-    "connect-src 'none'",
-    "form-action 'none'",
-  ].join('; ')
-
-  /** 拦截上报脚本的正文：页面加载时（它在 head 最前，肯定先于页面脚本）挂监听，把被拦的
-   * 地址发给父窗口。脚本是固定的，不拼用户内容。 */
-  const CSP_REPORT_SCRIPT = [
-    '(function(){',
-    'var q=function(e){',
-    // 事件的属性叫 blockedURI（大写 URI）；只报网络地址：eval、inline 这类不是「访问的地址」，提示条会写成「页面试图访问 eval」。
-    'try{var u=e.blockedURI||"";',
-    // 一个地址只报一次：同一个地址被反复请求时不刷屏。
-    'if(/^(https?|wss?):/i.test(u)&&!q.k[u]){q.k[u]=1;parent.postMessage({type:"dwb-csp",blocked:u},"*");}}catch(r){}};',
-    'q.k={};',
-    'document.addEventListener("securitypolicyviolation",q,true);',
-    '})();',
-  ].join('')
-
-  /**
-   * 组装完整的 CSP meta 标签。
-   * @returns {string} `<meta http-equiv="Content-Security-Policy" content="…">`，content 转义。
-   */
-  function cspMetaTag() {
-    const content = PAGES_CSP.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
-    return `<meta http-equiv="Content-Security-Policy" content="${content}">`
-  }
-
-  /** 上报脚本的 `<script>…<\/script>` 整体。 */
-  function cspReportScriptTag() {
-    return `<script>${CSP_REPORT_SCRIPT}</script>`
-  }
-
-  /**
-   * 把 CSP meta 和拦截上报脚本插进 HTML 的最开头：至多一个首 BOM、HTML 空白、完整注释和 doctype 之后，用我们自己的
-   * `<head>…</head>` 包起来。不去找页面里的 `<head>`：注释、脚本字符串、属性值里的 "<head>"
-   * 会把 meta 带进注释里，页面在 `<head>` 之前的脚本也会先于 CSP 运行。页面自己随后的
-   * `<head>` 标签被解析器忽略，它的 meta、link、title、style、script 照常归进我们的 head。
-   * 第一个 meta 声明 UTF-8（读 HTML 时就是按 UTF-8 解码的）。
-   * @param {string} html 内联后的 HTML。
-   * @returns {string} 加固后的 HTML。
-   */
-  function applyPageHardening(html) {
-    const inject = `<head><meta charset="utf-8">${cspMetaTag()}${cspReportScriptTag()}</head>`
-    return insertPagePrelude(html, inject)
-  }
-
-  /** Preserve the leading HTML whitespace/comments and distinguish the document type. */
-  function pageProlog(html) {
-    return /^\uFEFF?((?:[\t\n\f\r ]|<!--(?:>|->|[\s\S]*?--!?>))*)(<!doctype[^>]*>)?(?:[\t\n\f\r ]|<!--(?:>|->|[\s\S]*?--!?>))*/i.exec(html)
-  }
-
-  /** Insert trusted headers at the document boundary, including in previously stored HTML. */
-  function insertPagePrelude(html, prelude) {
-    const at = pageProlog(html)[0].length
-    return html.slice(0, at) + prelude + html.slice(at)
-  }
-
-  /** Only the reporter at the exact position written by the publisher belongs to us. */
-  function withoutPageReporter(html) {
-    const head = '<head><meta charset="utf-8">' + cspMetaTag()
-    const at = pageProlog(html)[0].length
-    const tag = cspReportScriptTag()
-    if (!html.startsWith(head + tag + '</head>', at)) return html
-    const reporter = at + head.length
-    return html.slice(0, reporter) + html.slice(reporter + tag.length)
-  }
-
-  /** Add the read-only preview policy. */
-  function passivePageHtml(html) {
-    const policy = "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
-    const meta = '<meta http-equiv="x-dns-prefetch-control" content="off">' + cspMetaTag()
-      + '<meta http-equiv="Content-Security-Policy" content="' + policy + '">'
-    // The preview policy is built independently of the stored publishing header. Only a
-    // well-formed HTML doctype can precede it; author comments and all other bytes follow.
-    const page = withoutPageReporter(html).replace(/^\uFEFF/, '')
-    const [, before, declaration = ''] = pageProlog(page)
-    const doctype = /^<!doctype[\t\n\f\r ]+html(?:[\t\n\f\r ]+(?:PUBLIC|SYSTEM)[\t\n\f\r ]+(?:"[^"<>]*"|'[^'<>]*')(?:[\t\n\f\r ]+(?:"[^"<>]*"|'[^'<>]*'))?)?[\t\n\f\r ]*>$/i.test(declaration) ? declaration : ''
-    return doctype + '<head><meta charset="utf-8">' + meta + '</head>' + before + page.slice(before.length + doctype.length)
-  }
-
-  // ---- lib/pages-scripts.js ----
-  /**
-   * 发布的页面在预览里运行不运行自己的脚本（fix#173，出处：11-10 扫描 W-S01）。
-   *
-   * 预览框是 `sandbox` 的 Blob iframe，叠了 lib/pages-csp.js 的 CSP：页面自己发的 fetch、表单、外部图片都拦得住，
-   * 拦不住的是页面让预览框自己跳到别的网址、把页面里的内容放进网址带走（2026-11-18 在 Chromium 里实测过）。
-   * 所以预览默认不给 `allow-scripts`；页面带脚本时预览上方出「运行脚本」，用户点过的那一版记在这台电脑的浏览器存储里。
-   * 只记这一版：模型能往用户信过的页面发新版本，新版本要重新点。
-   *
-   * scripts/build-client.mjs 把本模块拼进 lib/client.js，和别的模块共用一个作用域，顶层名字都带 pagesScripts / PAGES_SCRIPTS。
-   */
-
-  /** 浏览器存储里记「点过运行脚本的版本」的键。 */
-  const PAGES_SCRIPTS_STORAGE = 'dsh-workbench.pages.scriptsAllowed'
-
-  /** 最多记的版本数；超出时丢掉最早点的。 */
-  const PAGES_SCRIPTS_LIMIT = 500
-
-  /**
-   * 页面里有没有能自己动起来的内容：脚本、事件属性、`javascript:` 地址、自动刷新跳转、`srcdoc` 内嵌页。
-   * 先做保守文本检查，在浏览器中还要检查惰性模板的解析结果，宁可多报：多报只是多出一条「运行脚本」。
-   * 发布时叠进页面开头的上报脚本（`cspReportScriptTag()`）是我们自己的，先去掉。
-   * @param {string} html 发布后的页面 HTML。
-   * @returns {boolean} 有这类内容时为 true。
-   */
-  function pagesActiveContent(html) {
-    const own = withoutPageReporter(html)
-    if (/<script[\s/>]/i.test(own) || /[\s"'/]on[a-z]+\s*=/i.test(own) || /[\s"'/]srcdoc\s*=/i.test(own)) return true
-    const decoded = pagesScriptsDecode(own)
-    if (/<(?:base|embed|object|iframe|animate|set|animatetransform|animatemotion)[\s/>]/i.test(own)
-      || /[\s"'/](?:ping|formaction)\s*=/i.test(own)
-      || /<link\b[^>]*\b(?:dns-prefetch|preconnect|prefetch|prerender|modulepreload)\b/i.test(decoded)) return true
-    return pagesScriptsParsedActive(own) || /<meta\b[^>]*refresh/i.test(decoded) || /(?:java|vb)script:/i.test(decoded.replace(/[\u0000- ]+/g, ''))
-  }
-
-  // Template contents stay detached. Read the names and values produced by the browser,
-  // including nested template fragments and foreign namespaces; never mount the inspected nodes.
-  function pagesScriptsParsedActive(html) {
-    const doc = globalThis.document
-    if (doc === undefined) return false // Non-rendering hosts use the conservative source checks above.
-    if (typeof doc?.createTreeWalker !== 'function') return true
-    try {
-      const template = doc.createElement('template')
-      template.innerHTML = html
-      const roots = [template.content]
-      while (roots.length) {
-        const tree = doc.createTreeWalker(roots.pop(), 1 /* SHOW_ELEMENT */)
-        for (let node = tree.nextNode(); node; node = tree.nextNode()) {
-          const tag = node.localName.toLowerCase()
-          if (tag === 'template' && node.content) roots.push(node.content)
-          if (['script', 'base', 'embed', 'object', 'iframe', 'animate', 'set', 'animatetransform', 'animatemotion'].includes(tag)) return true
-          if (tag === 'link' && [...node.relList].some(rel => /^(?:dns-prefetch|preconnect|prefetch|prerender|modulepreload)$/i.test(rel))) return true
-          if (tag === 'meta' && node.hasAttribute('http-equiv')) {
-            const header = node.getAttribute('http-equiv').trim().toLowerCase()
-            if (!['content-type', 'content-security-policy', 'default-style'].includes(header)
-              && !(header === 'x-dns-prefetch-control' && node.getAttribute('content')?.trim().toLowerCase() === 'off')) return true
-          }
-          for (const attr of node.attributes) {
-            const name = attr.localName.toLowerCase()
-            if (name.startsWith('on') || ['srcdoc', 'ping', 'formaction'].includes(name)) return true
-            if (['href', 'src', 'action', 'data'].includes(name)
-              && /^(?:java|vb)script:/i.test(attr.value.replace(/[\u0000- ]+/g, ''))) return true
-          }
-        }
-      }
-      return false
-    } catch {
-      return true
-    }
-  }
-
-  /**
-   * 把数字字符引用和几个能拼进地址的命名引用换成字符，`&#106;avascript:`、`java&Tab;script&colon;` 这类写法也查得出来。
-   * 解析器认不带分号的数字引用，这里也认。
-   * @param {string} text 页面文本。
-   * @returns {string} 换过的文本，只用来查找。
-   */
-  function pagesScriptsDecode(text) {
-    const named = { colon: ':', tab: '\t', newline: '\n' }
-    return text
-      .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => pagesScriptsChar(Number.parseInt(hex, 16)))
-      .replace(/&#(\d+);?/g, (_, dec) => pagesScriptsChar(Number.parseInt(dec, 10)))
-      .replace(/&(colon|tab|newline);/gi, (_, name) => named[name.toLowerCase()])
-  }
-
-  /**
-   * 码点换成字符；超出范围的引用换成空串（解析器换成替换字符，同样拼不出关键字）。
-   * @param {number} code 码点。
-   * @returns {string} 字符。
-   */
-  function pagesScriptsChar(code) {
-    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
-  }
-
-  /**
-   * 一版的键：`页面 id@版本号`。页面 id 不含分隔符，版本号是正的安全整数。
-   * @param {string} pageId 页面 id。
-   * @param {number} version 版本号。
-   * @returns {string} 键。
-   */
-  function pagesScriptsKey(pageId, version) {
-    return `${pageId}@${version}`
-  }
-
-  function pagesScriptsValidKey(key) {
-    const match = typeof key === 'string' && /^[a-z0-9][a-z0-9-]{0,63}@([1-9]\d{0,15})$/.exec(key)
-    return !!match && Number.isSafeInteger(Number(match[1]))
-  }
-
-  /**
-   * 读点过「运行脚本」的版本。存储不能用或内容坏了时当作一版都没点过。
-   * @param {() => Storage} [storage] 拿浏览器存储的函数（测试注入）。
-   * @returns {string[]} 键的列表，最早点的在前，最多 `PAGES_SCRIPTS_LIMIT` 个。
-   */
-  function readPagesScriptsAllowed(storage = () => globalThis.localStorage) {
-    let list
-    try {
-      list = JSON.parse(storage().getItem(PAGES_SCRIPTS_STORAGE))
-    } catch {
-      return [] // 存储不能用（隐私窗口、被禁用）或内容不是 JSON：当作一版都没点过，预览照样不运行脚本。
-    }
-    if (!Array.isArray(list) || !list.every(pagesScriptsValidKey) || new Set(list).size !== list.length) return []
-    return list.slice(-PAGES_SCRIPTS_LIMIT)
-  }
-
-  /**
-   * 这一版点过「运行脚本」没有。
-   * @param {string} pageId 页面 id。
-   * @param {number} version 版本号。
-   * @param {() => Storage} [storage] 拿浏览器存储的函数（测试注入）。
-   * @returns {boolean} 点过时为 true。
-   */
-  function pagesScriptsAllowed(pageId, version, storage) {
-    return readPagesScriptsAllowed(storage).includes(pagesScriptsKey(pageId, version))
-  }
-
-  /**
-   * 记下这一版运行脚本：挪到列表最后，超出上限时丢掉最早的。
-   * @param {string} pageId 页面 id。
-   * @param {number} version 版本号。
-   * @param {() => Storage} [storage] 拿浏览器存储的函数（测试注入）。
-   * @returns {boolean} 记进存储时为 true；存不进去时为 false，调用方只在这次打开里运行。
-   */
-  function allowPagesScripts(pageId, version, storage = () => globalThis.localStorage) {
-    const key = pagesScriptsKey(pageId, version)
-    if (!pagesScriptsValidKey(key)) return false
-    const next = [...readPagesScriptsAllowed(storage).filter(item => item !== key), key].slice(-PAGES_SCRIPTS_LIMIT)
-    try {
-      storage().setItem(PAGES_SCRIPTS_STORAGE, JSON.stringify(next))
-    } catch {
-      return false // 存储不能用或满了：调用方在内存里记着，这次打开照样运行。
-    }
-    return true
-  }
-
-  /**
-   * 预览框的 sandbox：页面带脚本、而且这一版点过「运行脚本」才给 `allow-scripts`。
-   * 不带脚本的页面也不给：带不带脚本只决定出不出「运行脚本」，不决定预览框能做什么。
-   * @param {boolean} active 页面带脚本（`pagesActiveContent`）。
-   * @param {boolean} allowed 这一版点过「运行脚本」。
-   * @returns {'' | 'allow-scripts'} iframe 的 sandbox 属性值。
-   */
-  function pagesPreviewSandbox(active, allowed) {
-    return active && allowed ? 'allow-scripts' : ''
-  }
-
-  /**
-   * 放进预览框的页面：不运行脚本时去掉发布时叠进去的上报脚本。它反正不会运行，留着只会让浏览器在控制台报「脚本被沙箱拦下」。
-   * @param {string} html 发布后的页面 HTML。
-   * @param {'' | 'allow-scripts'} sandbox 预览框的 sandbox（`pagesPreviewSandbox`）。
-   * @returns {string} 放进 Blob 的 HTML。
-   */
-  function pagesPreviewHtml(html, sandbox) {
-    return sandbox === '' ? passivePageHtml(html) : html
-  }
-
-  // ---- src/client/pages.js ----
-  /**
-   * 网页发布（计划第 8 项）的网页部分：右侧栏的「页面」标签、侧边栏的「页面」整页、
-   * 对话里 publish_page 的工具行、文件预览里的「发布为页面」。页面放在
-   * `<iframe sandbox>` 里用 Blob 地址加载（和 DSH 不同源，碰不到登录和接口）。页面里的脚本默认不运行：
-   * 带脚本的页面上方出「运行脚本」，点过的那一版才给 `allow-scripts`（fix#173，见 lib/pages-scripts.js）；
-   * 内容从 GET api/dsh-workbench.pages.html 拿，内联时叠的 CSP 把被拦的地址 postMessage
-   * 给父窗口（dwb-csp），预览上方出提示条（样稿 E）。
-   *
-   * 地址把页面和版本放在里面：`dsh-resource://wbpages/page/<页面 id>/<版本号>`，刷新后标签还在
-   * （DSH 刷新后不保留标签的 params）。面板页里 openResource 会抛错（DSH 的行为），预览组件
-   * 两处复用，操作都在各自页面里做。
-   *
-   * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：
-   * 模块之间共用同一个作用域，所以本模块的顶层名字都带 Pages/PAGES 标记，不能和别的模块重名。
-   */
-
-  /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。remote.desktopFiles 的 open
-   * 做「显示文件位置」（调研 E 第 8 节，0.2.2-rc.1 的 ui-open-in-app 同款）。 */
-  const PAGES_INJECT = ['sidebarRight', 'resources', 'layout', 'uiWorkspace', 'remote', 'remote.desktopFiles', 'sessions']
-
-  /** 和工具共用的报错句子（lib/pages-error.js），词条键是 pages.err.<键>。 */
-  const pagesErrorEntries = locale => Object.fromEntries(Object.entries(PAGES_ERRORS[locale]).map(([key, text]) => [`pages.err.${key}`, text]))
-
-  /** 本功能的中文界面文字；键以 `pages.` 开头，词照 DESIGN.md 和 dsh-terms 查过的 DSH 叫法。 */
-  const PAGES_ZH = {
-    'pages.panel': '页面',
-    'pages.tab.fallback': '页面',
-    'pages.tab.loading': '正在加载…',
-    'pages.tab.missing': '此页面已被删除或文件已损坏',
-    'pages.tab.copy': '复制 HTML',
-    'pages.tab.copied': '已复制',
-    'pages.tab.copyFailed': '无法复制 HTML，请重试',
-    'pages.tab.reveal': '显示文件位置',
-    'pages.tab.revealFailed': '无法显示文件位置，请重试',
-    'pages.tab.delete': '删除',
-    'pages.tab.undoBar': '已删除页面「{title}」（{n} 个版本）。',
-    'pages.tab.undo': '撤销',
-    'pages.tab.undoFailed': '撤销失败，请重试',
-    'pages.tab.blocked': '已拦截页面对 {blocked} 的访问。页面仅能从 cdnjs、jsDelivr、unpkg 和 Google Fonts 加载内容。',
-    'pages.tab.blockedClose': '关闭',
-    'pages.tab.scripts': '此页面包含脚本或自动运行的内容，默认不运行。运行后，页面可跳转到其他网址，并带走页面中的内容。已允许运行的版本在本机记录；新版本需重新允许。',
-    'pages.tab.runScripts': '运行脚本',
-    'pages.version': '第 {n} 版',
-    'pages.versionOption': '第 {n} 版 · {time}',
-    'pages.inline': '已内联 {scripts} 个脚本、{styles} 个样式表、{images} 张图片',
-    'pages.row.title': '网页发布',
-    'pages.row.failed': '发布失败：{reason}',
-    'pages.row.open': '打开',
-    'pages.panel.search': '搜索页面',
-    'pages.panel.emptyTitle': '还没有发布过页面',
-    'pages.panel.emptyBody': '由模型调用 publish_page 发布，或在文件预览中点击「发布为页面」。',
-    'pages.panel.loadFailed': '加载失败',
-    'pages.panel.retry': '重试',
-    'pages.panel.versions': '第 {n} 版',
-    'pages.publish': '发布为页面',
-    'pages.publishing': '发布中…',
-    'pages.publishFailed': '发布失败：{reason}',
-    'pages.networkError': '网络错误，请重试',
-    'pages.time.now': '刚刚',
-    'pages.time.yesterday': '昨天',
-    'pages.time.date': '{month} 月 {day} 日',
-    'pages.time.dateYear': '{year} 年 {month} 月 {day} 日',
-    'pages.bytes': '{n} 字节',
-    'pages.err.invalid-page': '页面 id 不合法。',
-    'pages.err.trash-missing': '回收目录中不存在页面 {id}。',
-    'pages.err.bad-json': '请求体不是 JSON。',
-    'pages.err.bad-body': '请求体不是 JSON 对象。',
-    'pages.err.unknown-param': '未知参数：{name}。',
-    'pages.err.invalid-session': '会话 ID 不合法。',
-    'pages.err.invalid-path': 'path 必须是工作区中的相对路径。',
-    'pages.err.session-not-found': '会话 {sessionId} 不存在。',
-    'pages.err.failed': '处理请求时出错，请重试。',
-    ...pagesErrorEntries('zh'),
-  }
-
-  /** 本功能的英文界面文字，键和 PAGES_ZH 一一对应。 */
-  const PAGES_EN = {
-    'pages.panel': 'Pages',
-    'pages.tab.fallback': 'Page',
-    'pages.tab.loading': 'Loading…',
-    'pages.tab.missing': 'This page was deleted or its files are damaged',
-    'pages.tab.copy': 'Copy HTML',
-    'pages.tab.copied': 'Copied',
-    'pages.tab.copyFailed': 'Could not copy the HTML. Try again',
-    'pages.tab.reveal': 'Show file location',
-    'pages.tab.revealFailed': 'Could not show the file location. Try again',
-    'pages.tab.delete': 'Delete',
-    'pages.tab.undoBar': 'Deleted page “{title}” ({n} versions).',
-    'pages.tab.undo': 'Undo',
-    'pages.tab.undoFailed': 'Undo failed. Try again',
-    'pages.tab.blocked': "Blocked the page's request to {blocked}. Pages can load content only from cdnjs, jsDelivr, unpkg and Google Fonts.",
-    'pages.tab.blockedClose': 'Close',
-    'pages.tab.scripts': 'This page has scripts or other content that runs on its own, which does not run by default. Once it runs, the page can go to another site and take its content with it. The version you run is remembered on this device; a new version asks again.',
-    'pages.tab.runScripts': 'Run scripts',
-    'pages.version': 'Version {n}',
-    'pages.versionOption': 'Version {n} · {time}',
-    'pages.inline': 'inlined {scripts} scripts, {styles} stylesheets, {images} images',
-    'pages.row.title': 'Publish page',
-    'pages.row.failed': 'Publish failed: {reason}',
-    'pages.row.open': 'Open',
-    'pages.panel.search': 'Search pages',
-    'pages.panel.emptyTitle': 'No pages published yet',
-    'pages.panel.emptyBody': 'Publish with the publish_page tool, or click “Publish as page” in a file preview.',
-    'pages.panel.loadFailed': 'Failed to load',
-    'pages.panel.retry': 'Retry',
-    'pages.panel.versions': 'Version {n}',
-    'pages.publish': 'Publish as page',
-    'pages.publishing': 'Publishing…',
-    'pages.publishFailed': 'Publish failed: {reason}',
-    'pages.networkError': 'Network error. Try again',
-    'pages.time.now': 'Just now',
-    'pages.time.yesterday': 'Yesterday',
-    'pages.time.date': '{monthName} {day}',
-    'pages.time.dateYear': '{monthName} {day}, {year}',
-    'pages.bytes': '{n} B',
-    'pages.err.invalid-page': 'The page ID is not valid.',
-    'pages.err.trash-missing': 'The page {id} is not in the trash.',
-    'pages.err.bad-json': 'The request body is not JSON.',
-    'pages.err.bad-body': 'The request body is not a JSON object.',
-    'pages.err.unknown-param': 'Unknown parameter: {name}.',
-    'pages.err.invalid-session': 'The session ID is not valid.',
-    'pages.err.invalid-path': 'path must be a relative path in the workspace.',
-    'pages.err.session-not-found': 'The session {sessionId} does not exist.',
-    'pages.err.failed': 'Could not process the request. Try again.',
-    ...pagesErrorEntries('en'),
-  }
-
-  /** 资源协议，也是标签类型的 kind。 */
-  const PAGES_PROTOCOL = 'wbpages'
-
-  /** 右侧栏标签类型的 id（全局唯一，也是 `sidebar.right.pane.tab` 的 key）。 */
-  const PAGES_TAB_ID = 'dsh-workbench/pages'
-
-  /** 标签地址前缀。 */
-  const PAGES_ADDRESS_PREFIX = 'dsh-resource://wbpages/page/'
-
-  /** 侧边栏面板的 id（panellist 的 id 和 main 的 key）。 */
-  const PAGES_PANEL_ID = 'dsh-workbench-pages'
-
-  /**
-   * 某个页面某一版的标签地址。
-   * @param {string} pageId 页面 id。
-   * @param {number} version 版本号。
-   * @returns {string} 标签地址。
-   */
-  function pagesAddress(pageId, version) {
-    return `${PAGES_ADDRESS_PREFIX}${encodeURIComponent(pageId)}/${version}`
-  }
-
-  /**
-   * 从标签地址取页面 id 和版本号。
-   * @param {unknown} value 可能是标签地址的值。
-   * @returns {{ pageId: string, version: number } | undefined} 页面和版本；不是本功能的地址或编码有误时 undefined。
-   */
-  function parsePagesAddress(value) {
-    if (typeof value !== 'string' || !value.startsWith(PAGES_ADDRESS_PREFIX)) return undefined
-    const rest = value.slice(PAGES_ADDRESS_PREFIX.length).split('?')[0]
-    const slash = rest.lastIndexOf('/')
-    if (slash <= 0 || slash === rest.length - 1) return undefined
-    const n = rest.slice(slash + 1)
-    if (!/^\d+$/.test(n) || Number(n) < 1) return undefined
-    try {
-      const pageId = decodeURIComponent(rest.slice(0, slash))
-      if (pageId === '') return undefined
-      return { pageId, version: Number(n) }
-    } catch {
-      return undefined
-    }
-  }
-
-  /**
-   * 文件预览里的「发布为页面」要不要出现：只在会话工作区里的 .html/.htm 文件上出现。
-   * 纯函数（浏览器里没有 node:path，自己算）。
-   * @param {string | undefined} absolutePath 文件的绝对路径（document.actions 条目拿到的）。
-   * @param {string | undefined} cwd 会话的工作区根（会话列表条目的 cwd）。
-   * @returns {string | undefined} 工作区里的相对路径（posix 写法）；不该出现时 undefined。
-   */
-  function pagesShouldOfferPublish(absolutePath, cwd) {
-    if (typeof absolutePath !== 'string' || absolutePath === '' || typeof cwd !== 'string' || cwd === '') return undefined
-    const path = absolutePath.replace(/\\/g, '/')
-    const root = cwd.replace(/\\/g, '/')
-    // 两种都要是绝对路径（posix 或 Windows 盘符，照 DSH 的 isAbsoluteWorkspacePath）
-    const isAbsolute = (value) => value.startsWith('/') || /^[a-z]:\//i.test(value)
-    if (!isAbsolute(path) || !isAbsolute(root)) return undefined
-    if (!path.toLowerCase().endsWith('.html') && !path.toLowerCase().endsWith('.htm')) return undefined
-    // 盘符根和 / 也能做工作区根；Windows 路径不分大小写
-    const rest = workbenchPathBelow(cwd, absolutePath)
-    if (rest === undefined) return undefined
-    // 剩下的段照路径解析折起来：`.` 丢掉，`..` 弹一段；折出工作区根就不到这个文件了
-    const out = []
-    for (const part of rest) {
-      if (part === '' || part === '.') continue
-      if (part === '..') {
-        if (out.length === 0) return undefined
-        out.pop()
-        continue
-      }
-      out.push(part)
-    }
-    if (out.length === 0) return undefined
-    return out.join('/')
-  }
-
-  /** 没有界面词典时（单测直接调纯函数）用中文词典取字。 */
-  const pagesZhText = (key, params = {}) => PAGES_ZH[key].replace(/\{(\w+)\}/g, (_, name) => String(params[name]))
-
-  /**
-   * 字节数的写法（复用宿主端 lib/pages-error.js 的 formatBytes）。
-   * @param {number} bytes 字节数。
-   * @param {Function} [t] 界面词典。
-   * @returns {string} 例如「182 KB」。
-   */
-  function pagesFormatBytes(bytes, t = pagesT) {
-    const say = t ?? pagesZhText
-    return formatBytes(bytes, n => say('pages.bytes', { n }))
-  }
-
-  /**
-   * 宿主拒绝时显示的一句话：认得它的词典键就按界面语言取字，不认得的原样显示它给的说明。
-   * @param {Function} t 界面词典。
-   * @param {{key?: string, params?: object, message?: string}} body 路由的回答。
-   * @returns {string} 显示的文字；什么都没给时是空串。
-   */
-  function pagesErrorText(t, { key, params = {}, message }) {
-    if (typeof key === 'string' && Object.hasOwn(PAGES_ZH, `pages.err.${key}`)) {
-      // 名字以 Bytes 结尾的是字节数：换算好了再插进去。
-      const values = Object.entries(params).map(([name, value]) => (name.endsWith('Bytes')
-        ? [name.slice(0, -'Bytes'.length), pagesFormatBytes(value, t)] : [name, value]))
-      return t(`pages.err.${key}`, Object.fromEntries(values))
-    }
-    return typeof message === 'string' ? message.trim() : ''
-  }
-
-  /**
-   * 相对时间的写法：不到一分钟「刚刚」，今天 HH:mm，昨天写「昨天」，今年「M 月 D 日」，更早带年份；跟着界面语言。
-   * @param {number} ts 时间戳（毫秒）。
-   * @param {number} now 当前时间（毫秒，测试注入）。
-   * @param {Function} [t] 界面词典。
-   * @returns {string} 时间文字。
-   */
-  function pagesFormatTime(ts, now = Date.now(), t = pagesT) {
-    const say = t ?? pagesZhText
-    const date = new Date(ts)
-    const current = new Date(now)
-    const minutes = Math.floor((now - ts) / 60000)
-    if (minutes < 1) return say('pages.time.now')
-    const sameDay = date.toDateString() === current.toDateString()
-    if (sameDay) return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-    const yesterday = new Date(now - 24 * 60 * 60 * 1000)
-    if (date.toDateString() === yesterday.toDateString()) return say('pages.time.yesterday')
-    const parts = {
-      year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate(),
-      monthName: new Intl.DateTimeFormat('en-US', { month: 'short' }).format(date),
-    }
-    return say(date.getFullYear() === current.getFullYear() ? 'pages.time.date' : 'pages.time.dateYear', parts)
-  }
-
-  /**
-   * 面板列表按标题过滤（不分大小写；空串不过滤）。
-   * @param {{ id: string, title?: string, corrupt?: boolean }[]} pages 页面列表。
-   * @param {string} query 搜索词。
-   * @returns {object[]} 过滤后的列表。
-   */
-  function pagesFilterPages(pages, query) {
-    const needle = typeof query === 'string' && query.trim() !== '' ? query.trim().toLowerCase() : ''
-    if (needle === '') return pages
-    return pages.filter(page => typeof page.title === 'string' && page.title.toLowerCase().includes(needle))
-  }
-
-  /**
-   * 一个页面 meta 的最新版本（列表条目「第 N 版 · 大小 · 时间」用）。
-   * @param {{ versions?: { n: number }[] }} page 页面条目。
-   * @returns {object | undefined} 最新版本。
-   */
-  function pagesLatestVersion(page) {
-    const versions = Array.isArray(page?.versions) ? page.versions : []
-    return versions[versions.length - 1]
-  }
-
-  /**
-   * 这一版在磁盘上的文件路径（「显示文件位置」用；宿主在 list 的结果里给出目录）。
-   * @param {string | undefined} dir 页面目录（list 结果里的 dir）。
-   * @param {number} version 版本号。
-   * @returns {string | undefined} v<N>.html 的绝对路径；没有目录时 undefined。
-   */
-  function pagesVersionFile(dir, version) {
-    return typeof dir === 'string' && dir !== '' ? `${dir.replace(/\/+$/, '')}/v${version}.html` : undefined
-  }
-
-  /** 提示条最多记几条被拦的地址、每条最长多少个字符。 */
-  const PAGES_BLOCKED_MAX = 20
-  const PAGES_BLOCKED_MAX_LENGTH = 300
-
-  /**
-   * 收进一条被拦的地址：没见过的添在后面，见过的不重复。
-   * @param {string[]} known 已知的被拦地址。
-   * @param {string} blocked 新的被拦地址。
-   * @returns {string[]} 新列表（known 没变时返回原引用）。
-   */
-  function pagesMergeBlocked(known, blocked) {
-    // 消息来自页面（沙箱里的脚本能直接 postMessage）：只收字符串，最多 20 条、每条最长 300 个字符，
-    // 不然一个页面发几万条不同的字符串就能卡住宿主界面。
-    if (typeof blocked !== 'string' || blocked === '' || known.length >= PAGES_BLOCKED_MAX) return known
-    const clipped = blocked.slice(0, PAGES_BLOCKED_MAX_LENGTH)
-    if (known.includes(clipped)) return known
-    return [...known, clipped]
-  }
-
-  /**
-   * 工具行「内联了什么」的词典参数：没有资源时给 inlineNone 用。
-   * @param {{ scripts?: number, styles?: number, images?: number } | undefined} assets 版本的 assets 计数。
-   * @returns {{ any: boolean, scripts: number, styles: number, images: number }} 参数。
-   */
-  function pagesInlineParams(assets) {
-    const scripts = assets?.scripts ?? 0
-    const styles = assets?.styles ?? 0
-    const images = assets?.images ?? 0
-    return { any: scripts + styles + images > 0, scripts, styles, images }
-  }
-
-  /** 入口上下文里的 DSH 客户端上下文和词典，applyPages 时记下。 */
-  let pagesCtx
-  let pagesT
-
-  /** 页面列表的客户端读取器（标签、面板和工具行共用；applyPages 时建）。 */
-  let pagesStore
-
-  /**
-   * 建页面列表的读取器：load 读 GET api/dsh-workbench.pages.list；失败保留上一份并记 error。
-   * @returns {{ load: () => Promise<void>, get: () => { status: 'loading' | 'ready' | 'error', pages: object[] }, subscribe: (listener: () => void) => () => void }} 读取器。
-   */
-  function createPagesClientStore() {
-    let state = { status: 'loading', pages: [] }
-    const listeners = new Set()
-    const changed = () => { for (const listener of listeners) listener() }
-    let revision = 0
-    const load = async () => {
-      const mine = ++revision
-      let next
-      try {
-        const response = await fetch('api/dsh-workbench.pages.list', { credentials: 'same-origin' })
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const body = await response.json()
-        if (!Array.isArray(body?.pages) || body.pages.some(page => typeof page?.id !== 'string' || !page.id.trim())) {
-          throw new Error('invalid page list')
-        }
-        next = { status: 'ready', pages: body.pages }
-      } catch {
-        // 读失败保留上一份和 error 标记；面板写「加载失败」带重试。
-        if (mine === revision && state.status !== 'ready') {
-          state = { status: 'error', pages: [] }
-          changed()
-        }
-        return
-      }
-      if (mine !== revision) return
-      state = next
-      changed()
-    }
-    return {
-      load,
-      get: () => state,
-      subscribe(listener) {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
-    }
-  }
-
-  /** 发布接口和工具行都需要可用于打开页面的标识与正整数版本号。 */
-  function pagesCanOpenPublished(page) {
-    return typeof page?.id === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(page.id)
-      && Number.isSafeInteger(page.n) && page.n > 0
-  }
-
-  /** POST pages 的某个动作。只有明确的成功答复才能切换界面，失败始终带有说明。 */
-  async function pagesPost(name, body) {
-    const t = pagesT
-    let response, parsed
-    try {
-      response = await fetch(`api/dsh-workbench.pages.${name}`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      parsed = await response.json()
-    } catch {
-      // 断线、截断和网关返回的 HTML 都走同一个失败分支。
-    }
-    const object = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-    if (response?.ok && object && parsed.ok === true && (name !== 'publish' || pagesCanOpenPublished(parsed.page))) return parsed
-    const message = object ? pagesErrorText(t, parsed) : ''
-    if (message) return { ok: false, message }
-    return { ok: false, message: response && !response.ok ? `HTTP ${response.status}` : t('pages.networkError') }
-  }
-
-  /**
-   * 在右侧栏打开一个页面的标签。在面板页里 openResource 会抛错（DSH 的行为），调用前先回对话。
-   * @param {string} pageId 页面 id。
-   * @param {number} version 版本号。
-   * @returns {void}
-   */
-  function pagesOpen(pageId, version) {
-    try {
-      pagesCtx.layout.selectPanel(null)
-    } catch {
-      // 不在面板里时也照走：openResource 自己会聚焦或新开标签。
-    }
-    pagesCtx.sidebarRight.openResource(pagesAddress(pageId, version))
-  }
-
-  /** 等信号中止。 */
-  function pagesWaitForAbort(signal) {
-    if (signal.aborted) return Promise.resolve()
-    return new Promise(resolve => { signal.addEventListener('abort', () => resolve(), { once: true }) })
-  }
-
-  /**
-   * 页面预览：上面一排（版本下拉、复制 HTML、显示文件位置、删除），下面 iframe 和提示条；
-   * 删除后出撤销条（样稿 B、E）。标签和面板页共用。
-   * @param {{ page: object, version: number, onDeleted: () => void, onRestored: () => void }} props 预览属性。
-   * @returns {unknown} React 节点。
-   */
-  function PagesPreview({ page, version, onDeleted, onRestored }) {
-    const [selected, setSelected] = useState(version)
-    const [blobUrl, setBlobUrl] = useState(undefined)
-    const [loadFailed, setLoadFailed] = useState(false)
-    const [blocked, setBlocked] = useState([])
-    const [blockedClosed, setBlockedClosed] = useState(false)
-    // 这一版带不带脚本、点过「运行脚本」没有；拉到 HTML 之前都是 false，预览框不运行脚本。
-    const [scripts, setScripts] = useState({ active: false, allowed: false })
-    const [copied, setCopied] = useState(false)
-    const [actionError, setActionError] = useState(undefined)
-    const [deleted, setDeleted] = useState(false)
-    // 删除后不马上重读列表：页面一从列表里消失，这个预览和它的撤销条就跟着卸载了。离开时（换页、关标签）才重读。
-    const deletedRef = useRef(false)
-    const mounted = useRef(true)
-    useEffect(() => {
-      mounted.current = true
-      return () => {
-        mounted.current = false
-        if (deletedRef.current) onDeleted?.()
-      }
-    }, [])
-    const frameRef = useRef(null)
-    const urlRef = useRef(undefined)
-    // 等「运行脚本」时这一版的完整 HTML：点了就用它重新建预览地址；点过、换版本或卸载时清掉。
-    const htmlRef = useRef('')
-
-    useEffect(() => {
-      setSelected(version)
-    }, [version, page.id])
-
-    // 拉这一版的 HTML，建 Blob 地址；换版本和卸载时 revoke。上一版的拦截提示、「知道了」和操作报错不带到这一版。
-    useEffect(() => {
-      let revoked = false
-      setLoadFailed(false)
-      setBlocked([])
-      setBlockedClosed(false)
-      setActionError(undefined)
-      setScripts({ active: false, allowed: false })
-      ;(async () => {
-        try {
-          const response = await fetch(`api/dsh-workbench.pages.html?page=${encodeURIComponent(page.id)}&v=${selected}`, { credentials: 'same-origin' })
-          if (revoked) return
-          if (!response.ok) throw new Error(`HTTP ${response.status}`)
-          const html = await response.text()
-          // 已经换了版本或卸载：不再查脚本、不建地址。
-          if (revoked) return
-          const active = pagesActiveContent(html)
-          const allowed = pagesScriptsAllowed(page.id, selected)
-          const url = URL.createObjectURL(new Blob([pagesPreviewHtml(html, pagesPreviewSandbox(active, allowed))], { type: 'text/html;charset=utf-8' }))
-          htmlRef.current = active && !allowed ? html : ''
-          urlRef.current = url
-          setScripts({ active, allowed })
-          setBlobUrl(url)
-        } catch {
-          if (!revoked) setLoadFailed(true)
-        }
-      })()
-      return () => {
-        revoked = true
-        if (urlRef.current !== undefined) URL.revokeObjectURL(urlRef.current)
-        urlRef.current = undefined
-        htmlRef.current = ''
-        setBlobUrl(undefined)
-      }
-    }, [page.id, selected])
-
-    // 沙箱里叠的 CSP 把被拦的地址 postMessage 出来；只认自己 iframe 发的。换版本时 urlRef 先清空、再换成新地址，
-    // 预览框换上新地址之前旧页面发来的上报不算；预览框按地址重建（key），旧页面的窗口跟着旧元素作废。
-    useEffect(() => {
-      const onMessage = (event) => {
-        if (event.source !== frameRef.current?.contentWindow || frameRef.current?.src !== urlRef.current) return
-        if (event.data?.type !== 'dwb-csp' || typeof event.data.blocked !== 'string') return
-        setBlocked(current => pagesMergeBlocked(current, event.data.blocked))
-      }
-      window.addEventListener('message', onMessage)
-      return () => { window.removeEventListener('message', onMessage) }
-    }, [])
-
-    const revealPath = pagesVersionFile(page.dir, selected)
-    const sandbox = pagesPreviewSandbox(scripts.active, scripts.allowed)
-
-    /**
-     * 「运行脚本」：记下这一版，换成完整的页面（不运行脚本时去掉了上报脚本）建新地址，预览框按新的 sandbox 重建。
-     * 存不进浏览器存储时只在这次打开里运行。
-     */
-    const runScripts = () => {
-      allowPagesScripts(page.id, selected)
-      const url = URL.createObjectURL(new Blob([htmlRef.current], { type: 'text/html;charset=utf-8' }))
-      htmlRef.current = ''
-      if (urlRef.current !== undefined) URL.revokeObjectURL(urlRef.current)
-      urlRef.current = url
-      setScripts(current => ({ ...current, allowed: true }))
-      setBlobUrl(url)
-    }
-
-    /** 3 秒后收起「已复制」。 */
-    const copyHtml = async () => {
-      setActionError(undefined)
-      try {
-        const response = await fetch(`api/dsh-workbench.pages.html?page=${encodeURIComponent(page.id)}&v=${selected}`, { credentials: 'same-origin' })
-        if (!response.ok) throw new Error('http')
-        const ok = await ui.writeClipboard(await response.text())
-        if (!ok) throw new Error('clipboard')
-        setCopied(true)
-        setTimeout(() => { setCopied(false) }, 3000)
-      } catch {
-        setActionError(pagesT('pages.tab.copyFailed'))
-      }
-    }
-
-    const reveal = async () => {
-      setActionError(undefined)
-      if (revealPath === undefined) {
-        setActionError(pagesT('pages.tab.revealFailed'))
-        return
-      }
-      try {
-        const result = await pagesCtx.remote.desktopFiles.open({ path: revealPath, action: 'reveal' })
-        if (result?.ok !== true) throw new Error('reveal')
-      } catch {
-        setActionError(pagesT('pages.tab.revealFailed'))
-      }
-    }
-
-    const remove = async () => {
-      setActionError(undefined)
-      const result = await pagesPost('delete', { page: page.id })
-      if (!mounted.current) {
-        if (result.ok) onDeleted?.()
-        return
-      }
-      if (!result.ok) {
-        setActionError(result.message)
-        return
-      }
-      deletedRef.current = true
-      setDeleted(true)
-    }
-
-    const undo = async () => {
-      setActionError(undefined)
-      const result = await pagesPost('restore', { page: page.id })
-      if (!mounted.current) {
-        if (result.ok) onRestored?.()
-        return
-      }
-      if (!result.ok) {
-        setActionError(pagesT('pages.tab.undoFailed'))
-        return
-      }
-      deletedRef.current = false
-      setDeleted(false)
-      setBlocked([])
-      setBlockedClosed(false)
-      onRestored?.()
-    }
-
-    if (deleted) {
-      // 刚删掉的页面只给撤销条（样稿 E）；「已删除或文件损坏」是页面本来就不在时的说法。
-      return h('div', { className: 'dwb-pg-state' },
-        actionError === undefined ? null : h('div', { className: 'dwb-pg-error', role: 'alert' }, actionError),
-        h('div', { className: 'dwb-pg-undo' },
-          h('span', null, pagesT('pages.tab.undoBar', { title: page.title ?? page.id, n: page.versions?.length ?? 1 })),
-          h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: undo }, pagesT('pages.tab.undo'))))
-    }
-
-    return h('div', { className: 'dwb-pg-preview', 'data-dsh-workbench-pages': page.id, tabIndex: 0 },
-      h('div', { className: 'dwb-pg-tool' },
-        h('select', {
-          className: 'dwb-pg-version',
-          value: String(selected),
-          'aria-label': pagesT('pages.version', { n: selected }),
-          onChange: (event) => { setSelected(Number(event.target.value)) },
-        }, (page.versions ?? []).map(item => h('option', {
-          key: item.n,
-          value: String(item.n),
-        }, pagesT('pages.versionOption', { n: item.n, time: pagesFormatTime(item.createdAt) })))),
-        h('span', { className: 'dwb-pg-grow' }),
-        h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: copyHtml },
-          h(ui.IconCopyOutlineRegular, { size: 14 }),
-          copied ? pagesT('pages.tab.copied') : pagesT('pages.tab.copy')),
-        revealPath === undefined ? null : h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: reveal },
-          h(ui.IconFolderOpenOutlineRegular, { size: 14 }),
-          pagesT('pages.tab.reveal')),
-        h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: remove },
-          h(ui.IconTrashOutlineRegular, { size: 14 }),
-          pagesT('pages.tab.delete'))),
-      actionError === undefined ? null : h('div', { className: 'dwb-pg-error', role: 'alert' }, actionError),
-      blocked.length > 0 && !blockedClosed
-        ? h('div', { className: 'dwb-pg-blocked', role: 'alert' },
-          h(ui.IconWarningOutlineRegular, { size: 14 }),
-          h('span', { className: 'dwb-pg-blockedtext' }, pagesT('pages.tab.blocked', { blocked: blocked[blocked.length - 1] })),
-          h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: () => { setBlockedClosed(true) } }, pagesT('pages.tab.blockedClose')))
-        : null,
-      scripts.active && !scripts.allowed && blobUrl !== undefined && !loadFailed
-        ? h('div', { className: 'dwb-pg-scripts', role: 'status' },
-          h(ui.IconShieldOutlineRegular, { size: 14 }),
-          h('span', { className: 'dwb-pg-blockedtext' }, pagesT('pages.tab.scripts')),
-          h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: runScripts }, pagesT('pages.tab.runScripts')))
-        : null,
-      loadFailed
-        ? h('div', { className: 'dwb-pg-frame dwb-pg-frame-empty' }, pagesT('pages.tab.missing'))
-        : blobUrl === undefined
-          ? h('div', { className: 'dwb-pg-frame dwb-pg-frame-empty' }, pagesT('pages.tab.loading'))
-          : h('iframe', {
-            // sandbox 只在加载时生效：点了「运行脚本」要换一个预览框重新加载。
-            key: `${blobUrl}#${sandbox}`,
-            ref: frameRef,
-            className: 'dwb-pg-frame',
-            src: blobUrl,
-            title: page.title ?? page.id,
-            sandbox,
-          }))
-  }
-
-  /**
-   * 标签内容：按地址里的页面和版本显示预览；页面不在列表里（已删除或损坏）时写明。
-   * @param {{ useTabInfo: Function }} props 标签组件属性。
-   * @returns {unknown} React 节点。
-   */
-  function PagesTabBody({ useTabInfo }) {
-    const { tab } = useTabInfo()
-    const parsed = parsePagesAddress(tab.contentId)
-    const [snapshot, setSnapshot] = useState(pagesStore?.get())
-    useEffect(() => {
-      setSnapshot(pagesStore.get())
-      return pagesStore.subscribe(() => { setSnapshot(pagesStore.get()) })
-    }, [])
-    const reload = useCallback(() => { void pagesStore.load() }, [])
-    const page = snapshot.pages.find(item => item.id === parsed?.pageId && item.corrupt !== true)
-    const found = page?.versions?.some(item => item.n === parsed?.version) === true
-    const [checked, setChecked] = useState()
-    useEffect(() => {
-      if (!parsed || found) return
-      let live = true
-      void pagesStore.load().then(() => { if (live) setChecked(tab.contentId) })
-      return () => { live = false }
-    }, [tab.contentId, found])
-    if (!found) {
-      if (parsed && checked !== tab.contentId) return h('div', { className: 'dwb-pg-state' }, pagesT('pages.tab.loading'))
-      return h('div', { className: 'dwb-pg-state' }, pagesT('pages.tab.missing'),
-        parsed ? h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: reload }, pagesT('pages.panel.retry')) : null)
-    }
-    const version = parsed.version
-    return h('div', { className: 'dwb-pg-tab' },
-      h(PagesPreview, { page, version, onDeleted: reload, onRestored: reload }))
-  }
-
-  /** 侧边栏面板按钮的图标。 */
-  function PagesPanelIcon({ size }) {
-    return h(ui.IconGlobeOutlineRegular, { size })
-  }
-
-  /**
-   * 侧边栏「页面」整页：左边列表（搜索、最近更新在前），右边预览；空状态和读取失败各有说法
-   * （样稿 C）。面板页里 openResource 会抛错（DSH 的行为），操作都在页面内做。
-   * @returns {unknown} React 节点。
-   */
-  function PagesPanelPage() {
-    const [snapshot, setSnapshot] = useState(pagesStore?.get() ?? { status: 'loading', pages: [] })
-    const [query, setQuery] = useState('')
-    const [selectedId, setSelectedId] = useState(undefined)
-    useEffect(() => {
-      setSnapshot(pagesStore.get())
-      return pagesStore.subscribe(() => { setSnapshot(pagesStore.get()) })
-    }, [])
-    useEffect(() => {
-      void pagesStore.load()
-    }, [])
-    const pages = pagesFilterPages(snapshot.pages.filter(page => page.corrupt !== true), query)
-    const selected = pages.find(page => page.id === selectedId) ?? pages[0]
-    return h('div', { className: 'dwb-pg-panel', 'data-dsh-workbench-pages-panel': '' },
-      h('div', { className: 'dwb-pg-list' },
-        h('div', { className: 'dwb-pg-search' },
-          h(ui.IconSearchOutlineRegular, { size: 14 }),
-          h('input', {
-            type: 'text', value: query,
-            placeholder: pagesT('pages.panel.search'), 'aria-label': pagesT('pages.panel.search'),
-            onChange: (event) => { setQuery(event.target.value) },
-          })),
-        snapshot.status === 'error'
-          ? h('div', { className: 'dwb-pg-empty' },
-            h('div', null, pagesT('pages.panel.loadFailed')),
-            h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: () => { void pagesStore.load() } }, pagesT('pages.panel.retry')))
-          : snapshot.status === 'loading'
-            ? h('div', { className: 'dwb-pg-empty' }, pagesT('pages.tab.loading'))
-            : pages.length === 0
-              ? h('div', { className: 'dwb-pg-empty' },
-                h('b', null, pagesT('pages.panel.emptyTitle')),
-                h('span', null, pagesT('pages.panel.emptyBody')))
-              : h('ul', { className: 'dwb-pg-items' }, pages.map(page => {
-                const latest = pagesLatestVersion(page)
-                return h('li', { key: page.id },
-                  h('button', {
-                    type: 'button', className: 'dwb-pg-item',
-                    'data-selected': selected?.id === page.id || undefined,
-                    'aria-current': selected?.id === page.id ? 'true' : undefined,
-                    onClick: () => { setSelectedId(page.id) },
-                  },
-                  h('span', { className: 'dwb-pg-itemtitle' }, page.title ?? page.id),
-                  h('span', { className: 'dwb-pg-itemmeta' }, [
-                    latest === undefined ? '' : pagesT('pages.panel.versions', { n: latest.n }),
-                    latest === undefined ? '' : pagesFormatBytes(latest.size ?? 0),
-                    latest === undefined ? '' : pagesFormatTime(latest.createdAt),
-                  ].filter(text => text !== '').join(' · '))))
-              }))),
-      selected === undefined
-        ? h('div', { className: 'dwb-pg-main dwb-pg-empty' }, snapshot.status === 'ready' ? pagesT('pages.panel.emptyTitle') : null)
-        : h('div', { className: 'dwb-pg-main' },
-          h(PagesPreview, {
-            key: selected.id,
-            page: selected,
-            version: pagesLatestVersion(selected)?.n ?? 1,
-            onDeleted: () => { void pagesStore.load() },
-            onRestored: () => { void pagesStore.load() },
-          })))
-  }
-
-  /**
-   * 对话里的工具行：成功时一行「已发布页面「标题」第 N 版 · 大小 · 内联了什么」加「打开」，
-   * 失败整行变红写原因；展开看参数和结果原文（样稿 A、E）。元数据走工具结果的 meta
-   * （presentationMeta，核实过：pipeline 把它记进 block.meta）。
-   * @param {{ phase: string, block: object, t: Function }} props 工具行属性。
-   * @returns {unknown} React 节点。
-   */
-  function PublishRow({ phase, block }) {
-    const [expanded, setExpanded] = useState(false)
-    if (phase === 'preparing' || block === undefined || !('kind' in block)) {
-      return h('div', { 'data-tool': 'publish_page', 'data-state': 'running' },
-        h(ui.DisclosureRow, {
-          title: pagesT('pages.row.title'),
-          icon: h(ui.IconGlobeOutlineRegular, { size: 14 }),
-          open: false,
-          expandable: false,
-          onToggle: () => {},
-          running: true,
-        }))
-    }
-    const meta = pagesCanOpenPublished(block.meta) ? block.meta : undefined
-    const details = (block.content ?? []).map(item => (item.type === 'text' ? item.text : JSON.stringify(item))).join('\n')
-    const args = block.call?.argsRaw ?? block.argsRaw ?? ''
-    if (block.isError) {
-      return h('div', { 'data-tool': 'publish_page', 'data-state': 'error' },
-        h(ui.DisclosureRow, {
-          title: pagesT('pages.row.title'),
-          icon: h(ui.IconWarningOutlineRegular, { size: 14 }),
-          open: expanded && details !== '',
-          expandable: details !== '',
-          expandOnRowClick: true,
-          keepContentWhenOpen: true,
-          onToggle: () => { setExpanded(value => !value) },
-          collapsedContent: toolRowSummary(pagesT('pages.row.failed', { reason: details.split('\n')[0] }), { error: true }),
-        }, h('pre', { className: 'dwb-pg-raw' }, details)))
-    }
-    const inline = pagesInlineParams(meta?.assets)
-    const summary = [
-      meta === undefined ? '' : pagesT('pages.version', { n: meta.n }),
-      meta === undefined ? '' : pagesFormatBytes(meta.size ?? 0),
-      meta === undefined ? '' : pagesT('pages.inline', inline),
-    ].filter(text => text !== '').join(' · ')
-    return h('div', { 'data-tool': 'publish_page', 'data-state': 'ok' },
-      h(ui.DisclosureRow, {
-        title: meta?.title ?? pagesT('pages.row.title'),
-        icon: h(ui.IconGlobeOutlineRegular, { size: 14 }),
-        open: expanded && (details !== '' || args !== ''),
-        expandable: details !== '' || args !== '',
-        expandOnRowClick: true,
-        keepContentWhenOpen: true,
-        onToggle: () => { setExpanded(value => !value) },
-        collapsedContent: toolRowSummary(summary, {
-          suffix: meta === undefined ? undefined : h('button', {
-            type: 'button', className: 'dwb-pg-openbtn',
-            onClick: (event) => {
-              event.stopPropagation()
-              pagesOpen(meta.id, meta.n)
-            },
-          }, pagesT('pages.row.open')),
-        }),
-      }, h('pre', { className: 'dwb-pg-raw' }, [args, details].filter(text => text !== '').join('\n\n'))))
-  }
-
-  /**
-   * 文件预览里的「发布为页面」按钮（样稿 D）：只在会话工作区里的 .html/.htm 上出现；
-   * 点了 POST publish（走和工具同一份读文件与内联），成功后在右侧栏打开页面标签。
-   * @param {{ absolutePath?: string, sessionId?: string }} props 文件预览插槽属性（条目拿 absolutePath）。
-   * @returns {unknown} React 节点。
-   */
-  function PublishPageAction({ absolutePath, sessionId }) {
-    const [busy, setBusy] = useState(false)
-    const [error, setError] = useState(undefined)
-    const cwd = pagesCtx.sessions.list.getSnapshot().byId[sessionId]?.cwd
-    const relative = pagesShouldOfferPublish(absolutePath, cwd)
-    if (relative === undefined) return null
-    const publish = async () => {
-      setBusy(true)
-      setError(undefined)
-      const result = await pagesPost('publish', { sessionId, path: relative })
-      setBusy(false)
-      if (!result.ok) {
-        setError(result.message)
-        return
-      }
-      void pagesStore.load()
-      pagesOpen(result.page.id, result.page.n)
-    }
-    return h('span', { className: 'dwb-pg-docaction' },
-      h('button', {
-        type: 'button', className: 'dwb-pg-publishbtn', disabled: busy,
-        onClick: publish,
-      }, h(ui.IconGlobeOutlineRegular, { size: 14 }), busy ? pagesT('pages.publishing') : pagesT('pages.publish')),
-      error === undefined ? null : h('span', { className: 'dwb-pg-docerror', role: 'alert' }, pagesT('pages.publishFailed', { reason: error })))
-  }
-
-  /** 本模块自己的样式。 */
-  const PAGES_CSS = `
-  .dwb-pg-tab{height:100%;min-height:0;display:flex;flex-direction:column}
-  .dwb-pg-preview{height:100%;min-height:0;display:flex;flex-direction:column}
-  .dwb-pg-tool{flex:none;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:4px;padding:6px 8px;border-bottom:.5px solid var(--dsw-alias-border-l3)}
-  .dwb-pg-version{border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;cursor:pointer;max-width:150px}
-  .dwb-pg-grow{flex:1 1 auto}
-  .dwb-pg-ghost{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
-  .dwb-pg-ghost:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-  .dwb-pg-ghost:disabled{opacity:.5;cursor:default}
-  .dwb-pg-error{flex:none;padding:5px 10px;font-size:12px;color:var(--dsw-alias-state-error-primary);border-bottom:.5px solid var(--dsw-alias-border-l3)}
-  .dwb-pg-blocked{flex:none;display:flex;align-items:center;gap:8px;margin:8px 8px 0;padding:6px 10px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
-  .dwb-pg-blocked svg{flex:none;color:var(--dsw-alias-state-warn-primary)}
-  .dwb-pg-blockedtext{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
-  .dwb-pg-scripts{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:8px 8px 0;padding:6px 10px;border-radius:var(--dsw-radius-lg);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
-  .dwb-pg-scripts svg{flex:none;color:var(--dsw-alias-label-secondary)}
-  .dwb-pg-scripts .dwb-pg-blockedtext{flex:1 1 200px}
-  .dwb-pg-scripts .dwb-pg-ghost{flex:none;white-space:nowrap;border:.5px solid var(--dsw-alias-border-l2)}
-  /* 网页预览的画布：预览的是别人写的网页，网页内容默认白底，深色主题下也是白的，所以这里写死 #fff。 */
-  .dwb-pg-frame{flex:1 1 auto;min-height:0;width:100%;border:none;background:#fff}
-  body[data-ds-dark-theme] .dwb-pg-frame{background:#fff}
-  .dwb-pg-frame-empty{display:grid;place-content:center;justify-items:center;background:transparent;color:var(--dsw-alias-label-tertiary);font-size:13px}
-  .dwb-pg-state{flex:1 1 auto;display:grid;place-content:center;justify-items:center;gap:8px;padding:16px;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:13px}
-  .dwb-pg-undo{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--dsw-alias-label-tertiary)}
-  .dwb-pg-linkbtn{border:none;background:transparent;color:var(--dsw-alias-link);font-size:12px;cursor:pointer;padding:0}
-  .dwb-pg-linkbtn:hover{text-decoration:underline}
-  .dwb-pg-panel{height:100%;min-height:0;display:grid;grid-template-columns:minmax(240px,340px) minmax(0,1fr)}
-  /* 列表与版本选择放不下时，工具栏随预览移到列表下方。 */
-  @media (max-width:640px){
-    .dwb-pg-panel:has(.dwb-pg-tool){grid-template-columns:minmax(0,1fr);grid-template-rows:fit-content(35%) minmax(0,1fr)}
-    .dwb-pg-list{min-height:0}
-  }
-  .dwb-pg-list{min-width:0;display:flex;flex-direction:column;border-right:.5px solid var(--dsw-alias-border-l3)}
-  .dwb-pg-search{flex:none;display:flex;align-items:center;gap:6px;margin:10px 10px 6px;padding:4px 8px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-tertiary)}
-  .dwb-pg-search input{flex:1 1 auto;min-width:0;border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;outline:none}
-  .dwb-pg-search input::placeholder{color:var(--dsw-alias-label-dimmed)}
-  .dwb-pg-items{flex:1 1 auto;min-height:0;overflow-y:auto;margin:0;padding:4px 6px 10px;list-style:none}
-  .dwb-pg-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:8px 10px;border:none;border-radius:var(--dsw-radius-md);background:transparent;text-align:left;cursor:pointer}
-  .dwb-pg-item:hover{background:var(--dsw-alias-interactive-bg-hover)}
-  .dwb-pg-item[data-selected]{background:var(--dsw-alias-interactive-bg-active)}
-  .dwb-pg-itemtitle{font-size:13px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .dwb-pg-itemmeta{font-size:12px;color:var(--dsw-alias-label-tertiary)}
-  .dwb-pg-empty{flex:1 1 auto;display:grid;place-content:center;justify-items:center;gap:6px;padding:24px;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:13px}
-  .dwb-pg-empty>b{font-size:14px;font-weight:500;color:var(--dsw-alias-label-secondary)}
-  .dwb-pg-main{min-width:0;min-height:0;display:flex;flex-direction:column}
-  .dwb-pg-openbtn{flex:none;display:inline-flex;align-items:center;height:24px;padding:0 10px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);font-size:12px;cursor:pointer}
-  .dwb-pg-openbtn:hover{background:var(--dsw-alias-interactive-bg-hover)}
-  .dwb-pg-raw{margin:0;padding:8px 12px;font:var(--dsw-font-markdown-code-block,12px ui-monospace,monospace);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);max-height:280px;overflow-y:auto}
-  .dwb-pg-docaction{display:inline-flex;align-items:center;gap:8px}
-  .dwb-pg-publishbtn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
-  .dwb-pg-publishbtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-  .dwb-pg-publishbtn:disabled{opacity:.5;cursor:default}
-  .dwb-pg-docerror{font-size:12px;color:var(--dsw-alias-state-error-primary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  `
-
-  /**
-   * 挂载本功能的界面（插件页里这一行开着时调用）。
-   * @param {{ctx: object, store: object, t: Function}} app 入口上下文。
-   * @returns {() => void} 撤销函数：这一行关掉时调用，撤掉本功能注册的全部界面。
-   */
-  function applyPages(app) {
-    const { ctx } = app
-    pagesCtx = ctx
-    pagesT = app.t
-    pagesStore = pagesStore ?? createPagesClientStore()
-    const disposers = [mountModuleStyle('dsh-workbench-pages', PAGES_CSS)]
-    const keep = (dispose) => { disposers.push(dispose) }
-
-    keep(ctx.effect(() => ctx.resources.register({
-      protocol: PAGES_PROTOCOL,
-      // 页面不需要 retain 会话：资源给一帧 { address }，标签按地址自己拉内容。
-      async *open(address, { signal }) {
-        if (parsePagesAddress(address) === undefined) throw new Error(`dsh-workbench/pages: 地址不对 ${address}`)
-        if (signal.aborted) return
-        yield { ok: true, value: { address } }
-        await pagesWaitForAbort(signal)
-      },
-    }), '@miint-sunny/dsh-workbench/pages: resources'))
-
-    keep(ctx.effect(() => ctx.sidebarRightTabs.register({
-      id: PAGES_TAB_ID,
-      kind: PAGES_PROTOCOL,
-      patterns: [PAGES_ADDRESS_PREFIX + '**'],
-      priority: 'extension',
-      multiple: true,
-      keepMounted: true,
-      canOpen: (address) => parsePagesAddress(address) !== undefined,
-      title: (address) => {
-        const parsed = parsePagesAddress(address)
-        const entry = parsed === undefined ? undefined : pagesStore.get().pages.find(page => page.id === parsed.pageId)
-        return entry?.title ?? pagesT('pages.tab.fallback')
-      },
-    }), '@miint-sunny/dsh-workbench/pages: tab type'))
-
-    keep(ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
-      name: 'sidebar.right.pane.tab',
-      key: PAGES_TAB_ID,
-      locale: 'dsh-review-desk',
-    }, PagesTabBody)), '@miint-sunny/dsh-workbench/pages: tab body'))
-
-    keep(ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-      name: 'sidebar.panellist',
-      id: PAGES_PANEL_ID,
-      order: 21,
-      locale: 'dsh-review-desk',
-      label: () => pagesT('pages.panel'),
-    }, PagesPanelIcon)), '@miint-sunny/dsh-workbench/pages: panel button'))
-
-    keep(ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-      name: 'main',
-      key: PAGES_PANEL_ID,
-      locale: 'dsh-review-desk',
-    }, PagesPanelPage)), '@miint-sunny/dsh-workbench/pages: panel page'))
-
-    keep(ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
-      name: 'tool.call.toolview',
-      key: 'publish_page',
-      locale: 'dsh-review-desk',
-    }, PublishRow)), '@miint-sunny/dsh-workbench/pages: tool row'))
-
-    keep(ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document.actions', () => ctx.slots.register({
-      name: 'sidebar.right.tab.document.actions',
-      id: 'dsh-workbench-pages',
-      locale: 'dsh-review-desk',
-    }, PublishPageAction)), '@miint-sunny/dsh-workbench/pages: document action'))
-
-    void pagesStore.load()
-
-    return () => {
-      for (const dispose of disposers.splice(0).reverse()) dispose()
-      pagesCtx = undefined
-      pagesT = undefined
-    }
-  }
-
-  // ---- src/client/controls.js ----
-  /** 设置页同款下拉菜单，选择后恢复触发按钮焦点。触发按钮的读屏名称是设置名加当前选的值。 */
-  function WorkbenchSelect({ label, value, options, onChange, disabled = false }) {
-    const [open, setOpen] = useState(false)
-    const id = React.useId()
-    const valueId = `${id}-value`
-    return h(
-      'div',
-      { className: 'dwb-select-field' },
-      h('span', { id }, label),
-      h(ui.Menu, {
-        open: open && !disabled,
-        onClose: () => setOpen(false),
-        items: options,
-        selectedId: value,
-        onSelect: (next) => {
-          onChange(next)
-          setOpen(false)
-        },
-        portal: true,
-        autoFocus: true,
-        minWidthFromAnchor: true,
-        anchor: h(
-          'button',
-          {
-            type: 'button',
-            className: 'dwb-select-trigger',
-            'aria-labelledby': `${id} ${valueId}`,
-            'aria-haspopup': 'menu',
-            'aria-expanded': open && !disabled,
-            disabled,
-            onClick: () => setOpen((current) => !current),
-          },
-          h('span', { id: valueId }, options.find((option) => option.id === value)?.label ?? value),
-          h(ui.IconChevronDownOutlineRegular, { size: 16 }),
-        ),
-      }),
-    )
-  }
-
-  /** 复用对话日期模板；记录列表保留月日，时间与对话一样使用 24 小时制。 */
-  function workbenchClock(time, t, now = Date.now()) {
-    const date = new Date(time)
-    const params = { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() }
-    const day = t(
-      date.getFullYear() === new Date(now).getFullYear() ? 'clock.md' : 'clock.ymd',
-      params,
-    )
-    const clock = [date.getHours(), date.getMinutes()]
-      .map((value) => String(value).padStart(2, '0'))
-      .join(':')
-    return `${day} ${clock}`
-  }
-
-  /** 使用官方折叠行；Escape 收起当前区块并把焦点放回标题。 */
-  function WorkbenchDisclosure({ title, children, ...props }) {
-    const [open, setOpen] = useState(false)
-    const root = useRef(null)
-    return h(
-      'div',
-      {
-        ref: root,
-        onKeyDown: (event) => {
-          if (event.key !== 'Escape' || !open) return
-          event.stopPropagation()
-          setOpen(false)
-          root.current?.querySelector('[data-disclosure-row]')?.focus()
-        },
-      },
-      h(
-        ui.DisclosureRow,
-        {
-          ...props,
-          title,
-          icon: h(ui.IconChevronRightOutlineRegular, { size: 14 }),
-          open,
-          expandable: true,
-          expandOnRowClick: true,
-          onToggle: () => setOpen((current) => !current),
-        },
-        children,
-      ),
-    )
-  }
-
-  /**
-   * 工具行折叠时标题后面的部分，照 DSH 自己的工具行（rc.3 的 ToolRow、TeamCommandRow）：先一个读屏不念的
-   * 分隔点，再接摘要，摘要过长时省略号截断。摘要为空时整段不出，标题后面也不留分隔点。
-   * @param {unknown} summary 摘要：文字或元素。
-   * @param {{error?: boolean, suffix?: unknown}} [options] error 为真时摘要用出错的颜色；suffix 是摘要后面
-   *   不参与截断的元素（例如「打开」按钮）。
-   * @returns {unknown} 交给 ui.DisclosureRow 的 collapsedContent；摘要为空时是 undefined。
-   */
-  function toolRowSummary(summary, { error = false, suffix } = {}) {
-    if (summary === undefined || summary === null || summary === '') return undefined
-    return h(Fragment, null,
-      h('span', { className: 'dwb-row-sep', 'data-shimmer-decoration': true, 'aria-hidden': true }),
-      h('span', { className: 'dwb-row-summary', 'data-error': error ? '' : undefined }, summary),
-      suffix === undefined ? null : h('span', { className: 'dwb-row-suffix' }, suffix))
-  }
-
   // ---- src/client/review-panel-copy.js ----
   /**
    * 审阅面板的界面文字（中文先写，英文对照）。用语照官方「变更请求与工作树」的「变更」页（dsh-experimental-client-ui-forge）：
@@ -2981,6 +1106,27 @@ window.__ModuleLoader__.load({
    */
 
   const REVIEW_PANEL_ZH = {
+    'review.running': '会话进行中，结束后才能回退。仍可添加评论，发送的消息排在本轮之后。',
+    'review.loading': '正在读取本轮改动…',
+    'review.missingTitle': '本轮改动已不可用',
+    'review.missingBody': 'DSH 重启或会话卸载后，无法再查看或回退本轮改动。',
+    'review.revertedStrip': '已回退：{what}',
+    'review.commentAt': '评论 · 第 {line} 行',
+    'review.commentPlaceholder': '例如：这里改成只在提交时校验',
+    'review.commentAdd': '添加评论',
+    'review.commentSave': '保存',
+    'review.commentCancel': '取消',
+    'review.commentEdit': '编辑',
+    'review.commentDelete': '删除',
+    'review.selectLine': '选择第 {line} 行',
+    'review.commentAria': '在第 {line} 行添加评论',
+    'review.footerComments': '{n} 条评论',
+    'review.toDraft': '添加到输入框',
+    'review.toDraftFailed': '未能添加到输入框：输入框正在发送消息，请稍后重试。',
+    'review.send': '发送消息',
+    'review.queueSend': '排队发送',
+    'review.sendFailed': '发送失败：{reason}',
+    'review.disconnected': '和 DSH 的连接已断开',
     'rp.title': '代码评审',
     'rp.guide': '查看、暂存和提交改动',
     'rp.scope.unstaged': '未暂存',
@@ -2997,7 +1143,8 @@ window.__ModuleLoader__.load({
     'rp.repo.all': '全部仓库',
     'rp.repo.noChanges': '没有变更',
     'rp.files': '{n} 个文件',
-    'rp.review': '代码评审',
+    'rp.filesTruncated': '已列出 {n} 个文件，共 {total} 个',
+    'rp.reviewedListed': '已审阅列表中的 {viewed} / {total} 个文件',
     'rp.view': '更多视图选项',
     'rp.split': '切换为左右对比',
     'rp.unified': '切换为单栏对比',
@@ -3017,6 +1164,9 @@ window.__ModuleLoader__.load({
     'rp.noRemoteBranch': '没有远程分支',
     'rp.unborn': '尚无提交',
     'rp.pathConflict': '文件和目录互换，无法单独修改此路径。',
+    'rp.hiddenCopy': '原路径还有未列入差异的本地文件，无法暂存或回退。',
+    'rp.turn.hunk-changed': '改动范围已变化，请重新查看差异后再回退。',
+    'rp.turn.no-text-change': '本轮没有可回退的文本改动。无法按轮次还原文件名或权限。',
     'rp.parentFile': '父目录已替换为文件，此路径仅可查看。',
     'rp.stageAll': '全部暂存',
     'rp.revertAll': '全部回退…',
@@ -3106,6 +1256,9 @@ window.__ModuleLoader__.load({
     'rp.commit.message': '提交信息',
     'rp.commit.placeholder': '说明这次提交做了什么',
     'rp.commit.generate': '生成',
+    'rp.commit.unverified': '尚未核对仓库和暂存区，请刷新变更。',
+    'rp.commit.changed': '仓库、分支或暂存区已变化。请先复制提交信息，再关闭窗口并重新查看改动。',
+    'rp.commit.reviewAgain': '暂存区已更新，请重新查看改动后再生成提交信息。',
     'rp.commit.generating': '正在生成提交信息…',
     'rp.commit.stopGenerate': '停止生成',
     'rp.commit.stopping': '正在停止生成…',
@@ -3122,7 +1275,10 @@ window.__ModuleLoader__.load({
     'rp.commit.done': '已提交 {sha}',
     'rp.commit.donePushed': '已提交 {sha} 并推送',
     'rp.commit.pushFailedAfter': '已提交 {sha}，推送没有完成：{reason}',
-    'rp.commit.hookOutput': '钩子输出的最后几行',
+    'rp.commit.gitOutput': 'Git 输出的最后几行',
+    'rp.err.commitFailed': 'Git 提交失败',
+    'rp.err.branchFailed': '无法创建并切换到新分支，请检查仓库状态。',
+    'rp.err.gitFailed': 'Git 操作未完成，请检查仓库状态。',
     'rp.branch.title': '在此建分支',
     'rp.branch.name': '分支名',
     'rp.branch.note': '从 {head} 新建分支并切换过去，未提交的修改保留在工作区。',
@@ -3194,6 +1350,27 @@ window.__ModuleLoader__.load({
   }
 
   const REVIEW_PANEL_EN = {
+    'review.running': 'The session is running; roll back after it finishes. Comments can still be added; sent messages queue after this turn.',
+    'review.loading': 'Reading this turn’s changes…',
+    'review.missingTitle': "This turn's changes are no longer available",
+    'review.missingBody': "After DSH restarts or the session is unloaded, this turn's changes cannot be viewed or rolled back.",
+    'review.revertedStrip': 'Rolled back {what}',
+    'review.commentAt': 'Comment · line {line}',
+    'review.commentPlaceholder': 'e.g. validate on submit instead',
+    'review.commentAdd': 'Add comment',
+    'review.commentSave': 'Save',
+    'review.commentCancel': 'Cancel',
+    'review.commentEdit': 'Edit',
+    'review.commentDelete': 'Delete',
+    'review.selectLine': 'Select line {line}',
+    'review.commentAria': 'Add comment on line {line}',
+    'review.footerComments': '{n} comments',
+    'review.toDraft': 'Add to input',
+    'review.toDraftFailed': 'Could not add it to the input: a message is being sent. Try again shortly.',
+    'review.send': 'Send message',
+    'review.queueSend': 'Queue send',
+    'review.sendFailed': 'Send failed: {reason}',
+    'review.disconnected': 'the connection to DSH is down',
     'rp.title': 'Review',
     'rp.guide': 'View, stage and commit changes',
     'rp.scope.unstaged': 'Unstaged',
@@ -3210,7 +1387,8 @@ window.__ModuleLoader__.load({
     'rp.repo.all': 'All repositories',
     'rp.repo.noChanges': 'No changes',
     'rp.files': '{n} files',
-    'rp.review': 'Review',
+    'rp.filesTruncated': 'Showing {n} of {total} files',
+    'rp.reviewedListed': '{viewed} / {total} listed files viewed',
     'rp.view': 'More view options',
     'rp.split': 'Show side by side',
     'rp.unified': 'Show in one column',
@@ -3230,6 +1408,9 @@ window.__ModuleLoader__.load({
     'rp.noRemoteBranch': 'No remote branch',
     'rp.unborn': 'No commits yet',
     'rp.pathConflict': 'This file and directory change cannot be applied separately.',
+    'rp.hiddenCopy': 'A local file at the original path is missing from the diff. You cannot stage or roll back this change.',
+    'rp.turn.hunk-changed': 'The change covers different lines now. Review the diff again before rolling back.',
+    'rp.turn.no-text-change': 'There are no text changes to roll back. Per-turn rollback cannot restore file names or permissions.',
     'rp.parentFile': 'A file has replaced the parent directory. This path is read-only.',
     'rp.stageAll': 'Stage all',
     'rp.revertAll': 'Roll back all…',
@@ -3319,6 +1500,9 @@ window.__ModuleLoader__.load({
     'rp.commit.message': 'Commit message',
     'rp.commit.placeholder': 'Describe what this commit does',
     'rp.commit.generate': 'Generate',
+    'rp.commit.unverified': 'Refresh changes to verify the repository and staging area.',
+    'rp.commit.changed': 'The repository, branch or staging area has changed. Copy your message, close this dialog and review the changes again.',
+    'rp.commit.reviewAgain': 'The staging area has changed. Review the changes again before generating a commit message.',
     'rp.commit.generating': 'Generating a commit message…',
     'rp.commit.stopGenerate': 'Stop generating',
     'rp.commit.stopping': 'Stopping generation…',
@@ -3335,7 +1519,10 @@ window.__ModuleLoader__.load({
     'rp.commit.done': 'Committed {sha}',
     'rp.commit.donePushed': 'Committed {sha} and pushed',
     'rp.commit.pushFailedAfter': 'Committed {sha}; the push did not finish: {reason}',
-    'rp.commit.hookOutput': 'Last lines of the hook output',
+    'rp.commit.gitOutput': 'Last lines of Git output',
+    'rp.err.commitFailed': 'Git commit failed',
+    'rp.err.branchFailed': 'Could not create and switch to the new branch. Check the repository status.',
+    'rp.err.gitFailed': 'The Git operation did not finish. Check the repository status.',
     'rp.branch.title': 'Create branch here',
     'rp.branch.name': 'Branch name',
     'rp.branch.note': 'Creates a branch at {head} and switches to it. Uncommitted changes stay in the working tree.',
@@ -3494,8 +1681,8 @@ window.__ModuleLoader__.load({
   /**
    * 范围菜单的项：四种 Git 范围带文件数（分支写对比的基准），隔一条线，再是有改动的轮次。
    * 不是 Git 仓库时 Git 范围不能选，原因是 not-git。
-   * @param {{repo: object | undefined, base: string | null, turns: {turn: number, seq: number}[], turnFiles: Map<number, number | null | undefined>}} input
-   *   repo 是宿主 status 里的仓库；base 是分支范围现在的基准；turnFiles 是各轮的文件数（null 是已不可用，undefined 是还没读到）。
+   * @param {{repo: object | undefined, base: string | null, turns: {turn: number, seq: number}[], turnFiles: Map<number, {count:number,total?:number} | null | 'error'>}} input
+   *   repo 是宿主 status 里的仓库；base 是分支范围现在的基准；turnFiles 是各轮的已列数和总数，null 表示已不存在，error 表示暂时读不到。
    * @returns {object[]} 菜单项。
    */
   function scopeMenuEntries({ repo, base, turns, turnFiles }) {
@@ -3507,8 +1694,9 @@ window.__ModuleLoader__.load({
     if (turns.length === 0) return entries
     entries.push({ id: 'sep', separator: true })
     for (const { turn, seq } of turns) {
-      const count = turnFiles.get(seq)
-      entries.push({ id: `turn:${seq}`, scope: { kind: 'turn', seq, turn }, turn, count: count ?? undefined, unavailable: count === null, disabled: count === null })
+      const files = turnFiles.get(seq)
+      const unavailable = files === null || files === 'error'
+      entries.push({ id: `turn:${seq}`, scope: { kind: 'turn', seq, turn }, turn, count: files?.count, total: files?.total, unavailable, disabled: unavailable })
     }
     return entries
   }
@@ -3547,7 +1735,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 一个文件头上的操作（设计说明第 3 节的表）：冲突中的文件只剩「更多操作」里的打开和复制路径。
+   * 一个文件头上的操作：冲突中的文件只剩「更多操作」里的打开和复制路径。
    * @param {{scope: object, file: object, running: boolean}} input 范围、文件、会话是否进行中。
    * @returns {{stage?: object, unstage?: object, revert?: object, reviewed?: boolean}} 操作和是否可用。
    */
@@ -3557,7 +1745,10 @@ window.__ModuleLoader__.load({
     if (scope.kind === 'unstaged' || scope.kind === 'uncommitted') return { stage: RP_ENABLED, revert }
     if (scope.kind === 'staged') return { unstage: RP_ENABLED }
     if (scope.kind === 'branch') return { reviewed: true }
-    if (scope.kind === 'turn') return { revert, reviewed: true }
+    if (scope.kind === 'turn') {
+      if (file.binary || file.tooLarge || file.noTextChange || !Array.isArray(file.hunks)) return { reviewed: true }
+      return { revert, reviewed: true }
+    }
     return {}
   }
 
@@ -3596,6 +1787,9 @@ window.__ModuleLoader__.load({
     'no-staged': 'rp.err.noStaged',
     detached: 'rp.err.detached',
     'hook-failed': 'rp.err.hookFailed',
+    'commit-failed': 'rp.err.commitFailed',
+    'branch-failed': 'rp.err.branchFailed',
+    'git-failed': 'rp.err.gitFailed',
     'push-rejected': 'rp.err.pushRejected',
     'push-failed': 'rp.err.pushFailed',
     'invalid-branch-name': 'rp.err.invalidBranch',
@@ -3610,7 +1804,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 宿主回的错误码对哪句文案（设计说明第 8 节的码，加上宿主补的 bad-path、bad-request、git-unavailable、no-reviewable-files，
+   * 宿主回的错误码对哪句文案（加上宿主补的 bad-path、bad-request、git-unavailable、no-reviewable-files，
    * 和网页自己的 network）。
    * @param {string} code 错误码。
    * @param {string} [action] 出错的动作：commits（读选中提交的差异）、create-branch、generate-message、undo 等。
@@ -3746,17 +1940,10 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/review-panel.js ----
   /**
-   * 审阅面板（feat#189，dsh-workbench/review 这一行的网页部分）：右侧栏一个标签「审阅」，一个会话一个，地址
-   * `dsh-resource://wbreview/session/<会话>`，入口要的范围走 navigation.params。它合并了改动审阅（接管官方
-   * 「第 N 轮改动」页）：
-   * - 范围：未暂存、已暂存、未提交、分支走宿主 /api/dsh-workbench.git-review（设计说明第 8 节）；第 N 轮改动走 DSH 的
-   *   api/changes.summary、api/changes.diff 和改动审阅的 /api/dsh-workbench.review.*。轮次从对话快照里官方 deliverables
-   *   记下的 workspace/changes 序号列出。
-   * - 写操作带上读到的 version，POST 带宿主进程的令牌头；宿主回 403 时重新取令牌再试一次，回 stale 时说明并重读。
-   * - 入口：官方每轮卡片打开的 changes-review 地址和右侧栏新标签页打开的页标签，正文把自己换成本会话的审阅标签
-   *   （openResource 同一个地址只会聚焦已开的标签），再关掉自己；会话「更多操作」和 /review 跑完直接开审阅标签。
-   * - 刷新时机：打开、换范围、每次操作以后、会话一轮结束、点「刷新变更」；不轮询（生成提交信息的作业状态除外）。
-   * - 右键菜单用 DSH 的「文件」目标：打开、复制路径这些项由 DSH 的 open-in-app 给，本面板只加暂存、回退、评论这些项。
+   * 右侧栏的代码评审标签按会话打开，导航参数指定范围和文件。
+   * 官方改动卡片和新标签页转到该会话的标签，会话菜单直接打开它。
+   * Git 范围使用 git-review，逐轮比较从 DSH 读取，回退和撤销使用 review 路由。
+   * 切换范围、手动刷新及写入后重新读取，隐藏时的轮末刷新延后到标签可见时。
    */
 
   const REVIEW_PANEL_INJECT = ['sidebarRight', 'sidebarRightTabs', 'resources', 'contextMenus', 'uiConversation', 'uiWorkspace', 'sessions']
@@ -3779,9 +1966,9 @@ window.__ModuleLoader__.load({
    * @param {Record<string, string>} params 查询参数。
    * @returns {Promise<object>} 宿主的回答；失败时 `{ ok: false, code, detail? }`，连不上是 network。
    */
-  async function rpGet(params) {
+  async function rpGet(params, signal) {
     try {
-      const { status, ok, body } = await fetchJson(`${RP_ROUTE}?${new URLSearchParams(params)}`)
+      const { status, ok, body } = await fetchJson(`${RP_ROUTE}?${new URLSearchParams(params)}`, signal)
       if (ok && body?.ok === true) return body
       return { ok: false, code: typeof body?.code === 'string' ? body.code : `http-${status}`, detail: body?.detail }
     } catch {
@@ -3791,7 +1978,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 调审阅宿主的 POST 路由：正文是 JSON，带令牌头（设计说明第 7 节）。
+   * 调审阅宿主的 POST 路由：正文是 JSON，带令牌头。
    * @param {string} token GET status 给的令牌。
    * @param {object} body 请求正文（action 和它的字段）。
    * @returns {Promise<object>} 宿主的回答；失败时 `{ ok: false, code, detail? }`。
@@ -3811,7 +1998,7 @@ window.__ModuleLoader__.load({
         value = undefined
       }
       if (response.ok && value?.ok === true) return value
-      return { ok: false, code: typeof value?.code === 'string' ? value.code : `http-${response.status}`, detail: value?.detail }
+      return { ok: false, status: response.status, code: typeof value?.code === 'string' ? value.code : `http-${response.status}`, detail: value?.detail }
     } catch {
       // fetch 本身被拒：和 DSH 的连接断了。
       return { ok: false, code: 'network' }
@@ -3977,12 +2164,40 @@ window.__ModuleLoader__.load({
     return React.useSyncExternalStore(subscribe, getSnapshot)
   }
 
+  /** 同一批轮次摘要和文件差异最多同时读四项。切换范围后不再派发队列中的旧请求。 */
+  function rpReadBatch() {
+    const controller = new AbortController()
+    const { signal } = controller
+    const pending = new Set(), queue = []
+    let active = 0
+    const next = () => {
+      if (signal.aborted || active >= 4 || !queue.length) return
+      const [key, read] = queue.shift()
+      active++
+      void read(signal).finally(() => {
+        pending.delete(key)
+        active--
+        next()
+      })
+    }
+    return {
+      signal,
+      abort() { controller.abort(); queue.length = 0 },
+      enqueue(key, read) {
+        if (signal.aborted || pending.has(key)) return
+        pending.add(key)
+        queue.push([key, read])
+        next()
+      },
+    }
+  }
+
   function rpSelectedRepo(repos, choice) {
     return repos.find(item => item.id === choice || (choice?.root !== undefined && item.root === choice.root))
       ?? repos.find(item => item.kind === 'git') ?? repos[0]
   }
 
-  /** 审阅面板主体：宿主状态、仓库、范围、差异、通知、报告和对话框都在这里，各部分画在下面的组件里。 */
+  /** 管理当前查看的仓库、范围、差异和操作状态。 */
   function ReviewPanel(props) {
     const { app, sessionId, useTabInfo, useSessionStatus, inputActions } = props
     const t = app.t
@@ -3991,7 +2206,7 @@ window.__ModuleLoader__.load({
     const panelId = useMemo(() => `rp${++rpPanelSeq}`, [])
     const turns = useRpTurns(app, sessionId)
     const tokenRef = useRef(undefined)
-    const loadSeq = useRef(0)
+    const reads = useRef(undefined)
     const writing = useRef(false)
     const [host, setHost] = useState({ phase: 'loading' })
     const [view, setView] = useState({ scope: { kind: 'unstaged' }, repoChoice: undefined })
@@ -4001,7 +2216,7 @@ window.__ModuleLoader__.load({
     const [loadedBranches, setBranches] = useState(undefined)
     const [loadedCommits, setCommits] = useState(undefined)
     const [turnData, setTurnData] = useState(undefined)
-    const [turnFiles, setTurnFiles] = useState(() => new Map())
+    const turnFiles = useMemo(() => new Map(), [sessionId])
     const [notice, setNotice] = useState(undefined)
     const [dialog, setDialog] = useState(undefined)
     const [split, setSplit] = useState(false)
@@ -4012,7 +2227,7 @@ window.__ModuleLoader__.load({
     const [openMenu, setOpenMenu] = useState(undefined)
     const menuTrigger = useRef(null)
     const contextTrigger = useRef(null)
-    const [, setReviewedTick] = useState(0)
+    const [, setToolbarTick] = useState(0)
 
     // 共享菜单的 Tab 会执行聚焦项。审阅菜单的 Tab 只离开菜单，执行用 Enter 或空格。
     useEffect(() => {
@@ -4061,20 +2276,20 @@ window.__ModuleLoader__.load({
     /** POST 一个写操作；令牌过期（403，宿主重启过）时重新取一次令牌再试。 */
     const post = useCallback(async (body) => {
       const loadToken = async () => {
-        const status = await rpGet({ sessionId })
+        const status = await rpGet({ sessionId }, reads.current?.signal)
         if (status.ok) tokenRef.current = status.token
         return status
       }
       if (tokenRef.current === undefined) await loadToken()
       let result = await rpPost(tokenRef.current ?? '', body)
-      if (!result.ok && result.code === 'forbidden') {
+      if (!result.ok && result.code === 'forbidden' && reads.current !== null) {
         const fresh = await loadToken()
-        if (fresh.ok) result = await rpPost(fresh.token, body)
+        if (fresh.ok && reads.current !== null) result = await rpPost(fresh.token, body)
       }
       return result
     }, [sessionId])
 
-    const loadGitDiff = useCallback(async (target, nextScope, base, seq) => {
+    const loadGitDiff = useCallback(async (target, nextScope, base, signal) => {
       const key = scopeKey(nextScope.kind === 'branch' ? { ...nextScope, base } : nextScope)
       const repoId = target.id
       const params = { sessionId, repo: target.id, scope: nextScope.kind }
@@ -4086,56 +2301,55 @@ window.__ModuleLoader__.load({
         }
         if (nextScope.includeUncommitted === true) params.includeUncommitted = '1'
       }
-      const body = await rpGet(params)
-      if (seq !== loadSeq.current) return
+      const body = await rpGet(params, signal)
+      if (signal.aborted) return
       setDiff(body.ok ? { ...body, phase: 'ready', key, repoId } : { phase: 'error', key, repoId, code: body.code, detail: body.detail })
     }, [sessionId])
 
-    const loadTurn = useCallback(async (nextScope, seq) => {
-      const params = new URLSearchParams({ sessionId, seq: String(nextScope.seq) })
-      setTurnData(current => (current?.seq === nextScope.seq ? current : { seq: nextScope.seq, summary: 'loading', diffs: new Map(), reverts: [], revertsLoaded: false, errors: new Map() }))
-      let summary = 'missing'
-      try {
-        const { ok, body } = await fetchJson(`api/changes.summary?${params}`)
-        if (ok && Array.isArray(body?.files)) summary = body
-      } catch {
-        // 连不上：和 DSH 重启后一样当作这一轮不可用。
-        summary = 'missing'
-      }
-      let reverts
-      try {
-        const { ok, body } = await fetchJson(`api/dsh-workbench.review.state?${params}`)
-        if (ok && body?.ok === true && Array.isArray(body.reverts)) reverts = body.reverts
-      } catch {
-        // 回退清单读不到：当作没读到，消息里不报回退的变化。
-        reverts = undefined
-      }
-      if (seq !== loadSeq.current) return
-      setTurnFiles(current => new Map(current).set(nextScope.seq, summary === 'missing' ? null : summary.files.length))
-      setTurnData(current => ({
-        seq: nextScope.seq, summary,
-        diffs: current?.seq === nextScope.seq ? new Map([...current.diffs].filter(([, value]) => value !== 'missing')) : new Map(),
-        reverts: reverts ?? [], revertsLoaded: reverts !== undefined,
-        errors: current?.seq === nextScope.seq ? current.errors : new Map(),
-      }))
-    }, [sessionId])
+    const readSummary = useCallback(async (seq, signal) => {
+      if (turnFiles.get(seq) === null) return 'missing'
+      const params = new URLSearchParams({ sessionId, seq: String(seq) })
+      const result = await fetchJson(`api/changes.summary?${params}`, signal).catch(() => undefined)
+      if (signal.aborted) return 'missing'
+      const summary = result?.ok && Array.isArray(result.body?.files) ? result.body : undefined
+      turnFiles.set(seq, summary ? { count: summary.files.length, total: summary.total } : result?.status === 404 ? null : 'error')
+      return summary ?? 'missing'
+    }, [sessionId, turnFiles])
 
-    /** 只接受最近一次刷新的状态和差异，写操作完成时重读当时显示的范围。 */
+    const loadTurn = useCallback(async ({ seq }, signal) => {
+      const params = new URLSearchParams({ sessionId, seq: String(seq) })
+      setTurnData(current => (current?.seq === seq ? current : { seq, summary: 'loading', diffs: new Map(), reverts: [], revertsLoaded: false, errors: new Map() }))
+      const [summary, state] = await Promise.all([
+        readSummary(seq, signal),
+        fetchJson(`api/dsh-workbench.review.state?${params}`, signal).catch(() => undefined),
+      ])
+      if (signal.aborted) return
+      const reverts = state?.ok && state.body?.ok && Array.isArray(state.body.reverts) ? state.body.reverts : undefined
+      setTurnData(current => ({
+        seq, summary,
+        diffs: current?.seq === seq ? new Map([...current.diffs].filter(([, value]) => value !== 'missing')) : new Map(),
+        reverts: reverts ?? [], revertsLoaded: reverts !== undefined,
+        errors: current?.seq === seq ? current.errors : new Map(),
+      }))
+    }, [readSummary, sessionId])
+
+    /** 每次刷新取消上一批读取，写请求按各自的操作处理。 */
     const refresh = useCallback(async () => {
-      const seq = ++loadSeq.current
+      if (reads.current === null) return
+      reads.current?.abort()
+      reads.current = rpReadBatch()
+      const { signal } = reads.current
       const { scope: nextScope, repoChoice: nextRepo } = activeView.current
-      const status = await rpGet({ sessionId })
-      if (seq !== loadSeq.current) return
+      const turn = nextScope.kind === 'turn' ? loadTurn(nextScope, signal) : undefined
+      const status = await rpGet({ sessionId }, signal)
+      if (signal.aborted) return
       if (status.ok) {
         tokenRef.current = status.token
         setHost({ phase: 'ready', repos: status.repos, running: status.running })
       } else {
         setHost({ phase: 'error', code: status.code })
       }
-      if (nextScope.kind === 'turn') {
-        await loadTurn(nextScope, seq)
-        return
-      }
+      if (turn) return turn
       const target = rpSelectedRepo(status.ok ? status.repos : [], nextRepo)
       if (target?.kind !== 'git') {
         setDiff({ phase: 'idle' })
@@ -4143,8 +2357,8 @@ window.__ModuleLoader__.load({
       }
       let base = null
       if (nextScope.kind === 'branch') {
-        const body = await rpGet({ sessionId, repo: target.id, branches: '1' })
-        if (seq !== loadSeq.current) return
+        const body = await rpGet({ sessionId, repo: target.id, branches: '1' }, signal)
+        if (signal.aborted) return
         const defaultBase = body.ok ? body.defaultBase : null
         setBranches({ repo: target.id, defaultBase, local: body.local ?? [], remote: body.remote ?? [], failed: !body.ok })
         base = nextScope.base ?? defaultBase
@@ -4153,20 +2367,24 @@ window.__ModuleLoader__.load({
           return
         }
         const loadCommits = async () => {
-          const listed = await rpGet({ sessionId, repo: target.id, commits: '1', base })
-          if (seq !== loadSeq.current) return
+          const listed = await rpGet({ sessionId, repo: target.id, commits: '1', base }, signal)
+          if (signal.aborted) return
           setCommits({ repo: target.id, base, list: listed.commits ?? [], truncated: listed.truncated, failed: !listed.ok })
         }
-        await Promise.all([loadCommits(), loadGitDiff(target, nextScope, base, seq)])
+        await Promise.all([loadCommits(), loadGitDiff(target, nextScope, base, signal)])
         return
       }
-      await loadGitDiff(target, nextScope, base, seq)
+      await loadGitDiff(target, nextScope, base, signal)
     }, [loadTurn, loadGitDiff, sessionId])
 
-    // 打开面板时读一次；入口带来的范围、文件和报告在下面的导航里处理。
+    // 没有导航参数的标签在挂载时加载默认范围。
     useEffect(() => {
+      reads.current = undefined
       if (tab.navigation?.revision === undefined) void refresh()
-      return () => { loadSeq.current += 1 }
+      return () => {
+        reads.current?.abort()
+        reads.current = null
+      }
     }, [])
 
     // 入口：同一个标签里换到入口要的范围（不开第二个标签）。
@@ -4198,11 +2416,19 @@ window.__ModuleLoader__.load({
       }
     }, [visible])
 
+    useEffect(() => app.ctx.on?.('connection/reset', () => {
+      turnFiles.clear()
+      reads.current?.abort()
+      setDiff({ phase: 'loading' })
+      if (visibleRef.current) void refresh()
+      else dirtyRefresh.current = true
+    }), [app.ctx, refresh, turnFiles])
+
     function changeScope(next, nextRepo = activeView.current.repoChoice) {
       const previous = activeView.current
       if (scopeKey(previous.scope) !== scopeKey(next) || previous.repoChoice !== nextRepo) {
         setDiff({ phase: 'loading' })
-        setDialog(undefined)
+        setDialog(current => current?.kind === 'commit' ? current : undefined)
       }
       const nextView = { scope: next, repoChoice: nextRepo }
       activeView.current = nextView
@@ -4267,39 +2493,54 @@ window.__ModuleLoader__.load({
       }),
       undo: async (record) => {
         const result = await act({ action: 'undo', undoId: record.undoId }, { onOk: () => dropUndo(record.undoId) })
-        if (result !== undefined && !result.ok && (result.code === 'stale' || result.code === 'not-found')) dropUndo(record.undoId)
+        if (result?.status === 404 && result.code === 'not-found') dropUndo(record.undoId)
       },
       push: () => act({ action: 'push', expected: { branch: repo.branch, sha: repo.headOid, pushTarget: repo.pushTarget } }, { onOk: result => setNotice({ tone: 'ok', text: t('rp.pushed', { remote: result.remote }) }) }),
       refresh: () => {
+        turnFiles.clear()
         setNotice(undefined)
         void refresh()
       },
       afterWrite: () => refresh(),
       changeScope, changeRepo, setSplit, setWrap, setDialog, setNotice, setOpenMenu, post,
-      touchReviewed: () => setReviewedTick(value => value + 1),
+      touchReviewed: () => setToolbarTick(value => value + 1),
       /** 打开范围菜单时读一次分支清单，「分支」后面写对比的基准。 */
       loadBranches: async () => {
         if (repo?.kind !== 'git' || (branches !== undefined && !branches.failed)) return
-        const seq = loadSeq.current
-        const body = await rpGet({ sessionId, repo: repo.id, branches: '1' })
-        if (body.ok && seq === loadSeq.current) setBranches({ repo: repo.id, defaultBase: body.defaultBase, local: body.local, remote: body.remote })
+        const signal = reads.current?.signal
+        if (!signal || signal.aborted) return
+        const body = await rpGet({ sessionId, repo: repo.id, branches: '1' }, signal)
+        if (body.ok && !signal.aborted) setBranches({ repo: repo.id, defaultBase: body.defaultBase, local: body.local, remote: body.remote })
       },
-      loadTurnDiff: async (index) => {
-        const seqAt = turnData?.seq
-        if (seqAt === undefined) return
-        setTurnData(current => (current?.seq === seqAt && !current.diffs.has(index) ? { ...current, diffs: new Map(current.diffs).set(index, 'loading') } : current))
-        let value = 'missing'
-        try {
-          const { ok, body } = await fetchJson(`api/changes.diff?${new URLSearchParams({ sessionId, seq: String(seqAt), index: String(index) })}`)
-          if (ok) value = body
-        } catch {
-          // 连不上：这个文件显示不可用。
-          value = 'missing'
+      loadTurnCounts: () => {
+        for (const { seq } of turns) {
+          if (turnFiles.has(seq) && turnFiles.get(seq) !== 'error') continue
+          reads.current?.enqueue('turn:' + seq, async signal => {
+            await readSummary(seq, signal)
+            if (!signal.aborted) setToolbarTick(value => value + 1)
+          })
         }
-        setTurnData(current => (current?.seq === seqAt ? { ...current, diffs: new Map(current.diffs).set(index, value) } : current))
+      },
+      loadTurnDiff: index => {
+        const seq = turnData?.seq
+        if (seq === undefined || activeView.current.scope.seq !== seq) return
+        reads.current?.enqueue('diff:' + seq + ':' + index, async signal => {
+          const params = new URLSearchParams({ sessionId, seq: String(seq), index: String(index) })
+          const response = await fetchJson(`api/changes.diff?${params}`, signal).catch(() => undefined)
+          if (signal.aborted) return
+          const value = response?.ok && response.body ? response.body : 'missing'
+          setTurnData(current => current?.seq === seq ? { ...current, diffs: new Map(current.diffs).set(index, value) } : current)
+        })
       },
       turnAction: async (path, fileIndex, hunkIndex) => {
-        const result = await rpTurnPost(path, { sessionId, seq: scope.seq, fileIndex, hunkIndex })
+        const coordinate = { sessionId, seq: scope.seq, fileIndex, hunkIndex }
+        if (hunkIndex !== null && path.endsWith('.revert')) coordinate.hunkDigest = reviewHunkDigest(turnData.diffs.get(fileIndex), hunkIndex)
+        const result = await rpTurnPost(path, coordinate)
+        if (result.code === 'hunk-changed') {
+          setNotice({ tone: 'error', text: turnFailureText(t, result) })
+          controller.loadTurnDiff(fileIndex)
+          return
+        }
         const key = `${fileIndex}:${hunkIndex ?? 'w'}`
         setTurnData((current) => {
           if (current?.seq !== scope.seq) return current
@@ -4317,17 +2558,17 @@ window.__ModuleLoader__.load({
     }
 
     const toolbarFiles = scope.kind === 'turn'
-      ? (turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? { files: turnData.summary.files.length, added: turnData.summary.added ?? 0, deleted: turnData.summary.deleted ?? 0 } : undefined)
+      ? (turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? { files: turnData.summary.total ?? turnData.summary.files.length, added: turnData.summary.added ?? 0, deleted: turnData.summary.deleted ?? 0 } : undefined)
       : diff.phase === 'ready' && git ? diff.totals : undefined
     return h('div', { className: 'dwb-rp', 'data-testid': 'dwb-review-panel', onKeyDown: leaveMenu },
-      h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, turns, turnFiles, setTurnFiles, diff, turnData }),
+      h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, diff, turnData }),
       host.phase === 'error' ? h(RpHostError, { t, code: host.code, retry: () => controller.refresh() }) : null,
       running ? h('div', { className: 'dwb-rp-banner', role: 'status' }, h(ui.IconWarningOutlineRegular, { size: 16 }), h('span', null, t('review.running'))) : null,
       git && (repo.conflicts ?? 0) > 0 && scope.kind !== 'turn' && scope.kind !== 'branch'
         ? h('div', { className: 'dwb-rp-banner', role: 'status' }, h(ui.IconWarningOutlineRegular, { size: 16 }), h('span', null, t('rp.conflicts', { n: repo.conflicts }))) : null,
       notice !== undefined ? h(RpNotice, { notice }) : null,
       h(RpPanelBody, { t, scope, repo, git, host, controller, turnData, diff, branches, commits, branchBase, inputActions, undos }),
-      dialog !== undefined && repo !== undefined ? h(RpDialog, { controller, dialog, diff }) : null)
+      dialog && (dialog.kind === 'commit' || repo !== undefined) ? h(RpDialog, { controller, dialog, diff }) : null)
   }
 
   /** 审阅面板主体区域：根据范围渲染轮次视图、非 Git 提示或 Git 差异视图。 */
@@ -4360,25 +2601,14 @@ window.__ModuleLoader__.load({
   }
 
   /** 工具栏：范围、仓库、文件数和行数、左右对比、自动换行、刷新（窄时后三个收进「更多视图选项」）。 */
-  function RpToolbar({ controller, entries, repos, files, turns, turnFiles, setTurnFiles, diff, turnData }) {
+  function RpToolbar({ controller, entries, repos, files, diff, turnData }) {
     const { t, scope, repo, split, wrap, openMenu, setOpenMenu } = controller
     const scopeId = scope.kind === 'turn' ? `turn:${scope.seq}` : scope.kind
-    const pendingCounts = useRef(new Set())
-    const loadTurnCounts = () => {
-      if (openMenu === 'scope') return
-      for (const { seq } of turns) {
-        if (turnFiles.get(seq) != null || pendingCounts.current.has(seq)) continue
-        pendingCounts.current.add(seq)
-        void fetchJson(`api/changes.summary?${new URLSearchParams({ sessionId: controller.sessionId, seq: String(seq) })}`)
-          .then(({ ok, body }) => { setTurnFiles(current => new Map(current).set(seq, ok && Array.isArray(body?.files) ? body.files.length : null)) })
-          .catch(() => { setTurnFiles(current => new Map(current).set(seq, null)) })
-          .finally(() => pendingCounts.current.delete(seq))
-      }
-    }
     const sub = entry => (entry.reason === 'not-git' ? t('rp.menu.notGit')
       : entry.unavailable ? t('rp.menu.unavailable')
         : entry.id === 'branch' ? (entry.base ? t('rp.menu.compare', { base: entry.base }) : '')
-          : entry.count === undefined ? '' : t('rp.menu.files', { n: entry.count }))
+          : entry.total > entry.count ? t('rp.filesTruncated', { n: entry.count, total: entry.total })
+            : entry.count === undefined ? '' : t('rp.menu.files', { n: entry.count }))
     const scopeItems = entries.map(entry => (entry.separator ? { type: 'separator', id: entry.id } : {
       id: entry.id, disabled: entry.disabled,
       label: h('span', { className: 'dwb-rp-mi' }, h('span', { className: 'dwb-rp-mi-name' }, rpScopeName(t, entry.scope)), h('span', { className: 'dwb-rp-mi-sub' }, sub(entry))),
@@ -4408,7 +2638,7 @@ window.__ModuleLoader__.load({
         anchor: h('button', {
           type: 'button', className: 'dwb-rp-scope', 'aria-haspopup': 'menu', 'aria-expanded': openMenu === 'scope', 'aria-label': t('rp.scope.aria', { scope: rpScopeName(t, scope) }),
           onClick: (event) => {
-            loadTurnCounts()
+            if (openMenu !== 'scope') controller.loadTurnCounts()
             void controller.loadBranches()
             controller.setMenuFrom(event, openMenu === 'scope' ? undefined : 'scope')
           },
@@ -4458,7 +2688,7 @@ window.__ModuleLoader__.load({
       const files = turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? turnData.summary.files : []
       if (files.length === 0) return null
       const seen = rpTurnSeen(`${sessionId}/${scope.seq}`)
-      return h('span', { className: 'dwb-rp-meta' }, t('rp.reviewedProgress', { viewed: files.filter((_file, index) => seen.has(index)).length, total: files.length }))
+      return h('span', { className: 'dwb-rp-meta' }, t(turnData.summary.total > files.length ? 'rp.reviewedListed' : 'rp.reviewedProgress', { viewed: files.filter((_file, index) => seen.has(index)).length, total: files.length }))
     }
     if (scope.kind !== 'branch' || diff.phase !== 'ready' || diff.files.length === 0) return null
     const seen = rpReviewedOf(controller)
@@ -4744,9 +2974,13 @@ window.__ModuleLoader__.load({
       repo.detached ? h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: () => controller.setDialog({ kind: 'branch' }) }, t('rp.createBranch')) : null,
       h('span', { className: 'dwb-rp-grow' }),
       actions.stageAll ? h(ui.Button, { variant: 'outline', size: 'sm', disabled: actions.stageAll.disabled || busy, onClick: () => { void controller.stage() } }, t('rp.stageAll')) : null,
-      actions.revertAll ? h(ui.Button, { variant: 'ghost', size: 'sm', disabled: actions.revertAll.disabled || busy, onClick: () => controller.setDialog({ kind: 'revert-all' }) }, t('rp.revertAll')) : null,
+      actions.revertAll ? h(ui.Button, { variant: 'ghost', size: 'sm', disabled: actions.revertAll.disabled || busy,
+        onClick: () => controller.setDialog({ kind: 'revert-all', repoId: repo.id, scope: scope.kind, version: diff.version, summary: revertAllSummary(diff.files) }),
+      }, t('rp.revertAll')) : null,
       actions.unstageAll ? h(ui.Button, { variant: 'ghost', size: 'sm', disabled: actions.unstageAll.disabled || busy, onClick: () => { void controller.unstage() } }, t('rp.unstageAll')) : null,
-      actions.commit ? h(ui.Button, { variant: 'primary', size: 'sm', disabled: actions.commit.disabled || busy, onClick: () => controller.setDialog({ kind: 'commit' }) }, t('rp.commit')) : null)
+      actions.commit ? h(ui.Button, { variant: 'primary', size: 'sm', disabled: actions.commit.disabled || busy, onClick: () => controller.setDialog({
+        kind: 'commit', repo, sessionId: controller.sessionId, version: diff.version, files: diff.files.length, totals: diff.totals,
+      }) }, t('rp.commit')) : null)
   }
 
   /** 基准分支的菜单（照官方「变更」页：搜索框，本地分支、远程分支两组，默认的标出来）。 */
@@ -4891,6 +3125,8 @@ window.__ModuleLoader__.load({
         }, h(ui.IconEllipsisOutlineRegular, { size: 16 }))),
       file.readOnlyReason === 'path-conflict' ? h('p', { className: 'dwb-rp-note' }, t('rp.pathConflict')) : null,
       file.readOnlyReason === 'parent-file' ? h('p', { className: 'dwb-rp-note' }, t('rp.parentFile')) : null,
+      file.readOnlyReason === 'hidden-copy' ? h('p', { className: 'dwb-rp-note' }, t('rp.hiddenCopy')) : null,
+      file.noTextChange ? h('p', { className: 'dwb-rp-note' }, t('rp.turn.no-text-change')) : null,
       file.oldPath !== undefined ? h('div', { className: 'dwb-rp-info' }, t('rp.renamed', { from: file.oldPath })) : null,
       turn?.header ?? null,
       collapsed ? null : h(Fragment, null,
@@ -4984,7 +3220,7 @@ window.__ModuleLoader__.load({
           actions.unstage ? h(ui.Button, { variant: 'ghost', size: 'sm', disabled: busy, onClick: () => { void controller.unstage(file.path, hunk.id) } }, t('rp.unstageHunk')) : null,
           actions.revert ? h(ui.Button, {
             variant: 'ghost', size: 'sm', disabled: actions.revert.disabled || busy || turn?.wholeReverted === true,
-            onClick: () => { void (turn !== undefined ? turn.revert(hunkIndex) : controller.revert(file.path, hunk)) },
+            onClick: () => turn !== undefined ? turn.revert(hunkIndex) : controller.revert(file.path, hunk),
           }, t('rp.revertHunk')) : null),
       error !== undefined ? h('div', { className: 'dwb-rp-notice', 'data-tone': 'error', role: 'alert' }, h(ui.IconWarningOutlineRegular, { size: 14 }), h('span', null, error)) : null,
       segments)
@@ -5099,6 +3335,7 @@ window.__ModuleLoader__.load({
       const raw = turnData?.diffs.get(index)
       return {
         path: file.path, display: file.display, index,
+        noTextChange: raw?.kind === 'text' && raw.before === raw.after && raw.hunks.length === 0,
         status: raw?.before === false ? 'added' : raw?.after === false ? 'deleted' : 'modified',
         binary: file.binary === true || raw?.kind === 'binary', tooLarge: file.oversized === true || raw?.kind === 'oversized', added: file.added, deleted: file.deleted,
         hunks: raw === undefined || raw === 'loading' ? 'loading'
@@ -5148,6 +3385,8 @@ window.__ModuleLoader__.load({
     if (summary === 'loading') return h('p', { className: 'dwb-rp-note' }, t('review.loading'))
     if (summary === 'missing') return h('div', { className: 'dwb-rp-empty' }, h('b', null, t('review.missingTitle')), h('span', null, t('review.missingBody')))
     return h(Fragment, null,
+      summary.total > files.length ? h('div', { className: 'dwb-rp-info', role: 'status' },
+        t('rp.filesTruncated', { n: files.length, total: summary.total })) : null,
       h('div', { className: 'dwb-rp-files', 'data-rp-panel': controller.panelId },
         shown.map((file) => {
           const index = file.index
@@ -5187,25 +3426,29 @@ window.__ModuleLoader__.load({
 
   /** 对话框：全部回退的确认、提交和在此建分支。 */
   function RpDialog({ controller, dialog, diff }) {
-    if (dialog.kind === 'revert-all') return h(RpRevertAllDialog, { controller, diff })
-    if (dialog.kind === 'commit') return h(RpCommitDialog, { controller, diff })
+    if (dialog.kind === 'revert-all') return h(RpRevertAllDialog, { controller, dialog, diff })
+    if (dialog.kind === 'commit') return h(RpCommitDialog, { controller, diff, dialog })
     if (dialog.kind === 'branch') return h(RpBranchDialog, { controller })
     return null
   }
 
   /** 全部回退：先确认，按钮写清回退几个文件，说明未跟踪的文件移到废纸篓。 */
-  function RpRevertAllDialog({ controller, diff }) {
+  function RpRevertAllDialog({ controller, dialog, diff }) {
     const { t } = controller
-    const summary = revertAllSummary(diff.phase === 'ready' ? diff.files : [])
+    const { summary } = dialog
     const close = () => controller.setDialog(undefined)
     return h(ui.Modal, {
       open: true, onClose: close, title: t('rp.revertAll.title'), closeLabel: t('rp.close'), className: 'dwb-rp-dialog',
       footer: h(Fragment, null,
         h(ui.Button, { variant: 'outline', onClick: close }, t('rp.cancel')),
         h(ui.Button, {
-          variant: 'primary', className: 'dwb-rp-danger',
+          variant: 'primary', className: 'dwb-rp-danger', disabled: controller.running || controller.busy,
           onClick: () => {
             close()
+            if (controller.repo.id !== dialog.repoId || controller.scope.kind !== dialog.scope || diff.version !== dialog.version) {
+              controller.setNotice({ tone: 'error', text: t('rp.err.stale') })
+              return
+            }
             void controller.revert(undefined, undefined, summary.count)
           },
         }, t('rp.revertAll.confirm', { n: summary.count }))),
@@ -5215,12 +3458,13 @@ window.__ModuleLoader__.load({
   }
 
   /** 提交框显示实际推送目标。钩子失败时保留提交信息并显示输出。 */
-  function RpCommitDialog({ controller, diff }) {
+  function RpCommitDialog({ controller, diff, dialog }) {
     const { t } = controller
-    const [{ repo, sessionId, version, files, totals }] = useState(() => ({
-      repo: controller.repo, sessionId: controller.sessionId, version: diff.version, files: diff.files.length,
-      totals: { added: diff.totals.added, deleted: diff.totals.deleted },
-    }))
+    const { repo, sessionId, version, files, totals } = dialog
+    const current = controller.repo
+    const ready = current && diff.phase === 'ready'
+    const matches = Boolean(ready && current.id === repo.id && controller.scope.kind === 'staged'
+      && current.headOid === repo.headOid && current.branch === repo.branch && diff.version === version)
     const [message, setMessage] = useState('')
     const [pushSelected, setPush] = useState(false)
     const pushTarget = repo.pushTarget
@@ -5237,6 +3481,7 @@ window.__ModuleLoader__.load({
     }
     const cancel = async (job) => {
       job.stopped = true
+      job.poll.abort()
       if (job.requestId === undefined || job.cancelSent) return
       job.cancelSent = true
       const result = await controller.post({ action: 'cancel-generate', requestId: job.requestId, sessionId, repo: repo.id })
@@ -5257,13 +3502,18 @@ window.__ModuleLoader__.load({
     }, [])
     const close = () => { if (phase !== 'committing') controller.setDialog(undefined) }
     const generate = async () => {
-      if (jobRef.current !== undefined || phase !== 'idle') return
-      const job = { requestId: undefined, stopped: false, cancelSent: false }
+      if (!matches || jobRef.current !== undefined || phase !== 'idle') return
+      const job = { requestId: undefined, stopped: false, cancelSent: false, poll: new AbortController() }
       jobRef.current = job
       setGeneration(undefined)
       setPhase('generating')
-      const started = await controller.post({ action: 'generate-message', sessionId, repo: repo.id })
+      const started = await controller.post({ action: 'generate-message', sessionId, repo: repo.id, version })
       if (!started.ok) {
+        if (started.code === 'stale' && finish(job)) {
+          setGeneration({ tone: 'error', text: t('rp.commit.reviewAgain') })
+          await controller.afterWrite()
+          return
+        }
         if (finish(job)) setGeneration(job.stopped
           ? { tone: 'note', text: t('rp.commit.generateCancelled') }
           : { tone: 'error', text: t('rp.commit.generateFailed', { reason: rpErrorText(t, started, 'generate-message') }) })
@@ -5275,7 +3525,7 @@ window.__ModuleLoader__.load({
         return
       }
       while (!job.stopped) {
-        const state = await rpGet({ requestId: job.requestId })
+        const state = await rpGet({ requestId: job.requestId }, job.poll.signal)
         if (job.stopped) return
         if (!state.ok && state.code !== 'not-found') {
           // 查询失败不代表作业已经退出，保留停止按钮和卸载时的取消路径。
@@ -5299,16 +3549,14 @@ window.__ModuleLoader__.load({
       void cancel(job)
     }
     const submit = async () => {
+      if (!matches || phase !== 'idle') return
       setPhase('committing')
       setFailure(undefined)
       const expected = { version, branch: repo.branch, head: repo.head, pushTarget }
       const result = await controller.post({ action: 'commit', sessionId, repo: repo.id, message, push, expected })
       setPhase('idle')
       if (!result.ok) {
-        if (result.code === 'stale') {
-          controller.setDialog(undefined)
-          controller.setNotice({ tone: 'error', text: rpErrorText(t, result, 'commit') })
-        } else setFailure(result)
+        setFailure(result)
         await controller.afterWrite()
         return
       }
@@ -5325,17 +3573,20 @@ window.__ModuleLoader__.load({
       open: true, onClose: close, title: t('rp.commit.title', { n: files }), closeLabel: t('rp.close'), className: 'dwb-rp-dialog',
       footer: h(Fragment, null,
         h(ui.Button, { variant: 'outline', disabled: phase === 'committing', onClick: close }, t('rp.cancel')),
-        h(ui.Button, { variant: 'primary', disabled: message.trim() === '' || phase !== 'idle', onClick: () => { void submit() } }, push ? t('rp.commit.submitPush') : t('rp.commit.submit'))),
+        h(ui.Button, { variant: 'primary', disabled: !matches || message.trim() === '' || phase !== 'idle', onClick: () => { void submit() } }, push ? t('rp.commit.submitPush') : t('rp.commit.submit'))),
     },
     h('p', { className: 'dwb-rp-dlg-meta' }, h('span', { className: 'dwb-rp-mono' }, repo.branch ?? ''), h(RpCounts, { added: totals.added, deleted: totals.deleted })),
     h('div', { className: 'dwb-rp-dlg-lab' }, h('span', null, t('rp.commit.message')), h('span', { className: 'dwb-rp-grow' }),
       generating
         ? h(ui.Button, { variant: 'ghost', size: 'sm', onClick: () => { void stop() } }, t('rp.commit.stopGenerate'))
-        : h(ui.Button, { variant: 'ghost', size: 'sm', icon: h(ui.IconEnhanceOutlineRegular, { size: 14 }), disabled: phase !== 'idle', onClick: () => { void generate() } }, t('rp.commit.generate'))),
+        : h(ui.Button, { variant: 'ghost', size: 'sm', icon: h(ui.IconEnhanceOutlineRegular, { size: 14 }), disabled: !matches || phase !== 'idle', onClick: () => { void generate() } }, t('rp.commit.generate'))),
     h('textarea', {
       className: 'dwb-rp-input dwb-rp-commit-input', value: message, rows: 5, placeholder: t('rp.commit.placeholder'), 'aria-label': t('rp.commit.message'),
       readOnly: generating, onChange: event => setMessage(event.target.value),
     }),
+    !ready ? h('div', { className: 'dwb-rp-dlg-error', role: 'alert' },
+      t('rp.commit.unverified'), h(ui.Button, { size: 'sm', variant: 'outline', onClick: controller.refresh }, t('rp.refresh'))) : null,
+    ready && !matches && failure?.code !== 'stale' ? h('p', { className: 'dwb-rp-dlg-error', role: 'alert' }, t('rp.commit.changed')) : null,
     generating ? h('p', { className: 'dwb-rp-dlg-small', role: 'status' }, t('rp.commit.generating')) : null,
     phase === 'stopping' ? h('p', { className: 'dwb-rp-dlg-small', role: 'status' }, t('rp.commit.stopping')) : null,
     generation !== undefined ? h('p', { className: 'dwb-rp-dlg-small', 'data-tone': generation.tone, role: generation.tone === 'error' ? 'alert' : 'status' }, generation.text) : null,
@@ -5344,7 +3595,7 @@ window.__ModuleLoader__.load({
     phase === 'committing' ? h('p', { className: 'dwb-rp-dlg-small', role: 'status' }, t('rp.commit.committing')) : null,
     failure !== undefined ? h('div', { className: 'dwb-rp-dlg-error', role: 'alert' },
       h('p', null, rpErrorText(t, failure, 'commit')),
-      failure.code === 'hook-failed' && failure.detail ? h(Fragment, null, h('p', { className: 'dwb-rp-dlg-small' }, t('rp.commit.hookOutput')), h('pre', { className: 'dwb-rp-pre' }, failure.detail)) : null) : null)
+      ['commit-failed', 'hook-failed'].includes(failure.code) && failure.detail ? h(Fragment, null, h('p', { className: 'dwb-rp-dlg-small' }, t('rp.commit.gitOutput')), h('pre', { className: 'dwb-rp-pre' }, failure.detail)) : null) : null)
   }
 
   /** 在此建分支：名字由宿主用 git check-ref-format --branch 校验，不合法时写在框里。 */
@@ -5461,7 +3712,6 @@ window.__ModuleLoader__.load({
   .dwb-rp-notice[data-tone=error]>svg{color:var(--dsw-alias-state-error-primary)}
   .dwb-rp-notice-body{display:grid;gap:4px;min-width:0}
   .dwb-rp-pre{margin:0;padding:6px 8px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-markdown-code-block);font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);max-height:180px;overflow:auto}
-  /* 按钮一组不换行；窄了标题和等级在左边换行。图标挂在左内边距里，换下去的等级和下面几行一样从标题的位置开始。 */
   .dwb-rp-note{margin:0;padding:10px 14px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
   .dwb-rp-empty{flex:1 1 auto;display:grid;gap:6px;justify-items:center;align-content:start;text-align:center;padding:40px 24px;color:var(--dsw-alias-label-tertiary);font-size:13px}
   .dwb-rp>.dwb-rp-note{flex:1 1 auto}
@@ -5579,7 +3829,7 @@ window.__ModuleLoader__.load({
     }), 'dsh-workbench: changes-review takeover'))
     for (const key of [REVIEW_PANEL_TAB_ID, RP_TURN_TAB_ID]) {
       keep(ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register(
-        { name: 'sidebar.right.pane.tab', key, locale: 'dsh-review-desk' },
+        { name: 'sidebar.right.pane.tab', key, locale: PACKAGE_NAME },
         props => h(ReviewPanelTab, { app, ...props }))))
     }
     keep(ctx.effect(() => ctx.contextMenus.register({
@@ -5600,6 +3850,1879 @@ window.__ModuleLoader__.load({
     return () => { for (const dispose of disposers.reverse()) dispose() }
   }
 
+  defineFeature('review', { inject: REVIEW_PANEL_INJECT, zh: REVIEW_PANEL_ZH, en: REVIEW_PANEL_EN, mount: applyReview })
+
+  // ---- src/client/plan.js ----
+  /**
+   * 计划全文行（dsh-workbench/plan）：把计划全文显示在对话里。待审时（提交计划的事件一落盘）
+   * 全文直接显示在对话流里，无需等待本轮结束。做法照官方 goal 和 user-questions：
+   * `ctx.uiConversation.events.register` 加一个事件定义（认官方 submittedPlan 的三种事件，只带
+   * callId，不自己解析计划正文），`conversation.chat.node` 插槽按节点的 kind 渲染；正文从官方
+   * `turnDataSource(轮次, 'submitted-plan')` 按 callId 取，和官方「打开计划」卡片同一个数据源。
+   * 节点站在轮这一级（groupTree 'turn'），这一轮结束后不会被折叠进「已完成」。待审时按调用号
+   * 让出官方轮尾卡和自动侧栏 opener，仍保留官方的手动打开入口；数据缺失时官方展示照常回退。
+   */
+
+  /** 计划全文行要的 DSH 服务：会话绑定、对话视图（事件定义和聊天快照里的计划节点）。 */
+  const PLAN_INJECT = ['sessions', 'uiConversation']
+
+  /** 本功能的中文界面文字（都是 DSH 词典里已有的叫法）。 */
+  const PLAN_ZH = {
+    'plan.state.pending': '计划待审',
+    'plan.expand': '展开',
+    'plan.collapse': '收起',
+    'plan.copy': '复制',
+    'plan.copied': '已复制',
+    'plan.codeBlock': '代码块',
+    'plan.wrap': '换行',
+    'plan.unwrap': '不换行',
+    'plan.footnotes': '脚注',
+  }
+
+  /** 本功能的英文界面文字，键和 PLAN_ZH 一一对应。 */
+  const PLAN_EN = {
+    'plan.state.pending': 'Plan review',
+    'plan.expand': 'Expand',
+    'plan.collapse': 'Collapse',
+    'plan.copy': 'Copy',
+    'plan.copied': 'Copied',
+    'plan.codeBlock': 'Code block',
+    'plan.wrap': 'Wrap',
+    'plan.unwrap': 'Do not wrap',
+    'plan.footnotes': 'Footnotes',
+  }
+
+  const PLAN_CSS = `
+  .dwb-plan{box-sizing:border-box;width:100%;min-width:0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);overflow:hidden}
+  .dwb-plan+.dwb-plan{margin-top:10px}
+  .dwb-plan-head{display:flex;align-items:center;gap:8px;padding:10px 14px;color:var(--dsw-alias-label-secondary)}
+  .dwb-plan-state{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+  .dwb-plan-body{padding:2px 16px 14px;color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.75;overflow-wrap:anywhere}
+  .dwb-plan-body[data-collapsed]{box-sizing:content-box;max-height:176px;overflow-y:auto;overscroll-behavior:contain}
+  .dwb-plan-foot{display:flex;justify-content:center;padding:0 14px 10px}
+  `
+
+  /** 正文高过这个值才收起（CSS 像素）：短计划约 404，不收；长计划要收。收起后限高 176。 */
+  const PLAN_ROLLUP_HEIGHT = 480
+
+  const PLAN_NODE_KIND = 'dsh-workbench-plan'
+  const OFFICIAL_PLAN_MODULE = '@deepseek-ai/dsh-client-ui-plan'
+  const OFFICIAL_PLAN_TAIL = 'conversation.chat.turnTail'
+  const OFFICIAL_PLAN_REVIEW_ACTIONS = 'conversation.plan-review.actions'
+  const OFFICIAL_PLAN_SLOT_ID = OFFICIAL_PLAN_MODULE
+
+  const NO_CHAT_SUBSCRIBE = () => () => {}
+  const NO_CHAT_SNAPSHOT = () => undefined
+  const NO_STATUS_SUBSCRIBE = () => () => {}
+  const EMPTY_STATUS = new Map()
+  const NO_STATUS_SNAPSHOT = () => EMPTY_STATUS
+
+  /**
+   * 一个事件是不是提交计划。照官方 dsh-client-ui-plan 的 submittedPlan 认的三种事件
+   * （tool/call、tool/ptc-dispatch-start、tool/ptc-dispatch，工具名 exit_plan_mode，计划要有
+   * 首个 # 标题）；这里只用来认身份，正文渲染走 turnDataSource，不经过这里。
+   * @param {{type: string, data: object}} event 会话日志事件。
+   * @returns {{callId: string, markdown: string, title: string} | undefined} 认得的计划；别的 undefined。
+   */
+  function submittedPlanOf(event) {
+    if (event.type !== 'tool/call' && event.type !== 'tool/ptc-dispatch-start' && event.type !== 'tool/ptc-dispatch') return undefined
+    const data = event.data
+    if (typeof data !== 'object' || data === null || Array.isArray(data) || data.name !== 'exit_plan_mode') return undefined
+    const callId = event.type === 'tool/call' ? data.callId : data.subCallId
+    if (typeof callId !== 'string' || callId === '') return undefined
+    let args = data.arguments
+    if (event.type === 'tool/call') {
+      if (typeof args !== 'string') return undefined
+      try {
+        args = JSON.parse(args)
+      } catch {
+        return undefined
+      }
+    }
+    if (typeof args !== 'object' || args === null || Array.isArray(args) || typeof args.plan !== 'string') return undefined
+    const title = /^#\s+(\S[^\r\n]*)/.exec(args.plan.trim())?.[1]
+    return title === undefined ? undefined : { callId, markdown: args.plan, title }
+  }
+
+  /**
+   * 这份计划要不要收起。按实际渲染的高度算，窄窗口里同一份计划更高，也算得对。
+   * @param {number} height 正文实际高度。
+   * @param {boolean} expanded 用户点开了。
+   * @returns {{collapsed: boolean, showsToggle: boolean}} 现在收起没有、要不要显示「展开/收起」。
+   */
+  function planRollupState(height, expanded) {
+    const showsToggle = height > PLAN_ROLLUP_HEIGHT
+    return { collapsed: showsToggle && !expanded, showsToggle }
+  }
+
+  /**
+   * 这一次 exit_plan_mode 的结果。一份被要求修改的计划不是「已批准」，所以要看工具结果，
+   * 不能看「现在没在等审阅」。
+   * @param {{locations: {getTurn: Function}, nodes: {get: Function}}} snapshot useChat 的 ChatSnapshot。
+   * @param {number} turn 计划所在的轮次号。
+   * @param {string} callId 工具调用 id。
+   * @returns {'open' | 'closed'} 还没有结果或已经结束（包括这一轮找不到这次调用）。
+   */
+  function planOutcomeOf(snapshot, turn, callId) {
+    for (const key of snapshot.locations.getTurn(turn)) {
+      const node = snapshot.nodes.get(key)
+      const root = node?.kind === 'tool-call' ? node.data.root : undefined
+      if (!root) continue
+      const calls = [root]
+      for (const call of calls) {
+        if (call.callId === callId) return call.kind === 'tool-result' ? 'closed' : 'open'
+        for (const child of call.subCalls ?? []) calls.push(child)
+      }
+    }
+    return 'closed'
+  }
+
+  /**
+   * 头部只显示对应调用仍待审的状态。
+   * @param {'open' | 'closed'} outcome planOutcomeOf 的结果。
+   * @param {string | undefined} pendingCallId 当前等待审阅的工具调用号。
+   * @param {string} callId 这份计划的工具调用号。
+   * @returns {{key: string, tone: 'pending'} | undefined} 词典键和样子；没有状态时 undefined。
+   */
+  function planViewState(outcome, pendingCallId, callId) {
+    return outcome === 'open' && pendingCallId === callId
+      ? { key: 'plan.state.pending', tone: 'pending' }
+      : undefined
+  }
+
+  /**
+   * Whether the exact submitted plan already renders as a full-text workbench node.
+   * Unknown snapshots, missing Nodes, unsupported locations, and unavailable plan
+   * projections all preserve the official plan UI.
+   * @param {object | undefined} snapshot Chat snapshot.
+   * @param {string | undefined} callId Submitted-plan invocation identity.
+   * @returns {boolean} Whether the corresponding full-text card can render.
+   */
+  function hasInlinePlan(snapshot, callId) {
+    if (typeof callId !== 'string' || callId === '' || snapshot?.nodes === undefined) return false
+    try {
+      const node = snapshot.nodes.values().find(value => value.kind === PLAN_NODE_KIND && value.id === callId)
+      if (node === undefined || (node.location?.kind !== 'turn' && node.location?.kind !== 'step')) return false
+      const turn = node.location.turn?.turn
+      if (!Number.isInteger(turn)) return false
+      const plans = snapshot.nodes.turnDataSource(turn, 'submitted-plan')?.getSnapshot()
+      return Array.isArray(plans) && plans.some(plan => plan.callId === callId)
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Remove only the pending invocation whose full-text card is available.
+   * @param {readonly object[] | undefined} plans Official submitted plans for one turn.
+   * @param {string | undefined} pendingCallId Currently reviewed invocation.
+   * @param {boolean} inlineAvailable Whether its workbench full-text node can render.
+   * @returns {readonly object[] | undefined} Original plans with only the duplicate removed.
+   */
+  function plansAfterReviewDeduplication(plans, pendingCallId, inlineAvailable) {
+    if (!Array.isArray(plans) || !inlineAvailable || typeof pendingCallId !== 'string' || pendingCallId === '') return plans
+    if (!plans.some(plan => plan.callId === pendingCallId)) return plans
+    return plans.filter(plan => plan.callId !== pendingCallId)
+  }
+
+  /** Read the official Chat observable for one Session without touching transcript internals. */
+  function planChat(ctx, sessionId) {
+    try {
+      const binding = ctx.sessions.binding(sessionId)
+      return binding === undefined ? undefined : ctx.uiConversation.binding(binding).target('chat')
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Read a Session-bound official slot registration and its injected capability as a shadow. */
+  function shadowOfficialPlanSlot(ctx, name, componentFactory) {
+    let official
+    let disposeShadow
+    const reconcile = () => {
+      const next = ctx.slots.entries(name).find(entry =>
+        entry.module === OFFICIAL_PLAN_MODULE && entry.options.id === OFFICIAL_PLAN_SLOT_ID)
+      if (next === official) return
+      disposeShadow?.()
+      disposeShadow = undefined
+      official = next
+      // A child declaration belongs to its original entry and cannot be declared twice.
+      if (official === undefined || official.children !== undefined) return
+      const { id, order, label, priority } = official.options
+      disposeShadow = ctx.slots.register({
+        name,
+        id,
+        order,
+        label,
+        priority: (priority ?? 0) - 1,
+        ...(official.locale === undefined ? {} : { locale: official.locale }),
+        ...(official.inject === undefined ? {} : { inject: official.inject }),
+        ...(official.store === undefined ? {} : { store: official.store }),
+      }, componentFactory(ctx, official))
+    }
+    return ctx.slots.inject(name, () => {
+      const unsubscribe = ctx.slots.subscribe(name, reconcile)
+      reconcile()
+      return () => {
+        unsubscribe()
+        disposeShadow?.()
+        disposeShadow = undefined
+        official = undefined
+      }
+    })
+  }
+
+  /** React hook over the Session's plan projection snapshot, used by slot shadows. */
+  function usePlanSnapshot(ctx, sessionId) {
+    const chat = planChat(ctx, sessionId)
+    return React.useSyncExternalStore(
+      chat?.subscribe ?? NO_CHAT_SUBSCRIBE,
+      chat?.getSnapshot ?? NO_CHAT_SNAPSHOT,
+      chat?.getSnapshot ?? NO_CHAT_SNAPSHOT,
+    )
+  }
+
+  // 阻塞式计划审阅没有 wait，调用号随问题的 plan-review 意图传递。
+  function pendingPlanCallId(pending) {
+    if (pending?.kind !== 'plan-review') return undefined
+    const intent = pending.questions?.[0]?.intent
+    return intent?.kind === 'plan-review' ? intent.callId : pending.callId
+  }
+
+  /** Wrap the official turn-tail list, omitting just the pending plan already visible inline. */
+  function PlanCardsWithoutInlineDuplicate({ ctx, Original, ...props }) {
+    const snapshot = usePlanSnapshot(ctx, props.sessionId)
+    const statusSource = ctx.uiSession?.sessionStatus
+    const status = React.useSyncExternalStore(
+      statusSource?.subscribe ?? NO_STATUS_SUBSCRIBE,
+      statusSource?.getSnapshot ?? NO_STATUS_SNAPSHOT,
+      statusSource?.getSnapshot ?? NO_STATUS_SNAPSHOT,
+    )
+    const pending = status.get(props.sessionId)?.pendingInteraction
+    const pendingCallId = pendingPlanCallId(pending)
+    const turnKey = String(props.turn.turn)
+    const usePlans = key => {
+      const plans = props.usePlans(key)
+      if (key !== turnKey) return plans
+      return plansAfterReviewDeduplication(plans, pendingCallId, hasInlinePlan(snapshot, pendingCallId))
+    }
+    return h(Original, { ...props, usePlans })
+  }
+
+  /** Keep the official manual plan link while stopping its automatic duplicate sidebar open. */
+  function PlanReviewActionWithoutAutoOpen({ ctx, Original, ...props }) {
+    const snapshot = usePlanSnapshot(ctx, props.sessionId)
+    if (!hasInlinePlan(snapshot, props.review?.callId)) return h(Original, props)
+    const t = props.t
+    return h(ui.Button, {
+      variant: 'ghost',
+      size: 'sm',
+      title: t('preview.open'),
+      'aria-label': t('preview.open'),
+      onClick: () => props.openReview(props.review, props.requestKey),
+    }, t('preview.full'))
+  }
+
+  /** 计划全文的事件定义：提交计划一落盘就在对话流里占一个位置，正文按 callId 现取。 */
+  const planDefinition = {
+    kind: PLAN_NODE_KIND,
+    target: 'chat',
+    match: (event) => {
+      const plan = submittedPlanOf(event)
+      return plan === undefined ? null : {
+        id: plan.callId,
+        role: event.type === 'tool/ptc-dispatch' ? 'update' : 'start',
+      }
+    },
+    start: (_context, match) => ({ callId: submittedPlanOf(match.event).callId }),
+    update: (context) => context.state,
+    buildViewNode: (context) => {
+      const start = context.start ?? context.matches[0]
+      if (start === undefined) return null
+      return {
+        key: context.key,
+        kind: 'dsh-workbench-plan',
+        id: context.id,
+        target: 'chat',
+        // 站在提交计划事件的位置；groupTree 'turn' 让它站在轮这一级，这一轮结束后不折进「已完成」。
+        anchorSeq: start.event.seq,
+        location: start.location,
+        groupTree: 'turn',
+        visibility: 'visible',
+        data: { callId: context.id },
+      }
+    },
+  }
+
+  /** 一份计划的全文卡。 */
+  function PlanCard({ app, plan, turn, useChat, useSessionStatus, sessionId }) {
+    const { t } = app
+    const outcome = useChat(snapshot => planOutcomeOf(snapshot, turn, plan.callId))
+    const pendingCallId = useSessionStatus(map => {
+      const pending = map.get(sessionId)?.pendingInteraction
+      return pendingPlanCallId(pending)
+    })
+    const [height, setHeight] = useState(0)
+    const [expanded, setExpanded] = useState(false)
+    const content = useRef(null)
+    // 量里面这层：收起时外层被限高，里面这层还是全文的高度。
+    React.useLayoutEffect(() => {
+      const element = content.current
+      const measure = () => { setHeight(element.offsetHeight) }
+      measure()
+      const observer = new ResizeObserver(measure)
+      observer.observe(element)
+      return () => { observer.disconnect() }
+    }, [])
+    // MarkdownText 按 labels 的引用决定要不要重新渲染；代码块和脚注要用它，不传会抛错。
+    const labels = useMemo(() => ({
+      code: {
+        copyLabel: t('plan.copy'),
+        copiedLabel: t('plan.copied'),
+        toolbarLabels: { codeLabel: t('plan.codeBlock'), wrapLabel: t('plan.wrap'), unwrapLabel: t('plan.unwrap') },
+      },
+      footnotes: t('plan.footnotes'),
+    }), [t])
+    const state = planViewState(outcome, pendingCallId, plan.callId)
+    const rollup = planRollupState(height, expanded)
+    return h('article', { className: 'dwb-plan', 'data-plan-full-text': plan.callId },
+      state === undefined ? null : h('div', { className: 'dwb-plan-head' },
+        h('span', { className: 'dwb-plan-state', 'data-tone': state.tone },
+          h(ui.StateDot, { state: 'warning' }), t(state.key))),
+      h('div', { className: 'dwb-plan-body', 'data-collapsed': rollup.collapsed ? '' : undefined },
+        h('div', { ref: content },
+          h(ui.MarkdownText, { text: plan.markdown, labels, textInteractionSource: true }))),
+      rollup.showsToggle
+        ? h('div', { className: 'dwb-plan-foot' },
+          h(ui.Button, {
+            variant: 'outline',
+            size: 'sm',
+            icon: h(rollup.collapsed ? ui.IconChevronDownOutlineRegular : ui.IconChevronUpOutlineRegular, { size: 14 }),
+            'aria-expanded': !rollup.collapsed,
+            onClick: () => { setExpanded(current => !current) },
+          }, t(rollup.collapsed ? 'plan.expand' : 'plan.collapse')))
+        : null)
+  }
+
+  /**
+   * 对话流里的一处计划全文：节点带 callId，正文从官方 turnDataSource 按轮次取（和官方卡片
+   * 同一个来源），快照还没有或这一轮还没有这份计划时不显示。useChat、useSessionStatus 是
+   * DSH 给这个插槽的标准 hook。
+   * @param {object} props 插槽的属性：node（数据只带 callId 和位置），加 DSH 给的 useChat、useSessionStatus 和本行注入的 usePlans、sessionId。
+   * @returns {object | null} 这一份计划的全文卡。
+   */
+  function PlanNodeView({ app, node, sessionId, usePlans, useChat, useSessionStatus }) {
+    const turn = node.location.kind === 'turn' || node.location.kind === 'step' ? node.location.turn.turn : undefined
+    const plans = usePlans(String(turn))
+    const plan = plans?.find(entry => entry.callId === node.data.callId)
+    if (turn === undefined || plan === undefined) return null
+    return h(PlanCard, { app, plan, turn, useChat, useSessionStatus, sessionId })
+  }
+
+  /**
+   * 和官方计划卡片同一个数据源：本会话聊天快照里这一轮的 submitted-plan 节点（开放轮次也
+   * 有，待审时全文就取得到）。快照还没建好时返回 undefined，渲染器按「没有值」处理，行不
+   * 显示，不让这一轮崩掉。sessionId 跟着一起给组件。只在这个插槽真的渲染时才被调用，
+   * 不用官方对话视图的页面不会走到这里。
+   * @param {object} ctx 客户端上下文（要 sessions、uiConversation）。
+   * @param {string} sessionId 会话 id。
+   * @returns {{sessionId: string, keyedHooks: {plans: (turn: string) => object | undefined}}} 插槽的 inject 结果；组件拿到 usePlans。
+   */
+  function planSources(ctx, sessionId) {
+    const binding = ctx.sessions.binding(sessionId)
+    const chat = binding === undefined ? undefined : ctx.uiConversation.binding(binding).target('chat')
+    return {
+      sessionId,
+      keyedHooks: {
+        plans: (turn) => chat?.getSnapshot()?.nodes.turnDataSource(Number(turn), 'submitted-plan'),
+      },
+    }
+  }
+
+  /**
+   * 挂载计划全文行（插件页里这一行开着时调用）。
+   * @param {{ctx: object, t: Function}} app 入口上下文。
+   * @returns {() => void} 撤销函数；撤销后对话里只剩官方的「打开计划」卡片。
+   */
+  function applyPlan(app) {
+    const { ctx } = app
+    const disposers = [mountModuleStyle('dsh-workbench-plan', PLAN_CSS)]
+    disposers.push(ctx.uiConversation.events.register(planDefinition))
+    disposers.push(shadowOfficialPlanSlot(ctx, OFFICIAL_PLAN_TAIL, (context, entry) => {
+      const Original = entry.component
+      return props => h(PlanCardsWithoutInlineDuplicate, { ctx: context, Original, ...props })
+    }))
+    disposers.push(shadowOfficialPlanSlot(ctx, OFFICIAL_PLAN_REVIEW_ACTIONS, (context, entry) => {
+      const Original = entry.component
+      return props => h(PlanReviewActionWithoutAutoOpen, { ctx: context, Original, ...props })
+    }))
+    disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
+      {
+        name: 'conversation.chat.node', key: 'dsh-workbench-plan', locale: PACKAGE_NAME,
+        inject: (sessionId) => planSources(ctx, sessionId),
+      },
+      (props) => h(PlanNodeView, { app, ...props }))))
+    return () => { for (const dispose of disposers) dispose() }
+  }
+
+  defineFeature('plan', { inject: PLAN_INJECT, zh: PLAN_ZH, en: PLAN_EN, mount: applyPlan })
+
+  // ---- lib/pages-error.js ----
+  /**
+   * 网页发布（dsh-workbench/pages）共用的错误类型、宿主与网页端的中英文句子和字节数写法。错误的
+   * message 会原样交给模型（工具抛错时 DSH 把它作为工具结果给模型），也会显示给用户（对话里的
+   * 工具行、文件预览的「发布为页面」），所以写成完整的一句话：哪个文件、为什么、怎么办。message
+   * 默认是中文；publish_page 按界面语言另取英文（lib/pages-tool.js），网页端按 key 和 params 取
+   * PAGES_ERRORS 里的同一句（src/client/pages.js 的 pages.err.*）。
+   * 本模块不 import 任何 @deepseek-ai 包。
+   */
+
+  /** 工具结果和手动发布的预览最多列出前十条资源警告。 */
+  const PUBLISH_WARNINGS_SHOWN = 10
+
+  /** 带词典键的报错：工具和网页端（词条 pages.err.<键>）共用。`{名字}` 由 params 填。 */
+  const PAGES_ERRORS = {
+    zh: {
+      'not-a-relative-path': '路径 {path} 要是工作区里的相对路径。',
+      'file-missing': '文件 {path} 不存在。',
+      'not-a-file': '文件 {path} 不是普通文件。',
+      'outside-workspace': '文件 {path} 在工作区之外，不能发布。',
+      changed: '文件 {path} 在读取时发生变化，请重试。',
+      'not-html-extension': '文件 {path} 不是 HTML（要 .html 或 .htm）。',
+      'not-html-binary': '文件 {path} 不是 HTML（内容是二进制）。',
+      'html-too-large': '文件 {path} 有 {size}，超过 {limit} 的上限。',
+      'unknown-asset-type': '资源 {path} 的类型不认识，不能内联。',
+      'asset-too-large': '资源 {path} 有 {size}，超过单个资源 {limit} 的上限。压缩它，或改成外链。',
+      'published-too-large': '发布后的页面超过 32 MiB。',
+      'page-too-large': '内联以后整页超过 {limit}（放进 {path} 时到了 {output}）：同一个资源每被引用一次就在页面里放一整份。少引用几次，或把大图改成外链。',
+      'too-many-assets': '这一版引用的资源超过 {max} 个（第 {next} 个是 {path}）。减少引用的数量再发布。',
+      'assets-too-large': '这一版的资源总共超过 {limit} 的上限（添上 {path} 的 {size} 会到 {total}）。减少或压缩资源再发布。',
+      'page-ids-exhausted': '页面编号前缀 {base} 的四位编号已用完。请改用含有其他英文字母或数字的标题。',
+      'invalid-page-id': '页面 id 不合法：{id}',
+      'page-corrupt': '页面 {id} 的 meta.json 损坏，不能加版；先删除它再重新发布。',
+      'page-missing': '页面 {id} 不存在。',
+      'trash-ids-exhausted': '页面 {id} 在这次删除时间下的回收记录已满，请重试删除。',
+      'page-exists': '页面 {id} 已存在，不能恢复成同一个 id',
+    },
+    en: {
+      'not-a-relative-path': 'The path {path} must be a relative path in the workspace.',
+      'file-missing': 'The file {path} does not exist.',
+      'not-a-file': '{path} is not a regular file.',
+      'outside-workspace': 'The file {path} is outside the workspace and cannot be published.',
+      changed: 'The file {path} changed while it was being read. Try again.',
+      'not-html-extension': '{path} is not an HTML file. Use a .html or .htm file.',
+      'not-html-binary': '{path} is not an HTML file: its content is binary.',
+      'html-too-large': 'The file {path} is {size}, over the {limit} limit.',
+      'unknown-asset-type': 'The type of the asset {path} is not recognized, so it cannot be inlined.',
+      'asset-too-large': 'The asset {path} is {size}, over the {limit} limit for one asset. Compress it or link to it instead.',
+      'published-too-large': 'The published page is over 32 MiB.',
+      'page-too-large': 'The page is over {limit} after inlining (it reached {output} while adding {path}). Each reference to an asset adds a full copy of it. Reference it fewer times, or link to large images instead.',
+      'too-many-assets': 'This version references more than {max} assets (number {next} is {path}). Reference fewer assets, then publish again.',
+      'assets-too-large': 'The assets of this version are over the {limit} limit in total (adding {path} at {size} would make {total}). Remove or compress assets, then publish again.',
+      'page-ids-exhausted': 'All four-digit page IDs that start with {base} are used. Use a title with other letters or digits.',
+      'invalid-page-id': 'The page ID is not valid: {id}',
+      'page-corrupt': 'The meta.json file of page {id} is damaged, so no version can be added. Delete the page, then publish again.',
+      'page-missing': 'The page {id} does not exist.',
+      'trash-ids-exhausted': 'The trash has no free name for page {id} at this time. Try deleting it again.',
+      'page-exists': 'The page {id} already exists, so it cannot be restored with the same ID.',
+    },
+  }
+
+  /** 只有宿主用的句子：找不到工作区、内联警告、给模型的结果文字和兜底标题。 */
+  const PAGES_HOST_TEXT = {
+    zh: {
+      'no-workspace': '找不到会话的工作区目录，不能发布。',
+      'default-title': '页面',
+      'result': '已发布页面「{title}」第 {n} 版（页面 id {id}）。用户可以在右侧栏的「页面」标签和侧边栏的「页面」里查看。',
+      'result-warnings': '但有 {count} 处资源没有内联，页面在离线沙箱里可能显示不全：',
+      'result-more': '（还有 {count} 条没有列出。）',
+      'warn-read-failed': '资源 {path} 读取失败（{reason}），页面在沙箱里可能加载不了它。',
+      'warn-css-import': '样式里的 @import（{url}）不支持，没有内联；页面在沙箱里可能加载不了它。',
+      'warn-css-escape': '样式里的 {url} 有 %2f、%5c、%00 这类编码（解码后是路径分隔符或 NUL），没有内联；页面在沙箱里加载不了它。',
+      'warn-css-not-image': '样式里的 {url} 不是相对路径的图片，没有内联；页面在沙箱里可能加载不了它。',
+      'noun-script': '脚本',
+      'noun-style': '样式表',
+      'noun-image': '图片',
+      'warn-root': '{url} 使用站点根路径，无法内联。请改用相对路径。',
+      'warn-query': '{noun} {url} 的地址带 ? 或 #，没有内联；页面在沙箱里可能加载不了它。',
+      'warn-escape': '{noun} {url} 有 %2f、%5c、%00 这类编码（解码后是路径分隔符或 NUL），没有内联；页面在沙箱里加载不了它。',
+      'warn-outside': '{noun} {url} 在 HTML 所在目录之外，没有内联；页面在沙箱里加载不了它。',
+      'warn-image-type': '图片 {url} 的类型不在内联范围（png、jpg、gif、svg、webp、ico），没有内联；页面在沙箱里显示不了它。',
+      'warn-base-href': '页面里有 <base href>，相对路径不按 HTML 所在目录解析，这一版没有内联任何资源；页面在沙箱里可能加载不了它们。',
+      'warn-module': '模块脚本 {url}：里面 import 的相对文件不会被内联；页面在沙箱里可能加载不了它们。',
+      'warn-style-attribute': '元素的行内样式里的 {url} 没有内联；页面在沙箱里可能加载不了它。',
+      'warn-srcset': 'srcset 里的图片（{url}）没有内联；页面在沙箱里可能显示不了它们。',
+      'warn-source': 'source 元素的 src（{url}）没有内联；页面在沙箱里可能加载不了它。',
+      'warn-poster': 'poster 封面图（{url}）没有内联；页面在沙箱里可能显示不了它。',
+    },
+    en: {
+      'no-workspace': 'The workspace folder of the session was not found, so the page cannot be published.',
+      'default-title': 'Page',
+      'result': 'Published page “{title}”, version {n} (page ID {id}). The user can view it in the Pages tab of the right sidebar and under Pages in the sidebar.',
+      'result-warnings': 'Assets not inlined: {count}. The page may be incomplete in the offline sandbox:',
+      'result-more': '({count} more not listed.)',
+      'warn-read-failed': 'Could not read the asset {path} ({reason}). The page may not be able to load it in the sandbox.',
+      'warn-css-import': '@import ({url}) in a style is not supported and was not inlined. The page may not be able to load it in the sandbox.',
+      'warn-css-escape': '{url} in a style contains %2f, %5c or %00 (a path separator or NUL once decoded) and was not inlined. The page cannot load it in the sandbox.',
+      'warn-css-not-image': '{url} in a style is not an image with a relative path and was not inlined. The page may not be able to load it in the sandbox.',
+      'noun-script': 'Script',
+      'noun-style': 'Stylesheet',
+      'noun-image': 'Image',
+      'warn-root': 'Cannot inline {url} because it starts at the site root. Use a relative path.',
+      'warn-query': '{noun} {url} has ? or # in its address and was not inlined. The page may not be able to load it in the sandbox.',
+      'warn-escape': '{noun} {url} contains %2f, %5c or %00 (a path separator or NUL once decoded) and was not inlined. The page cannot load it in the sandbox.',
+      'warn-outside': '{noun} {url} is outside the folder of the HTML file and was not inlined. The page cannot load it in the sandbox.',
+      'warn-image-type': 'Image {url} is not a type that can be inlined (png, jpg, gif, svg, webp, ico). The page cannot show it in the sandbox.',
+      'warn-base-href': 'The page has <base href>, so relative paths do not resolve from the folder of the HTML file. No assets were inlined in this version, and the page may not be able to load them in the sandbox.',
+      'warn-module': 'Module script {url}: relative files that it imports are not inlined. The page may not be able to load them in the sandbox.',
+      'warn-style-attribute': '{url} in an inline style attribute was not inlined. The page may not be able to load it in the sandbox.',
+      'warn-srcset': 'Images in srcset ({url}) were not inlined. The page may not be able to show them in the sandbox.',
+      'warn-source': 'The src of a source element ({url}) was not inlined. The page may not be able to load it in the sandbox.',
+      'warn-poster': 'The poster image ({url}) was not inlined. The page may not be able to show it in the sandbox.',
+    },
+  }
+
+  /**
+   * 按语言取一句话：名字以 Bytes 结尾的值是字节数，换算好了插进去掉后缀的占位符。
+   * @param {'zh' | 'en'} locale 语言。
+   * @param {string} key PAGES_ERRORS 或宿主句子的键。
+   * @param {object} [params] 占位符的值。
+   * @returns {string} 句子。
+   */
+  function pagesCopyText(locale, key, params = {}) {
+    const template = PAGES_ERRORS[locale][key] ?? PAGES_HOST_TEXT[locale][key]
+    const bytesText = locale === 'en' ? n => `${n} B` : undefined
+    const values = Object.fromEntries(Object.entries(params).map(([name, value]) => (name.endsWith('Bytes')
+      ? [name.slice(0, -'Bytes'.length), formatBytes(value, bytesText)] : [name, value])))
+    return template.replace(/\{(\w+)\}/g, (_, name) => String(values[name]))
+  }
+
+  /** 网页发布的错误：code 供路由选 HTTP 状态、供测试断言；message 给模型看；key 和 params 按语言取字。 */
+  class PagesError extends Error {
+    /**
+     * @param {string} code 错误种类，如 'not-found'、'outside-workspace'、'asset-too-large'。
+     * @param {string | object} [message] 给模型看的原因；不是字符串时它就是 details，原因按键取词典里的中文。
+     * @param {{size?: number, key?: string, params?: object}} [details] 超限时文件的字节数；词典键（缺省同 code）
+     *   和插进那句话的值，名字以 Bytes 结尾的是字节数。
+     */
+    constructor(code, message, details = {}) {
+      const fromCopy = typeof message !== 'string'
+      if (fromCopy) details = message ?? {}
+      const key = details.key ?? code
+      super(fromCopy ? pagesCopyText('zh', key, details.params) : message)
+      this.name = 'PagesError'
+      this.code = code
+      this.size = details.size
+      this.key = key
+      this.params = details.params
+      /** message 取自词典时为 true，可以换成另一种语言。 */
+      this.fromCopy = fromCopy
+    }
+  }
+
+  const PAGES_KIB = 1024
+  const PAGES_MIB = 1024 * 1024
+
+  /**
+   * 字节数的写法：不到 1 KB 写字节，不到 1 MiB 写 KB，再大写 MiB（如「182 KB」「6.2 MiB」）。
+   * 宿主与客户端共用同一份实现。
+   * @param {number} bytes 字节数。
+   * @param {(n: number) => string} [bytesText] 不到 1 KB 时的写法；网页端按界面语言传。
+   * @returns {string} 例如「182 KB」「6.2 MiB」「4 MiB」。
+   */
+  function formatBytes(bytes, bytesText = n => `${n} 字节`) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '0 KB'
+    if (bytes < PAGES_KIB) return bytesText(bytes)
+    if (bytes < PAGES_MIB) return `${Math.round(bytes / PAGES_KIB)} KB`
+    const mib = bytes / PAGES_MIB
+    return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`
+  }
+
+  // ---- lib/pages-csp.js ----
+  /**
+   * 网页发布（dsh-workbench/pages）的 CSP：内联后的页面要在沙箱 iframe 里安全地展示，发布时
+   * 叠上自己的 CSP meta（default-src 'none'，只放行几个 CDN），再插一小段脚本把被拦的地址
+   * postMessage 给父窗口，客户端在预览上方出提示条。
+   *
+   * 页面自己的 CSP meta 不动：多个 meta 时 CSP 逐条叠加、都满足才放行，用户页面想拦得更严
+   * 随它去；想拦得更松拦不过我们这条。
+   * 本模块不 import 任何 @deepseek-ai 包。
+   */
+
+  /** 我们的 CSP：默认全拒，脚本和样式放行内联加三个 CDN，样式另加 Google Fonts 的 css，
+   * 字体放行 data: 和 Google Fonts 的字体文件，图片放行 data: 和 blob:；网络请求和表单全拒。 */
+  const PAGES_CSP = [
+    "default-src 'none'",
+    "script-src 'unsafe-inline' cdnjs.cloudflare.com cdn.jsdelivr.net unpkg.com",
+    "style-src 'unsafe-inline' cdnjs.cloudflare.com cdn.jsdelivr.net unpkg.com fonts.googleapis.com",
+    'font-src data: fonts.gstatic.com',
+    'img-src data: blob:',
+    "connect-src 'none'",
+    "form-action 'none'",
+  ].join('; ')
+
+  /** 拦截上报脚本的正文：页面加载时（它在 head 最前，肯定先于页面脚本）挂监听，把被拦的
+   * 地址发给父窗口。脚本是固定的，不拼用户内容。 */
+  const CSP_REPORT_SCRIPT = [
+    '(function(){',
+    'var q=function(e){',
+    // 事件的属性叫 blockedURI（大写 URI）；只报网络地址：eval、inline 这类不是「访问的地址」，提示条会写成「页面试图访问 eval」。
+    'try{var u=e.blockedURI||"";',
+    // 一个地址只报一次：同一个地址被反复请求时不刷屏。
+    'if(/^(https?|wss?):/i.test(u)&&!q.k[u]){q.k[u]=1;parent.postMessage({type:"dwb-csp",blocked:u},"*");}}catch(r){}};',
+    'q.k={};',
+    'document.addEventListener("securitypolicyviolation",q,true);',
+    '})();',
+  ].join('')
+
+  /**
+   * 组装完整的 CSP meta 标签。
+   * @returns {string} `<meta http-equiv="Content-Security-Policy" content="…">`，content 转义。
+   */
+  function cspMetaTag() {
+    const content = PAGES_CSP.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
+    return `<meta http-equiv="Content-Security-Policy" content="${content}">`
+  }
+
+  /** 上报脚本的 `<script>…<\/script>` 整体。 */
+  function cspReportScriptTag() {
+    return `<script>${CSP_REPORT_SCRIPT}</script>`
+  }
+
+  /**
+   * 把 CSP meta 和拦截上报脚本插进 HTML 的最开头：至多一个首 BOM、HTML 空白、完整注释和 doctype 之后，用我们自己的
+   * `<head>…</head>` 包起来。不去找页面里的 `<head>`：注释、脚本字符串、属性值里的 "<head>"
+   * 会把 meta 带进注释里，页面在 `<head>` 之前的脚本也会先于 CSP 运行。页面自己随后的
+   * `<head>` 标签被解析器忽略，它的 meta、link、title、style、script 照常归进我们的 head。
+   * 第一个 meta 声明 UTF-8（读 HTML 时就是按 UTF-8 解码的）。
+   * @param {string} html 内联后的 HTML。
+   * @returns {string} 加固后的 HTML。
+   */
+  function applyPageHardening(html) {
+    const inject = `<head><meta charset="utf-8">${cspMetaTag()}${cspReportScriptTag()}</head>`
+    return insertPagePrelude(html, inject)
+  }
+
+  /** Preserve the leading HTML whitespace/comments and distinguish the document type. */
+  function pageProlog(html) {
+    return /^\uFEFF?((?:[\t\n\f\r ]|<!--(?:>|->|[\s\S]*?--!?>))*)(<!doctype[^>]*>)?(?:[\t\n\f\r ]|<!--(?:>|->|[\s\S]*?--!?>))*/i.exec(html)
+  }
+
+  /** Insert trusted headers at the document boundary, including in previously stored HTML. */
+  function insertPagePrelude(html, prelude) {
+    const at = pageProlog(html)[0].length
+    return html.slice(0, at) + prelude + html.slice(at)
+  }
+
+  /** Only the reporter at the exact position written by the publisher belongs to us. */
+  function withoutPageReporter(html) {
+    const head = '<head><meta charset="utf-8">' + cspMetaTag()
+    const at = pageProlog(html)[0].length
+    const tag = cspReportScriptTag()
+    if (!html.startsWith(head + tag + '</head>', at)) return html
+    const reporter = at + head.length
+    return html.slice(0, reporter) + html.slice(reporter + tag.length)
+  }
+
+  /** Add the read-only preview policy. */
+  function passivePageHtml(html) {
+    const policy = "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+    const meta = '<meta http-equiv="x-dns-prefetch-control" content="off">' + cspMetaTag()
+      + '<meta http-equiv="Content-Security-Policy" content="' + policy + '">'
+    // The preview policy is built independently of the stored publishing header. Only a
+    // well-formed HTML doctype can precede it; author comments and all other bytes follow.
+    const page = withoutPageReporter(html).replace(/^\uFEFF/, '')
+    const [, before, declaration = ''] = pageProlog(page)
+    const doctype = /^<!doctype[\t\n\f\r ]+html(?:[\t\n\f\r ]+(?:PUBLIC|SYSTEM)[\t\n\f\r ]+(?:"[^"<>]*"|'[^'<>]*')(?:[\t\n\f\r ]+(?:"[^"<>]*"|'[^'<>]*'))?)?[\t\n\f\r ]*>$/i.test(declaration) ? declaration : ''
+    return doctype + '<head><meta charset="utf-8">' + meta + '</head>' + before + page.slice(before.length + doctype.length)
+  }
+
+  // ---- lib/pages-scripts.js ----
+  /**
+   * 发布的页面在预览里运行不运行自己的脚本。
+   *
+   * 预览框是 `sandbox` 的 Blob iframe，叠了 lib/pages-csp.js 的 CSP：页面自己发的 fetch、表单、外部图片都拦得住，
+   * 拦不住的是页面让预览框自己跳到别的网址、把页面里的内容放进网址带走。
+   * 所以预览默认不给 `allow-scripts`；页面带脚本时预览上方出「运行脚本」，用户点过的那一版记在这台电脑的浏览器存储里。
+   * 只记这一版：模型能往用户信过的页面发新版本，新版本要重新点。
+   *
+   * scripts/build-client.mjs 把本模块拼进 lib/client.js，和别的模块共用一个作用域，顶层名字都带 pagesScripts / PAGES_SCRIPTS。
+   */
+
+  /** 浏览器存储里记「点过运行脚本的版本」的键。 */
+  const PAGES_SCRIPTS_STORAGE = 'dsh-workbench.pages.scriptsAllowed'
+
+  /** 最多记的版本数；超出时丢掉最早点的。 */
+  const PAGES_SCRIPTS_LIMIT = 500
+
+  /**
+   * 页面里有没有能自己动起来的内容：脚本、事件属性、`javascript:` 地址、自动刷新跳转、`srcdoc` 内嵌页。
+   * 先做保守文本检查，在浏览器中还要检查惰性模板的解析结果，宁可多报：多报只是多出一条「运行脚本」。
+   * 发布时叠进页面开头的上报脚本（`cspReportScriptTag()`）是我们自己的，先去掉。
+   * @param {string} html 发布后的页面 HTML。
+   * @returns {boolean} 有这类内容时为 true。
+   */
+  function pagesActiveContent(html) {
+    const own = withoutPageReporter(html)
+    if (/<script[\s/>]/i.test(own) || /[\s"'/]on[a-z]+\s*=/i.test(own) || /[\s"'/]srcdoc\s*=/i.test(own)) return true
+    const decoded = pagesScriptsDecode(own)
+    if (/<(?:base|embed|object|iframe|animate|set|animatetransform|animatemotion)[\s/>]/i.test(own)
+      || /[\s"'/](?:ping|formaction)\s*=/i.test(own)
+      || /<link\b[^>]*\b(?:dns-prefetch|preconnect|prefetch|prerender|modulepreload)\b/i.test(decoded)) return true
+    return pagesScriptsParsedActive(own) || /<meta\b[^>]*refresh/i.test(decoded) || /(?:java|vb)script:/i.test(decoded.replace(/[\u0000- ]+/g, ''))
+  }
+
+  // Template contents stay detached. Read the names and values produced by the browser,
+  // including nested template fragments and foreign namespaces; never mount the inspected nodes.
+  function pagesScriptsParsedActive(html) {
+    const doc = globalThis.document
+    if (doc === undefined) return false // Non-rendering hosts use the conservative source checks above.
+    if (typeof doc?.createTreeWalker !== 'function') return true
+    try {
+      const template = doc.createElement('template')
+      template.innerHTML = html
+      const roots = [template.content]
+      while (roots.length) {
+        const tree = doc.createTreeWalker(roots.pop(), 1 /* SHOW_ELEMENT */)
+        for (let node = tree.nextNode(); node; node = tree.nextNode()) {
+          const tag = node.localName.toLowerCase()
+          if (tag === 'template' && node.content) roots.push(node.content)
+          if (['script', 'base', 'embed', 'object', 'iframe', 'animate', 'set', 'animatetransform', 'animatemotion'].includes(tag)) return true
+          if (tag === 'link' && [...node.relList].some(rel => /^(?:dns-prefetch|preconnect|prefetch|prerender|modulepreload)$/i.test(rel))) return true
+          if (tag === 'meta' && node.hasAttribute('http-equiv')) {
+            const header = node.getAttribute('http-equiv').trim().toLowerCase()
+            if (!['content-type', 'content-security-policy', 'default-style'].includes(header)
+              && !(header === 'x-dns-prefetch-control' && node.getAttribute('content')?.trim().toLowerCase() === 'off')) return true
+          }
+          for (const attr of node.attributes) {
+            const name = attr.localName.toLowerCase()
+            if (name.startsWith('on') || ['srcdoc', 'ping', 'formaction'].includes(name)) return true
+            if (['href', 'src', 'action', 'data'].includes(name)
+              && /^(?:java|vb)script:/i.test(attr.value.replace(/[\u0000- ]+/g, ''))) return true
+          }
+        }
+      }
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  /**
+   * 把数字字符引用和几个能拼进地址的命名引用换成字符，`&#106;avascript:`、`java&Tab;script&colon;` 这类写法也查得出来。
+   * 解析器认不带分号的数字引用，这里也认。
+   * @param {string} text 页面文本。
+   * @returns {string} 换过的文本，只用来查找。
+   */
+  function pagesScriptsDecode(text) {
+    const named = { colon: ':', tab: '\t', newline: '\n' }
+    return text
+      .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => pagesScriptsChar(Number.parseInt(hex, 16)))
+      .replace(/&#(\d+);?/g, (_, dec) => pagesScriptsChar(Number.parseInt(dec, 10)))
+      .replace(/&(colon|tab|newline);/gi, (_, name) => named[name.toLowerCase()])
+  }
+
+  /**
+   * 码点换成字符；超出范围的引用换成空串（解析器换成替换字符，同样拼不出关键字）。
+   * @param {number} code 码点。
+   * @returns {string} 字符。
+   */
+  function pagesScriptsChar(code) {
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
+  }
+
+  /**
+   * 一版的键：`页面 id@版本号`。页面 id 不含分隔符，版本号是正的安全整数。
+   * @param {string} pageId 页面 id。
+   * @param {number} version 版本号。
+   * @returns {string} 键。
+   */
+  function pagesScriptsKey(pageId, version) {
+    return `${pageId}@${version}`
+  }
+
+  function pagesScriptsValidKey(key) {
+    const match = typeof key === 'string' && /^[a-z0-9][a-z0-9-]{0,63}@([1-9]\d{0,15})$/.exec(key)
+    return !!match && Number.isSafeInteger(Number(match[1]))
+  }
+
+  /**
+   * 读点过「运行脚本」的版本。存储不能用或内容坏了时当作一版都没点过。
+   * @param {() => Storage} [storage] 拿浏览器存储的函数（测试注入）。
+   * @returns {string[]} 键的列表，最早点的在前，最多 `PAGES_SCRIPTS_LIMIT` 个。
+   */
+  function readPagesScriptsAllowed(storage = () => globalThis.localStorage) {
+    let list
+    try {
+      list = JSON.parse(storage().getItem(PAGES_SCRIPTS_STORAGE))
+    } catch {
+      return [] // 存储不能用（隐私窗口、被禁用）或内容不是 JSON：当作一版都没点过，预览照样不运行脚本。
+    }
+    if (!Array.isArray(list) || !list.every(pagesScriptsValidKey) || new Set(list).size !== list.length) return []
+    return list.slice(-PAGES_SCRIPTS_LIMIT)
+  }
+
+  /**
+   * 这一版点过「运行脚本」没有。
+   * @param {string} pageId 页面 id。
+   * @param {number} version 版本号。
+   * @param {() => Storage} [storage] 拿浏览器存储的函数（测试注入）。
+   * @returns {boolean} 点过时为 true。
+   */
+  function pagesScriptsAllowed(pageId, version, storage) {
+    return readPagesScriptsAllowed(storage).includes(pagesScriptsKey(pageId, version))
+  }
+
+  /**
+   * 记下这一版运行脚本：挪到列表最后，超出上限时丢掉最早的。
+   * @param {string} pageId 页面 id。
+   * @param {number} version 版本号。
+   * @param {() => Storage} [storage] 拿浏览器存储的函数（测试注入）。
+   * @returns {boolean} 记进存储时为 true；存不进去时为 false，调用方只在这次打开里运行。
+   */
+  function allowPagesScripts(pageId, version, storage = () => globalThis.localStorage) {
+    const key = pagesScriptsKey(pageId, version)
+    if (!pagesScriptsValidKey(key)) return false
+    const next = [...readPagesScriptsAllowed(storage).filter(item => item !== key), key].slice(-PAGES_SCRIPTS_LIMIT)
+    try {
+      storage().setItem(PAGES_SCRIPTS_STORAGE, JSON.stringify(next))
+    } catch {
+      return false // 存储不能用或满了：调用方在内存里记着，这次打开照样运行。
+    }
+    return true
+  }
+
+  /**
+   * 预览框的 sandbox：页面带脚本、而且这一版点过「运行脚本」才给 `allow-scripts`。
+   * 不带脚本的页面也不给：带不带脚本只决定出不出「运行脚本」，不决定预览框能做什么。
+   * @param {boolean} active 页面带脚本（`pagesActiveContent`）。
+   * @param {boolean} allowed 这一版点过「运行脚本」。
+   * @returns {'' | 'allow-scripts'} iframe 的 sandbox 属性值。
+   */
+  function pagesPreviewSandbox(active, allowed) {
+    return active && allowed ? 'allow-scripts' : ''
+  }
+
+  /**
+   * 放进预览框的页面：不运行脚本时去掉发布时叠进去的上报脚本。它反正不会运行，留着只会让浏览器在控制台报「脚本被沙箱拦下」。
+   * @param {string} html 发布后的页面 HTML。
+   * @param {'' | 'allow-scripts'} sandbox 预览框的 sandbox（`pagesPreviewSandbox`）。
+   * @returns {string} 放进 Blob 的 HTML。
+   */
+  function pagesPreviewHtml(html, sandbox) {
+    return sandbox === '' ? passivePageHtml(html) : html
+  }
+
+  // ---- src/client/pages.js ----
+  /**
+   * 网页发布的网页部分：右侧栏的「页面」标签、侧边栏的「页面」整页、
+   * 对话里 publish_page 的工具行、文件预览里的「发布为页面」。页面放在
+   * `<iframe sandbox>` 里用 Blob 地址加载（和 DSH 不同源，碰不到登录和接口）。页面里的脚本默认不运行：
+   * 带脚本的页面上方出「运行脚本」，点过的那一版才给 `allow-scripts`（见 lib/pages-scripts.js）；
+   * 内容从 GET api/dsh-workbench.pages.html 拿，内联时叠的 CSP 把被拦的地址 postMessage
+   * 给父窗口（dwb-csp），预览上方出提示条。
+   *
+   * 地址把页面和版本放在里面：`dsh-resource://wbpages/page/<页面 id>/<版本号>`，刷新后标签还在
+   * （DSH 刷新后不保留标签的 params）。面板页里 openResource 会抛错（DSH 的行为），预览组件
+   * 两处复用，操作都在各自页面里做。
+   *
+   * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：
+   * 模块之间共用同一个作用域，所以本模块的顶层名字都带 Pages/PAGES 标记，不能和别的模块重名。
+   */
+
+  /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。remote.desktopFiles 的 open
+   * 做「显示文件位置」（0.2.2-rc.1 的 ui-open-in-app 同款）。 */
+  const PAGES_INJECT = ['sidebarRight', 'resources', 'layout', 'uiWorkspace', 'remote', 'remote.desktopFiles', 'sessions']
+
+  /** 和工具共用的报错句子（lib/pages-error.js），词条键是 pages.err.<键>。 */
+  const pagesErrorEntries = locale => Object.fromEntries(Object.entries(PAGES_ERRORS[locale]).map(([key, text]) => [`pages.err.${key}`, text]))
+
+  /** 本功能的中文界面文字；键以 `pages.` 开头，词照 DESIGN.md 和 dsh-terms 查过的 DSH 叫法。 */
+  const PAGES_ZH = {
+    'pages.panel': '页面',
+    'pages.tab.fallback': '页面',
+    'pages.tab.loading': '正在加载…',
+    'pages.tab.warnings': '资源警告（显示 {shown} 条，共 {count} 条）',
+    'pages.tab.readFailed': '无法加载此版本，请重试。',
+    'pages.tab.missing': '此页面已被删除或文件已损坏',
+    'pages.tab.copy': '复制 HTML',
+    'pages.tab.copied': '已复制',
+    'pages.tab.copyFailed': '无法复制 HTML，请重试',
+    'pages.tab.reveal': '显示文件位置',
+    'pages.tab.revealFailed': '无法显示文件位置，请重试',
+    'pages.tab.delete': '删除',
+    'pages.tab.undoBar': '已删除页面「{title}」（{n} 个版本）。',
+    'pages.tab.undo': '撤销',
+    'pages.tab.undoFailed': '撤销失败，请重试',
+    'pages.tab.blocked': '已拦截页面对 {blocked} 的访问。页面仅能从 cdnjs、jsDelivr、unpkg 和 Google Fonts 加载内容。',
+    'pages.tab.blockedClose': '关闭',
+    'pages.tab.scripts': '此页面包含脚本或自动运行的内容，默认不运行。运行后，页面可跳转到其他网址，并带走页面中的内容。已允许运行的版本在本机记录；新版本需重新允许。',
+    'pages.tab.runScripts': '运行脚本',
+    'pages.version': '第 {n} 版',
+    'pages.versionOption': '第 {n} 版 · {time}',
+    'pages.inline': '已内联 {scripts} 个脚本、{styles} 个样式表、{images} 张图片',
+    'pages.row.title': '网页发布',
+    'pages.row.failed': '发布失败：{reason}',
+    'pages.row.open': '打开',
+    'pages.panel.search': '搜索页面',
+    'pages.panel.emptyTitle': '还没有发布过页面',
+    'pages.panel.emptyBody': '由模型调用 publish_page 发布，或在文件预览中点击「发布为页面」。',
+    'pages.panel.loadFailed': '加载失败',
+    'pages.panel.retry': '重试',
+    'pages.panel.versions': '第 {n} 版',
+    'pages.publish': '发布为页面',
+    'pages.publishing': '发布中…',
+    'pages.publishFailed': '发布失败：{reason}',
+    'pages.networkError': '网络错误，请重试',
+    'pages.time.now': '刚刚',
+    'pages.time.yesterday': '昨天',
+    'pages.time.date': '{month} 月 {day} 日',
+    'pages.time.dateYear': '{year} 年 {month} 月 {day} 日',
+    'pages.bytes': '{n} 字节',
+    'pages.err.invalid-page': '页面 id 不合法。',
+    'pages.err.trash-missing': '回收目录中不存在页面 {id}。',
+    'pages.err.bad-json': '请求体不是 JSON。',
+    'pages.err.bad-body': '请求体不是 JSON 对象。',
+    'pages.err.unknown-param': '未知参数：{name}。',
+    'pages.err.invalid-session': '会话 ID 不合法。',
+    'pages.err.invalid-path': 'path 必须是工作区中的相对路径。',
+    'pages.err.session-not-found': '会话 {sessionId} 不存在。',
+    'pages.err.failed': '处理请求时出错，请重试。',
+    ...pagesErrorEntries('zh'),
+  }
+
+  /** 本功能的英文界面文字，键和 PAGES_ZH 一一对应。 */
+  const PAGES_EN = {
+    'pages.panel': 'Pages',
+    'pages.tab.fallback': 'Page',
+    'pages.tab.loading': 'Loading…',
+    'pages.tab.warnings': 'Resource warnings ({shown} of {count})',
+    'pages.tab.readFailed': 'Unable to load this version. Try again.',
+    'pages.tab.missing': 'This page was deleted or its files are damaged',
+    'pages.tab.copy': 'Copy HTML',
+    'pages.tab.copied': 'Copied',
+    'pages.tab.copyFailed': 'Could not copy the HTML. Try again',
+    'pages.tab.reveal': 'Show file location',
+    'pages.tab.revealFailed': 'Could not show the file location. Try again',
+    'pages.tab.delete': 'Delete',
+    'pages.tab.undoBar': 'Deleted page “{title}” ({n} versions).',
+    'pages.tab.undo': 'Undo',
+    'pages.tab.undoFailed': 'Undo failed. Try again',
+    'pages.tab.blocked': "Blocked the page's request to {blocked}. Pages can load content only from cdnjs, jsDelivr, unpkg and Google Fonts.",
+    'pages.tab.blockedClose': 'Close',
+    'pages.tab.scripts': 'This page has scripts or other content that runs on its own, which does not run by default. Once it runs, the page can go to another site and take its content with it. The version you run is remembered on this device; a new version asks again.',
+    'pages.tab.runScripts': 'Run scripts',
+    'pages.version': 'Version {n}',
+    'pages.versionOption': 'Version {n} · {time}',
+    'pages.inline': 'inlined {scripts} scripts, {styles} stylesheets, {images} images',
+    'pages.row.title': 'Publish page',
+    'pages.row.failed': 'Publish failed: {reason}',
+    'pages.row.open': 'Open',
+    'pages.panel.search': 'Search pages',
+    'pages.panel.emptyTitle': 'No pages published yet',
+    'pages.panel.emptyBody': 'Publish with the publish_page tool, or click “Publish as page” in a file preview.',
+    'pages.panel.loadFailed': 'Failed to load',
+    'pages.panel.retry': 'Retry',
+    'pages.panel.versions': 'Version {n}',
+    'pages.publish': 'Publish as page',
+    'pages.publishing': 'Publishing…',
+    'pages.publishFailed': 'Publish failed: {reason}',
+    'pages.networkError': 'Network error. Try again',
+    'pages.time.now': 'Just now',
+    'pages.time.yesterday': 'Yesterday',
+    'pages.time.date': '{monthName} {day}',
+    'pages.time.dateYear': '{monthName} {day}, {year}',
+    'pages.bytes': '{n} B',
+    'pages.err.invalid-page': 'The page ID is not valid.',
+    'pages.err.trash-missing': 'The page {id} is not in the trash.',
+    'pages.err.bad-json': 'The request body is not JSON.',
+    'pages.err.bad-body': 'The request body is not a JSON object.',
+    'pages.err.unknown-param': 'Unknown parameter: {name}.',
+    'pages.err.invalid-session': 'The session ID is not valid.',
+    'pages.err.invalid-path': 'path must be a relative path in the workspace.',
+    'pages.err.session-not-found': 'The session {sessionId} does not exist.',
+    'pages.err.failed': 'Could not process the request. Try again.',
+    ...pagesErrorEntries('en'),
+  }
+
+  /** 资源协议，也是标签类型的 kind。 */
+  const PAGES_PROTOCOL = 'wbpages'
+
+  /** 右侧栏标签类型的 id（全局唯一，也是 `sidebar.right.pane.tab` 的 key）。 */
+  const PAGES_TAB_ID = 'dsh-workbench/pages'
+
+  /** 标签地址前缀。 */
+  const PAGES_ADDRESS_PREFIX = 'dsh-resource://wbpages/page/'
+
+  /** 侧边栏面板的 id（panellist 的 id 和 main 的 key）。 */
+  const PAGES_PANEL_ID = 'dsh-workbench-pages'
+
+  /**
+   * 某个页面某一版的标签地址。
+   * @param {string} pageId 页面 id。
+   * @param {number} version 版本号。
+   * @returns {string} 标签地址。
+   */
+  function pagesAddress(pageId, version) {
+    return `${PAGES_ADDRESS_PREFIX}${encodeURIComponent(pageId)}/${version}`
+  }
+
+  /**
+   * 从标签地址取页面 id 和版本号。
+   * @param {unknown} value 可能是标签地址的值。
+   * @returns {{ pageId: string, version: number } | undefined} 页面和版本；不是本功能的地址或编码有误时 undefined。
+   */
+  function parsePagesAddress(value) {
+    if (typeof value !== 'string' || !value.startsWith(PAGES_ADDRESS_PREFIX)) return undefined
+    const rest = value.slice(PAGES_ADDRESS_PREFIX.length).split('?')[0]
+    const slash = rest.lastIndexOf('/')
+    if (slash <= 0 || slash === rest.length - 1) return undefined
+    const n = rest.slice(slash + 1)
+    if (!/^\d+$/.test(n) || Number(n) < 1) return undefined
+    try {
+      const pageId = decodeURIComponent(rest.slice(0, slash))
+      if (pageId === '') return undefined
+      return { pageId, version: Number(n) }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 文件预览里的「发布为页面」要不要出现：只在会话工作区里的 .html/.htm 文件上出现。
+   * 纯函数（浏览器里没有 node:path，自己算）。
+   * @param {string | undefined} absolutePath 文件的绝对路径（document.actions 条目拿到的）。
+   * @param {string | undefined} cwd 会话的工作区根（会话列表条目的 cwd）。
+   * @returns {string | undefined} 工作区里的相对路径（posix 写法）；不该出现时 undefined。
+   */
+  function pagesShouldOfferPublish(absolutePath, cwd) {
+    if (typeof absolutePath !== 'string' || absolutePath === '' || typeof cwd !== 'string' || cwd === '') return undefined
+    const path = absolutePath.replace(/\\/g, '/')
+    const root = cwd.replace(/\\/g, '/')
+    // 两种都要是绝对路径（posix 或 Windows 盘符，照 DSH 的 isAbsoluteWorkspacePath）
+    const isAbsolute = (value) => value.startsWith('/') || /^[a-z]:\//i.test(value)
+    if (!isAbsolute(path) || !isAbsolute(root)) return undefined
+    if (!path.toLowerCase().endsWith('.html') && !path.toLowerCase().endsWith('.htm')) return undefined
+    // 盘符根和 / 也能做工作区根；Windows 路径不分大小写
+    const rest = workbenchPathBelow(cwd, absolutePath)
+    if (rest === undefined) return undefined
+    // 剩下的段照路径解析折起来：`.` 丢掉，`..` 弹一段；折出工作区根就不到这个文件了
+    const out = []
+    for (const part of rest) {
+      if (part === '' || part === '.') continue
+      if (part === '..') {
+        if (out.length === 0) return undefined
+        out.pop()
+        continue
+      }
+      out.push(part)
+    }
+    if (out.length === 0) return undefined
+    return out.join('/')
+  }
+
+  /** 没有界面词典时（单测直接调纯函数）用中文词典取字。 */
+  const pagesZhText = (key, params = {}) => PAGES_ZH[key].replace(/\{(\w+)\}/g, (_, name) => String(params[name]))
+
+  /**
+   * 字节数的写法（复用宿主端 lib/pages-error.js 的 formatBytes）。
+   * @param {number} bytes 字节数。
+   * @param {Function} [t] 界面词典。
+   * @returns {string} 例如「182 KB」。
+   */
+  function pagesFormatBytes(bytes, t = pagesT) {
+    const say = t ?? pagesZhText
+    return formatBytes(bytes, n => say('pages.bytes', { n }))
+  }
+
+  /**
+   * 宿主拒绝时显示的一句话：认得它的词典键就按界面语言取字，不认得的原样显示它给的说明。
+   * @param {Function} t 界面词典。
+   * @param {{key?: string, params?: object, message?: string}} body 路由的回答。
+   * @returns {string} 显示的文字；什么都没给时是空串。
+   */
+  function pagesErrorText(t, { key, params = {}, message }) {
+    if (typeof key === 'string' && Object.hasOwn(PAGES_ZH, `pages.err.${key}`)) {
+      // 名字以 Bytes 结尾的是字节数：换算好了再插进去。
+      const values = Object.entries(params).map(([name, value]) => (name.endsWith('Bytes')
+        ? [name.slice(0, -'Bytes'.length), pagesFormatBytes(value, t)] : [name, value]))
+      return t(`pages.err.${key}`, Object.fromEntries(values))
+    }
+    return typeof message === 'string' ? message.trim() : ''
+  }
+
+  /**
+   * 相对时间的写法：不到一分钟「刚刚」，今天 HH:mm，昨天写「昨天」，今年「M 月 D 日」，更早带年份；跟着界面语言。
+   * @param {number} ts 时间戳（毫秒）。
+   * @param {number} now 当前时间（毫秒，测试注入）。
+   * @param {Function} [t] 界面词典。
+   * @returns {string} 时间文字。
+   */
+  function pagesFormatTime(ts, now = Date.now(), t = pagesT) {
+    const say = t ?? pagesZhText
+    const date = new Date(ts)
+    const current = new Date(now)
+    const minutes = Math.floor((now - ts) / 60000)
+    if (minutes < 1) return say('pages.time.now')
+    const sameDay = date.toDateString() === current.toDateString()
+    if (sameDay) return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+    const yesterday = new Date(now - 24 * 60 * 60 * 1000)
+    if (date.toDateString() === yesterday.toDateString()) return say('pages.time.yesterday')
+    const parts = {
+      year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate(),
+      monthName: new Intl.DateTimeFormat('en-US', { month: 'short' }).format(date),
+    }
+    return say(date.getFullYear() === current.getFullYear() ? 'pages.time.date' : 'pages.time.dateYear', parts)
+  }
+
+  /**
+   * 面板列表按标题过滤（不分大小写；空串不过滤）。
+   * @param {{ id: string, title?: string, corrupt?: boolean }[]} pages 页面列表。
+   * @param {string} query 搜索词。
+   * @returns {object[]} 过滤后的列表。
+   */
+  function pagesFilterPages(pages, query) {
+    const needle = typeof query === 'string' && query.trim() !== '' ? query.trim().toLowerCase() : ''
+    if (needle === '') return pages
+    return pages.filter(page => typeof page.title === 'string' && page.title.toLowerCase().includes(needle))
+  }
+
+  /**
+   * 一个页面 meta 的最新版本（列表条目「第 N 版 · 大小 · 时间」用）。
+   * @param {{ versions?: { n: number }[] }} page 页面条目。
+   * @returns {object | undefined} 最新版本。
+   */
+  function pagesLatestVersion(page) {
+    const versions = Array.isArray(page?.versions) ? page.versions : []
+    return versions[versions.length - 1]
+  }
+
+  /**
+   * 这一版在磁盘上的文件路径（「显示文件位置」用；宿主在 list 的结果里给出目录）。
+   * @param {string | undefined} dir 页面目录（list 结果里的 dir）。
+   * @param {number} version 版本号。
+   * @returns {string | undefined} v<N>.html 的绝对路径；没有目录时 undefined。
+   */
+  function pagesVersionFile(dir, version) {
+    return typeof dir === 'string' && dir !== '' ? `${dir.replace(/\/+$/, '')}/v${version}.html` : undefined
+  }
+
+  /** 提示条最多记几条被拦的地址、每条最长多少个字符。 */
+  const PAGES_BLOCKED_MAX = 20
+  const PAGES_BLOCKED_MAX_LENGTH = 300
+
+  /**
+   * 收进一条被拦的地址：没见过的添在后面，见过的不重复。
+   * @param {string[]} known 已知的被拦地址。
+   * @param {string} blocked 新的被拦地址。
+   * @returns {string[]} 新列表（known 没变时返回原引用）。
+   */
+  function pagesMergeBlocked(known, blocked) {
+    // 消息来自页面（沙箱里的脚本能直接 postMessage）：只收字符串，最多 20 条、每条最长 300 个字符，
+    // 不然一个页面发几万条不同的字符串就能卡住宿主界面。
+    if (typeof blocked !== 'string' || blocked === '' || known.length >= PAGES_BLOCKED_MAX) return known
+    const clipped = blocked.slice(0, PAGES_BLOCKED_MAX_LENGTH)
+    if (known.includes(clipped)) return known
+    return [...known, clipped]
+  }
+
+  /**
+   * 工具行的版本资源计数。旧消息缺失整组计数时不展示。
+   * @param {{ scripts?: number, styles?: number, images?: number } | undefined} assets 版本的 assets 计数。
+   * @returns {{ any: boolean, scripts: number, styles: number, images: number }} 参数。
+   */
+  function pagesInlineParams(assets) {
+    const scripts = assets?.scripts ?? 0
+    const styles = assets?.styles ?? 0
+    const images = assets?.images ?? 0
+    return { any: scripts + styles + images > 0, scripts, styles, images }
+  }
+
+  /** 入口上下文里的 DSH 客户端上下文和词典，applyPages 时记下。 */
+  let pagesCtx
+  let pagesT
+
+  /** 页面列表的客户端读取器（标签、面板和工具行共用；applyPages 时建）。 */
+  let pagesStore
+
+  /**
+   * 建页面列表的读取器：load 读 GET api/dsh-workbench.pages.list；失败保留上一份并记 error。
+   * @returns {{ load: () => Promise<void>, get: () => { status: 'loading' | 'ready' | 'error', pages: object[] }, subscribe: (listener: () => void) => () => void }} 读取器。
+   */
+  function createPagesClientStore() {
+    let state = { status: 'loading', pages: [] }
+    const listeners = new Set()
+    const changed = () => { for (const listener of listeners) listener() }
+    let revision = 0
+    const load = async () => {
+      const mine = ++revision
+      let next
+      try {
+        const response = await fetch('api/dsh-workbench.pages.list', { credentials: 'same-origin' })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const body = await response.json()
+        if (!Array.isArray(body?.pages) || body.pages.some(page => typeof page?.id !== 'string' || !page.id.trim())) {
+          throw new Error('invalid page list')
+        }
+        next = { status: 'ready', pages: body.pages }
+      } catch {
+        // 读失败保留上一份和 error 标记；面板写「加载失败」带重试。
+        if (mine === revision && state.status !== 'ready') {
+          state = { status: 'error', pages: [] }
+          changed()
+        }
+        return
+      }
+      if (mine !== revision) return
+      state = next
+      changed()
+    }
+    return {
+      load,
+      get: () => state,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    }
+  }
+
+  /** 发布接口和工具行都需要可用于打开页面的标识与正整数版本号。 */
+  function pagesCanOpenPublished(page) {
+    return typeof page?.id === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(page.id)
+      && Number.isSafeInteger(page.n) && page.n > 0
+  }
+
+  /** POST pages 的某个动作。只有明确的成功答复才能切换界面，失败始终带有说明。 */
+  async function pagesPost(name, body) {
+    const t = pagesT
+    let response, parsed
+    try {
+      response = await fetch(`api/dsh-workbench.pages.${name}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      parsed = await response.json()
+    } catch {
+      // 断线、截断和网关返回的 HTML 都走同一个失败分支。
+    }
+    const object = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+    if (response?.ok && object && parsed.ok === true && (name !== 'publish' || pagesCanOpenPublished(parsed.page))) return parsed
+    const message = object ? pagesErrorText(t, parsed) : ''
+    if (message) return { ok: false, message }
+    return { ok: false, message: response && !response.ok ? `HTTP ${response.status}` : t('pages.networkError') }
+  }
+
+  /**
+   * 在右侧栏打开一个页面的标签。在面板页里 openResource 会抛错（DSH 的行为），调用前先回对话。
+   * @param {string} pageId 页面 id。
+   * @param {number} version 版本号。
+   * @param {string[]} [warnings] 手动发布的资源警告，随本次导航传给预览。
+   */
+  function pagesOpen(pageId, version, warnings) {
+    try {
+      pagesCtx.layout.selectPanel(null)
+    } catch {
+      // 不在面板里时也照走：openResource 自己会聚焦或新开标签。
+    }
+    const params = warnings?.length ? { warnings: warnings.slice(0, PUBLISH_WARNINGS_SHOWN), count: warnings.length } : undefined
+    pagesCtx.sidebarRight.openResource(pagesAddress(pageId, version), { params })
+  }
+
+  /** 等信号中止。 */
+  function pagesWaitForAbort(signal) {
+    if (signal.aborted) return Promise.resolve()
+    return new Promise(resolve => { signal.addEventListener('abort', () => resolve(), { once: true }) })
+  }
+
+  /**
+   * 页面预览：上面一排（版本下拉、复制 HTML、显示文件位置、删除），下面 iframe 和提示条；
+   * 删除时通知父组件保留当前页，避免共享列表刷新时卸载撤销条。
+   * @param {{ page: object, version: number, onDeleted: Function, onRemoved: Function, onRestored: Function, warningInfo?: object }} props 预览属性。
+   * @returns {unknown} React 节点。
+   */
+  function PagesPreview({ page, version, onDeleted, onRestored, onRemoved, warningInfo }) {
+    const [selected, setSelected] = useState(version)
+    const [blobUrl, setBlobUrl] = useState(undefined)
+    const [loadFailed, setLoadFailed] = useState(false)
+    const [attempt, setAttempt] = useState(0)
+    const [blocked, setBlocked] = useState([])
+    const [blockedClosed, setBlockedClosed] = useState(false)
+    // 这一版带不带脚本、点过「运行脚本」没有；拉到 HTML 之前都是 false，预览框不运行脚本。
+    const [scripts, setScripts] = useState({ active: false, allowed: false })
+    const [copied, setCopied] = useState(false)
+    const [actionError, setActionError] = useState(undefined)
+    const [deleted, setDeleted] = useState(false)
+    // 离开已删除的页面时刷新共享列表。
+    const deletedRef = useRef(false)
+    const mounted = useRef(true)
+    useEffect(() => {
+      mounted.current = true
+      return () => {
+        mounted.current = false
+        if (deletedRef.current) onDeleted?.()
+      }
+    }, [])
+    const frameRef = useRef(null)
+    const urlRef = useRef(undefined)
+    // 等「运行脚本」时这一版的完整 HTML：点了就用它重新建预览地址；点过、换版本或卸载时清掉。
+    const htmlRef = useRef('')
+
+    useEffect(() => {
+      setSelected(version)
+    }, [version, page.id])
+
+    // 拉这一版的 HTML，建 Blob 地址；换版本和卸载时 revoke。上一版的拦截提示、「知道了」和操作报错不带到这一版。
+    useEffect(() => {
+      if (deleted) return
+      let revoked = false
+      setLoadFailed(false)
+      setBlocked([])
+      setBlockedClosed(false)
+      setActionError(undefined)
+      setScripts({ active: false, allowed: false })
+      ;(async () => {
+        try {
+          const response = await fetch(`api/dsh-workbench.pages.html?page=${encodeURIComponent(page.id)}&v=${selected}`, { credentials: 'same-origin' })
+          if (revoked) return
+          if (response.status === 404) {
+            setLoadFailed('missing')
+            return
+          }
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          const html = await response.text()
+          // 已经换了版本或卸载：不再查脚本、不建地址。
+          if (revoked) return
+          const active = pagesActiveContent(html)
+          const allowed = pagesScriptsAllowed(page.id, selected)
+          const url = URL.createObjectURL(new Blob([pagesPreviewHtml(html, pagesPreviewSandbox(active, allowed))], { type: 'text/html;charset=utf-8' }))
+          htmlRef.current = active && !allowed ? html : ''
+          urlRef.current = url
+          setScripts({ active, allowed })
+          setBlobUrl(url)
+        } catch {
+          if (!revoked) setLoadFailed('error')
+        }
+      })()
+      return () => {
+        revoked = true
+        if (urlRef.current !== undefined) URL.revokeObjectURL(urlRef.current)
+        urlRef.current = undefined
+        htmlRef.current = ''
+        setBlobUrl(undefined)
+      }
+    }, [page.id, selected, attempt, deleted])
+
+    // 沙箱里叠的 CSP 把被拦的地址 postMessage 出来；只认自己 iframe 发的。换版本时 urlRef 先清空、再换成新地址，
+    // 预览框换上新地址之前旧页面发来的上报不算；预览框按地址重建（key），旧页面的窗口跟着旧元素作废。
+    useEffect(() => {
+      const onMessage = (event) => {
+        if (event.source !== frameRef.current?.contentWindow || frameRef.current?.src !== urlRef.current) return
+        if (event.data?.type !== 'dwb-csp' || typeof event.data.blocked !== 'string') return
+        setBlocked(current => pagesMergeBlocked(current, event.data.blocked))
+      }
+      window.addEventListener('message', onMessage)
+      return () => { window.removeEventListener('message', onMessage) }
+    }, [])
+
+    const revealPath = pagesVersionFile(page.dir, selected)
+    const sandbox = pagesPreviewSandbox(scripts.active, scripts.allowed)
+
+    /**
+     * 「运行脚本」：记下这一版，换成完整的页面（不运行脚本时去掉了上报脚本）建新地址，预览框按新的 sandbox 重建。
+     * 存不进浏览器存储时只在这次打开里运行。
+     */
+    const runScripts = () => {
+      allowPagesScripts(page.id, selected)
+      const url = URL.createObjectURL(new Blob([htmlRef.current], { type: 'text/html;charset=utf-8' }))
+      htmlRef.current = ''
+      if (urlRef.current !== undefined) URL.revokeObjectURL(urlRef.current)
+      urlRef.current = url
+      setScripts(current => ({ ...current, allowed: true }))
+      setBlobUrl(url)
+    }
+
+    /** 3 秒后收起「已复制」。 */
+    const copyHtml = async () => {
+      setActionError(undefined)
+      try {
+        const response = await fetch(`api/dsh-workbench.pages.html?page=${encodeURIComponent(page.id)}&v=${selected}`, { credentials: 'same-origin' })
+        if (!response.ok) throw new Error('http')
+        const ok = await ui.writeClipboard(await response.text())
+        if (!ok) throw new Error('clipboard')
+        setCopied(true)
+        setTimeout(() => { setCopied(false) }, 3000)
+      } catch {
+        setActionError(pagesT('pages.tab.copyFailed'))
+      }
+    }
+
+    const reveal = async () => {
+      setActionError(undefined)
+      if (revealPath === undefined) {
+        setActionError(pagesT('pages.tab.revealFailed'))
+        return
+      }
+      try {
+        const result = await pagesCtx.remote.desktopFiles.open({ path: revealPath, action: 'reveal' })
+        if (result?.ok !== true) throw new Error('reveal')
+      } catch {
+        setActionError(pagesT('pages.tab.revealFailed'))
+      }
+    }
+
+    const remove = async () => {
+      setActionError(undefined)
+      const result = await pagesPost('delete', { page: page.id })
+      if (!mounted.current) {
+        if (result.ok) onDeleted?.()
+        return
+      }
+      if (!result.ok) {
+        setActionError(result.message)
+        return
+      }
+      deletedRef.current = true
+      onRemoved?.(page)
+      setDeleted(true)
+    }
+
+    const undo = async () => {
+      setActionError(undefined)
+      const result = await pagesPost('restore', { page: page.id })
+      if (!mounted.current) {
+        if (result.ok) onRestored?.()
+        return
+      }
+      if (!result.ok) {
+        setActionError(pagesT('pages.tab.undoFailed'))
+        return
+      }
+      deletedRef.current = false
+      setDeleted(false)
+      setBlocked([])
+      setBlockedClosed(false)
+      onRestored?.()
+    }
+
+    if (deleted) {
+      // 刚删掉的页面只给撤销条；「已删除或文件损坏」是页面本来就不在时的说法。
+      return h('div', { className: 'dwb-pg-state' },
+        actionError === undefined ? null : h('div', { className: 'dwb-pg-error', role: 'alert' }, actionError),
+        h('div', { className: 'dwb-pg-undo' },
+          h('span', null, pagesT('pages.tab.undoBar', { title: page.title ?? page.id, n: page.versions?.length ?? 1 })),
+          h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: undo }, pagesT('pages.tab.undo'))))
+    }
+
+    return h('div', { className: 'dwb-pg-preview', 'data-dsh-workbench-pages': page.id, tabIndex: 0 },
+      h('div', { className: 'dwb-pg-tool' },
+        h('select', {
+          className: 'dwb-pg-version',
+          value: String(selected),
+          'aria-label': pagesT('pages.version', { n: selected }),
+          onChange: (event) => { setSelected(Number(event.target.value)) },
+        }, (page.versions ?? []).map(item => h('option', {
+          key: item.n,
+          value: String(item.n),
+        }, pagesT('pages.versionOption', { n: item.n, time: pagesFormatTime(item.createdAt) })))),
+        h('span', { className: 'dwb-pg-grow' }),
+        h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: copyHtml },
+          h(ui.IconCopyOutlineRegular, { size: 14 }),
+          copied ? pagesT('pages.tab.copied') : pagesT('pages.tab.copy')),
+        revealPath === undefined ? null : h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: reveal },
+          h(ui.IconFolderOpenOutlineRegular, { size: 14 }),
+          pagesT('pages.tab.reveal')),
+        h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: remove },
+          h(ui.IconTrashOutlineRegular, { size: 14 }),
+          pagesT('pages.tab.delete'))),
+      actionError === undefined ? null : h('div', { className: 'dwb-pg-error', role: 'alert' }, actionError),
+      selected === version && Array.isArray(warningInfo?.warnings) && warningInfo.warnings.length > 0
+        ? h('details', { className: 'dwb-pg-warnings' },
+          h('summary', null, pagesT('pages.tab.warnings', { shown: warningInfo.warnings.length, count: warningInfo.count })),
+          warningInfo.warnings.map((warning, index) => h('div', { key: index }, warning)))
+        : null,
+      blocked.length > 0 && !blockedClosed
+        ? h('div', { className: 'dwb-pg-blocked', role: 'alert' },
+          h(ui.IconWarningOutlineRegular, { size: 14 }),
+          h('span', { className: 'dwb-pg-blockedtext' }, pagesT('pages.tab.blocked', { blocked: blocked[blocked.length - 1] })),
+          h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: () => { setBlockedClosed(true) } }, pagesT('pages.tab.blockedClose')))
+        : null,
+      scripts.active && !scripts.allowed && blobUrl !== undefined && !loadFailed
+        ? h('div', { className: 'dwb-pg-scripts', role: 'status' },
+          h(ui.IconShieldOutlineRegular, { size: 14 }),
+          h('span', { className: 'dwb-pg-blockedtext' }, pagesT('pages.tab.scripts')),
+          h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: runScripts }, pagesT('pages.tab.runScripts')))
+        : null,
+      loadFailed
+        ? h('div', { className: 'dwb-pg-frame dwb-pg-frame-empty', role: 'alert' },
+          pagesT(loadFailed === 'missing' ? 'pages.tab.missing' : 'pages.tab.readFailed'),
+          loadFailed === 'error' ? h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: () => setAttempt(n => n + 1) }, pagesT('pages.panel.retry')) : null)
+        : blobUrl === undefined
+          ? h('div', { className: 'dwb-pg-frame dwb-pg-frame-empty' }, pagesT('pages.tab.loading'))
+          : h('iframe', {
+            // sandbox 只在加载时生效：点了「运行脚本」要换一个预览框重新加载。
+            key: `${blobUrl}#${sandbox}`,
+            ref: frameRef,
+            className: 'dwb-pg-frame',
+            src: blobUrl,
+            title: page.title ?? page.id,
+            sandbox,
+          }))
+  }
+
+  /**
+   * 标签内容：按地址里的页面和版本显示预览；页面不在列表里（已删除或损坏）时写明。
+   * @param {{ useTabInfo: Function }} props 标签组件属性。
+   * @returns {unknown} React 节点。
+   */
+  function PagesTabBody({ useTabInfo }) {
+    const { tab } = useTabInfo()
+    const parsed = parsePagesAddress(tab.contentId)
+    const [snapshot, setSnapshot] = useState(pagesStore?.get())
+    useEffect(() => {
+      setSnapshot(pagesStore.get())
+      return pagesStore.subscribe(() => { setSnapshot(pagesStore.get()) })
+    }, [])
+    const reload = useCallback(() => { void pagesStore.load() }, [])
+    const [removed, setRemoved] = useState()
+    const page = removed?.id === parsed?.pageId ? removed : snapshot.pages.find(item => item.id === parsed?.pageId && item.corrupt !== true)
+    const found = page?.versions?.some(item => item.n === parsed?.version) === true
+    const [checked, setChecked] = useState()
+    useEffect(() => {
+      if (!parsed || found) return
+      let live = true
+      void pagesStore.load().then(() => { if (live) setChecked(tab.contentId) })
+      return () => { live = false }
+    }, [tab.contentId, found])
+    if (!found) {
+      if (parsed && checked !== tab.contentId) return h('div', { className: 'dwb-pg-state' }, pagesT('pages.tab.loading'))
+      return h('div', { className: 'dwb-pg-state' }, pagesT('pages.tab.missing'),
+        parsed ? h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: reload }, pagesT('pages.panel.retry')) : null)
+    }
+    const version = parsed.version
+    return h('div', { className: 'dwb-pg-tab' },
+      h(PagesPreview, { key: page.id, page, version, warningInfo: tab.navigation?.params, onRemoved: setRemoved,
+        onDeleted: reload, onRestored: async () => { await pagesStore.load(); setRemoved(undefined) } }))
+  }
+
+  /** 侧边栏面板按钮的图标。 */
+  function PagesPanelIcon({ size }) {
+    return h(ui.IconGlobeOutlineRegular, { size })
+  }
+
+  /**
+   * 侧边栏「页面」整页：左边列表（搜索、最近更新在前），右边预览；空状态和读取失败各有说法。
+   * 面板页里 openResource 会抛错（DSH 的行为），操作都在页面内做。
+   * @returns {unknown} React 节点。
+   */
+  function PagesPanelPage() {
+    const [snapshot, setSnapshot] = useState(pagesStore?.get() ?? { status: 'loading', pages: [] })
+    const [query, setQuery] = useState('')
+    const [selectedId, setSelectedId] = useState(undefined)
+    const [removed, setRemoved] = useState()
+    useEffect(() => {
+      setSnapshot(pagesStore.get())
+      return pagesStore.subscribe(() => { setSnapshot(pagesStore.get()) })
+    }, [])
+    useEffect(() => {
+      void pagesStore.load()
+    }, [])
+    const pages = pagesFilterPages(snapshot.pages.filter(page => page.corrupt !== true), query)
+    const selected = removed ?? pages.find(page => page.id === selectedId) ?? pages[0]
+    return h('div', { className: 'dwb-pg-panel', 'data-dsh-workbench-pages-panel': '' },
+      h('div', { className: 'dwb-pg-list' },
+        h('div', { className: 'dwb-pg-search' },
+          h(ui.IconSearchOutlineRegular, { size: 14 }),
+          h('input', {
+            type: 'text', value: query,
+            placeholder: pagesT('pages.panel.search'), 'aria-label': pagesT('pages.panel.search'),
+            onChange: (event) => { setRemoved(undefined); setQuery(event.target.value) },
+          })),
+        snapshot.status === 'error'
+          ? h('div', { className: 'dwb-pg-empty' },
+            h('div', null, pagesT('pages.panel.loadFailed')),
+            h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: () => { void pagesStore.load() } }, pagesT('pages.panel.retry')))
+          : snapshot.status === 'loading'
+            ? h('div', { className: 'dwb-pg-empty' }, pagesT('pages.tab.loading'))
+            : pages.length === 0
+              ? h('div', { className: 'dwb-pg-empty' },
+                h('b', null, pagesT('pages.panel.emptyTitle')),
+                h('span', null, pagesT('pages.panel.emptyBody')))
+              : h('ul', { className: 'dwb-pg-items' }, pages.map(page => {
+                const latest = pagesLatestVersion(page)
+                return h('li', { key: page.id },
+                  h('button', {
+                    type: 'button', className: 'dwb-pg-item',
+                    'data-selected': selected?.id === page.id || undefined,
+                    'aria-current': selected?.id === page.id ? 'true' : undefined,
+                    onClick: () => { setRemoved(undefined); setSelectedId(page.id) },
+                  },
+                  h('span', { className: 'dwb-pg-itemtitle' }, page.title ?? page.id),
+                  h('span', { className: 'dwb-pg-itemmeta' }, [
+                    latest === undefined ? '' : pagesT('pages.panel.versions', { n: latest.n }),
+                    latest === undefined ? '' : pagesFormatBytes(latest.size ?? 0),
+                    latest === undefined ? '' : pagesFormatTime(latest.createdAt),
+                  ].filter(text => text !== '').join(' · '))))
+              }))),
+      selected === undefined
+        ? h('div', { className: 'dwb-pg-main dwb-pg-empty' }, snapshot.status === 'ready' ? pagesT('pages.panel.emptyTitle') : null)
+        : h('div', { className: 'dwb-pg-main' },
+          h(PagesPreview, {
+            key: selected.id,
+            page: selected,
+            version: pagesLatestVersion(selected)?.n ?? 1,
+            onDeleted: () => { void pagesStore.load() },
+            onRemoved: setRemoved,
+            onRestored: async () => { await pagesStore.load(); setRemoved(undefined) },
+          })))
+  }
+
+  /**
+   * 对话里的工具行：成功时一行「已发布页面「标题」第 N 版 · 大小 · 内联了什么」加「打开」，
+   * 失败整行变红写原因；展开看参数和结果原文。元数据走工具结果的 meta
+   * （presentationMeta，核实过：pipeline 把它记进 block.meta）。
+   * @param {{ phase: string, block: object, t: Function }} props 工具行属性。
+   * @returns {unknown} React 节点。
+   */
+  function PublishRow({ phase, block }) {
+    const [expanded, setExpanded] = useState(false)
+    if (phase === 'preparing' || block === undefined || !('kind' in block)) {
+      return h('div', { 'data-tool': 'publish_page', 'data-state': 'running' },
+        h(ui.DisclosureRow, {
+          title: pagesT('pages.row.title'),
+          icon: h(ui.IconGlobeOutlineRegular, { size: 14 }),
+          open: false,
+          expandable: false,
+          onToggle: () => {},
+          running: true,
+        }))
+    }
+    const meta = pagesCanOpenPublished(block.meta) ? block.meta : undefined
+    const details = (block.content ?? []).map(item => (item.type === 'text' ? item.text : JSON.stringify(item))).join('\n')
+    const args = block.call?.argsRaw ?? block.argsRaw ?? ''
+    if (block.isError) {
+      return h('div', { 'data-tool': 'publish_page', 'data-state': 'error' },
+        h(ui.DisclosureRow, {
+          title: pagesT('pages.row.title'),
+          icon: h(ui.IconWarningOutlineRegular, { size: 14 }),
+          open: expanded && details !== '',
+          expandable: details !== '',
+          expandOnRowClick: true,
+          keepContentWhenOpen: true,
+          onToggle: () => { setExpanded(value => !value) },
+          collapsedContent: toolRowSummary(pagesT('pages.row.failed', { reason: details.split('\n')[0] }), { error: true }),
+        }, h('pre', { className: 'dwb-pg-raw' }, details)))
+    }
+    const inline = pagesInlineParams(meta?.assets)
+    const summary = [
+      meta === undefined ? '' : pagesT('pages.version', { n: meta.n }),
+      meta === undefined ? '' : pagesFormatBytes(meta.size ?? 0),
+      meta?.assets ? pagesT('pages.inline', inline) : '',
+    ].filter(text => text !== '').join(' · ')
+    return h('div', { 'data-tool': 'publish_page', 'data-state': 'ok' },
+      h(ui.DisclosureRow, {
+        title: meta?.title ?? pagesT('pages.row.title'),
+        icon: h(ui.IconGlobeOutlineRegular, { size: 14 }),
+        open: expanded && (details !== '' || args !== ''),
+        expandable: details !== '' || args !== '',
+        expandOnRowClick: true,
+        keepContentWhenOpen: true,
+        onToggle: () => { setExpanded(value => !value) },
+        collapsedContent: toolRowSummary(summary, {
+          suffix: meta === undefined ? undefined : h('button', {
+            type: 'button', className: 'dwb-pg-openbtn',
+            onClick: (event) => {
+              event.stopPropagation()
+              pagesOpen(meta.id, meta.n)
+            },
+          }, pagesT('pages.row.open')),
+        }),
+      }, h('pre', { className: 'dwb-pg-raw' }, [args, details].filter(text => text !== '').join('\n\n'))))
+  }
+
+  /**
+   * 文件预览里的「发布为页面」按钮：只在会话工作区里的 .html/.htm 上出现；
+   * 点了 POST publish（走和工具同一份读文件与内联），成功后在右侧栏打开页面标签。
+   * @param {{ absolutePath?: string, sessionId?: string }} props 文件预览插槽属性（条目拿 absolutePath）。
+   * @returns {unknown} React 节点。
+   */
+  function PublishPageAction({ absolutePath, sessionId }) {
+    const [busy, setBusy] = useState(false)
+    const [error, setError] = useState(undefined)
+    const request = useRef(0)
+    useEffect(() => {
+      setBusy(false)
+      setError(undefined)
+      return () => { request.current++ }
+    }, [absolutePath, sessionId])
+    const cwd = pagesCtx.sessions.list.getSnapshot().byId[sessionId]?.cwd
+    const relative = pagesShouldOfferPublish(absolutePath, cwd)
+    if (relative === undefined) return null
+    const publish = async (event) => {
+      const ctx = pagesCtx, mine = ++request.current
+      const trigger = event?.currentTarget
+      setBusy(true)
+      setError(undefined)
+      const result = await pagesPost('publish', { sessionId, path: relative })
+      if (result.ok) void pagesStore.load()
+      if (request.current !== mine || ctx !== pagesCtx) return
+      setBusy(false)
+      if (!result.ok) {
+        setError(result.message)
+        return
+      }
+      if (ctx.sidebarRight.mounted.getSnapshot() !== sessionId || trigger?.closest?.('[aria-hidden="true"]')) return
+      pagesOpen(result.page.id, result.page.n, result.warnings)
+    }
+    return h('span', { className: 'dwb-pg-docaction' },
+      h('button', {
+        type: 'button', className: 'dwb-pg-publishbtn', disabled: busy,
+        onClick: publish,
+      }, h(ui.IconGlobeOutlineRegular, { size: 14 }), busy ? pagesT('pages.publishing') : pagesT('pages.publish')),
+      error === undefined ? null : h('span', { className: 'dwb-pg-docerror', role: 'alert' }, pagesT('pages.publishFailed', { reason: error })))
+  }
+
+  /** 本模块自己的样式。 */
+  const PAGES_CSS = `
+  .dwb-pg-tab{height:100%;min-height:0;display:flex;flex-direction:column}
+  .dwb-pg-preview{height:100%;min-height:0;display:flex;flex-direction:column}
+  .dwb-pg-tool{flex:none;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:4px;padding:6px 8px;border-bottom:.5px solid var(--dsw-alias-border-l3)}
+  .dwb-pg-version{border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;cursor:pointer;max-width:150px}
+  .dwb-pg-grow{flex:1 1 auto}
+  .dwb-pg-ghost{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
+  .dwb-pg-ghost:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+  .dwb-pg-ghost:disabled{opacity:.5;cursor:default}
+  .dwb-pg-error{flex:none;padding:5px 10px;font-size:12px;color:var(--dsw-alias-state-error-primary);border-bottom:.5px solid var(--dsw-alias-border-l3)}
+  .dwb-pg-blocked{flex:none;display:flex;align-items:center;gap:8px;margin:8px 8px 0;padding:6px 10px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
+  .dwb-pg-blocked svg{flex:none;color:var(--dsw-alias-state-warn-primary)}
+  .dwb-pg-warnings{flex:none;max-height:25%;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;padding:6px 10px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}
+  .dwb-pg-warnings summary{cursor:pointer}
+  .dwb-pg-blockedtext{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+  .dwb-pg-scripts{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:8px 8px 0;padding:6px 10px;border-radius:var(--dsw-radius-lg);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
+  .dwb-pg-scripts svg{flex:none;color:var(--dsw-alias-label-secondary)}
+  .dwb-pg-scripts .dwb-pg-blockedtext{flex:1 1 200px}
+  .dwb-pg-scripts .dwb-pg-ghost{flex:none;white-space:nowrap;border:.5px solid var(--dsw-alias-border-l2)}
+  /* 网页预览的画布：预览的是别人写的网页，网页内容默认白底，深色主题下也是白的，所以这里写死 #fff。 */
+  .dwb-pg-frame{flex:1 1 auto;min-height:0;width:100%;border:none;background:#fff}
+  body[data-ds-dark-theme] .dwb-pg-frame{background:#fff}
+  .dwb-pg-frame-empty{display:grid;place-content:center;justify-items:center;background:transparent;color:var(--dsw-alias-label-tertiary);font-size:13px}
+  .dwb-pg-state{flex:1 1 auto;display:grid;place-content:center;justify-items:center;gap:8px;padding:16px;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:13px}
+  .dwb-pg-undo{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--dsw-alias-label-tertiary)}
+  .dwb-pg-linkbtn{border:none;background:transparent;color:var(--dsw-alias-link);font-size:12px;cursor:pointer;padding:0}
+  .dwb-pg-linkbtn:hover{text-decoration:underline}
+  .dwb-pg-panel{height:100%;min-height:0;display:grid;grid-template-columns:minmax(240px,340px) minmax(0,1fr)}
+  /* 列表与版本选择放不下时，工具栏随预览移到列表下方。 */
+  @media (max-width:640px){
+    .dwb-pg-panel:has(.dwb-pg-tool){grid-template-columns:minmax(0,1fr);grid-template-rows:fit-content(35%) minmax(0,1fr)}
+    .dwb-pg-list{min-height:0}
+  }
+  .dwb-pg-list{min-width:0;display:flex;flex-direction:column;border-right:.5px solid var(--dsw-alias-border-l3)}
+  .dwb-pg-search{flex:none;display:flex;align-items:center;gap:6px;margin:10px 10px 6px;padding:4px 8px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-tertiary)}
+  .dwb-pg-search input{flex:1 1 auto;min-width:0;border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;outline:none}
+  .dwb-pg-search input::placeholder{color:var(--dsw-alias-label-dimmed)}
+  .dwb-pg-items{flex:1 1 auto;min-height:0;overflow-y:auto;margin:0;padding:4px 6px 10px;list-style:none}
+  .dwb-pg-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:8px 10px;border:none;border-radius:var(--dsw-radius-md);background:transparent;text-align:left;cursor:pointer}
+  .dwb-pg-item:hover{background:var(--dsw-alias-interactive-bg-hover)}
+  .dwb-pg-item[data-selected]{background:var(--dsw-alias-interactive-bg-active)}
+  .dwb-pg-itemtitle{font-size:13px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dwb-pg-itemmeta{font-size:12px;color:var(--dsw-alias-label-tertiary)}
+  .dwb-pg-empty{flex:1 1 auto;display:grid;place-content:center;justify-items:center;gap:6px;padding:24px;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:13px}
+  .dwb-pg-empty>b{font-size:14px;font-weight:500;color:var(--dsw-alias-label-secondary)}
+  .dwb-pg-main{min-width:0;min-height:0;display:flex;flex-direction:column}
+  .dwb-pg-openbtn{flex:none;display:inline-flex;align-items:center;height:24px;padding:0 10px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;box-shadow:inset 0 0 0 .5px var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);font-size:12px;cursor:pointer}
+  .dwb-pg-openbtn:hover{background:var(--dsw-alias-interactive-bg-hover)}
+  .dwb-pg-raw{margin:0;padding:8px 12px;font:var(--dsw-font-markdown-code-block,12px ui-monospace,monospace);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary);max-height:280px;overflow-y:auto}
+  .dwb-pg-docaction{display:inline-flex;align-items:center;gap:8px}
+  .dwb-pg-publishbtn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;cursor:pointer}
+  .dwb-pg-publishbtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+  .dwb-pg-publishbtn:disabled{opacity:.5;cursor:default}
+  .dwb-pg-docerror{font-size:12px;color:var(--dsw-alias-state-error-primary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  `
+
+  /**
+   * 挂载本功能的界面（插件页里这一行开着时调用）。
+   * @param {{ctx: object, store: object, t: Function}} app 入口上下文。
+   * @returns {() => void} 撤销函数：这一行关掉时调用，撤掉本功能注册的全部界面。
+   */
+  function applyPages(app) {
+    const { ctx } = app
+    pagesCtx = ctx
+    pagesT = app.t
+    pagesStore = pagesStore ?? createPagesClientStore()
+    const disposers = [mountModuleStyle('dsh-workbench-pages', PAGES_CSS)]
+    const keep = (dispose) => { disposers.push(dispose) }
+
+    keep(ctx.effect(() => ctx.resources.register({
+      protocol: PAGES_PROTOCOL,
+      // 页面不需要 retain 会话：资源给一帧 { address }，标签按地址自己拉内容。
+      async *open(address, { signal }) {
+        if (parsePagesAddress(address) === undefined) throw new Error(`dsh-workbench/pages: 地址不对 ${address}`)
+        if (signal.aborted) return
+        yield { ok: true, value: { address } }
+        await pagesWaitForAbort(signal)
+      },
+    }), '@miint-sunny/dsh-workbench/pages: resources'))
+
+    keep(ctx.effect(() => ctx.sidebarRightTabs.register({
+      id: PAGES_TAB_ID,
+      kind: PAGES_PROTOCOL,
+      patterns: [PAGES_ADDRESS_PREFIX + '**'],
+      priority: 'extension',
+      multiple: true,
+      keepMounted: true,
+      canOpen: (address) => parsePagesAddress(address) !== undefined,
+      title: (address) => {
+        const parsed = parsePagesAddress(address)
+        const entry = parsed === undefined ? undefined : pagesStore.get().pages.find(page => page.id === parsed.pageId)
+        return entry?.title ?? pagesT('pages.tab.fallback')
+      },
+    }), '@miint-sunny/dsh-workbench/pages: tab type'))
+
+    keep(ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+      name: 'sidebar.right.pane.tab',
+      key: PAGES_TAB_ID,
+      locale: PACKAGE_NAME,
+    }, PagesTabBody)), '@miint-sunny/dsh-workbench/pages: tab body'))
+
+    keep(ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+      name: 'sidebar.panellist',
+      id: PAGES_PANEL_ID,
+      order: 21,
+      locale: PACKAGE_NAME,
+      label: () => pagesT('pages.panel'),
+    }, PagesPanelIcon)), '@miint-sunny/dsh-workbench/pages: panel button'))
+
+    keep(ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
+      name: 'main',
+      key: PAGES_PANEL_ID,
+      locale: PACKAGE_NAME,
+    }, PagesPanelPage)), '@miint-sunny/dsh-workbench/pages: panel page'))
+
+    keep(ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+      name: 'tool.call.toolview',
+      key: 'publish_page',
+      locale: PACKAGE_NAME,
+    }, PublishRow)), '@miint-sunny/dsh-workbench/pages: tool row'))
+
+    keep(ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document.actions', () => ctx.slots.register({
+      name: 'sidebar.right.tab.document.actions',
+      id: 'dsh-workbench-pages',
+      locale: PACKAGE_NAME,
+    }, PublishPageAction)), '@miint-sunny/dsh-workbench/pages: document action'))
+
+    void pagesStore.load()
+
+    return () => {
+      for (const dispose of disposers.splice(0).reverse()) dispose()
+      pagesCtx = undefined
+      pagesT = undefined
+    }
+  }
+
+  defineFeature('pages', { inject: PAGES_INJECT, zh: PAGES_ZH, en: PAGES_EN, mount: applyPages })
+
   // ---- src/client/browser-viewport-model.js ----
   /**
    * 浏览器视口尺寸（dsh-workbench/browser-viewport）的纯逻辑：尺寸预设、横竖对调、自定义的范围检查、
@@ -5608,7 +5731,7 @@ window.__ModuleLoader__.load({
    * 尺寸的状态：`{ preset: 'auto' }`，或 `{ preset: 'phone' | 'tablet' | 'desktop' | 'custom', width, height }`。
    * 固定尺寸里的 width、height 就是网页看到的视口（已经按方向对调过）。
    *
-   * 缩放用 `transform: scale()`，不用 webview 的 `setZoomFactor`（2026-11-17 在 Electron 44 上实测，见 feat#161 的结果）：
+   * 缩放用 `transform: scale()`，不用 webview 的 `setZoomFactor`：
    * 两种做法点击、滚轮、键盘焦点都对，但 setZoomFactor 会改设备像素比、视口会差 1 像素、系数有 0.25 的下限、
    * 换域名后要重设；transform 对 iframe 和 webview 是同一套，网页视口精确等于设定值。
    */
@@ -5831,9 +5954,9 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 样式。颜色和圆角都用 DSH 的变量；面板的层级和 DSH 自己的菜单一样（1100）。面板盖在任意网页上，所以背景不透明（样稿的 raised，
-   * 即 --dsw-alias-bg-layer-2），不用 DSH 菜单那种磨砂半透明：背后是浅色网页时，半透明会让整块发灰、次要文字看不清。按钮的尺寸、颜色照官方 `.tool`（28 像素、圆角 sm），同时借用官方按钮的类名，
-   * 这里的 `:where()` 只是借不到类名时的后备；状态行照样稿：12 像素、次要色、底边一条细线。
+   * 样式。颜色和圆角都用 DSH 的变量；面板的层级和 DSH 自己的菜单一样（1100）。面板盖在任意网页上，所以背景不透明
+   * （--dsw-alias-bg-layer-2），不用 DSH 菜单那种磨砂半透明：背后是浅色网页时，半透明会让整块发灰、次要文字看不清。按钮的尺寸、颜色照官方 `.tool`（28 像素、圆角 sm），同时借用官方按钮的类名，
+   * 这里的 `:where()` 只是借不到类名时的后备；状态行：12 像素、次要色、底边一条细线。
    */
   const BROWSER_VIEWPORT_CSS = `
   [data-dwb-bv=host],[data-dwb-bv=status]{display:contents}
@@ -6209,10 +6332,10 @@ window.__ModuleLoader__.load({
     const heightInput = useRef(null)
     const focusInput = useRef(false)
     const fixed = state.preset !== 'auto'
-    const orientation = browserViewportOrientation(state)
     const labelId = React.useId()
     const [customOpen, setCustomOpen] = useState(state.preset === 'custom')
     const [draft, setDraft] = useState(() => ({ width: String(fixed ? state.width : 1280), height: String(fixed ? state.height : 800) }))
+    const orientation = browserViewportOrientation(customOpen ? browserViewportCustom(draft.width, draft.height).state : state)
     const [errors, setErrors] = useState({})
     const [place, setPlace] = useState(() => browserViewportPlaceNow(anchor))
 
@@ -6274,11 +6397,13 @@ window.__ModuleLoader__.load({
       if (customOpen && focusInput.current) widthInput.current?.focus?.()
       focusInput.current = false
     }, [customOpen])
-    // 自定义尺寸被横竖对调等改了：输入框跟着，错误提示清掉。
-    useEffect(() => {
-      if (state.preset === 'custom') setDraft({ width: String(state.width), height: String(state.height) })
-      setErrors({})
-    }, [state])
+    const orient = kind => {
+      if (!customOpen) return onOrient(kind)
+      if (orientation !== undefined && kind !== orientation) {
+        setDraft({ width: draft.height, height: draft.width })
+        setErrors({})
+      }
+    }
 
     const submit = () => {
       const failed = onApply(draft.width, draft.height)
@@ -6297,6 +6422,7 @@ window.__ModuleLoader__.load({
         onClick: () => {
           if (item.id === 'custom') {
             focusInput.current = !customOpen
+            if (!customOpen && fixed) setDraft({ width: String(state.width), height: String(state.height) })
             setCustomOpen(true)
           } else {
             onPick(item.id)
@@ -6334,7 +6460,7 @@ window.__ModuleLoader__.load({
     h('div', { className: 'dwb-bv-seg', role: 'radiogroup', 'aria-labelledby': labelId, 'aria-disabled': orientation === undefined ? true : undefined },
       ['portrait', 'landscape'].map(kind => h('button', {
         key: kind, type: 'button', role: 'radio', 'aria-checked': orientation === kind, 'data-on': (orientation ?? 'portrait') === kind ? '' : undefined,
-        disabled: orientation === undefined, onClick: () => { onOrient(kind) },
+        disabled: orientation === undefined, onClick: () => { orient(kind) },
       }, t(`browserViewport.${kind}`)))))
   }
 
@@ -6465,6 +6591,8 @@ window.__ModuleLoader__.load({
     }
   }
 
+  defineFeature('browser-viewport', { inject: BROWSER_VIEWPORT_INJECT, zh: BROWSER_VIEWPORT_ZH, en: BROWSER_VIEWPORT_EN, mount: applyBrowserViewport })
+
   // ---- src/client/main.js ----
   /**
    * 客户端入口：读功能清单，按开着的行挂各功能的界面。插件页的行开关经 HMR 即时生效
@@ -6473,29 +6601,20 @@ window.__ModuleLoader__.load({
    * 焦点（focus、visibilitychange）、插件管理的变更事件（plugin-manager/changed）。
    */
 
-  /** 客户端要用的 DSH 服务：共用的这几个，加上各功能自己要的服务，去重。 */
+  /** 客户端要用的 DSH 服务：共用的这几个，加上各功能登记的（defineFeature），去重。 */
   const INJECT = [...new Set([
     'slots', 'locale', 'remote', 'sessions', 'uiSession',
     'remote.agentPresets', 'remote.models', 'remote.desktopFiles', 'uiSession.sessionStatus', 'sidebarRightTabs',
-    ...PLAN_INJECT, ...PAGES_INJECT, ...REVIEW_PANEL_INJECT, ...BROWSER_VIEWPORT_INJECT, 
+    ...FEATURE_INJECT,
   ])]
-
-  /** 各功能行的界面挂载（都返回撤销函数）。app 在 applyClient 里建好后再被调用。 */
-  const FEATURE_UI = {
-    review: (app) => applyReview(app),
-    plan: (app) => applyPlan(app),
-    pages: (app) => applyPages(app),
-    'browser-viewport': (app) => applyBrowserViewport(app),
-  }
 
   /**
    * 客户端入口。
    * @param {object} ctx 客户端上下文。
    */
   function applyClient(ctx) {
-    const t = registerClientCopy(ctx, 'dsh-review-desk', {
-      zh: { ...zh, ...PLAN_ZH, ...PAGES_ZH, ...REVIEW_PANEL_ZH, ...BROWSER_VIEWPORT_ZH,  },
-      en: { ...en, ...PLAN_EN, ...PAGES_EN, ...REVIEW_PANEL_EN, ...BROWSER_VIEWPORT_EN,  },
+    const t = registerClientCopy(ctx, PACKAGE_NAME, {
+      zh: { ...SHARED_ZH, ...FEATURE_COPY.zh }, en: { ...SHARED_EN, ...FEATURE_COPY.en },
     }, 'dsh-workbench: dictionaries')
     mountStyle(ctx)
     const store = createFeatureStore()

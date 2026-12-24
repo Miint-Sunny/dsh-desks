@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtemp,rename,rm,symlink} from 'node:fs/promises'
+import {mkdtemp,rename,rm,symlink,readFile,writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {mcpServer,groupMcpTool,mcpDenyNames,McpCounters,parseMcpConfig} from '../lib/mcp-state.js'
@@ -11,6 +11,15 @@ import {loadToolDiscoveryRow,loadUpstreamTools,ptcSdkFixtures,upstreamToolsSkipR
 const config=parseMcpConfig()
 const server=(id,name,url='https://example.invalid/mcp')=>mcpServer({entryId:id,moduleName:'@deepseek-ai/dsh-mcp-client',enabled:true,fiberPhase:'active'},{serverName:name,transport:'streamable-http',url})
 async function root(t){const dir=await mkdtemp(join(tmpdir(),'dwb-mcp-'));t.after(()=>rm(dir,{recursive:true,force:true}));return dir}
+
+function singlePreset(id) {
+  const key = {}
+  return {
+    presetForSession: () => id,
+    composedPreset: () => id ?? undefined,
+    async acquireScope() { return { key, async [Symbol.asyncDispose]() {} } },
+  }
+}
 
 // 同一会话在不同的真实目录间切换。捕获工具时和 rc.4 一样，先读登记表，再触发 pre-step。
 async function movingSession(t, on = () => () => {}) {
@@ -29,7 +38,7 @@ async function movingSession(t, on = () => () => {}) {
   const ctx = {
     workingDirectory: { get: () => cwd },
     agents: { list: () => [agent] },
-    agentPresets: { presetForSession: () => 'standard' },
+    agentPresets: singlePreset('standard'),
     pluginInventory: { list: async () => ({ entries: [] }) },
     tools: { getAll(scope) {
       return [one, two].filter(name => scope !== agent || ![...masks].some(mask => mask.includes(name))).map(name => ({ name }))
@@ -173,6 +182,7 @@ async function mcpRowHost(t,{presetRows,agents,defaultPreset='standard',failures
  const preparedAgents=agents.map(({id,preset,composedPreset=preset??undefined})=>{
   const masks=new Set(),providers=new Set(),agent={id,session:{id,header:{cwd:dir,agentPreset:preset??null}},ctx:null}
   agent.ctx={currentPreset:composedPreset,masks,providers,modules:[],
+   get presetKey(){return presetKeys.get(this.currentPreset??defaultPreset)},
    effect(register){const cleanup=register();agentCleanups.push(cleanup);return cleanup},
    on(name,listener){const values=agentListeners.get(agent)??[];values.push({name,listener});agentListeners.set(agent,values);return()=>values.splice(values.findIndex(row=>row.listener===listener),1)},
    tools:{
@@ -254,8 +264,74 @@ async function mcpRowHost(t,{presetRows,agents,defaultPreset='standard',failures
  apply(ctx)
  await scopeStarted
  if(!withDiscovery)for(const listener of listeners.get('agent/created')??[])for(const agent of preparedAgents)listener({agent})
- return{ctx,scope,routes,agents:preparedAgents,leases,async onTools(){for(const listener of listeners.get('tools/change')??[])await listener()},async sessionEvent(agent,type){for(const listener of listeners.get('session/event')??[])await listener(agent.session,{type,data:{agentPreset:agent.session.header.agentPreset}})}}
+ return{ctx,scope,routes,agents:preparedAgents,leases,onTools(){return Promise.all((listeners.get('tools/change')??[]).map(listener=>listener()))},async sessionEvent(agent,type){for(const listener of listeners.get('session/event')??[])await listener(agent.session,{type,data:{agentPreset:agent.session.header.agentPreset}})}}
 }
+test('同批工具变化只刷新一次所有会话，组装 PTC 提示期间的变化合并到下一次刷新', async t => {
+  const host = await mcpRowHost(t, {
+    presetRows: { ptc: [], standard: [] }, ptcSdk: '',
+    agents: [{ id: 'P', preset: 'ptc' }, { id: 'S', preset: 'standard' }],
+  })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  let assemblies = 0, name = 'mcp__docs__first'
+  host.ctx.systemPrompt.assemble = async () => {
+    const text = 'interface ToolArgsMap {\n  ' + name + ': unknown;\n}'
+    if (++assemblies === 1) {
+      entered.resolve()
+      await release.promise
+    }
+    return { sections: [{ name: 'tools:sdk', text }] }
+  }
+  host.leases.acquired.length = 0
+  const initial = [host.onTools(), host.onTools(), host.onTools()]
+  await entered.promise
+  name = 'mcp__docs__last'
+  const trailing = [host.onTools(), host.onTools()]
+  release.resolve()
+  await Promise.all([...initial, ...trailing])
+  assert.deepEqual(host.leases.acquired, ['ptc', 'standard', 'ptc', 'standard'])
+  assert.equal(host.leases.active, 0)
+  assert.equal(assemblies, 2)
+  const page = await host.routes.get('/api/dsh-workbench.mcp.state').fetch(
+    new Request('http://localhost/api/dsh-workbench.mcp.state?sessionId=P'))
+  const { tools } = await page.json()
+  assert.equal(tools.find(tool => tool.name === name)?.restrictable, true)
+  assert.ok(!tools.some(tool => tool.name === 'mcp__docs__first'))
+})
+
+for (const kind of ['tool', 'server']) {
+  test(`MCP ${kind} 隐藏的工具断线再注册，工具变更监听者始终看不到它`, async t => {
+    const x = 'mcp__docs__read', ambiguous = 'mcp__docs__other__read'
+    const names = [x, ambiguous]
+    const host = await mcpRowHost(t, { presetRows: { standard: names }, agents: [{ id: 'S', preset: 'standard' }] })
+    const [agent] = host.agents
+    const read = async () => (await host.routes.get('/api/dsh-workbench.mcp.state').fetch(
+      new Request('http://localhost/api/dsh-workbench.mcp.state?sessionId=S'))).json()
+    const page = await read()
+    const serverKey = page.servers.find(s => s.serverName === 'docs').key
+    const target = kind === 'server' ? { kind, key: serverKey } : { kind, name: x, serverKey }
+    const change = (revision, hidden) => host.routes.get('/api/dsh-workbench.mcp.change').fetch(
+      new Request('http://localhost/api/dsh-workbench.mcp.change', {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-workbench-mcp': page.token },
+        body: JSON.stringify({ revision, sessionId: 'S', scope: 'session', hidden, target }),
+      }))
+    assert.equal((await change(page.revision, true)).status, 200)
+    const visible = () => host.ctx.tools.getAll(agent).map(tool => tool.name)
+    const seen = []
+    const unsubscribe = host.ctx.on('tools/change', () => seen.push(visible()))
+    names.shift()
+    await host.onTools()
+    const offline = await read()
+    assert.ok(!offline.tools.some(tool => tool.name === x))
+    names.unshift(x)
+    await host.onTools()
+    unsubscribe()
+    assert.ok(seen.length >= 2)
+    assert.ok(seen.every(list => !list.includes(x) && list.includes(ambiguous)), JSON.stringify(seen))
+    assert.equal((await change(offline.revision, false)).status, 200)
+    assert.ok(visible().includes(x))
+  })
+}
+
 test('MCP 公开字段不读取 headers/env/args；HTTP 仅显示 origin，不返回加载诊断原文',()=>{
  const raw={serverName:'qa',transport:'streamable-http',url:['https://person:password','example.invalid/mcp?key=private'].join('@'),get headers(){throw Error('credentials read')},get env(){throw Error('credentials read')},get args(){throw Error('arguments read')}}
  const value=mcpServer({entryId:'one',moduleName:'@deepseek-ai/dsh-mcp-client',enabled:true,fiberPhase:'failed',diagnostic:'password=private'},raw)
@@ -286,6 +362,25 @@ test('可见性状态原子保存、重开恢复、修订冲突和退役规则',
  await store.retire([s.key]);assert.equal((await store.read()).rules[0].retired,true)
 })
 
+for (const field of ['hidden', 'shown']) {
+  test(`MCP ${field} 写入超限保留原规则和修订，读到超限记录仍报状态无效`, async t => {
+    const file = join(await root(t), 'rules.json'), limits = parseMcpConfig({ maxRules: 1, maxTools: 1 })
+    const store = createMcpVisibilityStore(file, limits), s = server('a', 'alpha')
+    const rule = { scope: 'session', scopeKey: 'S', serverKey: s.key, entryId: s.entryId, serverName: s.serverName,
+      all: field === 'shown', hidden: [], shown: [] }
+    const x = 'mcp__alpha__read', y = 'mcp__alpha__write'
+    const first = await store.change(0, { ...rule, [field]: [x] })
+    const both = { ...rule, [field]: [x, y] }
+    await assert.rejects(store.change(first.revision, both), { code: 'state-limit' })
+    assert.deepEqual(await createMcpVisibilityStore(file, limits).read(), first)
+    const replaced = await store.change(first.revision, { ...rule, [field]: [y] })
+    assert.deepEqual(replaced.rules[0][field], [y])
+    const removed = await store.remove(replaced.revision, replaced.rules[0].id)
+    await createMcpVisibilityStore(file, config).change(removed.revision, both)
+    await assert.rejects(store.read(), { code: 'invalid-state' })
+  })
+}
+
 test('分隔符两侧的单下划线也可能形成同名工具，不能归给较短服务器名',()=>{
  const shorter=server('one','alpha_'),longer=server('two','alpha__')
  assert.equal(groupMcpTool('mcp__alpha____read',[shorter,longer]),null)
@@ -295,7 +390,7 @@ test('较慢的读取不能覆盖刚保存的新规则',async t=>{
  const dir=await root(t),store=createMcpVisibilityStore(join(dir,'state.json'),config),entry={},configuration={},s=server('a','alpha'),masks=new Set(),definitions=[{name:'mcp__alpha__read',description:'Read from alpha.'}]
  const agent={id:'session-fixture',session:{header:{cwd:dir}},ctx:{effect:()=>()=>{},on:()=>()=>{},tools:{restrict:({deny})=>{const set=new Set(deny);masks.add(set);return()=>masks.delete(set)}}}}
  const visible=()=>new Set(definitions.filter(tool=>![...masks].some(set=>set.has(tool.name))).map(tool=>tool.name))
- const ctx={agents:{list:()=>[agent],get:id=>id===agent.id?agent:undefined},tools:{getAll:()=>definitions.filter(tool=>![...masks].some(set=>set.has(tool.name)))},workingDirectory:{get:()=>dir},agentPresets:{presetForSession:()=>null},pluginInventory:{list:async()=>({entries:[]})}}
+ const ctx={agents:{list:()=>[agent],get:id=>id===agent.id?agent:undefined},tools:{getAll:()=>definitions.filter(tool=>![...masks].some(set=>set.has(tool.name)))},workingDirectory:{get:()=>dir},agentPresets:singlePreset(null),pluginInventory:{list:async()=>({entries:[]})}}
  let delay=false;const entered=Promise.withResolvers(),release=Promise.withResolvers()
  const wrapped={...store,read:async()=>{const value=await store.read();if(delay){delay=false;entered.resolve();await release.promise}return value}}
  const{createMcpManager}=await import('../lib/mcp-manager.js'),manager=createMcpManager({ctx,config,store:wrapped,readServers:()=>[{entry,configuration,server:s}]});t.after(()=>manager.dispose());await manager.start()
@@ -482,14 +577,14 @@ async function toolVisibility(t) {
   return { changes, item: serverKey => item(serverKey === 'old' ? 1 : 0) }
 }
 
-test('FW3-22 隐藏整台 A 不改变 B 中工具的菜单', async t => {
+test('隐藏整台 A 不改变 B 中工具的菜单', async t => {
   const { item, changes } = await toolVisibility(t)
   assert.equal(item('B').label, 'mcp.hide')
   await item('B').run()
   assert.equal(changes[0].hidden, true)
 })
 
-test('FW3-23 旧统计行不能隐藏新服务器的同名工具', async t => {
+test('旧统计行不能隐藏新服务器的同名工具', async t => {
   const { item, changes } = await toolVisibility(t)
   const old = item('old')
   assert.ok(!old || old.disabled)
@@ -499,7 +594,7 @@ test('FW3-23 旧统计行不能隐藏新服务器的同名工具', async t => {
   assert.equal(changes[0].target.serverKey, 'B')
 })
 
-test('FW1-17 切换预设只影响新调用，结果结算按原调用', async () => {
+test('切换预设只影响新调用，结果结算按原调用', async () => {
   const { createMcpManager } = await import('../lib/mcp-manager.js')
   let preset = 'normal'
   const ctx = { agentPresets: { presetForSession: () => preset } }
@@ -522,7 +617,7 @@ test('the current root registry refreshes MCP names after removing this row\'s o
  const dir=await root(t),store=createMcpVisibilityStore(join(dir,'refresh.json'),config),s=server('a','alpha'),entry={entryId:s.entryId,moduleName:'@deepseek-ai/dsh-mcp-client'}
  const agent={id:'session-fixture',session:{header:{cwd:dir}},ctx:{effect:()=>()=>{},on:()=>()=>{},tools:{restrict:({deny})=>{const set=new Set(deny);masks.add(set);return()=>masks.delete(set)}}}}
  const definitions=[{name:'mcp__alpha__read',description:'Read from alpha.'}],masks=new Set()
- const ctx={agents:{list:()=>[agent],get:id=>id===agent.id?agent:undefined},tools:{getAll:scope=>scope===agent?definitions.filter(tool=>![...masks].some(set=>set.has(tool.name))):definitions},workingDirectory:{get:()=>dir},agentPresets:{presetForSession:()=> 'standard'},pluginInventory:{list:async()=>({entries:[]})}}
+ const ctx={agents:{list:()=>[agent],get:id=>id===agent.id?agent:undefined},tools:{getAll:scope=>scope===agent?definitions.filter(tool=>![...masks].some(set=>set.has(tool.name))):definitions},workingDirectory:{get:()=>dir},agentPresets:singlePreset('standard'),pluginInventory:{list:async()=>({entries:[]})}}
  await store.change(0,{scope:'session',scopeKey:agent.id,serverKey:s.key,entryId:s.entryId,serverName:s.serverName,all:true,hidden:[],shown:[]})
  const{createMcpManager}=await import('../lib/mcp-manager.js'),manager=createMcpManager({ctx,config,store,readServers:()=>[{entry,configuration:{},server:s}]})
  t.after(()=>manager.dispose())
@@ -543,9 +638,10 @@ test('PTC Agent MCP inventory comes from the unscoped registration view',async t
  const registered=[{name:'mcp__alpha__read'},{name:'mcp__alpha__write'}]
  const ctx={
   agents:{list:()=>[agent],get:id=>id===agent.id?agent:undefined},
-  tools:{getAll:scope=>scope===agent?[{name:'run_code'}]:registered},
+  tools:{getAll:scope=>scope===undefined?registered:[{name:'run_code'}]},
+  systemPrompt: { async assemble() { return { sections: [] } } },
   workingDirectory:{get:()=>dir},
-  agentPresets:{presetForSession:()=> 'ptc'},
+  agentPresets:singlePreset('ptc'),
   pluginInventory:{list:async()=>({entries:[]})},
  }
  const{createMcpManager}=await import('../lib/mcp-manager.js')
@@ -577,12 +673,20 @@ test('coding preset MCP tools remain manageable behind tool-discovery agent rest
  assert.deepEqual(afterHide.tools.map(tool=>tool.name).sort(),['mcp__alpha__read','mcp__alpha__write','mcp__global__read'])
  const visibleBeforeRelease=new Set(host.ctx.tools.getAll(agent).map(tool=>tool.name))
  assert.ok(!visibleBeforeRelease.has('mcp__alpha__read'),'MCP hidden rule plus discovery hide the selected tool')
+ const search = () => host.ctx.tools.getAll(agent).find(t => t.name === 'workbench_discover_tools')
+  .execute({ query: 'mcp__alpha__read' }, { agent }).matches
+ assert.deepEqual(search(), [], 'MCP 已隐藏的名称不能从预设层补回搜索目录')
+ const seen = []
+ const unsubscribe = host.ctx.on('tools/change', () => seen.push(host.ctx.tools.getAll(agent).map(t => t.name)))
  const shown=await host.routes.get('/api/dsh-workbench.mcp.change').fetch(new Request('http://localhost/api/dsh-workbench.mcp.change',{
   method:'POST',headers:{'content-type':'application/json','x-dsh-workbench-mcp':page.token},
   body:JSON.stringify({sessionId:agent.id,scope:'session',revision:afterHide.revision,target:{kind:'tool',name:'mcp__alpha__read'},hidden:false}),
  }))
  assert.equal(shown.status,200)
  const afterShow=await shown.json()
+ unsubscribe()
+ assert.ok(seen.length && seen.every(names => !names.includes('mcp__alpha__read') && !names.includes('mcp__alpha__write')))
+ assert.ok(search().some(row => row.includes('mcp__alpha__read')), '显示后仍按需搜索')
  assert.ok(afterShow.tools.find(tool=>tool.name==='mcp__alpha__read').visible)
  const visibleAfterRelease=new Set(host.ctx.tools.getAll(agent).map(tool=>tool.name))
  assert.ok(!visibleAfterRelease.has('mcp__alpha__read'),'removing the MCP mask must not lift discovery’s mask')
@@ -774,6 +878,18 @@ test('a detached Agent record is not refreshed after preset-scope acquisition re
  await fixture.manager.dispose()
 })
 
+test('会话作用域已失效但尚未执行清理时，不再读取预设和重建 MCP 限制', async t => {
+  const fixture = await delayedPresetManager(t)
+  t.after(() => fixture.manager.dispose())
+  fixture.agent.ctx.fiber = { uid: null }
+  fixture.release.resolve()
+  await fixture.attaching
+  await fixture.manager.onTools()
+  assert.equal(fixture.presetReads(), 0)
+  assert.equal(fixture.globalReads(), 0)
+  assert.equal(fixture.leaseDisposals(), 1)
+})
+
 test('refreshing against tool-discovery restrictions retains every MCP name and its own deny mask',async t=>{
  const dir=await root(t),store=createMcpVisibilityStore(join(dir,'discovery.json'),config),s=server('discovery','alpha')
  const entry={entryId:s.entryId,moduleName:'@deepseek-ai/dsh-mcp-client'}
@@ -787,7 +903,7 @@ test('refreshing against tool-discovery restrictions retains every MCP name and 
   agents:{list:()=>[agent],get:id=>id===agent.id?agent:undefined},
   tools:{getAll:scope=>scope===agent?visible():definitions},
   workingDirectory:{get:()=>dir},
-  agentPresets:{presetForSession:()=> 'dsh-workbench-coding'},
+  agentPresets:singlePreset('dsh-workbench-coding'),
   pluginInventory:{list:async()=>({entries:[]})},
  }
  await store.change(0,{scope:'session',scopeKey:agent.id,serverKey:s.key,entryId:s.entryId,serverName:s.serverName,all:true,hidden:[],shown:[]})
@@ -820,7 +936,7 @@ async function serverSession(t) {
   } }
   const ctx = {
     agents: { list: () => [agent] }, workingDirectory: { get: () => dir },
-    agentPresets: { presetForSession: () => 'standard' },
+    agentPresets: singlePreset('standard'),
     pluginInventory: { list: async () => ({ entries: [] }) },
     tools: { getAll(scope) {
       const inherited = servers.length ? [x, y] : []
@@ -839,6 +955,70 @@ async function serverSession(t) {
       target: name ? { kind: 'tool', name, serverKey: s.key } : { kind: 'server', key: s.key } }),
   }
 }
+
+test('MCP 规则恢复旧备份或移走文件后，刷新按磁盘修订生效并允许继续保存', async t => {
+  const { file, x, y, hide, read, visible } = await serverSession(t)
+  await hide(0, x)
+  const backup = await readFile(file)
+  await hide(1, y)
+  assert.deepEqual(visible(), [])
+  await writeFile(file, '{')
+  assert.equal((await read()).error, 'invalid-state')
+  await writeFile(file, backup)
+  const restored = await read()
+  assert.equal(restored.error, null)
+  assert.equal(restored.revision, 1)
+  assert.deepEqual(visible(), [y])
+  await hide(restored.revision, y)
+  await rename(file, file + '.bak')
+  const empty = await read()
+  assert.equal(empty.revision, 0)
+  assert.deepEqual(visible(), [x, y])
+  assert.equal((await hide(0, y)).revision, 1)
+  assert.deepEqual(visible(), [x])
+})
+
+test('启动和会话释放只清理持久层已确认删除、且没有当前实例的会话规则', async t => {
+  const file = join(await root(t), 'rules.json')
+  const store = createMcpVisibilityStore(file, config)
+  const retained = new Set(['closed', 'archived'])
+  const sessions = new Map([['live', {}]])
+  const agents = new Map([['active', {}]])
+  const ctx = {
+    sessions: { get: id => sessions.get(id) },
+    agents: { list: () => [], get: id => agents.get(id) },
+    sessionPersistence: { async stat(id) {
+      if (id === 'unknown') throw new Error('unavailable')
+      if (id === 'reopened') sessions.set(id, {})
+      if (retained.has(id)) return { header: { id } }
+    } },
+  }
+  const rule = { scope: 'session', serverKey: 'unverified', all: false, hidden: ['mcp__docs__x'], shown: [] }
+  let revision = 0
+  for (const scopeKey of ['deleted', 'closed', 'archived', 'live', 'active', 'unknown', 'reopened']) {
+    await store.change(revision++, { ...rule, scopeKey })
+  }
+  await store.change(revision++, { ...rule, scope: 'project', scopeKey: 'deleted' })
+  const manager = createMcpManager({ ctx, config, store, readServers: () => [] })
+  t.after(() => manager.dispose())
+  await manager.start()
+  const remaining = async () => (await store.read()).rules.map(r => r.scope + '/' + r.scopeKey)
+  const kept = ['session/archived', 'session/live', 'session/active', 'session/unknown', 'session/reopened', 'project/deleted']
+  assert.deepEqual(await remaining(), ['session/closed', ...kept])
+  await manager.onDisposed({ id: 'closed' })
+  assert.deepEqual(await remaining(), ['session/closed', ...kept])
+  retained.delete('closed')
+  await manager.onDisposed({ id: 'closed' })
+  assert.deepEqual(await remaining(), kept)
+  agents.delete('active')
+  const remove = store.removeSessions
+  store.removeSessions = (...args) => {
+    sessions.set('active', {})
+    return remove(...args)
+  }
+  await manager.onDisposed({ id: 'active' })
+  assert.deepEqual(await remaining(), kept)
+})
 
 test('391.1-6 同键服务器移除再加回，隐藏 X 不会复活旧的整台规则', async t => {
   const { x, y, servers, manager, file, read, visible, hide } = await serverSession(t)

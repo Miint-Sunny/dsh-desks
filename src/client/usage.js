@@ -5,12 +5,14 @@
  * 入口是侧边栏底部的速览卡片（UsageCard），同样不轮询。
  * 余额和额度读 dsh-workbench/quota 这一行的接口，关闭时隐藏，读取失败时保留上次结果及其日期。
  */
+import { USAGE_EN, USAGE_ZH } from './usage-copy.js'
+import { PACKAGE_NAME } from './package.js'
 import { usageTokens, usageMoney, usagePercent, usageCount, usageZ, usageMonthDay, usageLocalMonthDay, usagePValue, usageProviderName, usageVitalOrder, usageVerdict, usageVitalTone, usageGapLabel, usageCacheLifeMinutes, usageResetTime, usageCompParts, usageRateLimitUpstream, usageCountList, usageBalanceBlock, usageBalanceText, usageApiMoney, usageMoneyText, usageCostText, usageCostZ, usageMonitorSeries, usageMissLevers, usageMoneyCompare, usageApiCostGroups, usageRmbToday, usageRmbSet, usageCardShouldRead, usageSessionFinished, usageCardToday, usageCardPlans, usageCardEscapeAction, USAGE_CARD_MIN_GAP_MS } from './usage-model.js'
 import { usageSameDay, usageSnapshotTime, usageQuotaPercent, usageChargeText } from './usage-model.js'
 import { UsageCharts, UsageSegment, UsageRangeTabs, usageCardTyping, usageStoredRange, usageStoreRange } from './usage-chart-view.js'
 import { usageRangeSummary } from './usage-charts.js'
 import { USAGE_CSS } from './usage-style.js'
-import { USAGE_PALETTE_SLOT } from './features.js'
+import { USAGE_PALETTE_SLOT, defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 import { moneyToCny } from '../../lib/usage-money.js'
 import { routeTitle, quotaTitle } from '../../lib/provider-catalog.js'
@@ -83,9 +85,10 @@ async function usageFetchJson(path) {
 /**
  * 读左栏「余额与额度」的数据。这一行关着时不发请求。
  * @param {boolean} refresh 是否绕过宿主的缓存（点刷新时）。
+ * @param {() => boolean} [needsSpend] 主页还在等这次查询时才读本机估算。卡片不显示差额。
  * @returns {Promise<object | null>} 未启用或没有配置时返回 null，接口失败单独标记。
  */
-async function usageFetchBalance(refresh, withSpend = true) {
+async function usageFetchBalance(refresh, needsSpend) {
   if (!usageStore.has('quota')) return null
   let quota
   try {
@@ -94,7 +97,7 @@ async function usageFetchBalance(refresh, withSpend = true) {
     return { failed: true }
   }
   let local = null
-  if (withSpend && quota.spend != null) {
+  if (quota.spend != null && needsSpend?.()) {
     try {
       local = await usageFetchJson(`${USAGE_COST_PATH}?providers=deepseek-official&since=${quota.spend.since}`)
     } catch {
@@ -102,6 +105,37 @@ async function usageFetchBalance(refresh, withSpend = true) {
     }
   }
   return usageBalanceBlock(quota, local)
+}
+
+/** 额度行或提供商配置变化时先作废旧查询，窗口隐藏期间只记下待查状态。 */
+function watchUsageQuota(clear, read) {
+  const store = usageStore
+  let enabled = store.has('quota')
+  const resume = () => {
+    document.removeEventListener('visibilitychange', resume)
+    if (!enabled || store !== usageStore) return
+    if (document.visibilityState === 'hidden') document.addEventListener('visibilitychange', resume)
+    else read()
+  }
+  const reset = () => {
+    clear()
+    resume()
+  }
+  const offQuota = store.subscribe(() => {
+    const next = store.has('quota')
+    if (next === enabled) return
+    enabled = next
+    reset()
+  })
+  const offProviders = usageCtx.remote?.$on?.('settings/document-updated', ns => {
+    if (enabled && ns === 'llm-pi-ai') reset()
+  })
+  resume()
+  return () => {
+    offQuota()
+    offProviders?.()
+    document.removeEventListener('visibilitychange', resume)
+  }
 }
 
 /** 接口整体失败只算一次，无法推断本次失败的套餐数。 */
@@ -256,7 +290,7 @@ function UsageHead({ data, range, rate }) {
   ]
   const flowTotal = summary.tokens
   const share = part => usagePercent(flowTotal === 0 ? null : part.v / flowTotal)
-  // 金额各币种自己的数（feat#338 补充）；有汇率时折成人民币，标题里写明汇率和参考汇率的日子。
+  // 金额各币种自己的数；有汇率时折成人民币，标题里写明汇率和参考汇率的日子。
   const missing = summary.priceMissing ?? []
   const cost = Object.keys(summary.money).length ? usageMoneyText(summary.money, rate) : missing.length ? t('usage.details.noPrice') : '—'
   const unpriced = missing.length > 0 ? t('usage.hero.unpriced', { n: missing.length }) : ''
@@ -394,7 +428,7 @@ function UsageMonitorRow({ vital, data, rate }) {
 
 function UsageLever({ data, rate }) {
   const t = usageT
-  // 金额各币种自己的数（feat#338 补充）：没有汇率时每个币种一句，有汇率时折成人民币一句。
+  // 金额各币种自己的数：没有汇率时每个币种一句，有汇率时折成人民币一句。
   const levers = usageMissLevers(data, rate)
   if (levers.length === 0) return null
   const approx = rate != null && data.missXMoney?.USD > 0 ? '≈ ' : ''
@@ -535,7 +569,7 @@ function UsageMissPanel({ data, rate }) {
   const t = usageT
   const wake = data.wakeInfo
   return h('div', { className: 'dwb-us-pan dwb-us-pg-miss' },
-    // 金额各币种自己的数（feat#338 补充）；有汇率时折成人民币。
+    // 金额各币种自己的数；有汇率时折成人民币。
     h('h6', null, t('usage.miss.title'), ' ', h('b', null, usageMoneyText(data.missXMoney, rate))),
     data.missBy.map((row, index) => h('div', { className: `dwb-us-rw${index === 0 ? ' lead' : ''}`, key: row.why },
       h('span', { className: 'dwb-us-tr' }, t(`usage.miss.${row.why}`)),
@@ -623,7 +657,6 @@ function UsageProviderCost({ data, rate }) {
     groups.map((group) => {
       const key = group.provider ?? ''
       const name = usageProviderName(group.provider, t('usage.models.unknown'), usageProviderNames(data.providerNames))
-      const free = group.notes.filter(note => note.kind === 'free')
       return h('div', { className: 'dwb-us-pc', key },
         h('div', { className: 'dwb-us-kv dwb-us-pc-h' },
           h('span', { className: 'dwb-us-tr' }, name),
@@ -631,7 +664,7 @@ function UsageProviderCost({ data, rate }) {
         h('div', { className: 'dwb-us-cap' }, h(UsageDotted, { text: t('usage.pcost.volume', { requests: usageCount(group.requests), tokens: usageTokens(group.tokens) }) })),
         group.models.map(item => modelRow(`${item.model}-${item.cur}`, item, money(item.cost, item.cur))),
         group.unpriced.map(item => modelRow(`u-${JSON.stringify(item.model)}`, item, t('usage.details.noPrice'))),
-        free.map(note => h('div', { className: 'dwb-us-cap', key: note.model }, t('usage.apiCost.free', { model: note.model, until: usageMonthDay(note.until) }))))
+        group.free.map(note => h('div', { className: 'dwb-us-cap', key: note.model }, t('usage.apiCost.free', { model: note.model, until: usageMonthDay(note.freeUntil) }))))
     }))
 }
 
@@ -757,9 +790,9 @@ function UsageDetailTable({ data, view, rate, scope }) {
   const value = (row, key) => key.split('.').reduce((v, k) => v?.[k], row)
   const query = search.trim().toLocaleLowerCase()
   const rows = list.filter(row => `${nameOf(row)} ${row.name ?? ''} ${row.ws ?? ''} ${row.preset ?? ''}`.toLocaleLowerCase().includes(query))
-  // 金额各币种自己的数（feat#338 补充）：没有汇率时不同币种的数没法比大小，这一列不能排；有汇率时按人民币排。
+  // 金额各币种自己的数：没有汇率时不同币种的数没法比大小，这一列不能排；有汇率时按人民币排。
   const sortable = key => key !== 'money' || rate != null
-  // 正按费用排着时汇率没了（表开着的时候过了日子再刷新）：这一列不能排了，排序就停下、清掉，不按只剩人民币的数悄悄排（feat#338 复核要改的一处）；和图那边指标不在了回到 token 一样，汇率回来也不自己回来。
+  // 正按费用排着时汇率没了（表开着的时候过了日子再刷新）：这一列不能排了，排序就停下、清掉，不按只剩人民币的数悄悄排；和图那边指标不在了回到 token 一样，汇率回来也不自己回来。
   const activeSort = sortable(sort) ? sort : null
   useEffect(() => { if (sort !== null && activeSort === null) setSort(null) }, [sort, activeSort])
   const sortValue = (row, key) => (key === 'money' ? (Object.keys(row.money ?? {}).length ? moneyToCny(row.money, rate) : null) : value(row, key))
@@ -830,7 +863,6 @@ function sameUsageRate(a, b) {
 function UsagePage() {
   const t = usageT
   const [scope, setScope] = useState('all')
-  const currentScope = useRef('all')
   const [view, setView] = useState('overview')
   const [range, setRange] = useState(usageStoredRange)
   // 全页只用人民币：每次读概览都带 rmb=1，宿主自动查询并缓存汇率，无可用记录时分币种显示。
@@ -848,7 +880,6 @@ function UsagePage() {
   }, [view])
   const load = useCallback(async (target) => {
     const mine = ++ticket.current
-    currentScope.current = target
     setScope(target)
     setLoading(true)
     setFailedScope(null)
@@ -873,7 +904,6 @@ function UsagePage() {
         setLoading(false)
         setFailedScope(target)
         const previous = shown.current?.scope ?? target
-        currentScope.current = previous
         setScope(previous)
       }
     }
@@ -881,8 +911,9 @@ function UsagePage() {
   const balanceTicket = useRef(0)
   const loadBalance = useCallback(async (fresh) => {
     const mine = ++balanceTicket.current
-    const block = await usageFetchBalance(fresh)
-    if (alive.current && mine === balanceTicket.current) setBalance(previous => usageNextBalance(previous, block))
+    const current = () => alive.current && mine === balanceTicket.current
+    const block = await usageFetchBalance(fresh, current)
+    if (current()) setBalance(previous => usageNextBalance(previous, block))
   }, [])
   useEffect(() => {
     alive.current = true
@@ -890,11 +921,13 @@ function UsagePage() {
       void fetch('api/dsh-workbench.model-capabilities/open', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
     }
     void load('all')
-    void loadBalance(false)
-    return () => { alive.current = false }
+    const off = watchUsageQuota(() => {
+      balanceTicket.current++
+      setBalance(null)
+    }, () => { void loadBalance(false) })
+    return () => { alive.current = false; off() }
   }, [load, loadBalance])
   const choose = (next) => {
-    currentScope.current = next
     setScope(next)
     if (!Object.hasOwn(byScope, next) || !usageSameDay(byScope[next], Date.now())) {
       setByScope(current => Object.fromEntries(Object.entries(current).filter(([key]) => key !== next)))
@@ -1013,7 +1046,7 @@ function usageCardSavePinned(pinned) {
 }
 
 /**
- * 展开后那几行的文字和数字。每行只写一个短的值、不换行；细节放进 tip，悬停时显示，也进卡片的无障碍名称（feat#289）。
+ * 展开后那几行的文字和数字。每行只写一个短的值、不换行；细节放进 tip，悬停时显示，也进卡片的无障碍名称。
  * @param {{today: object | null, extra: {block: object | null} | null, period: {peak: boolean, until: number | null} | undefined, queried: string | undefined}} facts 卡片的数据。
  * @returns {Array<{key: string, label: string, value?: string, parts?: Array<{text: string, tone?: string}>, tone?: string, gap?: boolean, tip?: string}>} 每行一个对象；parts 是额度的两个百分比，各自带颜色。
  */
@@ -1055,7 +1088,7 @@ function usageCardRows({ today, extra, period, queried }) {
     if (block.balances.length && (official?.pricedRequests || official?.unpricedRequests)) {
       add({ key: 'official', label: t('usage.card.official'), value: usageChargeText(t, official, rate) })
     }
-    if (block.balances.length > 0 && period !== undefined && period.until !== null) {
+    if (block.balances.length > 0 && period?.until > Date.now()) {
       const time = usageResetTime(new Date(period.until).toISOString())
       add({ key: 'peak', label: t(period.peak ? 'usage.card.peak' : 'usage.card.offPeak', { time }) })
     }
@@ -1098,7 +1131,7 @@ function usageCardPlanRow(plan) {
 }
 
 /**
- * 卡片展开后的一行。有 tip 时用 DSH 的 ui.Tooltip 悬停显示（feat#289）：细节只用提示，不用卡片，也没有可点的东西。
+ * 卡片展开后的一行。有 tip 时用 DSH 的 ui.Tooltip 悬停显示：细节只用提示，不用卡片，也没有可点的东西。
  * @param {{row: {label: string, value?: string, parts?: Array<{text: string, tone?: string}>, tone?: string, gap?: boolean, tip?: string}}} props usageCardRows 的一行。
  * @returns {object} 这一行。
  */
@@ -1132,22 +1165,23 @@ function UsageCard({ wide }) {
   const subscribePanel = useCallback(listener => usageCtx.layout.panelInfo.subscribe(listener), [])
   const active = React.useSyncExternalStore(subscribePanel, () => usageCtx.layout.panelInfo.getSnapshot().activePanelId === USAGE_PANEL_ID)
   const open = pinned || (hover && !quiet)
-  const sync = useRef({ readAt: null, extraAt: null, extraRevision: 0, revision: 0, dirty: false, busy: false, open, hover: false, alive: false })
+  const sync = useRef({ readAt: null, attemptedAt: null, extraAt: null, extraRevision: 0, revision: 0, dirty: false, busy: false, open, hover: false, alive: false })
   sync.current.open = open
   const readExtra = useCallback(async (force) => {
     const state = sync.current
+    if (!usageStore.has('quota') || document.visibilityState === 'hidden') return
     const now = Date.now()
     if (!force && state.extraAt !== null && now - state.extraAt < USAGE_CARD_MIN_GAP_MS) return
     state.extraAt = now
     const revision = ++state.extraRevision
-    // 卡片不显示余额差额，跳过 usage.cost(since=quota.spend.since) 请求。
-    const block = await usageFetchBalance(false, false)
+    const block = await usageFetchBalance(false)
     if (state.alive && revision === state.extraRevision) setExtra(previous => ({ block: usageNextBalance(previous?.block, block) }))
   }, [])
   const read = useCallback(async () => {
     const state = sync.current
     if (state.busy) return
     const revision = ++state.revision
+    state.attemptedAt = Date.now()
     state.busy = true
     if (state.open && state.alive) void readExtra(true)
     state.dirty = false
@@ -1164,10 +1198,10 @@ function UsageCard({ wide }) {
     }
     if (state.revision === revision) state.busy = false
   }, [readExtra])
-  const consider = useCallback(() => {
+  const consider = useCallback((manual) => {
     const state = sync.current
     const focused = document.visibilityState === 'visible' && document.hasFocus()
-    if (usageCardShouldRead({ readAt: state.readAt, snapshot: state.snapshot, dirty: state.dirty, focused, now: Date.now() })) void read()
+    if (usageCardShouldRead({ ...state, focused, manual: manual === true, now: Date.now() })) void read()
   }, [read])
   const collapse = useCallback(() => {
     usageCardSavePinned(false)
@@ -1175,8 +1209,14 @@ function UsageCard({ wide }) {
     setQuiet(sync.current.hover)
   }, [])
   useEffect(() => {
-    if (!wide) return undefined
     const state = sync.current
+    if (!wide) {
+      // 图标栏不订阅会话和提供商，恢复宽栏时按间隔补读。
+      state.dirty = true
+      state.extraAt = null
+      setExtra(null)
+      return
+    }
     state.alive = true
     const status = usageCtx.uiSession.sessionStatus
     let before = status.getSnapshot()
@@ -1210,6 +1250,7 @@ function UsageCard({ wide }) {
       if (data === null) {
         // 分组里改变了折算方式，不能把这个分组的数字当作全量数据。
         state.readAt = null
+        state.snapshot = null
         state.dirty = true
         setOverview(null)
         if (document.visibilityState === 'visible' && document.hasFocus()) void read()
@@ -1222,8 +1263,11 @@ function UsageCard({ wide }) {
       if (state.open) void readExtra(true)
     }
     consider()
-    // read 已并行读取余额，未触发概览时才单独补读。
-    if (state.open && !state.busy) void readExtra(false)
+    const offQuota = watchUsageQuota(() => {
+      state.extraRevision++
+      state.extraAt = null
+      setExtra(null)
+    }, () => { if (state.open) void readExtra(false) })
     return () => {
       state.alive = false
       state.extraRevision++
@@ -1231,6 +1275,7 @@ function UsageCard({ wide }) {
       state.busy = false
       usageCardSink = null
       offStatus()
+      offQuota()
       window.removeEventListener('focus', consider)
       document.removeEventListener('visibilitychange', consider)
       document.removeEventListener('keydown', onKey)
@@ -1249,8 +1294,8 @@ function UsageCard({ wide }) {
       }, h(ui.IconDataOutlineRegular, null)))
   }
   const reveal = () => {
+    consider(true)
     void readExtra(false)
-    consider()
   }
   const toggle = () => {
     if (pinned) {
@@ -1319,13 +1364,13 @@ export function applyUsage(app) {
   disposers.push(ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
     name: 'sidebar.footer.action',
     id: USAGE_CARD_ID,
-    locale: '@miint-sunny/dsh-workbench',
+    locale: PACKAGE_NAME,
   }, UsageCard)), '@miint-sunny/dsh-workbench/usage: sidebar card'))
   disposers.push(ctx.effect(() => ctx.slots.inject('main', function* () {
     yield ctx.slots.register({
       name: 'main',
       key: USAGE_PANEL_ID,
-      locale: '@miint-sunny/dsh-workbench',
+      locale: PACKAGE_NAME,
       children: { [USAGE_PALETTE_SLOT]: { kind: 'list', scope: 'root' } },
     }, UsagePage)
     yield ctx.slots.register({
@@ -1341,3 +1386,5 @@ export function applyUsage(app) {
     usageT = undefined
   }
 }
+
+defineFeature('usage', { inject: USAGE_INJECT, zh: USAGE_ZH, en: USAGE_EN, mount: applyUsage })

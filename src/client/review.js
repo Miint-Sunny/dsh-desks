@@ -295,8 +295,8 @@ export function revertNews(reverts, sent, loaded) {
 }
 
 /** 带登录 cookie 读一个 JSON 路由；回答状态码和解析好的内容。 */
-export async function fetchJson(path) {
-  const response = await fetch(path, { credentials: 'same-origin' })
+export async function fetchJson(path, signal) {
+  const response = await fetch(path, { credentials: 'same-origin', signal })
   let body
   try {
     body = await response.json()

@@ -1,13 +1,10 @@
-import {readFileSync} from 'node:fs'
 import {isAbsolute} from 'node:path'
+import {packageName} from './package.js'
 
 export const lspPackages = ['@deepseek-ai/dsh-lsp', '@deepseek-ai/dsh-lsp-stdio', '@deepseek-ai/dsh-tool-lsp']
 
-/** 预设里按名字加载的内部模块：包名取自本包 package.json，整包和拆出的包通用。 */
-export function packageModule(subpath) {
-  const {name} = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  return `${name}/${subpath}`
-}
+/** 预设里按名字加载的内部模块。 */
+export const packageModule = subpath => `${packageName}/${subpath}`
 
 /** Validate host-owned executable/module paths without reading any profile or installing tools. */
 export function parseLspConfig(options = {}) {
@@ -27,7 +24,7 @@ export function assertLspAdmission(scoped, appVersion, versions) {
   return versions.length === 3 && versions.every(version => version === appVersion)
 }
 
-/** A single opt-in group to append to the existing coding preset, not a replacement preset. */
+/** 为代码模式和全开模式各建一个隔离组，避免两个预设共用 LSP 服务。 */
 export function createLspPresetEntry(options) {
   return { id: 'dsh-workbench-lsp', name: 'cordis:group', group: true, isolate: { lsp: true },
     config: [{ id: 'dsh-workbench-lsp-runtime', name: packageModule('lsp'), config: parseLspConfig(options) }] }

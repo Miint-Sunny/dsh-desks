@@ -1,4 +1,4 @@
-/** 模型设置（从 dsh-model-settings 的 test/feat120-logic.test.mjs 搬来，feat#217）。 feat#120：官方 rc.2 并进来的逻辑（逐字段写配置、Gemini 规则、重试策略、目录和提供商列表合并、状态、密钥框）。 */
+/** 模型设置。 和官方模型页一致的逻辑（逐字段写配置、Gemini 规则、重试策略、目录和提供商列表合并、状态、密钥框）。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { moveModel, pathOps, validateReasoningEfforts } from '../src/client/model-settings/models.js'
@@ -20,17 +20,18 @@ test('写配置逐字段：嵌套对象只写改过的叶子，继承的字段�
   assert.deepEqual(pathOps([], { retryPolicy: 'x' }, { retryPolicy: { mode: 'normal' } }), [{ op: 'set', path: ['retryPolicy'], value: { mode: 'normal' } }])
 })
 
-test('Gemini API：要密钥，推理档位只能是四档、参数值和档位同名', () => {
+test('Gemini API 需要密钥，推理等级可选到 xhigh，参数值必须和档位同名', () => {
   assert.equal(GEMINI, 'google-generative-ai')
   assert.equal(protocolNeedsKey(GEMINI), true)
   assert.equal(protocolNeedsKey('openai-completions'), false)
   assert.equal(protocolNeedsKey(undefined), false)
-  assert.deepEqual(protocolReasoningLevels(GEMINI, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']), { levels: ['minimal', 'low', 'medium', 'high'], levelsOnly: true })
+  const only = protocolReasoningLevels(GEMINI, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(only, { levels: ['minimal', 'low', 'medium', 'high', 'xhigh'], levelsOnly: true })
+  assert.deepEqual(protocolReasoningLevels(GEMINI, ['low', 'max']).levels, ['low'])
   assert.deepEqual(protocolReasoningLevels('anthropic-messages', ['off', 'high']), { levels: ['off', 'high'], levelsOnly: false })
-  const only = ['minimal', 'low', 'medium', 'high']
-  assert.deepEqual(validateReasoningEfforts([{ id: 'm', reasoningEfforts: { low: 'low', xhigh: 'xhigh' } }], only), { index: 0, key: 'modelReasoningLevelsOnly' })
-  assert.deepEqual(validateReasoningEfforts([{ id: 'm', reasoningEfforts: { low: 'lo' } }], only), { index: 0, key: 'modelReasoningLevelsOnly' })
-  assert.equal(validateReasoningEfforts([{ id: 'm', reasoningEfforts: { low: 'low', high: 'high' } }], only), undefined)
+  assert.deepEqual(validateReasoningEfforts([{ id: 'm', reasoningEfforts: { max: 'max' } }], only.levels), { index: 0, key: 'modelReasoningLevelsOnly' })
+  assert.deepEqual(validateReasoningEfforts([{ id: 'm', reasoningEfforts: { low: 'lo' } }], only.levels), { index: 0, key: 'modelReasoningLevelsOnly' })
+  assert.equal(validateReasoningEfforts([{ id: 'm', reasoningEfforts: { low: 'low', high: 'high', xhigh: 'xhigh' } }], only.levels), undefined)
   assert.equal(validateReasoningEfforts([{ id: 'm', reasoningEfforts: { low: 'lo' } }]), undefined)
 })
 
@@ -105,7 +106,7 @@ test('「数据不全」：目录里的提供商，目录外的模型缺上下�
   assert.equal(modelDataIncomplete({ id: 'a' }, catalogIds), false)
   assert.equal(modelDataIncomplete({ id: 'c' }, catalogIds), true)
   assert.equal(modelDataIncomplete({ id: 'c', contextWindow: 1, maxTokens: 2 }, catalogIds), false)
-  // chore#295：缺最大输出不算数据不全（DSH 把行里的 maxTokens 当作每次请求的上限，不写是常态）；缺上下文窗口才算。
+  // 缺最大输出不算数据不全（DSH 把行里的 maxTokens 当作每次请求的上限，不写是常态）；缺上下文窗口才算。
   assert.equal(modelDataIncomplete({ id: 'c', contextWindow: 1 }, catalogIds), false)
   assert.equal(modelDataIncomplete({ id: 'c', maxTokens: 2 }, catalogIds), true)
   assert.equal(modelDataIncomplete({ id: 'c' }, undefined), false)

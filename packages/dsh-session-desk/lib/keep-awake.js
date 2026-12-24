@@ -1,5 +1,4 @@
 /** macOS 工作期间防休眠：实时智能体事件与全局后台作业事件共用一个断言。 */
-import { registerFeature } from './features.js'
 import { createKeepAwake, parseKeepAwakeConfig, startCaffeinate } from './keep-awake-state.js'
 
 export const name = '@miint-sunny/dsh-workbench/keep-awake'
@@ -8,7 +7,6 @@ export const name = '@miint-sunny/dsh-workbench/keep-awake'
 export function apply(ctx, config) {
   const { graceMs, alsoOnBattery } = parseKeepAwakeConfig(config)
   if (process.platform !== 'darwin') return
-  ctx.effect(() => registerFeature('keep-awake'), 'workbench keep-awake feature')
   ctx.inject(['agents', 'jobs'], scope => {
     const onError = error => scope.logger.warn(`dsh-workbench/keep-awake: ${error.message}`)
     const awake = createKeepAwake({ graceMs, start: () => startCaffeinate(process.pid, alsoOnBattery, onError), onError })

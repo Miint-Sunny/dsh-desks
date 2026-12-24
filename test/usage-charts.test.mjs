@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   usageIsSmallRange, usageShiftDay, usageMonthSpans, usageHeatDayGrid, usageHeatWeekGrid, usageHeatGridOf, usageHeatCuts, usageHeatMove,
-  usageRangeDays, usageRangeTotals, usageRangeStats, usageBarSlots, usageSumUse, usageBaseline, usageNiceMax, usageBarView, usageViewStats, usageHourStats, usagePickStats,
+  usageRangeDays, usageRangeStats, usageBarSlots, usageSumUse, usageBaseline, usageNiceMax, usageBarView, usageViewStats, usageHourStats, usagePickStats,
   usageBarMove, usageHeatTracks, usageBarAxis, usageBarGeometry, usageSigned, usageHitRate,
 } from '../src/client/usage-charts.js'
 import { usageHeatLevel } from '../src/client/usage-model.js'
@@ -120,7 +120,7 @@ test('范围的数字：只算范围里的日子，连续两项从今天往回�
   const data = sample({ first: '2026-08-15', days: 85 })
   assert.equal(usageRangeDays(data, '30').length, 30)
   assert.equal(usageRangeDays(data, 'all').length, 85)
-  assert.equal(usageRangeTotals(data, '30').n, 120)
+  assert.equal(usageSumUse(usageRangeDays(data, '30', 'n').map(day => data.year[day])).n, 120)
   const stats = usageRangeStats(data, '30')
   assert.equal(stats.activeDays, 30)
   assert.equal(stats.streak, 85)
@@ -212,7 +212,7 @@ test('A07 C11 零 Token 的请求进入范围合计和请求峰值，连续日�
   data.year[data.today] = { tokens: 0, n: 7, money: {} }
   data.recentHours[data.today] = { 9: data.year[data.today] }
   data.life.byHour = [{ wd: 5, hour: 9, ...data.year[data.today] }]
-  assert.equal(usageRangeTotals(data, '30').n, 18 * 4 + 7)
+  assert.equal(usageSumUse(usageRangeDays(data, '30', 'n').map(day => data.year[day])).n, 18 * 4 + 7)
   const stats = usageRangeStats(data, 'all', 'n')
   assert.equal(stats.median, 4)
   assert.equal(stats.peakDay, data.today)
@@ -269,7 +269,7 @@ test('A14 A58 只有时段完整的存档进入基线，缺失的历史不补零
   assert.equal(usageBaseline(data, 'day', data.hoursSince, 'tokens'), null)
 })
 
-test('feat#338 补充 估算费用的指标：金额是各币种自己的数，分币种时每个币种一条（c:CNY、c:USD）；点了「按人民币合计」带着汇率时合成一条（c），美元乘汇率', () => {
+test('估算费用的指标：金额是各币种自己的数，分币种时每个币种一条（c:CNY、c:USD）；点了「按人民币合计」带着汇率时合成一条（c），美元乘汇率', () => {
   const data = sample()
   // 第 19 天（今天）的 0 时另有一笔美元费用。
   data.recentHours['2026-11-07'][0] = { tokens: 100 * 19, money: { CNY: 1, USD: 0.5 }, n: 1, pricedRequests: 1 }

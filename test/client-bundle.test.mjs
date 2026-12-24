@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, posix } from 'node:path'
 import { buildPacks } from '../scripts/build-packs.mjs'
+import { CLIENT_ORDER } from '../scripts/client-bundle.mjs'
 
 test('lib/client.js 装载：factory 执行到底，inject 里有各功能要的服务，交回 apply', () => {
   const react = {
@@ -59,12 +60,9 @@ test('整包和四个台的网页头部解构同一组 React 钩子，都有 use
 })
 
 test('拼进 lib/client.js 的各模块顶层名字互不重名：同一个作用域里后一个会悄悄盖住前一个', () => {
-  const build = readFileSync(new URL('../scripts/build-client.mjs', import.meta.url), 'utf8')
-  const order = [...build.match(/const ORDER = \[([\s\S]*?)\]/)[1].matchAll(/'([^']+)'/g)].map(match => match[1])
-  assert.ok(order.length >= 8, `ORDER 里只有 ${order.length} 个模块`)
   const owners = new Map()
   const clashes = []
-  for (const file of order) {
+  for (const file of CLIENT_ORDER) {
     const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
     // 顶层声明都顶格写：function/async function/const/let/class。
     for (const match of source.matchAll(/^(?:export\s+)?(?:async\s+)?(?:function\*?|const|let|class)\s+([A-Za-z_$][\w$]*)/gm)) {
@@ -76,23 +74,19 @@ test('拼进 lib/client.js 的各模块顶层名字互不重名：同一个作�
   assert.deepEqual(clashes, [])
 })
 
-test('四个台的网页包不漏跨模块引用：包里任一文件 import 的相对路径文件也在这个包里（抽成共用片段的名字除外）', () => {
+test('四个台的网页包不漏跨模块引用：包里任一文件 import 的相对路径文件也在这个包里', () => {
   // 清单只核对每个网页文件都登记在某个包里；一个包里的文件 import 了没进这个包的模块时，import 行在打包时被去掉，
-  // 装载照样通过，一渲染才报 ReferenceError（feat#335 的选择卡片模块第一次加进 ORDER 时就漏了）。
-  const build = readFileSync(new URL('../scripts/build-client.mjs', import.meta.url), 'utf8')
+  // 装载照样通过，一渲染才报 ReferenceError。
   const manifest = JSON.parse(readFileSync(new URL('../scripts/packs.json', import.meta.url), 'utf8'))
-  const helpers = new Set(Object.values(manifest.shared.helpers).flat())
   const missing = []
   for (const [slug, pack] of Object.entries(manifest.packs)) {
     const files = new Set([...manifest.shared.client, ...pack.client])
     for (const file of files) {
       for (const line of readFileSync(new URL(`../${file}`, import.meta.url), 'utf8').split('\n')) {
-        const imported = line.match(/^import\s+(.+?)\s+from\s+'([^']+)'$/)
-        if (imported === null || !imported[2].startsWith('.')) continue
-        const target = posix.normalize(posix.join(posix.dirname(file), imported[2]))
-        const names = imported[1].replace(/[{}]/g, '').split(',').map(name => name.trim().split(/\s+as\s+/)[0]).filter(Boolean)
-        if (files.has(target) || names.every(name => helpers.has(name))) continue
-        missing.push(`${slug}：${file} import ${target}`)
+        const imported = line.match(/^import\s.+\sfrom\s+'(\.[^']+)'$/)
+        if (imported === null) continue
+        const target = posix.normalize(posix.join(posix.dirname(file), imported[1]))
+        if (!files.has(target)) missing.push(`${slug}：${file} import ${target}`)
       }
     }
   }
@@ -120,13 +114,11 @@ test('sendUserMessage：按队列发一条用户消息；没有会话、被拒�
 
 test('bundle 的共用作用域里有两个坑：全局 CSS 被 style.js 的 const CSS 盖住，react 里没有 createPortal', () => {
   // 各模块在同一个 factory 里：style.js 的顶层 `const CSS`（样式字符串）盖住浏览器的 CSS 对象，
-  // CSS.highlights 取到的是字符串，高亮被静默跳过（查找条 2026-11-06 在真实 App 里才发现）。
+  // CSS.highlights 取到的是字符串，高亮被静默跳过。
   // createPortal 在 react-dom 里，React.createPortal 一渲染就抛错，被 DSH 的插槽边界吞掉。
-  const build = readFileSync(new URL('../scripts/build-client.mjs', import.meta.url), 'utf8')
-  assert.match(build, /const ReactDOM = require\('react-dom'\)/)
-  const order = [...build.match(/const ORDER = \[([\s\S]*?)\]/)[1].matchAll(/'([^']+)'/g)].map(match => match[1])
+  assert.match(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), /^ {2}const ReactDOM = require\('react-dom'\)$/m)
   const offenders = []
-  for (const file of order) {
+  for (const file of CLIENT_ORDER) {
     if (file === 'src/client/style.js') continue
     const code = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
       .split('\n')

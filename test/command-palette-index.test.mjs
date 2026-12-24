@@ -61,3 +61,34 @@ test('相同匹配档中精确名称的组优先，组内会话仍按最近更�
   assert.deepEqual(groups.map(group=>group.id),['panel','session'])
   assert.deepEqual(groups[1].items.map(row=>row.name),['a','b'])
 })
+
+test('命令返回后沿用已建的会话目录，不再读取一遍', async () => {
+  const target = { id: 'a', binding: {} }
+  let reads = 0
+  const c = createPaletteController({
+    target: () => target,
+    entries: () => { reads++; return { sessions: [session('a', 'Alpha', 1)] } },
+    commands: async () => [{ name: 'review' }],
+  })
+  const opened = c.open()
+  const before = c.getSnapshot().items[0]
+  await opened
+  assert.equal(reads, 1)
+  assert.equal(c.getSnapshot().items.find(row => row.id === 'session:a'), before)
+  assert.ok(c.getSnapshot().items.some(row => row.name === 'review'))
+  c.close()
+})
+
+test('连续检索同一目录只读取一次每行的名称和路径，长列表不截断', () => {
+  const items = paletteItems({ sessions: Array.from({ length: 5000 }, (_, i) => session(String(i), 'Review ' + i, i, '/projects/demo')) })
+  let reads = 0
+  const first = items[0]
+  Object.defineProperty(first, 'label', { get() { reads++; return 'Review 0' } })
+  Object.defineProperty(first, 'search', { get() { reads++; return '/projects/demo' } })
+  const count = query => paletteGroups(items, query, 'session')[0]?.items.length ?? 0
+  assert.equal(count('not-found'), 0)
+  const initial = reads
+  assert.equal(count('projects'), 5000)
+  assert.equal(count('review'), 5000)
+  assert.equal(reads, initial)
+})

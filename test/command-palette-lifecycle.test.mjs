@@ -252,3 +252,17 @@ test('创建草稿已排到下一帧时根客户端卸载会撤销导航', async
   assert.equal(h.frames.size, 0)
   assert.deepEqual(h.opened, [])
 })
+
+test('关闭重开时同一快照复用会话行，仍撤下所有目录监听', async () => {
+  const h = await harness()
+  try {
+    const row = () => h.controller.getSnapshot().items.find(item => item.id === 'session:a')
+    await h.controller.open()
+    const first = row()
+    assert.ok(first)
+    h.controller.close()
+    assert.equal(h.subscriptions(), 0)
+    await h.controller.open()
+    assert.equal(row(), first)
+  } finally { h.unload() }
+})

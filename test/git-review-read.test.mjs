@@ -748,7 +748,7 @@ test('status 给出每个仓库和非 Git 目录的根目录（规范路径）�
 /** 同一次操作范围（有 withFilterScope 就用）；没有这个入口时每条命令本来就是独立的一次。 */
 const inOperation = (git, fn) => (typeof git.withFilterScope === 'function' ? git.withFilterScope(fn) : fn())
 
-test('审-8 同一次操作里空钩子目录被放了东西：之后的查询照样报 bad-path', async () => {
+test('同一次操作里空钩子目录被放了东西：之后的查询照样报 bad-path', async () => {
   const { root, git } = await setupService()
   await git.run(root, ['--version'])
   const placeholder = join(git.hooksDir, 'placeholder')
@@ -760,7 +760,7 @@ test('审-8 同一次操作里空钩子目录被放了东西：之后的查询�
   await rm(placeholder)
 })
 
-test('审-8 同一次操作里仓库新配置了内容过滤器：之后的查询马上带上把它置空的参数', async () => {
+test('同一次操作里仓库新配置了内容过滤器：之后的查询马上带上把它置空的参数', async () => {
   const root = await tempDir('dwb-gr-filter-')
   const home = join(root, 'git-home')
   await mkdir(home, { recursive: true })
@@ -781,7 +781,7 @@ test('审-8 同一次操作里仓库新配置了内容过滤器：之后的查�
   assert.ok(spawned.some(argv => argv.includes('filter.probe.required=false')), '第二次查询起要带上新驱动的覆盖项')
 })
 
-test('FW2-9 同短名分支的默认基准保留远端身份', async () => {
+test('同短名分支的默认基准保留远端身份', async () => {
   const { resolveBaseRef, listBranches } = await import('../lib/git-review/repos.js')
   const local = 'refs/heads/origin/main', remote = 'refs/remotes/origin/main'
   const git = { run: async (_, args) => ({ exitCode: 0, stdout: args[0] === 'symbolic-ref' ? remote : local + '\n' + remote }) }
@@ -793,9 +793,21 @@ test('FW2-9 同短名分支的默认基准保留远端身份', async () => {
   assert.equal(await base('origin/main'), null)
 })
 
-test('FW2-10 超多短行的单块补丁不超调用栈', async () => {
+test('超多短行的单块补丁不超调用栈', async () => {
   const { buildSingleHunkPatch } = await import('../lib/git-review/diff.js')
   const rawLines = Array(180000).fill('+x')
   const patch = buildSingleHunkPatch({ path: 'f', status: 'added' }, { oldStart: 0, oldLines: 0, newStart: 1, newLines: rawLines.length, rawLines })
   assert.equal(patch.split('+x\n').length, 180001)
+})
+
+test('乱序的大批补丁只索引一次原始路径，保留空格和引号路径', () => {
+  let accesses = 0
+  const paths = Array.from({ length: 500 }, (_, i) => 'dir/a b/' + i + '.txt')
+  const entries = paths.map(name => ({ get path() { accesses++; return name } }))
+  const patch = paths.slice().reverse().map(path => 'diff --git a/' + path + ' b/' + path + '\nold mode 100644\nnew mode 100755\n').join('')
+  const files = parseUnifiedDiff(patch, entries)
+  assert.deepEqual(files.map(file => file.path), paths.slice().reverse())
+  assert.ok(accesses <= paths.length * 4, '不应对每个文件头从头扫描路径表')
+  const quoted = 'dir/"file".txt'
+  assert.equal(parseUnifiedDiff('diff --git ' + JSON.stringify('a/' + quoted) + ' ' + JSON.stringify('b/' + quoted), [{ path: quoted }])[0].path, quoted)
 })

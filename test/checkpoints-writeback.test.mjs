@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { createCheckpointsService } from '../lib/checkpoints.js'
 import { createCheckpointsStore } from '../lib/checkpoints-store.js'
-import { COMMIT_IDENTITY, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { COMMIT_IDENTITY, createLocalSubprocess, fileToolChange, runGit } from './checkpoints-spawn.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 async function scene(t, git = true) {
@@ -52,8 +52,7 @@ async function scene(t, git = true) {
       return actor
     }
     const edit = async (actor, name, value) => {
-      await service.onFsIntent({ path: file(name) }, actor, () => ({}))
-      await put(name, value)
+      await fileToolChange(service, actor, file(name), value)
     }
     const end = (turn = 1) => emit('turn/end', { turn })
     const preview = async (turn = 1) => (await service.preview(id, turn)).json()
@@ -335,8 +334,7 @@ test('轮中切换后不能用旧组合请求写回，分叉起点仍在原目�
   await service.onPreExecute(actor, () => {})
   const path = join(away, 'note')
   await fs.writeFile(path, 'initial')
-  await service.onFsIntent({ path }, actor, () => ({}))
-  await fs.writeFile(path, 'edit')
+  await fileToolChange(service, actor, path, 'edit')
   a.end()
   const p = await a.preview()
   assert.equal(p.forkCwd, root)
@@ -431,6 +429,7 @@ test('旧版整树撤销中断后能从逐文件日志继续，已撤销的路�
   const dir = store.sessionDir('A')
   const legacy = entries.map(({ turn, seq, time, tree, root, kind }) => ({ turn, seq, time, tree, root, kind }))
   await fs.rename(join(dir,'checkpoints-v2.jsonl'), join(dir,'fixture'))
+  await fs.rename(join(dir,'meta-v2.json'), join(dir,'meta.json'))
   await fs.writeFile(join(dir,'checkpoints.jsonl'), legacy.map(e => JSON.stringify(e)).join('\n') + '\n')
   const point = { time: Date.now(), turn: 1, kind: 'git', root, tree: entries[1].tree, afterTree: entries[0].tree, latestSeq: entries[1].seq }
   await fs.writeFile(join(dir,'restore.json'), JSON.stringify(point))
@@ -755,3 +754,134 @@ test('解除忽略时保留手改的规则文件，旧规则不能永久挡住�
   assert.equal(await get('.gitignore'), '# manual\n')
   await assert.rejects(get('notes.local'), { code: 'ENOENT' })
 })
+
+for (const undo of [false, true]) {
+  test(`普通父子目录对同一文件的恢复与${undo ? '撤销' : '恢复'}互斥`, async t => {
+    const { a, attach, file, put, get } = await scene(t, false)
+    await fs.mkdir(file('child'))
+    const b = attach('B', file('child'))
+    await put('child/note', 'original')
+    await a.edit(await a.start(), 'child/note', 'second')
+    a.end()
+    await b.edit(await b.start(), 'child/note', 'shared')
+    b.end()
+    const child = await b.preview()
+    if (undo) assert.equal((await b.restore(child)).status, 200)
+    const parent = await a.preview()
+    let other
+    const first = await atBackup(async () => { other = await (undo ? b.undo() : b.restore(child)) }, () => a.restore(parent))
+    assert.equal(other.status, 409)
+    assert.equal((await other.json()).reason, 'busy')
+    assert.equal(first.status, 200)
+    assert.equal(await get('child/note'), 'original')
+  })
+}
+
+async function swappedPaths(t, git, original, secondTurn = false) {
+  const s = await scene(t, git)
+  const { a, file, put } = s
+  const replacement = original === 'a' ? 'a/b' : 'a'
+  if (original === 'a/b') await fs.mkdir(file('a'))
+  await put(original, 'baseline')
+  await put('z', 'z-before')
+  const swap = async (actor, from, to, text) => {
+    await a.edit(actor, from, null)
+    if (from === 'a') await fs.mkdir(file('a'))
+    else await fs.rmdir(file('a'))
+    await a.edit(actor, to, text)
+  }
+  const actor = await a.start()
+  await swap(actor, original, replacement, 'tool')
+  await a.edit(actor, 'z', 'z-after')
+  a.end()
+  if (secondTurn) {
+    const next = await a.start(2)
+    if (git) await a.edit(next, replacement, 'second')
+    else {
+      // 文件模式只记录工具实际改过的路径，第二轮来回互换才能同时记录两侧。
+      await swap(next, replacement, original, 'temporary')
+      await swap(next, original, replacement, 'second')
+    }
+    await a.edit(next, 'z', 'z-second')
+    a.end(2)
+  }
+  await put(replacement, 'user-before-restore')
+  return { ...s, replacement }
+}
+
+for (const original of ['a', 'a/b']) {
+  for (const undo of [false, true]) test(`Git ${undo ? '撤销' : '恢复'}互换时移走待删路径，只写无关项（原件 ${original}）`, async t => {
+    const { a, file, get, replacement } = await swappedPaths(t, true, original)
+    const preview = await a.preview()
+    if (undo) assert.equal((await a.restore(preview)).status, 200)
+    const removed = undo ? original : replacement
+    await fs.unlink(file(removed))
+    const response = await (undo ? a.undo() : a.restore(preview))
+    const result = await response.json()
+    assert.equal(result.reason, undo ? 'undo-stale' : 'preview-changed')
+    assert.deepEqual(result.changed, ['z'])
+    assert.equal(await get('z'), undo ? 'z-after' : 'z-before')
+    if (removed === 'a/b') assert.ok((await fs.stat(file('a'))).isDirectory())
+    else await assert.rejects(fs.stat(file('a')), { code: 'ENOENT' })
+    assert.deepEqual(result.skipped.map(x => x.path).sort(), ['a', 'a/b'])
+  })
+}
+
+for (const git of [false, true]) {
+  for (const original of ['a', 'a/b']) {
+    test(`${git ? 'Git' : '普通目录'}互换部分恢复后重开改选另一轮，撤销找回手改原件（${original}）`, async t => {
+      const { a, put, get, make, service, replacement } = await swappedPaths(t, git, original, true)
+      const first = await a.preview()
+      await put('z', 'z-manual')
+      const partial = await (await a.restore(first)).json()
+      assert.equal(partial.reason, 'preview-changed')
+      assert.deepEqual(partial.changed, [replacement, original])
+      await service.dispose()
+      const restarted = make()
+      const p = await (await restarted.preview('A', 2)).json()
+      const retry = await (await restarted.restore('A', 2, p.version, p.cwd, p.manifest)).json()
+      assert.equal(retry.ok, true)
+      assert.equal(await get(replacement), 'tool')
+      assert.equal(await get('z'), 'z-after')
+      const undo = await (await restarted.undo('A', retry.undoId)).json()
+      assert.equal(undo.ok, true, JSON.stringify(undo))
+      assert.equal(await get(replacement), 'user-before-restore')
+      assert.equal(await get('z'), 'z-manual')
+      assert.equal(undo.restored, 2)
+    })
+
+    for (const manual of [false, true]) {
+      test(`${git ? 'Git' : '普通目录'}互换部分恢复后重开重试，${manual ? '手改时保留原收据并报冲突' : '撤销找回原件'}（${original}）`, async t => {
+        const { a, put, get, make, service, store, replacement } = await swappedPaths(t, git, original)
+        const preview = await a.preview()
+        await put('z', 'z-manual')
+        const first = await (await a.restore(preview)).json()
+        assert.equal(first.reason, 'preview-changed')
+        assert.deepEqual(first.changed, [replacement, original])
+        assert.equal(await get(original), 'baseline')
+        const journal = join(store.sessionDir('A'), 'restore-v2.jsonl')
+        const receipt = await fs.readFile(journal)
+        await service.dispose()
+        if (manual) await put(original, 'new manual edit')
+        const restarted = make()
+        const p = await (await restarted.preview('A', 1)).json()
+        assert.equal(p.ok, true)
+        const retry = await restarted.restore('A', 1, p.version, p.cwd, p.manifest)
+        if (manual) {
+          assert.equal(retry.status, 409)
+          assert.deepEqual(await fs.readFile(journal), receipt)
+          assert.equal(await get(original), 'new manual edit')
+          assert.equal(await get('z'), 'z-manual')
+          return
+        }
+        assert.equal((await retry.json()).ok, true)
+        assert.equal(await get('z'), 'z-before')
+        const undone = await (await a.undo(make())).json()
+        assert.equal(undone.ok, true)
+        assert.equal(await get(replacement), 'user-before-restore')
+        assert.equal(await get('z'), 'z-manual')
+        assert.equal(undone.restored, 3)
+      })
+    }
+  }
+}

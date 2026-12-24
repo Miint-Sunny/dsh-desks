@@ -24,6 +24,7 @@ function fakeAgent(id, header = {}) {
     status: 'idle',
     mounted: [],
     session: {
+      id,
       header: { ...header },
       get seq() { return events.length },
       eventAt: seq => events[seq],
@@ -34,8 +35,13 @@ function fakeAgent(id, header = {}) {
   agent.ctx = {
     plugin(spec) {
       const disposers = []
-      spec.apply({ effect: body => { disposers.push(body()) }, commands: { register: definition => { agent.mounted.push(definition); return () => {} } } })
-      return { dispose: () => { for (const dispose of disposers) dispose?.() } }
+      spec.apply({ effect: body => { disposers.push(body()) }, commands: { register: definition => {
+        agent.mounted.push(definition)
+        const unregister = () => { agent.mounted = agent.mounted.filter(item => item !== definition) }
+        disposers.push(unregister)
+        return unregister
+      } } })
+      return { dispose: async () => { await Promise.resolve(); for (const dispose of disposers) dispose?.() } }
     },
   }
   return agent
@@ -74,6 +80,26 @@ test('stopped context and inbox projections do not authorize compaction from sta
   assert.equal(host.inbox(agent), 1)
 })
 
+test('关闭自动压缩或当前模型有独立策略时，不提供全局阈值线', async () => {
+  const agent = fakeAgent('policy')
+  const config = { auto: true, thresholdRatio: .8, headroomTokens: 20000, modelPolicies: [] }
+  const host = createHost({
+    agentPresets: { serviceFor: () => ({ config }) },
+    sessionProjections: { snapshot: () => ({ values: {} }) },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1000000 }, defaultMaxTokens: 8000 }) },
+  }, parseCompactionConfig())
+  host.limits(agent)
+  await Promise.resolve()
+  assert.equal(host.limits(agent).official, 800000)
+  config.auto = false
+  assert.equal(host.limits(agent).official, null)
+  config.auto = true
+  config.modelPolicies = [{ provider: 'p', model: 'other', thresholdRatio: .6 }]
+  assert.equal(host.limits(agent).official, 800000)
+  config.modelPolicies[0].model = 'm'
+  assert.equal(host.limits(agent).official, null)
+})
+
 test('host：增量追加的后续 system/message 留在可压缩区域之外', () => {
   const events = [
     { type: 'system/message' },
@@ -86,7 +112,6 @@ test('host：增量追加的后续 system/message 留在可压缩区域之外', 
   agent.session = {
     header: { origin: 'side' },
     seq: events.length,
-    surface: { nodes: events.map((_, seq) => seq) },
     eventAt: seq => events[seq],
     requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
   }
@@ -98,7 +123,6 @@ test('host：增量追加的后续 system/message 留在可压缩区域之外', 
     tokenMeter: { measure: () => ({ totalTokens: 240, nodes: events.map((_, seq) => ({ seq, tokens: [100, 30, 50, 40, 20][seq] })) }) },
   }, parseCompactionConfig())
   const measured = host.measure(agent)
-  assert.equal(measured.firstIndex, 1)
   assert.equal(measured.compactable, 70)
 })
 
@@ -140,7 +164,7 @@ function mountCompaction(t, adapter = () => []) {
     agentPresets: { composedPreset: () => 'standard', serviceFor: (_agent, kind) => kind === 'compaction' ? { config: { thresholdRatio: 0.8, headroomTokens: 20_000 } } : undefined, defaultId: 'standard' },
     tokenMeter: {},
     llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 8_000 }), stream },
-    commands: { find: (_agent, name) => name === 'compact' ? official : undefined },
+    commands: { find: (agent, name) => name === 'compact' ? agent.mounted[0] ?? official : undefined },
     sessionProjections: { snapshot: () => ({ values: { contextPressure: { projectedTokens: 300_000, contextWindow: 1_000_000 } } }) },
     logger: { warn: message => warnings.push(message) },
     on: (name, listener) => { listeners.set(name, listener) },
@@ -153,8 +177,40 @@ function mountCompaction(t, adapter = () => []) {
     rmSync(dir, { recursive: true, force: true })
   })
   apply(ctx, { dir })
-  return { root, child, listeners, routes, streamed, warnings, scope, stream }
+  return { root, child, listeners, routes, streamed, warnings, scope, stream, official }
 }
+
+test('同一会话切换预设时，按新预设撤销或重新挂载带说明的压缩命令', async t => {
+  const { root, scope, listeners, official, streamed } = mountCompaction(t)
+  const select = async agentPreset => {
+    scope.agentPresets.composedPreset = () => agentPreset
+    await listeners.get('session/event')(root.session, { type: 'agent-preset/selected', data: { agentPreset } })
+    return scope.commands.find(root, 'compact')
+  }
+  assert.equal(root.mounted.length, 1)
+  assert.equal(await select('external'), official)
+  const command = await select('standard')
+  assert.ok(command.input)
+  await command.handler({ agent: root, commandId: 'c', rawInput: '保留文件名' })
+  assert.match(streamed.at(-1).messages.at(-1).content[0].text, /保留文件名/)
+  const current = { ...official, handler: async () => 'current' }
+  scope.commands.find = agent => agent.mounted[0] ?? current
+  const changed = await select('dsh-workbench-coding')
+  assert.equal(root.mounted.length, 1)
+  assert.equal(await changed.handler({ agent: root, rawInput: '' }), 'current')
+})
+
+test('空闲压缩将在高峰开始后执行，预估按执行时间的价格算', async t => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-07T00:45:00Z'))
+  const { root, routes } = mountCompaction(t)
+  root.session.requestHeader = () => ({ config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' } })
+  const request = new Request('http://dsh/api/dsh-workbench.compaction', {
+    method: 'POST', body: JSON.stringify({ sessionId: 'root', set: { idle: 100000, idleMinutes: 30 } }),
+  })
+  const view = await (await routes.get('/api/dsh-workbench.compaction').fetch(request)).json()
+  assert.equal(view.runtime.dueAt, Date.parse('2026-12-07T01:15:00Z'))
+  assert.deepEqual(view.estimate, { cur: 'CNY', cold: 300600 * 2 / 1e6 + .016, warm: .0012 + .012 + .016 })
+})
 
 test('整行挂载：agents 服务没有 roots 时，空闲压缩、带说明的 /compact、提示词替换照常挂上', async t => {
   const { root, child, listeners, routes, streamed, warnings } = mountCompaction(t)
@@ -293,7 +349,6 @@ test('后台压缩结束后，带命令编号的空参数 /compact 和回合内�
 test('工作台闲时压缩仍换提示词，失败后不使用新选模型', async t => {
   const { root, scope, routes, stream, streamed } = mountCompaction(t, () => [gone])
   root.session.append('turn/end', { reason: { kind: 'completed' } }, Date.now() - 31 * 60_000)
-  root.session.surface = { nodes: [0, 1] }
   scope.tokenMeter.measure = () => ({ totalTokens: 300_000, nodes: [{ seq: 0, tokens: 200_000 }, { seq: 1, tokens: 100_000 }] })
   scope.waterfall = async () => []
   const done = Promise.withResolvers()

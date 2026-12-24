@@ -1,5 +1,5 @@
-/** 模型设置（从 dsh-model-settings 的 test/credentials-client.test.mjs 搬来，feat#217）。
- * TS-001、feat#174：凭据名被别的提供商用着时，新建和存密钥前让人选共用还是单独存一把，不悄悄覆盖；删除提供商也不删别人在用的凭据。
+/** 模型设置。
+ * 凭据名被别的提供商用着时，新建和存密钥前让人选共用还是单独存一把，不悄悄覆盖；删除提供商也不删别人在用的凭据。
  * 在替身 React 里跑构建好的 lib/client.js，凭据和设置接口全是假的，不碰真实凭据。
  */
 import { test } from 'node:test'
@@ -80,7 +80,7 @@ async function fillCustom(react, client) {
   await react.settle()
 }
 
-test('feat#174 自定义提供商的 ID 派生出的凭据名别人在用：ID 不报错，先选共用还是单独，没选时不能创建', async (t0) => {
+test('自定义提供商的 ID 派生出的凭据名别人在用：ID 不报错，先选共用还是单独，没选时不能创建', async (t0) => {
   const snapshot = snapshotOf([row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const { react, calls, client } = open(t0, 'CustomStep', { snapshot, initialName: 'Foo' })
   await react.settle()
@@ -93,7 +93,7 @@ test('feat#174 自定义提供商的 ID 派生出的凭据名别人在用：ID �
   assert.deepEqual(calls, [])
 })
 
-test('feat#174 自定义提供商选共用：对方存好了密钥，不出密钥框，配置点名同一个凭据名，不存新密钥', async (t0) => {
+test('自定义提供商选共用：对方存好了密钥，不出密钥框，配置点名同一个凭据名，不存新密钥', async (t0) => {
   const snapshot = snapshotOf([row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const { react, calls, client } = open(t0, 'CustomStep', { snapshot, initialName: 'Foo' })
   await react.settle()
@@ -108,7 +108,7 @@ test('feat#174 自定义提供商选共用：对方存好了密钥，不出密�
   assert.equal(calls[0][3].apiKeyEnv, 'FOO_API_KEY')
 })
 
-test('feat#174 自定义提供商选单独：要填密钥，配置点名新凭据名 FOO_2_API_KEY，密钥存到它下面', async (t0) => {
+test('自定义提供商选单独：要填密钥，配置点名新凭据名 FOO_2_API_KEY，密钥存到它下面', async (t0) => {
   const snapshot = snapshotOf([row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const { react, calls, client } = open(t0, 'CustomStep', { snapshot, initialName: 'Foo' })
   await react.settle()
@@ -123,7 +123,7 @@ test('feat#174 自定义提供商选单独：要填密钥，配置点名新凭�
   assert.deepEqual(calls[1], ['store', 'FOO_2_API_KEY'])
 })
 
-test('feat#174 添加目录里的提供商：别的提供商点名了它的派生凭据名，选之前不出密钥框、不能添加', async (t0) => {
+test('添加目录里的提供商：别的提供商点名了它的派生凭据名，选之前不出密钥框、不能添加', async (t0) => {
   const snapshot = snapshotOf([row('foo', { configured: false, env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const entry = { family: { id: 'foo', name: 'Foo', color: '#333', initials: 'F' }, variants: [{ route: 'foo', added: false }] }
   const { react, calls } = open(t0, 'FillStep', { snapshot, entry })
@@ -134,7 +134,7 @@ test('feat#174 添加目录里的提供商：别的提供商点名了它的派�
   assert.deepEqual(calls, [])
 })
 
-test('feat#174 添加目录里的提供商选共用：配置点名同一个凭据名，不存新密钥，对方的密钥不动', async (t0) => {
+test('添加目录里的提供商选共用：配置点名同一个凭据名，不存新密钥，对方的密钥不动', async (t0) => {
   const snapshot = snapshotOf([row('foo', { configured: false, env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const entry = { family: { id: 'foo', name: 'Foo', color: '#333', initials: 'F' }, variants: [{ route: 'foo', added: false }] }
   const { react, calls } = open(t0, 'FillStep', { snapshot, entry })
@@ -145,7 +145,7 @@ test('feat#174 添加目录里的提供商选共用：配置点名同一个凭�
   assert.deepEqual(calls, [['write', 'set', 'providers.foo', { apiKeyEnv: 'FOO_API_KEY' }]])
 })
 
-test('feat#174 添加目录里的提供商选单独：配置点名 FOO_2_API_KEY，密钥存到它下面', async (t0) => {
+test('添加目录里的提供商选单独：配置点名 FOO_2_API_KEY，密钥存到它下面', async (t0) => {
   const snapshot = snapshotOf([row('foo', { configured: false, env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const entry = { family: { id: 'foo', name: 'Foo', color: '#333', initials: 'F' }, variants: [{ route: 'foo', added: false }] }
   const { react, calls } = open(t0, 'FillStep', { snapshot, entry })
@@ -158,7 +158,7 @@ test('feat#174 添加目录里的提供商选单独：配置点名 FOO_2_API_KEY
   assert.deepEqual(calls, [['write', 'set', 'providers.foo', { apiKeyEnv: 'FOO_2_API_KEY' }], ['store', 'FOO_2_API_KEY']])
 })
 
-test('feat#174 选共用而对方还没存密钥：出密钥框，必须填，填的存到共用的凭据名下', async (t0) => {
+test('选共用而对方还没存密钥：出密钥框，必须填，填的存到共用的凭据名下', async (t0) => {
   const snapshot = snapshotOf([row('foo', { configured: false, env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', saved: false })])
   const entry = { family: { id: 'foo', name: 'Foo', color: '#333', initials: 'F' }, variants: [{ route: 'foo', added: false }] }
   const { react, calls } = open(t0, 'FillStep', { snapshot, entry })
@@ -173,7 +173,7 @@ test('feat#174 选共用而对方还没存密钥：出密钥框，必须填，�
   assert.deepEqual(calls, [['write', 'set', 'providers.foo', { apiKeyEnv: 'FOO_API_KEY' }], ['store', 'FOO_API_KEY']])
 })
 
-test('feat#174 两个选项用方向键切换，Tab 先落在第一项', async (t0) => {
+test('两个选项用方向键切换，Tab 先落在第一项', async (t0) => {
   const snapshot = snapshotOf([row('foo', { configured: false, env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const entry = { family: { id: 'foo', name: 'Foo', color: '#333', initials: 'F' }, variants: [{ route: 'foo', added: false }] }
   const { react } = open(t0, 'FillStep', { snapshot, entry })
@@ -188,7 +188,7 @@ test('feat#174 两个选项用方向键切换，Tab 先落在第一项', async (
   assert.deepEqual(radios(react).map(node => node.props['aria-checked']), ['true', 'false'])
 })
 
-test('feat#174 详情页换密钥时别的提供商点名了同一个凭据名：先选，两边一起换就存到原来的名字下', async (t0) => {
+test('详情页换密钥时别的提供商点名了同一个凭据名：先选，两边一起换就存到原来的名字下', async (t0) => {
   const snapshot = snapshotOf([row('foo', { env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
   // 这个测试替身让本地 App 模型目录读取失败，详情页会显示目录不可用和固定列表状态。
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
@@ -207,7 +207,7 @@ test('feat#174 详情页换密钥时别的提供商点名了同一个凭据名�
   assert.deepEqual(calls.at(-1), ['store', 'FOO_API_KEY'])
 })
 
-test('feat#174 详情页只换这一家：配置改点名 FOO_2_API_KEY，新密钥存到它下面，别人的凭据名不动', async (t0) => {
+test('详情页只换这一家：配置改点名 FOO_2_API_KEY，新密钥存到它下面，别人的凭据名不动', async (t0) => {
   const snapshot = snapshotOf([row('foo', { env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
@@ -222,7 +222,7 @@ test('feat#174 详情页只换这一家：配置改点名 FOO_2_API_KEY，新密
   assert.deepEqual(calls.at(-1), ['store', 'FOO_2_API_KEY'])
 })
 
-test('feat#174 两个提供商显式写了同一个凭据名（显式共用），详情页换密钥也先选，两边一起换照旧存到共用的名字下', async (t0) => {
+test('两个提供商显式写了同一个凭据名（显式共用），详情页换密钥也先选，两边一起换照旧存到共用的名字下', async (t0) => {
   const snapshot = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'SHARED_API_KEY' }), row('bar', { declared: true, apiKeyEnv: 'SHARED_API_KEY' })])
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
@@ -234,7 +234,7 @@ test('feat#174 两个提供商显式写了同一个凭据名（显式共用）�
   assert.deepEqual(calls, [['store', 'SHARED_API_KEY']])
 })
 
-test('feat#174 单独存一把时的新凭据名：原名去掉 _API_KEY 加 _2_API_KEY，有人在读就往上加', async () => {
+test('单独存一把时的新凭据名：原名去掉 _API_KEY 加 _2_API_KEY，有人在读就往上加', async () => {
   const { separateKeyRef } = await import('../src/client/model-settings/status.js')
   assert.equal(separateKeyRef([row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })], 'FOO_API_KEY'), 'FOO_2_API_KEY')
   assert.equal(separateKeyRef([row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' }), row('baz', { declared: true, apiKeyEnv: 'FOO_2_API_KEY' })], 'FOO_API_KEY'), 'FOO_3_API_KEY')
@@ -242,7 +242,7 @@ test('feat#174 单独存一把时的新凭据名：原名去掉 _API_KEY 加 _2_
   assert.equal(separateKeyRef([], 'TOKEN'), 'TOKEN_2_API_KEY')
 })
 
-test('feat#174 在用同一个凭据名的写成列表上的名字：几家时写第一家加「等 N 个提供商」，伴随条目算原提供商', async () => {
+test('在用同一个凭据名的写成列表上的名字：几家时写第一家加「等 N 个提供商」，伴随条目算原提供商', async () => {
   const client = loadClient(CLIENT)
   const sharersLabel = client.get('sharersLabel')
   const rows = [row('bar', { declared: true }), row('baz', { declared: true }), { ...row('go--openai', {}), companionOf: { origin: 'bar' } }]
@@ -251,7 +251,7 @@ test('feat#174 在用同一个凭据名的写成列表上的名字：几家时�
   assert.equal(sharersLabel({ t }, { rows }, ['bar', 'baz']), 'keySharers {"provider":"bar","count":2,"more":1}')
 })
 
-test('TS-001 删除提供商时，它的凭据还被别的提供商用着，就只删配置、不删凭据', async (t0) => {
+test('删除提供商时，它的凭据还被别的提供商用着，就只删配置、不删凭据', async (t0) => {
   const snapshot = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
@@ -262,7 +262,7 @@ test('TS-001 删除提供商时，它的凭据还被别的提供商用着，就�
   assert.deepEqual(calls, [['write', 'unset', 'providers.foo', undefined]])
 })
 
-test('TS-001 删除提供商时，确认期间出现新的共享者也不删凭据', async (t0) => {
+test('删除提供商时，确认期间出现新的共享者也不删凭据', async (t0) => {
   const client = loadClient(CLIENT)
   let current = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
   const latest = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
@@ -295,7 +295,7 @@ test('TS-001 删除提供商时，确认期间出现新的共享者也不删凭�
   assert.deepEqual(calls, [['write', 'unset', 'providers.foo', undefined]])
 })
 
-test('TS-001 删除提供商时，没有别人用它的凭据，照旧一起删', async (t0) => {
+test('删除提供商时，没有别人用它的凭据，照旧一起删', async (t0) => {
   const snapshot = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' }), row('bar', { declared: true, apiKeyEnv: 'BAR_API_KEY' })])
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
@@ -307,7 +307,7 @@ test('TS-001 删除提供商时，没有别人用它的凭据，照旧一起删'
   assert.deepEqual(calls, [['write', 'unset', 'providers.foo', undefined], ['remove', 'FOO_API_KEY']])
 })
 
-test('TS-001 删除 opencode 时 opencode-go 还按环境变量名读同一把密钥，凭据留着', async (t0) => {
+test('删除 opencode 时 opencode-go 还按环境变量名读同一把密钥，凭据留着', async (t0) => {
   const snapshot = snapshotOf([row('opencode', { apiKeyEnv: 'OPENCODE_API_KEY', env: ['OPENCODE_API_KEY'] }), row('opencode-go', { env: ['OPENCODE_API_KEY'] })])
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
@@ -318,7 +318,7 @@ test('TS-001 删除 opencode 时 opencode-go 还按环境变量名读同一把�
   assert.deepEqual(calls, [['write', 'unset', 'providers.opencode', undefined]])
 })
 
-test('TS-001 credentialUsers 认点名的、目录环境变量名和派生名；credentialNamedBy 只认点名的', async () => {
+test('credentialUsers 认点名的、目录环境变量名和派生名；credentialNamedBy 只认点名的', async () => {
   const { credentialUsers, credentialNamedBy } = await import('../src/client/model-settings/status.js')
   const rows = [
     row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' }),
@@ -335,7 +335,7 @@ test('TS-001 credentialUsers 认点名的、目录环境变量名和派生名；
   assert.deepEqual(credentialNamedBy(rows, 'OPENCODE_API_KEY', 'opencode'), [])
 })
 
-test('feat#174 带提供商名字的句子：中文名字两边不加空格，英文名字和中文之间补一个空格', () => {
+test('带提供商名字的句子：中文名字两边不加空格，英文名字和中文之间补一个空格', () => {
   const spaced = loadClient(CLIENT).get('spaced')
   assert.equal(spaced('凭据名 FOO_API_KEY 已被公司网关使用。'), '凭据名 FOO_API_KEY 已被公司网关使用。')
   assert.equal(spaced('凭据名 FOO_API_KEY 已被 公司网关 使用。'), '凭据名 FOO_API_KEY 已被公司网关使用。')
@@ -343,7 +343,7 @@ test('feat#174 带提供商名字的句子：中文名字两边不加空格，�
   assert.equal(spaced('The credential name FOO_API_KEY is already used by bar.'), 'The credential name FOO_API_KEY is already used by bar.')
 })
 
-test('feat#174 已经共用的提供商：不输入时写「与 X 共用此 API 密钥，无法在此清除」；输入新密钥时只出选项，这句不再挂', async (t0) => {
+test('已经共用的提供商：不输入时写「与 X 共用此 API 密钥，无法在此清除」；输入新密钥时只出选项，这句不再挂', async (t0) => {
   const shared = row('foo', { declared: true, apiKeyEnv: 'SHARED_API_KEY', masked: 'sk-ab••••9f2c' })
   const snapshot = snapshotOf([shared, row('bar', { declared: true, apiKeyEnv: 'SHARED_API_KEY', masked: 'sk-ab••••9f2c' })])
   const { react } = open(t0, 'ProviderDetail', { snapshot, row: shared, namespace: snapshot.namespaces.get('llm-pi-ai') })
@@ -355,7 +355,7 @@ test('feat#174 已经共用的提供商：不输入时写「与 X 共用此 API 
   assert.ok(hints().includes('keyReplaceNotice {"ref":"SHARED_API_KEY","provider":"bar"}'))
 })
 
-test('feat#174 详情页选「只替换这一家」遇写配置冲突重载后，单选项默认都不选，且按新快照重算不撞上刚被占用的凭据名', async (t0) => {
+test('详情页选「只替换这一家」遇写配置冲突重载后，单选项默认都不选，且按新快照重算不撞上刚被占用的凭据名', async (t0) => {
   const client = loadClient(CLIENT)
   const calls = []
   let snap = snapshotOf([row('foo', { env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
@@ -405,7 +405,7 @@ test('feat#174 详情页选「只替换这一家」遇写配置冲突重载后�
   assert.deepEqual(calls.at(-1), ['store', 'FOO_3_API_KEY'])
 })
 
-test('feat#174 详情页选「只替换这一家」配置写入成功但存密钥失败（快照未重读）：不再切回旧共用单选，重试存到已写入的新凭据名下', async (t0) => {
+test('详情页选「只替换这一家」配置写入成功但存密钥失败（快照未重读）：不再切回旧共用单选，重试存到已写入的新凭据名下', async (t0) => {
   const client = loadClient(CLIENT)
   const calls = []
   const snap = snapshotOf([row('foo', { env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
@@ -451,7 +451,7 @@ test('feat#174 详情页选「只替换这一家」配置写入成功但存密�
   assert.deepEqual(calls.filter(call => call[0] === 'store'), [['store', 'FOO_2_API_KEY'], ['store', 'FOO_2_API_KEY']])
 })
 
-test('feat#174 DeepSeek（llm-deepseek）详情页替换共用密钥也支持两边一起换或只换这一家，不再拦死', async (t0) => {
+test('DeepSeek（llm-deepseek）详情页替换共用密钥也支持两边一起换或只换这一家，不再拦死', async (t0) => {
   const dsRow = {
     entry: { provider: 'deepseek-official', settingsNs: 'llm-deepseek', settingsPath: [], active: true },
     configured: true, removable: false, apiKeyEnv: 'DEEPSEEK_API_KEY',
@@ -473,7 +473,7 @@ test('feat#174 DeepSeek（llm-deepseek）详情页替换共用密钥也支持两
   assert.deepEqual(calls, [['write', 'set', 'apiKeyEnv', 'DEEPSEEK_2_API_KEY'], ['store', 'DEEPSEEK_2_API_KEY']])
 })
 
-test('feat#174 未知命名空间（不能写 apiKeyEnv）仍用 keyRefTakenSave 拦下，且中文提供商名两边不加多余空格', async (t0) => {
+test('未知命名空间（不能写 apiKeyEnv）仍用 keyRefTakenSave 拦下，且中文提供商名两边不加多余空格', async (t0) => {
   const customNsRow = {
     entry: { provider: 'other-gw', settingsNs: 'llm-custom-ro', settingsPath: [], active: true, nativeAuth: { env: ['OTHER_GW_API_KEY'] } },
     configured: true, removable: false,
@@ -497,7 +497,7 @@ test('feat#174 未知命名空间（不能写 apiKeyEnv）仍用 keyRefTakenSave
   )
 })
 
-test('feat#174 separateKeyRef 支持跳过额外已存在的凭据名，且 FillStep/CustomStep/ProviderDetail 探测凭据库里已有的名字时跳过 FOO_2_API_KEY 改用 FOO_3_API_KEY', async (t0) => {
+test('separateKeyRef 支持跳过额外已存在的凭据名，且 FillStep/CustomStep/ProviderDetail 探测凭据库里已有的名字时跳过 FOO_2_API_KEY 改用 FOO_3_API_KEY', async (t0) => {
   const { separateKeyRef } = await import('../src/client/model-settings/status.js')
   assert.equal(separateKeyRef([row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })], 'FOO_API_KEY', ['FOO_2_API_KEY']), 'FOO_3_API_KEY')
 
@@ -618,7 +618,7 @@ test('feat#174 separateKeyRef 支持跳过额外已存在的凭据名，且 Fill
   assert.equal(button(rErr, 'save').props.disabled, false)
 })
 
-test('feat#174 自定义提供商显式点名了目录原生环境变量（GEMINI_API_KEY）且目录提供商已配置时，详情页替换也先选；未配置时不弹', async (t0) => {
+test('自定义提供商显式点名了目录原生环境变量（GEMINI_API_KEY）且目录提供商已配置时，详情页替换也先选；未配置时不弹', async (t0) => {
   const customGemini = row('my-gemini', { declared: true, apiKeyEnv: 'GEMINI_API_KEY', masked: 'AIza••••1234' })
   const catalogConfigured = row('google', { configured: true, env: ['GEMINI_API_KEY'] })
   const snap1 = snapshotOf([customGemini, catalogConfigured])
@@ -642,7 +642,7 @@ test('feat#174 自定义提供商显式点名了目录原生环境变量（GEMIN
   assert.equal(button(c2.react, 'save').props.disabled, false)
 })
 
-test('feat#174 同目录共用环境变量名的其他条目（opencode 与 opencode-go）：替换不弹选项；未配置的一方不拦清除、不留孤儿凭据', async (t0) => {
+test('同目录共用环境变量名的其他条目（opencode 与 opencode-go）：替换不弹选项；未配置的一方不拦清除、不留孤儿凭据', async (t0) => {
   const opencode = row('opencode', { configured: true, apiKeyEnv: 'OPENCODE_API_KEY', env: ['OPENCODE_API_KEY'], masked: 'oc-12••••89ab' })
   const snapBoth = snapshotOf([opencode, row('opencode-go', { configured: true, env: ['OPENCODE_API_KEY'] })])
   const both = open(t0, 'ProviderDetail', { snapshot: snapBoth, row: opencode, namespace: snapBoth.namespaces.get('llm-pi-ai') })
@@ -663,7 +663,7 @@ test('feat#174 同目录共用环境变量名的其他条目（opencode 与 open
   assert.deepEqual(onlyOne.calls, [['write', 'unset', 'providers.opencode', undefined], ['remove', 'OPENCODE_API_KEY']])
 })
 
-test('feat#174 重复点击已经选中的单选项不再触发 onChange 清空刚输入的 API 密钥', async (t0) => {
+test('重复点击已经选中的单选项不再触发 onChange 清空刚输入的 API 密钥', async (t0) => {
   const snapshotFill = snapshotOf([row('foo', { configured: false, env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const entry = { family: { id: 'foo', name: 'Foo', color: '#333', initials: 'F' }, variants: [{ route: 'foo', added: false }] }
   const fill = open(t0, 'FillStep', { snapshot: snapshotFill, entry })
@@ -685,7 +685,7 @@ test('feat#174 重复点击已经选中的单选项不再触发 onChange 清空�
   assert.equal(button(custom.react, 'create').props.disabled, false)
 })
 
-test('feat#174 CustomStep 隐藏密钥框时不被旧的非法草稿吞掉底栏「请选择」提示', async (t0) => {
+test('CustomStep 隐藏密钥框时不被旧的非法草稿吞掉底栏「请选择」提示', async (t0) => {
   const snapshot = snapshotOf([row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY', masked: 'sk-ab••••9f2c' })])
   const { react, client } = open(t0, 'CustomStep', { snapshot, initialName: 'Baz' })
   await react.settle()
@@ -697,7 +697,7 @@ test('feat#174 CustomStep 隐藏密钥框时不被旧的非法草稿吞掉底栏
   assert.deepEqual(notes(react), ['keyShareChoose {"provider":"bar"}'])
 })
 
-test('feat#174 添加页无冲突写配置成功、存密钥失败后，新增共用者后须重选，单独存只改引用，共用不覆盖已有值', async (t0) => {
+test('添加页无冲突写配置成功、存密钥失败后，新增共用者后须重选，单独存只改引用，共用不覆盖已有值', async (t0) => {
   // 1. CustomStep
   const client = loadClient(CLIENT)
   const callsCustom = []
@@ -769,7 +769,7 @@ test('feat#174 添加页无冲突写配置成功、存密钥失败后，新增�
   assert.deepEqual(callsFill.filter(call => call[0] === 'store'), [['store', 'FOO_API_KEY']])
 })
 
-test('feat#174 三处两选一的 radiogroup 都通过 aria-describedby 关联到上方的冲突说明', async (t0) => {
+test('三处两选一的 radiogroup 都通过 aria-describedby 关联到上方的冲突说明', async (t0) => {
   const assertDescribed = (react, prefix) => {
     const group = react.one(node => node.props.role === 'radiogroup', '单选组')
     const id = group.props['aria-describedby']
@@ -828,8 +828,8 @@ test('单独存储写入前发现名字刚被占用，保留旧凭据', async ()
 })
 
 // 远端设置和凭据用内存替身，刷新、合并与检查结果走页面的真实存储。
-async function modelsFixture(t0, initial, { checked = { ok: true, ms: 12, model: 'm1' } } = {}) {
-  const client = loadClient(CLIENT, { fetch: async () => Response.json(checked) })
+async function modelsFixture(t0, initial, { saved = [], order = [], failedRead = false, checked = { ok: true, ms: 12, model: 'm1' } } = {}) {
+  const client = loadClient(CLIENT, { fetch: async url => Response.json(url.endsWith('.providers') ? { ok: !failedRead, saved, order } : checked) })
   const { react } = client
   const calls = []
   const host = { providers: initial, revision: 7, describe: () => ({ configured: true, writable: true, source: 'file', masked: '••' }) }
@@ -1052,7 +1052,7 @@ for (const custom of [false, true]) test('首次共用不能覆盖提交时已�
   assert.ok(alerts(react).length)
 })
 
-test('FW3-43 已声明无需凭据的线路允许检查', async t => {
+test('已声明无需凭据的线路允许检查', async t => {
   const snapshot = snapshotOf([row('foo', { declared: true })])
   const { react } = open(t, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
@@ -1151,7 +1151,7 @@ for (const custom of [true, false]) test('W263-29 再补 添加后凭据名被�
 })
 
 for (const mode of ['独用', '已确认共用', '只替换本家', '改名', '无变化']) {
-  test('FW3-3 补 设置写成与存凭据之间重新核对 ' + mode, async t0 => {
+  test('设置写成与存凭据之间重新核对 ' + mode, async t0 => {
     const shared = mode === '已确认共用' || mode === '只替换本家'
     const foo = profileOf('FOO_API_KEY')
     const { react, host, calls, store } = await modelsFixture(t0, shared ? { foo, other: foo } : { foo })
@@ -1182,7 +1182,7 @@ for (const mode of ['独用', '已确认共用', '只替换本家', '改名', '�
   })
 }
 
-for (const custom of [false, true]) test('FW3-3 补 添加配置后多出凭据使用者 ' + (custom ? '自定义' : '目录'), async t0 => {
+for (const custom of [false, true]) test('添加配置后多出凭据使用者 ' + (custom ? '自定义' : '目录'), async t0 => {
   const { react, client, app, calls, host } = await modelsFixture(t0, { foo: profileOf('OLD') })
   react.unmount()
   host.providers = {}
@@ -1202,4 +1202,99 @@ for (const custom of [false, true]) test('FW3-3 补 添加配置后多出凭据�
   assert.deepEqual(calls, [['write', 7]])
   assert.match(alerts(react).join(' '), /keyWriteChanged/)
   assert.equal(keyInputs(react)[0].props.value, 'fixture')
+})
+
+const enabledSwitch = react => react.one(n => n.type === 'ui.Switch' && n.props.label === 'providerEnabled')
+const openModal = react => react.one(n => n.type === 'ui.Modal' && n.props.open)
+
+test('详情页有未保存的密钥时开关锁定，取消后可以立即切换，写入期间不重复提交', async t0 => {
+  const { react, app, calls } = await modelsFixture(t0, { foo: profileOf('FOO_API_KEY') })
+  let release
+  app.ops.changeProvider = async request => {
+    calls.push([request.provider, request.action, request.revision])
+    return new Promise(resolve => { release = resolve })
+  }
+  await typeKey(react, 'new-value')
+  assert.equal(enabledSwitch(react).props.disabled, true)
+  assert.ok(react.all(n => n.props.className === 'dms-hint').some(n => textOf(n) === 'providerDirty'))
+  enabledSwitch(react).props.onChange(false)
+  assert.deepEqual(calls, [])
+  react.fire(button(react, 'cancel'), 'onClick')
+  await react.settle()
+  const toggle = enabledSwitch(react)
+  assert.equal(toggle.props.disabled, false)
+  toggle.props.onChange(false)
+  toggle.props.onChange(false)
+  await react.settle()
+  assert.equal(enabledSwitch(react).props.disabled, true)
+  assert.deepEqual(calls, [['foo', 'disable', 7]])
+  release({ ok: false, reason: 'conflict' })
+  await react.settle()
+  assert.equal(enabledSwitch(react).props.disabled, false)
+  assert.ok(alerts(react).includes('providerChanged'))
+})
+
+test('默认模型属于此提供商时先确认，取消不写，确认后传入已确认的模型', async t0 => {
+  const snapshot = snapshotOf([row('foo', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
+  snapshot.catalog = { groups: [], default: { provider: 'foo', model: 'm1' } }
+  const { react, calls, client } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
+  await react.settle()
+  react.instancesOf(client.get('ProviderDetail'))[0].props.app.ops.changeProvider = async request => {
+    calls.push([request.action, request.confirmedModel])
+    return { ok: true }
+  }
+  enabledSwitch(react).props.onChange(false)
+  await react.settle()
+  assert.match(openModal(react).props.description, /m1/)
+  openModal(react).props.onClose()
+  await react.settle()
+  assert.equal(enabledSwitch(react).props.checked, true)
+  assert.deepEqual(calls, [])
+  enabledSwitch(react).props.onChange(false)
+  await react.settle()
+  openModal(react).props.footer.props.children[1].props.onClick()
+  await react.settle()
+  assert.deepEqual(calls, [['disable', 'm1']])
+})
+
+for (const shared of [false, true]) test('停用后先删存着的设置，' + (shared ? '保留共用的密钥' : '再删本地独用的密钥'), async t0 => {
+  const saved = [{ provider: 'foo', stamp: 'v1', routes: [{ provider: 'foo', ...profileOf('FOO_API_KEY'), displayName: 'My Foo' }] }]
+  const { react, calls, app, store } = await modelsFixture(t0, shared ? { bar: profileOf('FOO_API_KEY') } : {}, { saved })
+  assert.equal(enabledSwitch(react).props.checked, false)
+  assert.equal(react.all(n => ['dms-disc', 'dms-keyinput', 'dms-model'].includes(n.props.className)).length, 0)
+  assert.equal(store.getSnapshot().rows.find(item => item.entry.provider === 'foo').entry.displayName, 'My Foo')
+  app.ops.changeProvider = async request => {
+    calls.push([request.action, request.stamp, request.revision])
+    saved.pop()
+    return { ok: true }
+  }
+  react.fire(react.one(n => n.props.className === 'dms-danger'), 'onClick')
+  await react.settle()
+  openModal(react).props.footer.props.children[1].props.onClick()
+  await react.settle()
+  assert.deepEqual(calls, [['delete', 'v1', 7], ...shared ? [] : [['unset', 'FOO_API_KEY']]])
+  assert.ok(!store.getSnapshot().rows.some(item => item.entry.provider === 'foo'))
+})
+
+test('重复配置按启用显示，使用生效的引用名和模型，自定义线路插回原处', async t0 => {
+  const saved = [{ provider: 'foo', stamp: 'old', routes: [{ provider: 'foo', apiKeyEnv: 'OLD' }] },
+    { provider: 'middle', stamp: 'v1', routes: [{ provider: 'middle', displayName: 'Middle' }] }]
+  const { react, store, client } = await modelsFixture(t0, { foo: profileOf('NEW'), last: {} }, { saved, order: ['foo', 'middle', 'last'] })
+  const { rows } = store.getSnapshot()
+  assert.deepEqual(rows.map(r => r.entry.provider), ['foo', 'middle', 'last'])
+  assert.equal(rows[0].apiKeyEnv, 'NEW')
+  assert.equal(rows[0].disabled, false)
+  assert.equal(rows[1].disabled, true)
+  assert.deepEqual(client.get('capableRows')(store.getSnapshot()).map(row => row.entry.provider), ['foo', 'last'])
+  assert.equal(enabledSwitch(react).props.checked, true)
+})
+
+test('停用文件读不了时仍能打开已启用提供商，并只锁住切换开关', async t0 => {
+  const { react, store, calls } = await modelsFixture(t0, { foo: profileOf('FOO_API_KEY') }, { failedRead: true })
+  assert.equal(store.getSnapshot().status, 'ready')
+  assert.equal(enabledSwitch(react).props.disabled, true)
+  assert.ok(react.all(n => n.props.className === 'dms-hint').some(n => textOf(n) === 'providerReadFailed'))
+  enabledSwitch(react).props.onChange(false)
+  assert.equal(keyInputs(react)[0].props.disabled, false)
+  assert.deepEqual(calls, [])
 })

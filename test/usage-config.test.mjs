@@ -4,15 +4,15 @@ const mod = await import('../lib/usage-config.js').catch(e => { if (e.code !== '
 test('配置补全默认值，并拒绝无效数字、正则、时区和分组', () => {
   assert.equal(typeof mod.parseUsageConfig, 'function')
   const c=mod.parseUsageConfig({timeZone:'Asia/Singapore'})
-  assert.equal(c.baselineDays,14); assert.equal(c.recentDays,30); assert.equal('usdCny' in c,false,'feat#338 补充：写死的 6.68 折算从配置里去掉')
+  assert.equal(c.baselineDays,14); assert.equal(c.recentDays,30); assert.equal('usdCny' in c,false,'固定的美元折算汇率不留在配置里')
   assert.deepEqual(c.prices.map(p=>p.pattern),['deepseek-v4-pro','deepseek.*flash'])
   assert.deepEqual(mod.parseUsageConfig({prices:[{pattern:'x',cur:'USD',off:[1,.1,4,1.25]}]}).prices[0].off,[1,.1,4,1.25],'第四位是缓存写入价')
   for(const bad of [null,[],{baselineDays:0},{baselineDays:Infinity},{missHitBelow:2},{timeZone:'bad/time'},{prices:[{pattern:'[',cur:'CNY',off:[1,2,3]}]},{groups:[{id:'all',preset:'^x'}]},{groups:[{id:'a',preset:'x'},{id:'a',preset:'y'}]},{wakeGroup:'absent'},{peak:{hours:[[12,9]]}},{typo:1}]) assert.throws(()=>mod.parseUsageConfig(bad))
 })
-test('feat#338 补充 老配置里的 usdCny 还读得进来，但不再起作用（值是什么都不看，也不留在配置里）', () => {
+test('老配置里的 usdCny 还读得进来，但不再起作用（值是什么都不看，也不留在配置里）', () => {
   for(const usdCny of [7,'x',-1,null]) { const c=mod.parseUsageConfig({timeZone:'UTC',usdCny}); assert.equal('usdCny' in c,false,String(usdCny)) }
 })
-test('费用在查询时按顺序选价：配置的正则在前（DeepSeek 人民币价分高峰），再按统一能力数据的原厂价，金额是所用价格自己币种的数（feat#338 补充：不再折成人民币），未知模型明确缺价', () => {
+test('费用在查询时按顺序选价：配置的正则在前（DeepSeek 人民币价分高峰），再按统一能力数据的原厂价，金额是所用价格自己币种的数（不再折成人民币），未知模型明确缺价', () => {
   assert.equal(typeof mod.priceRows, 'function')
   const capabilities={modelsDev:{source:'https://models.dev/api.json',models:{'muse-ember-1.0':{price:{cur:'USD',from:'meta',rates:[.1,.004,.5],tiers:[[200000,[.3,.012,1.5]]]}},'deepseek-v4-flash':{price:{cur:'USD',from:'deepseek',rates:[.15,.003,.6]}}}},openRouter:{source:'https://openrouter.ai/api/v1/models',models:{}}}
   const t=Date.parse('2026-11-06T02:00:00Z') // 北京时间周四 10:00，高峰
@@ -57,7 +57,7 @@ test('统一能力数据原厂价：一次请求的输入超过档位起点时�
   assert.equal(mod.priceFor(null,[],capabilities),undefined)
 })
 
-test('feat#338 第三步：合成用量行迁移前后估算费用逐行一致（feat#338 补充：各是所用价格的币种，迁移前的人民币口径是美元行乘 6.68），且补齐的手写价格（人民币/免费期/长上下文）生效', () => {
+test('合成用量行迁移前后估算费用逐行一致（各是所用价格的币种，迁移前的人民币口径是美元行乘 6.68），且补齐的手写价格（人民币/免费期/长上下文）生效', () => {
   const cfg = mod.parseUsageConfig({ timeZone: 'Asia/Shanghai' })
   // 与迁移前 lib/usage-prices-generated.js 算出的基线逐行对照。
   const baselineRows = [
@@ -100,7 +100,7 @@ test('feat#338 第三步：合成用量行迁移前后估算费用逐行一致�
   assert.ok(Math.abs(extra.rows[2].c - (0.3 * 40 + 0.1 * 150)) < 1e-9, 'gpt-6-cyber 超 272K 按长上下文档')
 })
 
-test('feat#356 用量计价识别 gpt-6.3-astra 的基础价格和长上下文缓存写入价格', () => {
+test('用量计价识别 gpt-6.3-astra 的基础价格和长上下文缓存写入价格', () => {
   const config = mod.parseUsageConfig({ timeZone: 'UTC' })
   const table = config.prices.map(price => ({ ...price, re: new RegExp(price.pattern) }))
   assert.deepEqual(mod.priceFor('gpt-6.3-astra', table), {

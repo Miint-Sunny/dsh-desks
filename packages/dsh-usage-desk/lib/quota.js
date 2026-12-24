@@ -13,10 +13,12 @@
  * 不进日志、不进状态文件；出站请求 redirect: 'error'。state 只用代码（ok、auth-failed、
  * rate-limited、unreachable、unexpected），界面文字由页面写。
  */
-import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { open, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { registerFeature } from './features.js'
+import { writeFileAtomic } from './atomic-file.js'
+import { activeProviderConfig, dictionaryRoute } from './model-settings/provider-config.js'
+import { disabledProviderStore } from './model-settings/capabilities-store.js'
 import { isPlainObject, jsonResponse as json, workbenchDataDir } from './data-dir.js'
 import { M_PLAN_SITES, mPlanSiteOf } from './minimax-m-plan.js'
 import { readBoundedResponseText } from './bounded-response.js'
@@ -52,8 +54,8 @@ function unwrapVolatiles(value) {
   return result
 }
 
-/** 设置命名空间的别名：llm-pi-ai 曾叫 llm，llm-deepseek 的密钥段曾是单独的插件。 */
-const namespaceAliases = ns => ns === 'llm-pi-ai' ? ['llm'] : ns === 'llm-deepseek' ? ['llm-deepseek-api-key'] : []
+/** DeepSeek 的密钥段可用独立插件名挂载。 */
+const namespaceAliases = ns => ns === 'llm-deepseek' ? ['llm-deepseek-api-key'] : []
 
 /** settings.describe / loader / configEditor 里的一条，是不是要读的那个命名空间。 */
 function matchesNamespace(id, name, ns) {
@@ -63,15 +65,15 @@ function matchesNamespace(id, name, ns) {
 }
 
 /**
- * 读另一个插件的配置段（llm-pi-ai 的 providers、llm-deepseek 的 apiKeyEnv）：依次试
- * settings 服务（get、describe）、loader 的 entry 配置、configEditor，都读不到答
- * undefined，凭据解析退回派生的默认引用名。写法改写自 dsh-usage 的 readNamespace。
+ * 先按命名空间读生效配置。没有运行中的配置时，同一段同步操作共用设置和编辑器的投影。
  * @param {object} ctx 插件作用域（用到 get、root.loader）。
  * @param {string} ns 命名空间（如 'llm-pi-ai'）。
  * @returns {object | undefined} 配置段。
  */
-export function readEntryConfig(ctx, ns) {
+export function readEntryConfig(ctx, ns, snapshot = {}) {
   try {
+    const active = activeProviderConfig(ctx, ns)
+    if (active !== undefined) return ns === 'llm-pi-ai' ? active : unwrapVolatiles(active)
     const settings = serviceOf(ctx, 'settings')
     if (settings !== undefined) {
       if (typeof settings.get === 'function') {
@@ -79,7 +81,7 @@ export function readEntryConfig(ctx, ns) {
         if (value !== undefined) return unwrapVolatiles(value)
       }
       if (typeof settings.describe === 'function') {
-        const rows = settings.describe({ redactSecrets: true })
+        const rows = snapshot.rows ??= settings.describe({ redactSecrets: true })
         if (Array.isArray(rows)) {
           const hit = rows.find(row => matchesNamespace(row.ns, undefined, ns))
           if (hit !== undefined && hit.value !== undefined) return unwrapVolatiles(hit.value)
@@ -105,7 +107,7 @@ export function readEntryConfig(ctx, ns) {
   try {
     const editor = serviceOf(ctx, 'configEditor')
     if (editor !== undefined && typeof editor.configuration === 'function') {
-      const row = editor.configuration().find(item => matchesNamespace(item.entry.options.id, item.entry.options.name, ns))
+      const row = (snapshot.editor ??= editor.configuration()).find(item => matchesNamespace(item.entry.options.id, item.entry.options.name, ns))
       if (row !== undefined) {
         if (row.entry.fiber?.config !== undefined) return unwrapVolatiles(row.entry.fiber.config)
         const base = unwrapVolatiles(row.inherited)
@@ -142,10 +144,30 @@ function officialQuotaHost(url, hosts) {
   return parsed?.protocol === 'https:' && hosts.includes(parsed.host)
 }
 
+/** 跨过凭据或网络等待后重新取，避免用旧设置向已换站或停用的线路发请求。 */
+function quotaSettings(scope, store) {
+  const snapshot = {}
+  const sections = new Map()
+  return {
+    read(ns) {
+      if (!sections.has(ns)) sections.set(ns, readEntryConfig(scope, ns, snapshot))
+      return sections.get(ns)
+    },
+    directory: () => snapshot.directory ??= scope.get('llm')?.listConfigurableProviders?.() ?? [],
+    disabled: store && (() => snapshot.disabled ??= store.read()),
+  }
+}
+
 /** 仅允许默认地址或本站的官方地址。自定义 M Plan 在解析密钥期间也可能已换站。 */
-function matchesQuotaAddress(scope, adapter) {
-  const pi = readEntryConfig(scope, 'llm-pi-ai')
+function matchesQuotaAddress(scope, adapter, { read, directory, disabled }) {
+  if (adapter.id !== 'deepseek-official' && !dictionaryRoute(directory(), adapter.id)) return false
+  const pi = read('llm-pi-ai')
   const profile = pi?.providers?.[adapter.id]
+  // 配置里仍有线路时以它为准。停用表读不了时，不向只有凭据的内置线路发出查询。
+  if (disabled && profile === undefined && adapter.id !== 'deepseek-official') {
+    const saved = disabled()
+    if (!saved || Object.hasOwn(saved, adapter.id)) return false
+  }
   if (profile !== undefined && !isPlainObject(profile)) return false
   const hosts = quotaHosts.get(adapter.id)
   if (!hosts) return mPlanSiteOf(profile?.baseURL)?.remainsUrl === adapter.url
@@ -153,7 +175,7 @@ function matchesQuotaAddress(scope, adapter) {
   if (adapter.id !== 'deepseek-official') return isPlainObject(pi) && (pi.providers === undefined || isPlainObject(pi.providers))
 
   // DeepSeek 还可单独配置，依次取设置、启动环境、默认地址。
-  const section = readEntryConfig(scope, 'llm-deepseek')
+  const section = read('llm-deepseek')
   if (section === undefined ? !profile : !isPlainObject(section)) return false
   let url = section?.baseURL
   if (url === undefined) {
@@ -163,43 +185,36 @@ function matchesQuotaAddress(scope, adapter) {
   return url === undefined || officialQuotaHost(url, hosts)
 }
 
-/** 派生的默认凭据引用名（照 dsh-model-settings 的规则：opencode-go → OPENCODE_GO_API_KEY）。 */
-const derivedRef = provider => `${provider.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
+// 只认这些内置线路各自的原生 API 密钥名。自定义线路没有原生环境引用。
+const nativeKeyRefs = new Map([
+  ['opencode-go', 'OPENCODE_API_KEY'],
+  ['zai-coding-cn', 'ZAI_CODING_CN_API_KEY'],
+  ['minimax-cn', 'MINIMAX_CN_API_KEY'],
+  ['minimax', 'MINIMAX_API_KEY'],
+])
 
-/**
- * 解析一家提供方的密钥：llm-pi-ai 的 api-key 记录优先，其次 profile 配置的 apiKeyEnv
- * 引用（没配用派生名），deepseek-official 另有 llm-deepseek 的兜底（默认
- * DEEPSEEK_API_KEY）。都解析不到答 undefined（这家不列出）。
- * @param {object} credentials credentials 服务。
- * @param {string} provider LLM 路由 id。
- * @param {(ns: string) => object | undefined} readConfig 配置段读取（readEntryConfig 包好的）。
- * @returns {Promise<string | undefined>} 密钥。
- */
+function keyReference(provider, readConfig) {
+  return provider === 'deepseek-official'
+    ? readConfig('llm-deepseek')?.apiKeyEnv ?? 'DEEPSEEK_API_KEY'
+    : readConfig('llm-pi-ai')?.providers?.[provider]?.apiKeyEnv
+}
+
+/** 点名的凭据缺失时不换账号。未点名时，pi-ai 仅在没有记录时查原生引用。 */
 export async function resolveQuotaCredential(credentials, provider, readConfig) {
   if (credentials === undefined) return undefined
   try {
-    const record = await credentials.readRecord(`llm-pi-ai/${provider}`)
-    if (record?.kind === 'api-key' && typeof record.key === 'string' && record.key !== '') return record.key
-  } catch {
-    // 记录读不了按没有处理
-  }
-  const refs = []
-  const profile = readConfig('llm-pi-ai')?.providers?.[provider]
-  if (typeof profile?.apiKeyEnv === 'string' && profile.apiKeyEnv !== '') refs.push(profile.apiKeyEnv)
-  else refs.push(derivedRef(provider))
-  if (provider === 'deepseek-official') {
-    const section = readConfig('llm-deepseek')
-    refs.push(typeof section?.apiKeyEnv === 'string' && section.apiKeyEnv !== '' ? section.apiKeyEnv : 'DEEPSEEK_API_KEY')
-  }
-  for (const ref of refs) {
-    try {
-      const resolved = await credentials.resolve(ref)
-      if (resolved?.value !== undefined && resolved.value !== '') return resolved.value
-    } catch {
-      // 坏引用按没有处理
+    let ref = keyReference(provider, readConfig)
+    if (ref === undefined) {
+      const record = await credentials.readRecord(`llm-pi-ai/${provider}`)
+      if (record !== undefined) return record?.kind === 'api-key' && typeof record.key === 'string' ? record.key.trim() || undefined : undefined
+      ref = nativeKeyRefs.get(provider)
     }
+    if (typeof ref !== 'string' || !ref) return undefined
+    const resolved = await credentials.resolve(ref)
+    return resolved?.value?.trim() || undefined
+  } catch {
+    return undefined
   }
-  return undefined
 }
 
 /** HTTP 状态码到 state 代码。 */
@@ -244,11 +259,12 @@ function validSpend(value) {
  * 建余额与额度的查询服务。不 import @deepseek-ai 包，凭据解析和出网都靠注入，测试给假的。
  * @param {object} options 注入项。
  * @param {object[]} [options.adapters] 固定的适配器（默认 QUOTA_ADAPTERS：第一批三家和 DSH 自带的两条 MiniMax 路由）。
- * @param {() => object[]} [options.configuredAdapters] 每次查询时按配置认出的适配器（MiniMax M Plan），排在固定的后面；
+ * @param {Function} [options.readSettings] 每轮同步核对时读取当前配置，供发现、核址及凭据解析共用。
+ * @param {Function} [options.configuredAdapters] 每次查询时按配置认出的适配器（MiniMax M Plan），排在固定的后面；
  *   同一路由、同一站点只查一次，站点冲突时都不查。默认没有。适配器带 accepts 时，它不放行的密钥按没配密钥处理：不查、不列出。
  * @param {Function} [options.fetcher] 出网函数 `(url, init) => Promise<Response>`。
- * @param {Function} options.resolveKey 凭据解析 `(adapter) => Promise<string | undefined>`。
- * @param {(adapter: object) => boolean} [options.canQuery] 获取凭据前和发请求前同步核对当前地址。
+ * @param {Function} options.resolveKey 凭据解析 `(adapter, settings) => Promise<string | undefined>`。
+ * @param {Function} [options.canQuery] 获取凭据前、发请求前和返回结果前同步核对当前地址。
  * @param {() => object} options.getConfig 已校验配置（timeoutSeconds、cacheSeconds）。
  * @param {string} options.dir 数据目录（quota-state.json 放这里）。
  * @param {() => number} [options.now] 时间戳，测试注入固定的。
@@ -258,9 +274,9 @@ function validSpend(value) {
 export function createQuotaService(options) {
   const { adapters = QUOTA_ADAPTERS, configuredAdapters = () => [], resolveKey, getConfig, dir, now = Date.now, logger = console } = options
   const fetcher = options.fetcher ?? ((url, init) => globalThis.fetch(url, init))
-  const canQuery = adapter => {
+  const canQuery = (adapter, settings) => {
     try {
-      return options.canQuery === undefined || options.canQuery(adapter)
+      return options.canQuery === undefined || options.canQuery(adapter, settings)
     } catch {
       return false
     }
@@ -394,21 +410,7 @@ export function createQuotaService(options) {
 
   const persist = async () => {
     const document = { version: 1, providers: Object.fromEntries(facts), ...(spend !== undefined ? { spend, spendAccount } : {}) }
-    const temp = `${stateFile}.${randomUUID()}.tmp`
-    await mkdir(dir, { recursive: true })
-    const handle = await open(temp, 'wx', 0o600)
-    try {
-      try {
-        await handle.writeFile(`${JSON.stringify(document, null, 1)}\n`, 'utf8')
-        await handle.sync()
-      } finally {
-        await handle.close()
-      }
-      await rename(temp, stateFile)
-    } catch (error) {
-      await unlink(temp).catch(() => {})
-      throw error
-    }
+    await writeFileAtomic(stateFile, `${JSON.stringify(document, null, 1)}\n`, { mode: 0o600 })
   }
 
   const persistIfDirty = () => {
@@ -435,7 +437,8 @@ export function createQuotaService(options) {
     async overview({ refresh = false } = {}) {
       const config = getConfig()
       await load()
-      const configured = configuredAdapters()
+      const initial = options.readSettings?.()
+      const configured = configuredAdapters(initial)
       // 内置线路若改到了另一家 M Plan 站点，既不能查原厂，也不能当成自定义线路查新站。
       const listed = new Map(adapters.map(adapter => [adapter.id, adapter]))
       for (const adapter of configured) {
@@ -443,29 +446,34 @@ export function createQuotaService(options) {
         if (!fixed) listed.set(adapter.id, adapter)
         else if (fixed.url !== adapter.url) listed.delete(adapter.id)
       }
-      const keyed = []
-      for (const adapter of listed.values()) {
-        if (!canQuery(adapter)) continue
-        let key
+      const candidates = [...listed.values()].filter(adapter => canQuery(adapter, initial))
+      const keyed = await Promise.all(candidates.map(async adapter => {
+        const ref = initial && keyReference(adapter.id, initial.read)
         try {
-          key = await resolveKey(adapter)
+          return { adapter, ref, key: await resolveKey(adapter, initial) }
         } catch {
-          // 密钥解析失败按没有处理：这家不列出
+          return { adapter, ref }
         }
-        keyed.push([adapter, key])
-      }
+      }))
+      const current = ({ adapter, ref }, settings) => canQuery(adapter, settings)
+        && (!settings || ref === keyReference(adapter.id, settings.read))
       // 没配密钥、或这一家不放行这把密钥（MiniMax 按量计费的 API 密钥）：不查、不列出。
-      let balanceAccount
-      const providers = await Promise.all(keyed.map(([adapter, key]) => {
+      let balance
+      const beforeQuery = options.readSettings?.()
+      const providers = await Promise.all(keyed.map(item => {
+        const { adapter, key } = item
         if (!key || adapter.accepts?.(key) === false) return undefined
         // 等凭据期间用户可能改址。读缓存和发请求前再核对一次。
-        if (!canQuery(adapter)) return undefined
+        if (!current(item, beforeQuery)) return undefined
         const account = createHash('sha256').update(JSON.stringify([cacheKey(adapter), key])).digest('hex')
-        if (adapter.kind === 'balance') balanceAccount = account
+        if (adapter.kind === 'balance') balance = { id: adapter.id, account }
         return ensure(adapter, key, refresh, config, account)
       }))
       await persistIfDirty()
-      return { queriedAt: now(), providers: providers.filter(entry => entry !== undefined), spend: !balanceAccount || spendAccount !== balanceAccount || spend === undefined ? null : { ...spend } }
+      const beforeReturn = options.readSettings?.()
+      const visible = providers.filter((entry, index) => entry !== undefined && current(keyed[index], beforeReturn))
+      const showSpend = balance && spendAccount === balance.account && visible.some(row => row.id === balance.id)
+      return { queriedAt: now(), providers: visible, spend: showSpend && spend !== undefined ? { ...spend } : null }
     },
   }
 }
@@ -507,13 +515,14 @@ export function applyQuotaRoutes(scope, { service }) {
 export function apply(ctx, options = {}) {
   const dir = options.dir ?? workbenchDataDir(process.env)
   readQuotaConfig(dir)
-  ctx.effect(() => registerFeature('quota'), '@miint-sunny/dsh-workbench/quota: feature registration')
   ctx.inject(['connection', 'credentials'], scope => {
+    const providers = disabledProviderStore(scope, dir)
     const service = createQuotaService({
       dir,
-      configuredAdapters: () => mPlanAdapters(readEntryConfig(scope, 'llm-pi-ai')?.providers),
-      canQuery: adapter => matchesQuotaAddress(scope, adapter),
-      resolveKey: adapter => resolveQuotaCredential(scope.credentials, adapter.id, ns => readEntryConfig(scope, ns)),
+      readSettings: () => quotaSettings(scope, providers),
+      configuredAdapters: settings => mPlanAdapters(settings.read('llm-pi-ai')?.providers),
+      canQuery: (adapter, settings) => matchesQuotaAddress(scope, adapter, settings),
+      resolveKey: (adapter, settings) => resolveQuotaCredential(scope.credentials, adapter.id, settings.read),
       getConfig: () => readQuotaConfig(dir),
       logger: scope.logger,
     })

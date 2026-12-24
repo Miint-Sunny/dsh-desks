@@ -1,15 +1,15 @@
 /**
- * feat#334 正式实现：对话末尾任务清单模块（src/client/todo-list.js）的测试。
+ * 对话末尾任务清单模块（src/client/todo-list.js）的测试。
  * 覆盖：
  * 1. 模块独立性与清理：独立模块 todo-list.js、独立样式前缀 .dwb-tl- 且不与其他文件重名、
  *    只用 DSH CSS 变量无硬编码色值、外框照 DSH 的文件卡（DESIGN.md）、8 项无滚/超 8 项内部滚动（216px）、
- *    旧 dock.js 与 style.js 里的 .dwb-todo 已清理、locale/tasks 与 FEATURE_META 同步。
- * 2. DSH 对话节点契约与 todo/write 驱动（Codex 审查 #1）：
+ *    旧 dock.js 与 style.js 里的 .dwb-todo 已清理。
+ * 2. DSH 对话节点契约与 todo/write 驱动：
  *    正常调用、PTC run_code（tool/ptc-dispatch）、分叉切在 todo/write 与错误 tool/result 之间、
  *    截断窗口（首条即 todo/write 及不含 todo/write 走 useProjection('todos') 基线）、向前补页 prepend、
  *    多轮隔离、清空 todos: []、无 todo_write 什么都不画。
- * 3. 中途挂载失败全量逆序回滚（Codex 审查 #2）：applyTodoList 与 tasks 组合挂载（mountSequence）。
- * 4. 可见排序测试（Codex 审查 #3）：不依赖生产常量自比，直接断言后到工具/正文/插话都在清单之前。
+ * 3. 中途挂载失败全量逆序回滚：applyTodoList 与 tasks 组合挂载（mountSequence）。
+ * 4. 可见排序测试：不依赖生产常量自比，直接断言后到工具/正文/插话都在清单之前。
  * 5. 组件真实渲染（test/react-harness.mjs）：图 11/12/13、8 项与 9 项滚入进行中项、英文词典、QueueDock 不受影响。
  */
 import { test } from 'node:test'
@@ -45,10 +45,10 @@ const toolCall = (turn, seq, callId, name, args = '{}', step = 1) => ({
   seq,
   data: { turn, step, callId, name, arguments: typeof args === 'string' ? args : JSON.stringify(args) },
 })
-const ptcDispatch = (turn, seq, parentCallId, callId, name, step = 1) => ({
+const ptcDispatch = (seq, parentCallId, todos) => ({
   type: 'tool/ptc-dispatch',
   seq,
-  data: { turn, step, parentCallId, callId, name },
+  data: { rootCallId: parentCallId, parentCallId, subCallId: parentCallId + ':ptc:1', name: 'todo_write', arguments: { todos }, isError: false, content: [] },
 })
 const toolResult = (turn, seq, callId, { isError = false, surfaceOp = 'append', step = 1 } = {}) => ({
   type: 'tool/result',
@@ -169,7 +169,7 @@ function createMiniAssembler(def = todoListDefinition) {
   }
 }
 
-// ---------- 模块独立性、旧代码清理与样式约束（图 11–13、DESIGN.md 12-10、Codex #4） ----------
+// ---------- 模块独立性、旧代码清理与样式约束 ----------
 
 test('模块独立与清理：旧 src/client/dock.js 已删，style.js 不再留 .dwb-todo 规则，locale/tasks 同步为对话末尾，服务声明仅依赖 uiConversation', () => {
   assert.equal(existsSync(new URL('../src/client/dock.js', import.meta.url)), false, '旧 dock.js 应删除')
@@ -177,7 +177,7 @@ test('模块独立与清理：旧 src/client/dock.js 已删，style.js 不再留
   assert.doesNotMatch(styleSource, /\.dwb-todo\b/, 'style.js 里不能留旧的任务窗格样式')
   assert.deepEqual(TODO_LIST_INJECT, ['uiConversation'])
 
-  // 独立类名前缀 .dwb-tl- 不被任何其他客户端模块占用（方便后续按 chore#344 拆成单包）
+  // 独立类名前缀 .dwb-tl- 不被任何其他客户端模块占用
   const clientDir = new URL('../src/client/', import.meta.url)
   for (const file of readdirSync(clientDir).filter(f => f.endsWith('.js') && f !== 'todo-list.js')) {
     const src = readFileSync(new URL(file, clientDir), 'utf8')
@@ -210,7 +210,7 @@ test('样式约束与 8 项分界（Codex #4）：独立前缀 .dwb-tl-、只用
   assert.match(cardRule, /border:\.5px solid var\(--dsw-alias-border-l1\)/)
   // 官方主题给所有圆角套方圆曲线，圆形要自己写明。
   assert.match(TODO_LIST_CSS, /\.dwb-tl-glyph\{[^}]*border-radius:50%;corner-shape:round/)
-  // chore#336：任务清单卡片按种类表取 lg 16（feat#335 时是 xl 20）
+  // 任务清单卡片按种类表取 lg 16
   assert.match(cardRule, /var\(--dsw-radius-lg\)/)
 
   // 8 项 × 20px 行高 + 7 × 8px 间距 = 216px：恰好 8 项不滚动，第 9 项起（244px）内部滚动
@@ -273,7 +273,6 @@ test('matchTodoEvent：认 todo/write 与轮次事件，拒绝非 append 的 too
   assert.deepEqual(matchTodoEvent(todoWrite(4, [])), { id: 'session', role: 'start' })
   assert.deepEqual(matchTodoEvent(turnStart(2, 10)), { id: 'session', role: 'start' })
   assert.deepEqual(matchTodoEvent(turnEnd(2, 16)), { id: 'session', role: 'start' })
-  assert.deepEqual(matchTodoEvent(ptcDispatch(2, 13, 'p1', 'c1', 'todo_write')), { id: 'session', role: 'start' })
   assert.deepEqual(matchTodoEvent(toolResult(2, 14, 'c1')), { id: 'session', role: 'start' })
   assert.equal(matchTodoEvent(toolResult(2, 15, 'c1', { surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 } })), null)
   assert.equal(matchTodoEvent({ type: 'assistant/live-chunk', seq: 12.5, data: { turn: 2, step: 1 } }), null)
@@ -330,7 +329,7 @@ test('正常顶层调用：todo/write 落盘即更新活节点，turn/end 切 hi
   assert.deepEqual(cleared.data.byTurn[1], { turn: 1, todos: items2, ended: true })
 })
 
-test('Codex #1a（PTC run_code）：无顶层 todo_write 调用，经 tool/ptc-dispatch 落盘 todo/write 后运行中与结束后都保留清单', () => {
+test('PTC 子调用写入 todo/write 后运行中与结束后都保留清单', () => {
   const ptcTodos = [
     { content: 'PTC 第一步', status: 'completed' },
     { content: 'PTC 第二步', status: 'in_progress' },
@@ -339,8 +338,8 @@ test('Codex #1a（PTC run_code）：无顶层 todo_write 调用，经 tool/ptc-d
   asm.append(turnStart(1, 1))
   asm.append(stepStart(1, 1, 2))
   asm.append(toolCall(1, 3, 'ptc-root', 'run_code', { code: 'await todo_write(...)' }))
-  asm.append(ptcDispatch(1, 4, 'ptc-root', 'sub-todo-1', 'todo_write'))
-  const live = asm.append(todoWrite(5, ptcTodos)).node
+  asm.append(todoWrite(4, ptcTodos))
+  const live = asm.append(ptcDispatch(5, 'ptc-root', ptcTodos)).node
   assert.equal(live.visibility, 'visible')
   assert.deepEqual(live.data.live.todos, ptcTodos)
   assert.deepEqual(live.data.byTurn[1], { turn: 1, todos: ptcTodos, ended: false })
@@ -696,10 +695,7 @@ test('Codex #2 applyTodoList 中途挂载抛错：逆序撤销已登记的样式
   }
 })
 
-test('Codex #2 组合挂载 mountSequence 与 main.js 的 tasks 接线：后一项失败时逆序撤销前一项', () => {
-  const mainSource = readFileSync(new URL('../src/client/main.js', import.meta.url), 'utf8')
-  assert.match(mainSource, /^\s*tasks:\s*\(app\)\s*=>\s*mountSequence\(app,\s*applyTodoList,\s*applyWrapUp\),$/m, 'main.js 的 tasks 行必须单行经 mountSequence 串联')
-
+test('Codex #2 任务清单和收尾框一起挂载：后一项失败时逆序撤销前一项', () => {
   const env = createFakeMountEnv()
   try {
     const failingWrapUp = () => { throw new Error('wrapup slot failed') }

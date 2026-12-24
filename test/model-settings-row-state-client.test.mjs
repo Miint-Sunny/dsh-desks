@@ -1,4 +1,4 @@
-/** 模型设置（从 dsh-model-settings 的 test/fix150-client.test.mjs 搬来，feat#217）。 fix#150（chore#149 审查）：行从外面换掉时键、展开状态和写到一半的文字跟着模型走；动画不因第一次修改跳过；同一条错不报两遍；拖出列表收起插入线。 */
+/** 模型设置。 行从外面换掉时键、展开状态和写到一半的文字跟着模型走；动画不因第一次修改跳过；同一条错不报两遍；拖出列表收起插入线。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { alignRowKeys, rowIds, msSameIds as sameIds } from '../src/client/model-settings/models.js'
@@ -18,6 +18,7 @@ test('按模型 ID 对回行键：ID 唯一的模型沿用原来的键，没有 
 /** 挂一个受控的 ModelsEditor：行放在外层状态里；setRows 让测试从外面换行（像选择器删伴随行、恢复默认、取消）。 */
 function mountEditor(t0, initial, extra = {}) {
   const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  client.set('useRowDragPreview', () => ({ start() {}, clear: () => true }))
   const react = client.react
   const { createElement, useState } = react.React
   const app = { t: (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`), ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } } }
@@ -104,7 +105,7 @@ test('拖出这一行（不是进到它里面）时收起插入线', async (t0) 
   assert.deepEqual(rowsOf(react).map(node => node.props['data-drop'] ?? '-'), ['-', '-', '-'])
 })
 
-test('打字改模型 ID：这一行和输入框都不重挂（输入框不丢焦点），行键不变，输入框显示刚打的字；清空、改成和别的行重名时也一样（chore#151、chore#155：行键不要改用模型 ID）', async (t0) => {
+test('打字改模型 ID：这一行和输入框都不重挂（输入框不丢焦点），行键不变，输入框显示刚打的字；清空、改成和别的行重名时也一样（行键不要改用模型 ID）', async (t0) => {
   const { react, handle } = mountEditor(t0, [{ id: 'alpha' }, { id: 'bravo' }])
   await react.settle()
   const keysBefore = rowsOf(react).map(node => node.props['data-row-key'])

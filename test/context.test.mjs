@@ -10,6 +10,8 @@ import { join } from 'node:path'
 import { createLifeReader } from '../lib/compaction.js'
 import { parseCompactionConfig } from '../lib/compaction-config.js'
 import { writeDigest } from './fixtures/usage/digest-files.mjs'
+import { createWindow } from './react-harness.mjs'
+const contextFeatures = { has: id => id === 'compaction', subscribe: () => () => {} }
 const config = parseContextConfig({ timeZone: 'UTC', chunkEvents: 2 })
 const estimateMessage = message => message.content.reduce((n,b)=>n+(b.type==='text'||b.type==='reasoning'?b.text.length:0),0)
 function fixture() {
@@ -40,11 +42,82 @@ test('替换去掉旧消息，继承调用仍计数，压缩次数只算自有�
  assert.equal(result.compactions.count,1);assert.equal(result.current.unknownMedia,1)
  assert(!JSON.stringify(result).includes('do-not-count'))
 })
+test('连续压缩按可见顺序移除上次保留的尾部，在下一请求校准前生效', async () => {
+  const obs = fixture(), events = obs.events
+  const add = (type, data, extra) => events.push({ seq: events.length, time: events[0].time + events.length, type, data, ...extra })
+  const compact = (shadowedSeqs, text) => {
+    const startSeq = shadowedSeqs[0], endSeq = shadowedSeqs.at(-1)
+    const compactionId = 'summary-' + events.length
+    add('compaction/start', { compactionId, turn: null })
+    add('compaction/summary', { compactionId, shadowedSeqs, shadowedRange: { start: startSeq, end: endSeq } })
+    add('user/message', { role: 'user', source: { kind: 'compact-checkpoint', compactionId }, content: [{ type: 'text', text }] },
+      { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: [events.length - 2, events.length - 1, ...shadowedSeqs] })
+    add('compaction/end', { compactionId, turn: null })
+  }
+  compact([3], 'sum')
+  add('user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }, { surfaceOp: 'append' })
+  add('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } }, { surfaceOp: 'append' })
+  compact([7, 4, 9], 'new')
+  add('assistant/message', { message: { role: 'assistant', content: [] }, usage: { inputTokens: 18 } }, { surfaceOp: 'append' })
+  obs.cursor = events.length - 1
+  const measure = () => ({ nodes: [0, 13, 10, 15].map(seq => ({ seq })), totalTokens: 18 })
+  const result = await summarizeContext(obs, { config, estimateMessage, measure })
+  assert.equal(result.lastRequest.raw, 18)
+  assert.equal(result.lastRequest.calibration, 'aligned')
+  assert.equal(result.display.parts.msg, 2)
+  assert.equal(result.display.parts.comp, 3)
+})
 test('偏差过大或缺实际用量时不校准，缺窗口或输出预算不造压缩线',async()=>{
  const obs=fixture();obs.events.at(-1).data.usage.inputTokens=1000
  let result=await summarizeContext(obs,{config,estimateMessage});assert.equal(result.lastRequest.calibration,'divergent');assert.equal(result.lastRequest.scaledParts,null)
  delete obs.events.at(-1).data.usage;delete obs.events[1].data.header.config.maxTokens
  result=await summarizeContext(obs,{config,estimateMessage});assert.equal(result.lastRequest,null);assert.equal(result.threshold.tokens,null)
+})
+test('工具增减交给估算器，清空定义后保留校准，图片和未知扩展仍不估算', async () => {
+  const obs = fixture()
+  const add = (type, data, surfaceOp) => obs.events.push({ type, data, seq: obs.events.length, time: obs.events[0].time + obs.events.length, surfaceOp })
+  const seen = []
+  const meter = message => {
+    if (message.role !== 'developer') return estimateMessage(message)
+    seen.push(...message.content.map(block => block.type))
+    return message.content.length * 10
+  }
+  for (const type of ['tool-addition', 'tool-removal']) {
+    const adding = type === 'tool-addition', headerSeq = obs.events.length
+    add('request/header', { reason: 'change', header: { config: { provider: 'fixture', model: 'fixture' }, ...(adding ? { tools: [{ name: 'read' }] } : {}) } })
+    add('developer/message', { ...(adding ? { headerSeq } : {}), message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type, toolName: 'read' }] } }, 'append')
+  }
+  add('assistant/message', { message: { role: 'assistant', content: [] }, usage: { inputTokens: 50 } }, 'append')
+  obs.cursor = obs.events.length - 1
+  const result = await summarizeContext(obs, { config, estimateMessage: meter })
+  assert.deepEqual(seen, ['tool-addition', 'tool-removal'])
+  assert.equal(result.current.unknownMedia, 0)
+  assert.equal(result.tools.total, 0)
+  assert.equal(result.lastRequest.calibration, 'aligned')
+  add('user/message', { role: 'user', content: [{ type: 'image' }, { type: 'extension' }] }, 'append')
+  obs.cursor++
+  assert.equal((await summarizeContext(obs, { config, estimateMessage: meter })).current.unknownMedia, 2)
+})
+
+test('上下文提示区分高于和低于中位数，历史中位绝对偏差为零时也一样', async () => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const caption = client.get('contextCaption')
+  for (const prior of [[90000, 100000, 110000], [100000, 100000, 100000]]) {
+    for (const input of [10000, 190000]) {
+      const events = [...prior, input].map((inputTokens, seq) => ({
+        seq, type: 'assistant/message', time: Date.UTC(2026, 10, 1 + seq), surfaceOp: 'append',
+        data: { message: { role: 'assistant', content: [] }, usage: { inputTokens } },
+      }))
+      const data = await summarizeContext({ header: { id: 's' }, events, cursor: 3, inheritedEventCount: 0 }, { config, estimateMessage })
+      assert.equal(data.baseline.anomaly, true)
+      for (const [locale, below, above] of [['ZH', '低于', '高于'], ['EN', 'below', 'above']]) {
+        const copy = client.get('CONTEXT_' + locale)
+        const text = elementText(caption({ data, t: key => copy[key] }))
+        assert.ok(text.includes(input < 100000 ? below : above), text)
+      }
+    }
+  }
 })
 test('缓存同一观察只聚合一次，更新 cursor 后重算，始终释放 lease',async()=>{
  let cursor=1,disposed=0,aggregated=0
@@ -244,10 +317,10 @@ test('TC-007 压缩中连续两次查到的还是压缩中，照样每 2 秒接�
  const timers=new Map();let now=0,ids=0
  const setTimeout=(fn,ms)=>{timers.set(++ids,{fn,at:now+ms});return ids}
  const clearTimeout=id=>{timers.delete(id)}
- const client=loadClient(new URL('../lib/client.js',import.meta.url),{fetch,setTimeout,clearTimeout})
+ const client=loadClient(new URL('../lib/client.js',import.meta.url),{fetch,setTimeout,clearTimeout,document:createWindow()})
  const react=client.react
  const tick=async ms=>{now+=ms;for(const [id,timer] of [...timers].sort((a,b)=>a[1].at-b[1].at))if(timer.at<=now){timers.delete(id);await timer.fn()}await react.settle()}
- react.mount(react.React.createElement(client.get('ContextPanel'),{sessionId:snapshot.sessionId,app:{t:key=>key,ctx:{}},useTabInfo:()=>({tab:{visible:true}})}))
+ react.mount(react.React.createElement(client.get('ContextPanel'),{sessionId:snapshot.sessionId,app:{t:key=>key,ctx:{},store:contextFeatures},useTabInfo:()=>({tab:{visible:true}})}))
  t.after(()=>react.unmount())
  await react.settle()
  const caption=()=>react.all(n=>typeof n.props.className==='string'&&n.props.className.startsWith('dwb-ctx-cap')).map(textOf).join(' | ')
@@ -270,13 +343,12 @@ async function lifePage(t,code,money){
  await writeDigest(dir,{id:'excluded',preset:'custom-preset',table:[[2,12,12],[10,6,6],[20,6,6],[30,6,6],[40,1,5],[50,1,5],[70,0,8],[100,0,8],[150,0,8]]})
  await writeDigest(dir,{id:'code',preset:'standard',table:code})
  const life=await createLifeReader({dir,presets:parseCompactionConfig().presets,refreshMs:60_000})('opencode-go')
- const snapshot={...await summarizeContext(fixture(),{config,estimateMessage}),prices:{hit:0.2,miss:1,out:2,cur:'CNY'}}
+ const snapshot={...await summarizeContext(fixture(),{config,estimateMessage}),estimate:{warm:1,cold:2,cur:'CNY'}}
  snapshot.pressure={...snapshot.pressure,window:1_000_000}
  snapshot.threshold={...snapshot.threshold,tokens:null}
  const comp={runtime:{state:'armed',dueAt:Date.parse('2026-11-06T11:00:00Z')},settings:{idle:300_000,idleMinutes:60},live:true,allowed:true,root:true,presets:['standard'],defaultPreset:'standard',official:null,used:null,tiers:{step:100_000,min:100_000},idleMinutes:[15,30,60,120,240],minCompactable:20_000,life,note:null}
  if (money) {
-   if (money.same) snapshot.prices.hit = snapshot.prices.miss
-   snapshot.prices.cur = money.cur
+   comp.estimate = money.cur ? { cur: money.cur, warm: money.same ? 8 : 4, cold: 8 } : null
    snapshot.records = [{ ok: true, kind: 'idle', at: comp.runtime.dueAt, before: 700, after: 200, cost: 1, cur: Object.hasOwn(money, 'historical') ? money.historical : money.cur }]
    comp.life = { ...life, known: true, n: 42, bins: [], goneAfter: money.cold ? 60 : 120, warmAtLeast: 15, warmUntil: 30 }
  }
@@ -286,10 +358,10 @@ async function lifePage(t,code,money){
   if(path.startsWith('/api/dsh-workbench.compaction?'))return new Response(JSON.stringify(comp),{status:200})
   throw new Error('没准备的请求 '+path)
  }
- const client=loadClient(new URL('../lib/client.js',import.meta.url),{fetch})
+ const client=loadClient(new URL('../lib/client.js',import.meta.url),{fetch,document:createWindow()})
  const react=client.react
  const tr=(key,vars)=>vars?`${key}(${Object.values(vars).join(',')})`:key
- react.mount(react.React.createElement(client.get('ContextPanel'),{sessionId:snapshot.sessionId,app:{t:tr,clock:tr,ctx:{}},useTabInfo:()=>({tab:{visible:true}})}))
+ react.mount(react.React.createElement(client.get('ContextPanel'),{sessionId:snapshot.sessionId,app:{t:tr,clock:tr,ctx:{},store:contextFeatures},useTabInfo:()=>({tab:{visible:true}})}))
  t.after(()=>react.unmount())
  await react.settle()
  let record
@@ -330,11 +402,9 @@ test('压缩费用保留美元和人民币符号，未说明币种时不显示�
   const { loadClient } = await import('./react-harness.mjs')
   const client = loadClient(new URL('../lib/client.js', import.meta.url))
   const format = client.get('contextMoney')
-  const estimate = client.get('contextCompactCost')
   assert.equal(format(1, 'USD'), '$1.00')
   assert.equal(format(1, 'CNY'), '¥1.00')
   assert.equal(format(1), null)
-  assert.equal(estimate(100000, { miss: 10, hit: 1, out: 20 }), null)
 })
 
 for (const [cur, symbol] of [['USD', '$'], ['CNY', '¥'], [undefined, null]]) {
@@ -349,7 +419,7 @@ for (const [cur, symbol] of [['USD', '$'], ['CNY', '¥'], [undefined, null]]) {
         assert.doesNotMatch(estimate + page.record + hint, /[$¥]|context\.cold/)
       } else {
         assert.ok(cold ? /^context\.capArmed(Cold|Expired)\(/.test(estimate) : estimate.startsWith('context.capArmed('), estimate)
-        assert.ok(estimate.includes(symbol), estimate)
+        assert.ok(estimate.includes(symbol + (cold ? '8.00' : '4.00')), estimate)
         assert.ok(hint.includes('context.cold(' + symbol) || hint.includes('context.cold(<' + symbol), hint)
         assert.ok(page.record.endsWith(symbol + '1.00'), page.record)
       }
@@ -367,8 +437,9 @@ async function compactionPage(t, write) {
     const body = JSON.parse(init.body)
     calls.push(body)
     if (write) await write(body)
-    if (body.prompt?.selection === 'custom' && !body.prompt.custom) return Response.json({}, { status: 400 })
-    return Response.json({ ...data, ...body })
+    if (body.prompt) Object.assign(data.prompt, body.prompt)
+    if (body.defaults) Object.assign(data.defaults, body.defaults)
+    return Response.json(data)
   }
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch })
   const { react } = client
@@ -391,7 +462,7 @@ test('压缩设置保留提示词和闲时选项，移除自动工作线', async
   assert.equal(page.select('compaction.prompt').value, 'custom')
 })
 
-test('FW3-14 切回自定义不发布半稿，空稿也可继续编辑', async t => {
+test('切回自定义不发布半稿，空稿也可继续编辑', async t => {
   for (const draft of ['half', '']) {
     const p = await compactionPage(t)
     p.change(draft)
@@ -401,11 +472,12 @@ test('FW3-14 切回自定义不发布半稿，空稿也可继续编辑', async t
       await p.react.settle()
     }
     assert.equal(p.textarea().props.value, draft)
-    assert.ok(p.calls.every(c => c.prompt.custom === 'original'))
+    assert.deepEqual(p.calls.map(c => c.prompt.selection), ['official', 'custom'])
+    assert.ok(p.calls.every(c => !Object.hasOwn(c.prompt, 'custom')), '切换模式不能回写旧正文')
   }
 })
 
-test('FW3-15 已保存只标记实际提交的文字', async t => {
+test('已保存只标记实际提交的文字', async t => {
   const hold = Promise.withResolvers()
   const p = await compactionPage(t, () => hold.promise)
   p.change('first')
@@ -430,18 +502,18 @@ test('闲时压缩设置后一次选择先返回时不被旧回答覆盖', async
   assert.equal(idle().value, '200000')
 })
 
-test('FW3-16 换会话后旧压缩写入不能覆盖新面板', async t => {
+test('换会话后旧压缩写入不能覆盖新面板', async t => {
   const { loadClient } = await import('./react-harness.mjs')
   const data = await summarizeContext(fixture(), { config, estimateMessage })
   const gate = Promise.withResolvers()
   const state = idle => Response.json({ settings: { idle, idleMinutes: 30 }, root: true, allowed: true, live: true, runtime: {}, tiers: { min: 100000, step: 100000 }, idleMinutes: [30] })
-  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async (url, init) => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { document: createWindow(), fetch: async (url, init) => {
     if (init.method === 'POST') return gate.promise
     const sessionId = new URL(url, 'http://localhost').searchParams.get('sessionId')
     return url.includes('.context?') ? Response.json({ ...data, sessionId, threshold: { tokens: 600000 } }) : state(sessionId === 'a' ? 100000 : 200000)
   } })
   const { react } = client
-  const page = sessionId => react.React.createElement(client.get('ContextPanel'), { sessionId, app: { t: k => k, ctx: {} }, useTabInfo: () => ({ tab: { visible: true } }) })
+  const page = sessionId => react.React.createElement(client.get('ContextPanel'), { sessionId, app: { t: k => k, ctx: {}, store: contextFeatures }, useTabInfo: () => ({ tab: { visible: true } }) })
   react.mount(page('a'))
   t.after(() => react.unmount())
   await react.settle()
@@ -454,12 +526,88 @@ test('FW3-16 换会话后旧压缩写入不能覆盖新面板', async t => {
   assert.equal(menu().value, '200000')
 })
 
-test('FW3-36 同价时不夸大过期费用倍数', async t => {
+test('上下文页跟随压缩行开关，停用时撤掉计时器并丢弃旧请求，隐藏时等到可见再查', async t => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const data = await summarizeContext(fixture(), { config, estimateMessage })
+  const document = createWindow(), pending = Promise.withResolvers(), write = Promise.withResolvers()
+  const timers = new Set()
+  const state = idle => Response.json({ settings: { idle, idleMinutes: 30 }, root: true, allowed: true, live: true,
+    runtime: { state: 'compacting' }, tiers: { min: 100000, step: 100000 }, idleMinutes: [30] })
+  let enabled = true, reads = 0, contexts = 0
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document, setTimeout: fn => { timers.add(fn); return fn }, clearTimeout: fn => timers.delete(fn),
+    fetch: async (url, init) => {
+      if (url.endsWith('.features')) return Response.json({ features: enabled ? [{ id: 'context' }, { id: 'compaction' }] : [{ id: 'context' }] })
+      if (url.includes('.context?')) { contexts++; return Response.json(data) }
+      if (init?.method === 'POST') return write.promise
+      return ++reads === 2 ? pending.promise : state(reads * 100000)
+    },
+  })
+  const { react } = client, store = client.get('createFeatureStore')()
+  const toggle = async value => { enabled = value; await store.load(); await react.settle() }
+  const menu = () => react.instancesOf(client.get('ContextSelect')).find(n => n.props.label === 'context.idle')?.props
+  await store.load()
+  const app = { t: key => key, ctx: {}, store }
+  const page = visible => react.React.createElement(client.get('ContextPanel'), { sessionId: data.sessionId, app, useTabInfo: () => ({ tab: { visible } }) })
+  react.mount(page(true))
+  t.after(() => react.unmount())
+  await react.settle()
+  assert.equal(menu().value, '100000')
+  assert.equal(timers.size, 1)
+  menu().onChange('200000')
+  await toggle(false)
+  assert.equal(menu(), undefined)
+  assert.equal(timers.size, 0)
+  assert.equal(react.all(n => n.props.className === 'dwb-ctx-table').length, 1)
+  await toggle(true)
+  assert.equal(reads, 2)
+  assert.equal(contexts, 1)
+  await toggle(false)
+  react.update(page(false))
+  await toggle(true)
+  assert.equal(reads, 2)
+  document.visibilityState = 'hidden'
+  react.update(page(true))
+  await react.settle()
+  assert.equal(reads, 2)
+  document.visibilityState = 'visible'
+  document.dispatchEvent({ type: 'visibilitychange' })
+  await react.settle()
+  assert.equal(menu().value, '300000')
+  pending.resolve(state(400000))
+  write.resolve(state(200000))
+  await react.settle()
+  assert.equal(menu().value, '300000')
+  assert.equal(timers.size, 1)
+})
+
+test('压缩设置与菜单样式在只开启压缩行时仍有效，停用时独立撤销', async () => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const styles = new Set()
+  const document = { createElement: () => ({ dataset: {}, remove() { styles.delete(this) } }), head: { appendChild: el => styles.add(el) } }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { document })
+  const register = () => () => {}
+  const ctx = { effect: fn => fn(), commandUi: { register }, sidebarRightTabs: { register }, resources: { register },
+    slots: { inject: (_, fn) => fn(), register } }
+  const css = () => [...styles].map(style => style.textContent).join('')
+  const closeSettings = client.get('applyCompactionSettings')({ ctx })
+  assert.match(css(), /\.dwb-cs textarea/)
+  const closeContext = client.get('applyContext')({ ctx })
+  closeContext()
+  assert.match(css(), /\.dwb-cs textarea/)
+  assert.match(css(), /\.dwb-ctx-opt/)
+  assert.match(css(), /\.dwb-ctx-pill/)
+  assert.doesNotMatch(css(), /\.dwb-ctx-table/)
+  closeSettings()
+  assert.equal(styles.size, 0)
+})
+
+test('同价时不夸大过期费用倍数', async t => {
   const page = await lifePage(t, [[2, 40, 40]], { cur: 'USD', cold: true, same: true })
   assert.ok(page.captions.some(c => c.startsWith('context.capArmedExpired(')))
 })
 
-test('FW1-40 同一观察命中缓存，修改单价后重新计算压缩费', async t => {
+test('同一观察命中缓存，修改单价后重新计算压缩费', async t => {
   const { priceRows, parseUsageConfig } = await import('../lib/usage-config.js')
   let rate = 10
   const store = createContextStore({

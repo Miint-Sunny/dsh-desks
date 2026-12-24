@@ -33,6 +33,10 @@ const STYLE = `
 .dms-state[data-tone="warn"] { --dms-tone: var(--dsw-alias-state-warn-primary); }
 .dms-state[data-tone="err"] { --dms-tone: var(--dsw-alias-state-error-primary); }
 .dms-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dms-tone); flex: 0 0 auto; transform: translateY(-1px); }
+.dms-enable { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dms-enable .dms-label { justify-content: space-between; cursor: pointer; }
+.dms-enable .dms-hint { text-wrap: balance; }
+.dms-enable .dms-label:has(:disabled) { cursor: default; }
 .dms-chev { color: var(--dsw-alias-label-caption); flex: none; }
 .dms-crumb { align-self: flex-start; display: inline-flex; align-items: center; gap: 2px; border: 0; background: none; padding: 0; font: inherit;
   font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
@@ -48,7 +52,7 @@ const STYLE = `
 .dms-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .dms-label { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); display: flex; gap: 8px; align-items: center; }
 .dms-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
-/* 凭据名被占用时的两选一（feat#174）：选中只靠圆点，悬停只改底色；选项下面的密钥框和选项文字对齐。 */
+/* 凭据名被占用时的两选一：选中只靠圆点，悬停只改底色；选项下面的密钥框和选项文字对齐。 */
 .dms-opts { display: flex; flex-direction: column; gap: 2px; }
 .dms-opt { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; align-items: start; width: 100%; padding: 6px 8px; border: 0; border-radius: var(--dsw-radius-md);
   background: none; font: inherit; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); text-align: left; cursor: pointer; }
@@ -70,7 +74,7 @@ const STYLE = `
 .dms-follow-list { margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
 .dms-spread { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
 /* 底色跟设置窗口的内容区一致：这一页挂在 DSH 的设置窗口里，面板底色是 layer-2（官方 SettingsRoot.module.css 的 .panel）。
-   以前用页面底色 bg-base，在设置窗口里就是一块比周围深的黑框（fix#392）。 */
+   以前用页面底色 bg-base，在设置窗口里就是一块比周围深的黑框。 */
 .dms-foot { position: sticky; bottom: 0; z-index: 1; display: flex; justify-content: flex-end; gap: 8px; align-items: center; flex-wrap: wrap;
   padding: 12px 0 4px; border-top: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-2); }
 .dms-foot .dms-note { margin-right: auto; }
@@ -112,7 +116,6 @@ const STYLE = `
 .dms-pv-hit:disabled { cursor: default; }
 .dms-pv-hit:focus-visible, .dms-cat:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
 .dms-pv > :not(.dms-pv-hit) { position: relative; pointer-events: none; }
-.dms-pv-extension { grid-column: 1 / -1; min-width: 0; pointer-events: auto; }
 .dms-pv .dms-chip, .dms-pv .dms-pv-side button, .dms-pv .dms-link { pointer-events: auto; }
 .dms-pv-side { display: flex; align-items: center; gap: 10px; min-width: 0; }
 /* 行右边的状态最多两行，放不下用省略号截断。这里不是弹性布局，圆点跟着文字排，间距用外边距。 */
@@ -215,7 +218,7 @@ const STYLE = `
   .dms-prow { grid-template-columns: minmax(0, 1fr) 28px; gap: 4px 10px; }
   .dms-prow .dms-caps { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; }
 }
-/* 「更新能力数据」（feat#301）：入口在模型页标题行右边、「切换模型时提示」开关左边；详情页在标题行右边。 */
+/* 「更新能力数据」：入口在模型页标题行右边、「切换模型时提示」开关左边；详情页在标题行右边。 */
 .dms-head-side { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0; }
 .dms-cap-entry { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 .dms-cap-entry button { white-space: normal; }
@@ -247,7 +250,6 @@ const STYLE = `
 .dms-cunkp { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--dsw-alias-label-secondary); }
 .dms-cempty { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; }
 .dms-cempty-title { margin: 0; font-size: 14px; line-height: 22px; font-weight: 500; }
-.dms-cissues { padding: 8px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-state-warn-tertiary); }
 /* 窄窗口：模型一行，字段和值一行。 */
 @media (max-width: 600px) {
   .dms-crow { grid-template-columns: 76px minmax(0, 1fr) 16px minmax(0, 1fr); gap: 4px 8px; }
@@ -258,6 +260,8 @@ const STYLE = `
 .dms-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* 按这一页实际能用的宽度换排法：rc.5 的设置对话框在窄窗口里仍保留左栏，内容区可能只有一两百像素。 */
 @container (max-width: 460px) {
+  .dms-headrow { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .dms-headrow > .dms-cap-entry { grid-column: 1 / -1; }
   .dms-pick { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   /* 窄时分类排成一行，照 DSH 设置页自己的窄导航条：放不下的露出半个、横向滑动，不显示滚动条。 */
   .dms-cats { flex-direction: row; max-height: none; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }

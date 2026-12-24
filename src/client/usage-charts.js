@@ -1,7 +1,6 @@
 /**
  * 用量页的图：范围、格子、柱子和图下面的数字。都是纯函数，不碰 DOM，界面在 usage.js。
  * 时间从左往右。图和统计使用同一指标，连续天数来自全部历史。
- * 方案在 docs/plans/2026-11-07-用量页热力图.md。
  */
 import { usageQuantile } from './usage-model.js'
 import { moneySum, moneyToCny, moneySample } from '../../lib/usage-money.js'
@@ -269,7 +268,7 @@ function usageRangeStart(data, range) {
 }
 
 /**
- * 范围里的日期，升序。合计保留零 Token 的请求，活跃日再按指标过滤。
+ * 范围里的日期，升序。活跃日按当前指标过滤。
  * @param {object} data 用量接口的回答。
  * @param {'30' | '365' | 'all'} range 范围。
  * @returns {string[]} 日期。
@@ -281,16 +280,6 @@ function usageRecordedDays(data, range) {
 
 export function usageRangeDays(data, range, metric = 'tokens', rate) {
   return usageRecordedDays(data, range).filter(day => usageUseValue(data.year[day], metric, rate) > 0)
-}
-
-/**
- * 范围的合计，只算最右边这一段。
- * @param {object} data 用量接口的回答。
- * @param {'30' | '365' | 'all'} range 范围。
- * @returns {{tokens: number, money: Record<string, number>, n: number}} 合计。
- */
-export function usageRangeTotals(data, range) {
-  return usageSumUse(usageRecordedDays(data, range).map(day => data.year[day]))
 }
 
 /**

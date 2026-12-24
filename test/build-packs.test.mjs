@@ -13,6 +13,7 @@ import { dirname, join, posix } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { workbenchBundleConflict } from '../lib/bundle-guard.js'
 import { buildPacks, listTarball, verifyTarball } from '../scripts/build-packs.mjs'
+import { loadClient } from './react-harness.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const load = path => readFileSync(join(root, path), 'utf8')
@@ -110,7 +111,7 @@ test('每一行属于哪个台固定不变，四个台合起来正好是整包�
   assert.deepEqual(Object.values(owned).flat().sort(), featureRows(load('cordis.patch.yml')).sort())
 })
 
-test('四个台的 package.json、导出、补丁和网页只认自己的名字', t => {
+test('四个台的 package.json、导出、补丁、宿主端和网页只认自己的名字', async t => {
   const products = generate(t)
   assert.deepEqual([...products.keys()], [...deskNames, collection])
   for (const entry of deskEntries) {
@@ -138,28 +139,46 @@ test('四个台的 package.json、导出、补丁和网页只认自己的名字'
     assert.match(patch, new RegExp(`id: ${name}-single-root\\n      name: '${name}'\\n`))
     assert.match(patch, new RegExp(`name: cordis:group\\n      group: true\\n      inject: \\[${name}\\.bundle-allowed\\]`))
     assert.doesNotMatch(patch, /@miint-sunny\//, name)
-    const client = readIn(dir, 'lib/client.js')
-    const host = readIn(dir, 'lib/index.js')
-    assert(client.includes(`id: '${name}'`))
-    assert(client.includes(`registerClientCopy(ctx, '${name}'`))
-    assert(client.includes(`style.dataset.plugin = '${name}-shared'`))
-    assert(client.includes(`'api/${name}.features'`))
-    assert(host.includes(`path: '/api/${name}.features'`))
-    assert(host.includes(`name = '${name}'`))
-    assert(!client.includes("'api/dsh-workbench.features'"))
-    // 插件页的行键、locale、打开插件页都用自己的名字（换法见 build-packs.mjs 的 clientBundle）。
-    assert.deepEqual(client.match(/@miint-sunny\/dsh-workbench(?=['#`])/g) ?? [], [], name + ' 的网页里还留着整包的名字')
-    assert.equal([...client.matchAll(/function fetchJson\(/g)].length, 1)
-    execFileSync(process.execPath, ['--check', join(dir, 'lib/client.js')])
+    const source = readIn(dir, 'lib/client.js')
+    assert(source.includes(`id: '${name}'`))
+    // 语言文字的命名空间、插件页的配置页、功能清单接口都用自己的名字（src/client/package.js）。
+    assert.deepEqual(source.match(/@miint-sunny\/dsh-workbench(?=['#`])/g) ?? [], [], name + ' 的网页里还留着整包的名字')
+    const client = loadClient(pathToFileURL(join(dir, 'lib/client.js')))
+    assert.deepEqual(client.get('ROW_PACKAGES'), [name, collection])
+    assert.equal(client.get('FEATURES_PATH'), `api/${name}.features`)
+    const root = await import(pathToFileURL(join(dir, 'lib/index.js')))
+    assert.equal(root.name, name)
+    const paths = []
+    const ctx = { effect: run => run(), inject: (_names, mount) => mount(ctx), connection: { fetch: { register: route => { paths.push(route.path) } } } }
+    root.apply(ctx)
+    assert.deepEqual(paths, [`/api/${name}.features`])
   }
 })
 
-test('六个有配置页的行，台的网页同时按本包名和合集名登记', t => {
+test('有配置页的行都在会话台，单装和装合集都找得到：两个包名各登记一次', t => {
   const products = generate(t)
   const configured = { 'dsh-session-desk': ['ask', 'checkpoints', 'notify', 'rerun', 'session-cards', 'turn-nav'] }
   for (const name of deskNames) {
-    const keys = [...readIn(products.get(name), 'lib/client.js').matchAll(/'([^'\n]*#dsh-workbench-[\w-]+)'/g)].map(match => match[1])
-    assert.deepEqual(keys.sort(), [name, collection].flatMap(pkg => (configured[name] ?? []).map(row => `${pkg}#${rowPrefix}${row}`)).sort(), name)
+    const client = loadClient(pathToFileURL(join(products.get(name), 'lib/client.js')))
+    const rows = [...readIn(products.get(name), 'lib/client.js').matchAll(/registerRowConfig\(ctx, '([\w-]+)'/g)].map(match => match[1])
+    assert.deepEqual(rows.sort(), configured[name] ?? [], name)
+    const keys = []
+    client.get('registerRowConfig')({ slots: { inject: (_slot, run) => run(), register: entry => { keys.push(entry.key) } } }, 'ask', () => null)
+    assert.deepEqual(keys, [`${name}#dsh-workbench-ask`, `${collection}#dsh-workbench-ask`])
+  }
+})
+
+test('每个台用到的界面文字都在自己的词典里：漏了只有单装时才看得出来，界面上会显示词典的键', t => {
+  const copyOf = file => loadClient(pathToFileURL(file)).get('({ zh: { ...SHARED_ZH, ...FEATURE_COPY.zh }, en: { ...SHARED_EN, ...FEATURE_COPY.en } })')
+  const all = copyOf(join(root, 'lib/client.js'))
+  const products = generate(t)
+  for (const name of deskNames) {
+    const file = join(products.get(name), 'lib/client.js')
+    const own = copyOf(file)
+    assert.deepEqual(Object.keys(own.zh).sort(), Object.keys(own.en).sort(), name)
+    const used = new Set([...readFileSync(file, 'utf8').matchAll(/(['"`])([a-zA-Z][\w-]*(?:\.[\w-]+)+)\1/g)].map(match => match[2]).filter(key => Object.hasOwn(all.zh, key)))
+    assert.ok(used.size > 0, name)
+    assert.deepEqual([...used].filter(key => !Object.hasOwn(own.zh, key)), [], name)
   }
 })
 
@@ -368,29 +387,20 @@ test('生成的补丁合在一起：四个台单装、合集加单装、同一�
 })
 
 test('各台和整包都保留 DSH 自带的首条消息起名行', t => {
-  assert.equal(manifest.officialRows, undefined)
   assert.doesNotMatch(load('cordis.patch.yml'), /session-title-llm/)
   for (const [name, dir] of generate(t)) assert.doesNotMatch(readIn(dir, 'cordis.patch.yml'), /session-title-llm/, name)
 })
 
-test('包构建拒绝未声明的官方标题行注入和无效官方行清单', t => {
+test('整包补丁里功能组以外的行一律拒绝：台的补丁按行重写，组外的改动（例如改 DSH 自带的行）带不过去', t => {
   const output = join(scratch(t), 'packs')
   const patch = load('cordis.patch.yml')
-  const row = '- id: session-title-llm\n  inject: [dsh-workbench.session-title-llm-allowed]\n'
-  assert.throws(() => buildPacks({ output, patch: patch + row }), /missing official row: session-title-llm/)
-  assert.throws(() => buildPacks({ output, patch: patch + '- id: session-title-llm\n  disabled: true\n' }), /unsupported Workbench patch structure/)
-  assert.throws(() => buildPacks({ output, patch: patch + '- id: session-title-llm\n  inject: [dsh-workbench.bundle-allowed]\n' }), /unsupported Workbench patch structure/)
-  assert.throws(() => buildPacks({ output, patch: patch + '- id: session-title-llm\n  config: {}\n' }), /unsupported Workbench patch structure/)
-  const unknownRow = structuredClone(manifest)
-  unknownRow.officialRows = { 'session-titles': ['session-title-llm'] }
-  assert.throws(() => buildPacks({ output, manifest: unknownRow }), /official rows for unknown row: session-titles/)
-  const stillDeclared = structuredClone(manifest)
-  stillDeclared.officialRows = { 'session-title': ['session-title-llm'] }
-  assert.throws(() => buildPacks({ output, manifest: stillDeclared }), /unknown official row: session-title-llm/)
+  for (const row of ['disabled: true', 'inject: [dsh-workbench.bundle-allowed]', 'config: {}']) {
+    assert.throws(() => buildPacks({ output, patch: `${patch}- id: session-title-llm\n  ${row}\n` }), /unsupported Workbench patch structure/, row)
+  }
   assert(!existsSync(output))
 })
 
-test('feat#217 版本号比套件装过的 0.1.0 新（插件同步只比版本号），安装说明保留从独立插件迁移的说明', () => {
+test('版本号比套件装过的 0.1.0 新（插件同步只比版本号），安装说明保留从独立插件迁移的说明', () => {
   assert.ok(full.version.localeCompare('0.1.0', undefined, { numeric: true }) > 0, full.version)
   const migration = (file, heading) => load(file).split(heading)[1]?.split('\n## ')[0] ?? ''
   for (const [file, heading] of [['docs/installation.md', '## 从独立插件迁移'], ['docs/installation.en.md', '## Migrating from the standalone plugins']]) {
@@ -576,7 +586,7 @@ test('npm run packs：一条命令出六个 tgz；npm run build 的产物和整�
   })
 })
 
-test('FW2-37 编程入口相对路径能生成整包、四个台和合集', async t => {
+test('编程入口相对路径能生成整包、四个台和合集', async t => {
   const { buildTarballs } = await import('../scripts/build-packs.mjs')
   const { relative } = await import('node:path')
   const output = join(scratch(t), 'relative-artifacts')
@@ -585,10 +595,10 @@ test('FW2-37 编程入口相对路径能生成整包、四个台和合集', asyn
   for (const item of archives) assert.ok(existsSync(item.file))
 })
 
-test('FW2-42 客户端语法错误不能覆盖先前可用产物', async t => {
+test('客户端语法错误不能覆盖先前可用产物', async t => {
   const dir = scratch(t)
   mkdirSync(join(dir, 'scripts'))
-  for (const file of ['scripts/build-client.mjs', 'src', 'lib']) cpSync(join(root, file), join(dir, file), { recursive: true })
+  for (const file of ['scripts/build-client.mjs', 'scripts/client-bundle.mjs', 'src', 'lib']) cpSync(join(root, file), join(dir, file), { recursive: true })
   const build = () => execFileSync(process.execPath, ['scripts/build-client.mjs'], { cwd: dir, stdio: 'pipe' })
   build()
   const output = join(dir, 'lib/client.js')
@@ -598,7 +608,7 @@ test('FW2-42 客户端语法错误不能覆盖先前可用产物', async t => {
   assert.ok(readFileSync(output).equals(before))
 })
 
-test('FW2-43 拒绝归档长度不足、错误大小和重复路径', async () => {
+test('拒绝归档长度不足、错误大小和重复路径', async () => {
   const { gzipSync } = await import('node:zlib')
   const make = size => {
     const header = Buffer.alloc(512)

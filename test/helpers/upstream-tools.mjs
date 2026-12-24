@@ -45,13 +45,12 @@ export async function loadUpstreamTools() {
   try { return await import(source) } finally { hooks.deregister() }
 }
 
-/** Load the real workbench discovery row with only the upstream tool constructors doubled. */
+/** Load the real workbench discovery row with the upstream tool constructors and scope lookup doubled. */
 export async function loadToolDiscoveryRow() {
   const modules = {
+    '@deepseek-ai/dsh-scope': 'export const scopeParentOf = agent => agent.ctx.presetKey',
     '@deepseek-ai/dsh-tools': `
       export const defineTool = value => ({ ...value, parameters: { type: 'object', properties: value.parameters } })
-      export const projectToolSchema = ({ name, description, parameters, deferLoading }) =>
-        ({ name, description, parameters, ...(deferLoading === true ? { deferLoading } : {}) })
     `,
     '@deepseek-ai/dsh-tools/pipeline': `
       export class AgentToolRegistry {

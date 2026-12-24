@@ -40,7 +40,7 @@ for (const guardFirst of [true, false]) {
       workspaceRegistry: { list: () => [] },
       permissionPresets: { current: () => 'auto', registerAuto: () => () => {} },
       workingDirectory: { get: () => home, ensure: async () => home },
-      approval: { effectivePolicy: () => 'ask', overrideOf: () => 'ask' },
+      approval: { overrideOf: () => 'ask' },
       llm: { async *stream() {
         requests++
         if (verdict === 'error') throw new Error('fixture reviewer unavailable')

@@ -1,4 +1,4 @@
-/** 模型设置（从 dsh-model-settings 的 test/feat120-client.test.mjs 搬来，feat#217）。 feat#120 的页面行为：在替身 React 里跑构建好的 lib/client.js，DSH 的接口全是假的，密钥是编的。 */
+/** 模型设置。 页面行为：在替身 React 里跑构建好的 lib/client.js，DSH 的接口全是假的，密钥是编的。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { loadClient, textOf } from './react-harness.mjs'
@@ -86,7 +86,7 @@ test('已保存的密钥只显示打码预览；点「清除」后检查连接�
   assert.equal(button(react, 'check').props.disabled, false)
   react.fire(react.one(node => node.type === 'button' && textOf(node) === 'keyClear', '「清除」'), 'onClick')
   await react.settle()
-  // fix#392：清除后输入框照样能输入，只有清除已经执行过才禁用。
+  // 清除后输入框照样能输入，只有清除已经执行过才禁用。
   assert.equal(keyInput(react).props.disabled, false)
   assert.equal(button(react, 'check').props.disabled, true)
   assert.ok(react.all(node => textOf(node) === 'keyCheckPending').length > 0)
@@ -172,6 +172,26 @@ test('向提供商请求失败：照样列出目录，第一行写明原因', as
   const modal = react.one(node => node.type === 'ui.Modal' && node.props.title === 'fetchTitle', '选择模型')
   assert.match(modal.props.description, /^sourceCatalogOnly /)
   assert.match(modal.props.description, /liveauth/)
+})
+
+test('跟随安装目录时，生效配置补出的空列表不阻止设置默认模型', async t0 => {
+  for (const fields of [{}, { models: [] }, { modelOverrides: { 'gemini-b': { name: 'B' } } }]) {
+    const row = googleRow()
+    const profile = { apiKeyEnv: row.apiKeyEnv, ...fields }
+    const snapshot = snapshotOf([row], { google: profile })
+    const namespace = snapshot.namespaces.get('llm-pi-ai')
+    namespace.value = { providers: { google: { ...profile, models: [] } } }
+    const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row, namespace })
+    await react.settle()
+    const item = react.all(node => node.props.className === 'dms-mrow')[1]
+    react.fire(item, 'onContextMenu', { clientX: 10, clientY: 20 })
+    await react.settle()
+    const menu = react.one(node => node.type === 'ui.Menu')
+    assert.equal(menu.props.items[0].disabled, false)
+    menu.props.onSelect('default')
+    await react.settle()
+    assert.deepEqual(calls.find(call => call[0] === 'default'), ['default', 'google', 'gemini-b'])
+  }
 })
 
 test('右键模型行：设为默认模型走宿主端接口；移到最前改顺序', async (t0) => {
@@ -355,7 +375,7 @@ for (const change of ['手选协议', '改密钥', '自动识别']) {
   })
 }
 
-test('FW3-30 重试次数取消后恢复基线输入值', async t => {
+test('重试次数取消后恢复基线输入值', async t => {
   const row = googleRow()
   const snapshot = snapshotOf([row], { google: { apiKeyEnv: row.apiKeyEnv, retryPolicy: { mode: 'normal', maxRetries: 3 } } })
   const { react } = open(t, 'ProviderDetail', { snapshot, row, namespace: snapshot.namespaces.get('llm-pi-ai') })
@@ -370,7 +390,7 @@ test('FW3-30 重试次数取消后恢复基线输入值', async t => {
   assert.equal(input().props.value, '3')
 })
 
-test('FW3-44 清空自定义地址后使用同一有效地址发现并显示来源', async t => {
+test('清空自定义地址后使用同一有效地址发现并显示来源', async t => {
   const row = { ...googleRow(), entry: { ...googleRow().entry, declared: true } }
   const baseURL = 'https://relay.example/v1'
   const snapshot = snapshotOf([row], { google: { api: 'openai-completions', baseURL, models: [{ id: 'm' }] } })

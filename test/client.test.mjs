@@ -37,7 +37,7 @@ test('英文计数按每个数值分别选单复数，切回中文时仍用原�
   assert.match(t('pages.inline', { scripts: 1, styles: 0, images: 1 }), /1 script\b.*0 stylesheets\b.*1 image\b/)
   assert.match(t('pages.tab.undoBar', { title: '1 versions', n: 1 }), /1 versions\b.*1 version\b/)
   language = 'zh'
-  assert.equal(t('review.footerComments', { n: 1 }), client.get('zh')['review.footerComments'].replace('{n}', '1'))
+  assert.equal(t('review.footerComments', { n: 1 }), client.get('REVIEW_PANEL_ZH')['review.footerComments'].replace('{n}', '1'))
 })
 
 // ---------- 收尾框：按轮次找条目、决定这张卡片还能不能回答 ----------
@@ -308,7 +308,7 @@ test('feature store: 网络错误、5xx、格式不对的 200 都保留上一次
   }
 })
 
-test('审-11 feature store: 在途的读取还没返回时，要求新版本的读取再发一次；先发的旧回答不盖掉新的', async () => {
+test('feature store: 在途的读取还没返回时，要求新版本的读取再发一次；先发的旧回答不盖掉新的', async () => {
   const pending = []
   const calls = []
   const restore = stubFetch(() => { calls.push(1); return new Promise((resolve, reject) => pending.push({ resolve, reject })) })
@@ -348,7 +348,7 @@ test('审-11 feature store: 在途的读取还没返回时，要求新版本的�
   }
 })
 
-test('审-11 重连后的请求失败仍保留现有清单，不再接收断线前的迟到清单', async () => {
+test('重连后的请求失败仍保留现有清单，不再接收断线前的迟到清单', async () => {
   const pending = []
   const restore = stubFetch(() => new Promise(resolve => pending.push(resolve)))
   try {
@@ -366,7 +366,7 @@ test('审-11 重连后的请求失败仍保留现有清单，不再接收断线�
   } finally { restore() }
 })
 
-test('FW3-37 清单条目损坏保留前一版，真正空表照常清空', async () => {
+test('清单条目损坏保留前一版，真正空表照常清空', async () => {
   const lists = [[{ id: 'tasks' }], [null, { id: 0 }], [{ id: 'new' }, {}], []]
   const restore = stubFetch(async () => Response.json({ features: lists.shift() }))
   try {
@@ -378,7 +378,7 @@ test('FW3-37 清单条目损坏保留前一版，真正空表照常清空', asyn
   } finally { restore() }
 })
 
-test('FW3-38 卸载抛错也按逆序清完其余项且不重复清理', async () => {
+test('卸载抛错也按逆序清完其余项且不重复清理', async () => {
   const { mountSequence } = await import('../src/client/features.js')
   const calls = []
   const close = mountSequence({}, ...[1, 2, 3].map(i => () => () => {
@@ -389,4 +389,15 @@ test('FW3-38 卸载抛错也按逆序清完其余项且不重复清理', async (
   assert.deepEqual(calls, [3, 2, 1])
   close()
   assert.equal(calls.length, 3)
+})
+
+test('等待前一个会话的预设时，后一个会话刚补齐的排除项也生效', async () => {
+  const known = new Map()
+  const candidates = ['a', 'b'].map(sessionId => ({ sessionId, event: 'completed' }))
+  const batch = await admitUnknownPresets(candidates, configOf({ excludedPresets: ['skip'] }), {
+    presetOf: id => known.get(id),
+    refreshPresetOf: async () => { known.set('b', 'skip'); return 'standard' },
+    onUnknownPreset: assert.fail,
+  })
+  assert.deepEqual(batch, [candidates[0]])
 })

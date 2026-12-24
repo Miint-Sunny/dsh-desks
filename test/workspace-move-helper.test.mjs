@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -234,6 +234,50 @@ test('小进程：有阻碍（进行中的轮次）时不搬，照样重新启�
 
 const offline = { wait: { pids: [] }, quit: { kind: 'none' }, relaunch: { kind: 'none' } }
 
+test('迁移进程刚写出首份 journal 就中断，状态文件已记录同一迁移号', async () => {
+  const { home, id, work } = await emptyWorkspace()
+  const plan = await planWorkspaceMove({ home, workspaceId: id, targetPath: work, appRunning: NOT_RUNNING })
+  const requestId = '20261119T090000-00000001'
+  const dir = join(requestsDir(home), requestId)
+  mkdirSync(dir, { recursive: true })
+  const request = join(dir, 'request.json')
+  writeFileSync(request, JSON.stringify({ version: 1, requestId, home, action: 'move', plan, ...offline, appBinary: null }))
+  const helper = new URL('../lib/workspace-move-helper.mjs', import.meta.url).href
+  const script = `
+    import fs from 'node:fs/promises'
+    import { registerHooks, syncBuiltinESMExports } from 'node:module'
+    import { basename } from 'node:path'
+    registerHooks({ resolve: (name, ctx, next) => name === './workspace-move-processes.js'
+      ? { shortCircuit: true, url: 'data:text/javascript,export const desktopUsesHome=()=>false, desktopTreeRunning=()=>{}' }
+      : next(name, ctx) })
+    const rename = fs.rename
+    fs.rename = async (from, to) => {
+      await rename(from, to)
+      if (basename(to) === 'journal.json') process.exit(70)
+    }
+    syncBuiltinESMExports()
+    await import(process.argv[1])
+  `
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, helper, request], { encoding: 'utf8' })
+  assert.equal(child.status, 70, child.stderr)
+  const pending = await pendingWorkspaceMoves(home)
+  assert.equal(pending.length, 1)
+  const status = statusOf(dir)
+  assert.equal(status.phase, 'moving')
+  assert.equal(status.moveId, pending[0].moveId)
+})
+
+test('迁移号写入状态失败时不发布 journal，也不改工作区登记', async () => {
+  const { home, id, work } = await emptyWorkspace()
+  const plan = await planWorkspaceMove({ home, workspaceId: id, targetPath: work, appRunning: NOT_RUNNING })
+  const before = treeHashes(home, MOVES)
+  await assert.rejects(applyWorkspaceMove({
+    home, plan, appRunning: NOT_RUNNING, onRecord: async () => { throw new Error('状态写入失败') },
+  }), /状态写入失败/)
+  assert.deepEqual(await pendingWorkspaceMoves(home), [])
+  assert.deepEqual(treeHashes(home, MOVES), before)
+})
+
 test('小进程启动失败直接报错，留下明确的失败结果', async () => {
   const home = await tempDir('dwb-move-launch-')
   await assert.rejects(startWorkspaceMoveHelper({ home, ...offline, nodePath: join(home, 'missing-node') }), { code: 'ENOENT' })
@@ -252,7 +296,11 @@ test('重开命令不存在时保留迁移结果，记录启动错误', async ()
   assert.match(status.relaunched, /failed:.*ENOENT/)
 })
 
-test('插件安装路径包含空格和 # 时，小进程仍能加载并运行核对脚本', async () => {
+test('插件安装路径包含空格和 # 时，小进程仍能加载并运行核对脚本', async t => {
+  // 这里要的是找不到 DSH 模块的结果，不能用外面指定的模块目录。
+  const { DWB_APP_MODULES } = process.env
+  delete process.env.DWB_APP_MODULES
+  t.after(() => { if (DWB_APP_MODULES !== undefined) process.env.DWB_APP_MODULES = DWB_APP_MODULES })
   const { home, id, work } = await emptyWorkspace()
   const installed = join(home, 'workbench #1')
   const { mkdirSync } = await import('node:fs')
@@ -374,7 +422,7 @@ require('node:module').syncBuiltinESMExports()
   assert.deepEqual(readFileSync(marker, 'utf8').trim().split('\n'), [String(status.relaunchedPid)])
 })
 
-test('FW1-44 独立迁移进程复查保留预览的自定义记忆上限', async () => {
+test('独立迁移进程复查保留预览的自定义记忆上限', async () => {
   const { memoryHeader, memoryKey } = await import('../lib/memory-store.js')
   const { mkdirSync } = await import('node:fs')
   const { home, old, work, id } = await emptyWorkspace()

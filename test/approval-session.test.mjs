@@ -206,7 +206,7 @@ async function harness(t, { dir, limits = {}, wrap = store => store } = {}) {
     sessionPersistence: { stat: async id => persisted.has(id) ? { id } : undefined },
     agentPresets: { presetForSession: () => null, serviceFor: () => undefined },
     workingDirectory: { get: () => dir },
-    approval: { effectivePolicy: () => 'ask' },
+    approval: { overrideOf: () => 'ask' },
     sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: dir }) },
     shell: new LocalBashExecutor(),
     fs: { resolve: (path, { cwd }) => realpath(resolve(cwd, path)), processPath: file => file },
@@ -341,7 +341,6 @@ test('gh repo view 不能代答 gh repo delete，删除仓库也不能单独登�
   await grant('view', { args: { command: 'gh repo view' } })
   const outcome = await ask('delete', { args: { command: 'gh repo delete --yes owner/repo' } }, async ids => {
     const card = manager.card(ids)
-    assert.equal(card.destructive, true)
     assert.deepEqual(card.sessionAllow, { eligible: false, reason: 'destructive', scope: null })
     await assert.rejects(register(ids), { code: 'destructive' })
     return 'rejected'
@@ -368,6 +367,23 @@ test('官方自动审核拒绝后，旧会话许可不能代答', async t => {
 
   assert.equal(outcome, 'rejected')
   assert.equal(reachedHuman, true)
+})
+
+test('开启审批说明仍保留宿主传入的自动审查拒绝理由和本地化标题', async t => {
+  const { ask, manager } = await harness(t)
+  const reason = 'Auto review denied tool "bash": unclear target'
+  const displayReason = { en: 'Review denied: unclear target', zh: '自动审查已拒绝：目标不明确' }
+  const args = { command: 'git status', description: '查看项目状态' }
+  for (const title of [displayReason, undefined]) {
+    await ask('review', { args, reason, displayReason: title }, ids => {
+      for (const level of ['off', 'brief', 'detailed']) {
+        const card = manager.card(ids, level)
+        assert.deepEqual(card.title, title ?? reason)
+        assert.equal(card.explanation?.description, level === 'off' ? undefined : args.description)
+      }
+      return 'rejected'
+    })
+  }
 })
 
 test('重启时丢弃旧的宽前缀，保留同桶的有效范围，空桶不占名额', async t => {
@@ -489,6 +505,9 @@ test('工作区确认、删除写法和子智能体不由会话许可应答；�
   }), 'allowed-once')
   agent.session.header.origin = 'subagent'
   assert.equal(await ask('sub'), 'rejected')
+  delete agent.session.header.origin
+  agent.session.header.delegationDepth = 1
+  assert.equal(await ask('delegated'), 'rejected')
 })
 
 test('请求取消、失败、登记后未获允许、没有意图、工具结束后迟到的决定都不保存', async t => {
@@ -649,9 +668,8 @@ test('卡片在关闭时沿用官方标题，始终给出命令全文与独立�
     const card = await manager.card(ids)
     assert.deepEqual(card.title, guard.displayReason)
     assert.equal(card.command, args.command)
-    assert.equal(card.destructive, true)
     assert.equal(card.explanation, null)
-    assert.deepEqual(card.guard, { kind: 'unverified', folder: '项目', workspace: true })
+    assert.deepEqual(card.guard, { kind: 'protected' })
     assert.equal(card.sessionAllow.reason, 'protected-target')
     return 'rejected'
   })
@@ -685,6 +703,25 @@ test('文件卡片按实际参数计算增删行；多文件补丁保留各项�
       { path: 'a', operation: 'edit', added: 2, removed: 1 },
       { path: 'b', operation: 'delete', added: null, removed: null },
     ])
+    return 'rejected'
+  })
+})
+
+test('审批卡按补丁操作统计行数，移动与正文中的文件头不改变增删归属', async t => {
+  const { manager, ask } = await harness(t)
+  const input = [
+    "<<'EOF'", '*** Begin Patch', '  *** Add File: a', '+one', '+two',
+    '\t*** Update File: b', '*** Move to: c', '@@', ' *** Delete File: d',
+    '-old', '+new', '+more', '*** End Patch', 'EOF',
+  ].join('\r\n')
+  await ask('move', { toolName: 'apply_patch', args: { input } }, ids => {
+    const card = manager.card(ids)
+    assert.deepEqual(card.files, [
+      { path: 'a', operation: 'add', added: 2, removed: 0 },
+      { path: 'b', operation: 'edit', added: 2, removed: 1 },
+      { path: 'c', operation: 'move', added: null, removed: null },
+    ])
+    assert.equal(card.sessionAllow.reason, 'unsupported-call')
     return 'rejected'
   })
 })

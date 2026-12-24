@@ -1,4 +1,4 @@
-/** fix#354：模型设置页的「API 协议」和「线路」两行改成下拉选择，不再用 DSH 的分段控件。
+/** 模型设置页的「API 协议」和「线路」两行改成下拉选择，不再用 DSH 的分段控件。
  *  DSH 的 SegmentedControl 把选中的底块按「轨道等分」摆（--dsh-segment-count），四项协议名排不进轨道时各项改按文字宽度排、
  *  底块仍停在等分的位置，于是底块和选中的那一项对不上，最后一项还被裁掉。DSH 官方模型页的协议本来就是下拉选择。
  *  在替身 React 里跑构建好的 lib/client.js，DSH 的接口全是假的。 */
@@ -67,7 +67,7 @@ const protocolSelect = (react, id) => react.one(node => node.type === 'select' &
 const optionsOf = (react, select) => react.all(node => node.type === 'option' && node.parent === select)
 const segmented = react => react.all(node => node.type === 'ui.SegmentedControl')
 
-test('fix#354 添加服务商：点「更改」以后 API 协议是下拉选择，四种协议都列得出来，不再有分段控件', async (t0) => {
+test('添加服务商：点「更改」以后 API 协议是下拉选择，四种协议都列得出来，不再有分段控件', async (t0) => {
   const { react } = open(t0, 'CustomStep', { snapshot: snapshotOf([]), initialName: 'My Relay' })
   await react.settle()
   assert.equal(segmented(react).length, 0, '自动识别协议时不出现分段控件')
@@ -82,7 +82,7 @@ test('fix#354 添加服务商：点「更改」以后 API 协议是下拉选择�
   assert.equal(protocolSelect(react, 'dms-custom-protocol').props.value, 'anthropic-messages', '选中的协议跟着变')
 })
 
-test('fix#354 详情页：自定义设置里的 API 协议是下拉选择，四种协议都列得出来，不再有分段控件', async (t0) => {
+test('详情页：自定义设置里的 API 协议是下拉选择，四种协议都列得出来，不再有分段控件', async (t0) => {
   const row = { entry: { provider: 'relay', displayName: '中转站', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'relay'], declared: true, active: true },
     configured: true, removable: true, credentialChecks: {} }
   const profile = { api: 'openai-responses', baseURL: 'https://relay.example/v1', models: [{ id: 'relay-chat' }] }
@@ -107,7 +107,7 @@ test('fix#354 详情页：自定义设置里的 API 协议是下拉选择，四�
   assert.equal(save().props.disabled, false)
 })
 
-test('fix#354 填写页：线路多的一家（小米 MiMo 四条）用下拉选择，已添加的那条不能选', async (t0) => {
+test('填写页：线路多的一家（小米 MiMo 四条）用下拉选择，已添加的那条不能选', async (t0) => {
   const snapshot = snapshotOf([piRow('xiaomi'), piRow('xiaomi-token-plan-cn', { configured: true }), piRow('xiaomi-token-plan-sgp'), piRow('xiaomi-token-plan-ams')])
   const probe = loadClient(CLIENT)
   const entry = probe.get('pickerEntries')(probe.get('catalogRows')(snapshot)).find(item => item.family.id === 'xiaomi')

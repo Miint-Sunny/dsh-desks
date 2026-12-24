@@ -20,7 +20,7 @@ export function mergeCandidates(catalog, live, acceptsUnlisted) {
 
 /**
  * 目录里的提供商，一行目录外的模型缺上下文窗口：DSH 用这一家的默认窗口，压缩的时机可能不对，界面上标「数据不全」。
- * 缺最大输出不算：DSH 把行里写的 maxTokens 当作每次请求的输出上限和压缩时预留的输出，不写才是常态（chore#295）。
+ * 缺最大输出不算：DSH 把行里写的 maxTokens 当作每次请求的输出上限和压缩时预留的输出，不写才是常态。
  * @param {object} model 模型行。
  * @param {ReadonlySet<string> | undefined} catalogIds 安装包目录里这一家的模型 ID；自定义的提供商传 undefined（它的数据本来就由用户填）。
  * @returns {boolean} 数据不全时为 true。

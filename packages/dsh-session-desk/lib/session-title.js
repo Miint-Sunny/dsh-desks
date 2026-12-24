@@ -1,5 +1,5 @@
 /**
- * dsh-workbench/session-title 行（插件页叫「会话标题」）的宿主端：向根行报到，保留官方首条起名，并登记
+ * dsh-workbench/session-title 行（插件页叫「会话标题」）的宿主端：保留官方首条起名，并登记
  * 轮末的补救和重算、`/retitle`（session-title-provider.js）。这里 import DSH 的四个包，把用到的构造传给提供方模块；
  * 侧栏会话菜单的「重新生成标题」在网页端（src/client/session-title.js）。
  */
@@ -7,7 +7,6 @@ import z from '@deepseek-ai/schemastery'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { deadline } from '@deepseek-ai/dsh-timeout'
 import { SessionTitleProviderId, normalizeSessionTitle } from '@deepseek-ai/dsh-session-title'
-import { registerFeature } from './features.js'
 import { assertNoLegacyPlugin } from './legacy-plugins.js'
 import { DEFAULTS, registerSessionTitle } from './session-title-provider.js'
 
@@ -66,6 +65,5 @@ export const Config = z.object({
  */
 export function apply(ctx, config) {
   assertNoLegacyPlugin('session-title')
-  ctx.effect(() => registerFeature('session-title'), '@miint-sunny/dsh-workbench/session-title: feature registration')
   registerSessionTitle(ctx, config, { BlockAssembler, createUserMessage, deadline, SessionTitleProviderId, normalizeSessionTitle })
 }

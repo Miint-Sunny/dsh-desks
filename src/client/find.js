@@ -1,5 +1,5 @@
 /**
- * 会话里查找（dsh-workbench/find 的网页部分，计划第 7 项，样稿「会话里查找」A–C）。
+ * 会话里查找（dsh-workbench/find 的网页部分）。
  * ⌘F（Windows 上 Ctrl+F）给焦点所在的会话打开查找条：搜当前会话对话区里已经显示的文字，
  * 全部匹配淡黄高亮、当前处深黄，回车下一处、⇧回车上一处、Esc 关掉。主对话区和右侧栏嵌入
  * 的会话各挂一份查找条，焦点在哪个会话里就查哪个。
@@ -12,18 +12,19 @@
  * 搜索只遍历 DOM 文字节点（collectSegments），用 CSS Custom Highlight API 高亮
  * （::highlight，不改对话的 DOM）；匹配落在折叠行（hidden="until-found"）里时先派发合成
  * 的 beforematch 事件展开（DSH 的 searchable-hidden 监听它，展开不卸载子树），下一帧重搜
- * 保持位置再滚动。折叠的思考和工具正文没挂载，搜不到（样稿 C 的限制，README 写明）。
+ * 保持位置再滚动。折叠的思考和工具正文没挂载，搜不到。
  *
  * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：模块之间共用
  * 同一个作用域，所以本模块的顶层名字都带 Find/find/FIND 标记，不能和别的模块重名。
  */
-import { mainViewSessionId } from './features.js'
+import { PACKAGE_NAME } from './package.js'
+import { mainViewSessionId, defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）；shortcuts 在 0.2.2-rc.1 上验证过存在。 */
-const FIND_INJECT = ['shortcuts']
+const FIND_INJECT = ['shortcuts', 'layout']
 
-/** 本功能的中文界面文字；键以 `find.` 开头，原话照第三批样稿；无结果、关闭、正在加载…照 DSH 的词典。 */
+/** 本功能的中文界面文字；键以 `find.` 开头；无结果、关闭、正在加载…照 DSH 的词典。 */
 const FIND_ZH = {
   'find.shortcut': '会话内查找',
   'find.label': '会话内查找',
@@ -70,7 +71,7 @@ const FIND_INPUT_DEBOUNCE_MS = 120
 /** 对话区内容变化后重搜的防抖毫秒数。 */
 const FIND_MUTATION_DEBOUNCE_MS = 150
 
-/** 查找条贴着对话容器右上角的边距（照样稿 A）。 */
+/** 查找条贴着对话容器右上角的边距。 */
 const FIND_BAR_RIGHT = 18
 const FIND_BAR_TOP = 10
 
@@ -255,6 +256,7 @@ export function createFindBarStore() {
   const listeners = new Set()
   const set = patch => {
     state = { ...state, ...patch }
+    if (!state.sessionId || state.owner === undefined) delete state.owner
     for (const listener of listeners) listener()
   }
   return {
@@ -263,10 +265,10 @@ export function createFindBarStore() {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    open(sessionId) {
+    open(sessionId, owner) {
       if (typeof sessionId !== 'string' || sessionId === '') return
-      if (state.sessionId === sessionId) set({ focus: state.focus + 1 })
-      else set({ sessionId, query: '', focus: state.focus + 1 })
+      if (state.sessionId === sessionId && state.owner === owner) set({ focus: state.focus + 1 })
+      else set({ sessionId, owner, query: '', focus: state.focus + 1 })
     },
     close() {
       if (state.sessionId === undefined) return
@@ -360,8 +362,10 @@ function FindDock(props) {
   const { app, sessionId, useSession } = props
   const t = app.t
   const state = React.useSyncExternalStore(findBar.subscribe, findBar.getSnapshot)
-  const open = state.sessionId === sessionId
+  const owner = React.useId()
+  const open = state.sessionId === sessionId && (state.owner === undefined || state.owner === owner)
   const hasMore = useSession(value => value.hasMore === true)
+  const loadingOlder = useSession(value => value.loadingOlder === true)
   const anchorRef = useRef(null)
   const inputRef = useRef(null)
   const [view, setView] = useState({ total: 0, capped: false })
@@ -373,7 +377,13 @@ function FindDock(props) {
   useEffect(() => {
     setLoadingAll(false)
     setLoadFailed(false)
-    return () => { lifetime.current++ }
+    return () => {
+      lifetime.current++
+      segmentsRef.current = []
+      matchesRef.current = []
+      searched.current = null
+      if (open && findBar.getSnapshot().owner === owner) findBar.close()
+    }
   }, [sessionId, open])
   const searched = useRef(null)
   const segmentsRef = useRef([])
@@ -454,14 +464,18 @@ function FindDock(props) {
   const closeBar = () => { findBar.close() }
   const changeQuery = value => { findBar.setQuery(value) }
   const loadAll = async () => {
-    if (loadingAll) return
+    if (loadingAll || loadingOlder) return
     const current = lifetime.current
     setLoadFailed(false)
     setLoadingAll(true)
     try {
       const session = app.ctx.sessions?.binding?.(sessionId)?.session
-      await session?.loadThrough?.(0)
-      if (current === lifetime.current) requestAnimationFrame(() => {
+      await session.loadThrough(0)
+      if (current !== lifetime.current) return
+      const latest = session.getSnapshot()
+      // DSH 将分页异常写入快照，之前成功的分页仍然可搜。
+      if (latest.historyLoadStatus === 'error' || latest.hasMore) setLoadFailed(true)
+      requestAnimationFrame(() => {
         if (current === lifetime.current) recomputeRef.current({ keepCurrent: true, scroll: true })
       })
     } catch {
@@ -532,9 +546,9 @@ function FindDock(props) {
       : t(view.capped ? 'find.countCapped' : 'find.count', { current: String(index + 1), total: String(view.total) })
   return h(Fragment, null,
     // 停靠条里的锚点：不占版面，只为从这里找到这个会话的对话容器和对话区。
-    h('span', { ref: anchorRef, 'aria-hidden': true, style: { display: 'none' }, 'data-dwb-find-anchor': '' }),
+    h('span', { ref: anchorRef, 'aria-hidden': true, style: { display: 'none' }, 'data-dwb-find-anchor': '', 'data-dwb-find-owner': owner }),
     open && typeof document !== 'undefined' ? ReactDOM.createPortal(h('div', {
-      className: 'dwb-find', 'data-dwb-find-bar': '', role: 'search', 'aria-label': t('find.label'),
+      className: 'dwb-find', 'data-dwb-find-bar': '', 'data-dwb-find-owner': owner, role: 'search', 'aria-label': t('find.label'),
       style: {
         right: place === undefined ? undefined : place.right,
         top: place === undefined ? undefined : place.top,
@@ -577,7 +591,7 @@ function FindDock(props) {
       }, h(ui.IconCloseOutlineRegular, { size: 14 }))),
     hasMore ? h('div', { className: 'dwb-find-note' },
       h('span', { role: loadFailed ? 'alert' : undefined }, t(loadFailed ? 'find.failed' : 'find.older')),
-      loadingAll
+      loadingAll || loadingOlder
         ? h('span', { className: 'dwb-find-loading' }, t('find.loading'))
         : h('button', { type: 'button', className: 'dwb-linklike', onClick: () => { void loadAll() } }, t('find.loadAll'))) : null),
     document.body) : null)
@@ -631,18 +645,29 @@ export function applyFind(app) {
     regions: ['page', 'editable'],
     modals: ['sidebar'],
     resolve: context => {
+      if (context?.region === 'terminal' || (context?.modal != null && context.modal !== 'sidebar')
+        || ctx.layout?.panelInfo.getSnapshot().activePanelId != null) return { status: 'pass' }
       const sessionId = findResolveSession(
         context?.target, ctx.sessions?.list?.getSnapshot?.()?.byId, findBar.getSnapshot().sessionId,
       )
       if (sessionId === undefined) return { status: 'pass' }
-      return { status: 'handled', run: () => { findBar.open(sessionId) } }
+      const target = context?.target
+      const bar = target?.closest?.('[data-dwb-find-bar]')
+      const host = target?.closest?.('[data-conversation-session]')
+        ?? (typeof document !== 'undefined' ? document.querySelector?.('[data-conversation-variant="main"]') : null)
+      const anchor = bar ?? host?.querySelector?.('[data-dwb-find-anchor]')
+      const owner = anchor?.getAttribute('data-dwb-find-owner') ?? undefined
+      if (typeof document !== 'undefined' && !owner) return { status: 'pass' }
+      return { status: 'handled', run: () => { findBar.open(sessionId, owner) } }
     },
   }), '@miint-sunny/dsh-workbench/find: shortcut'))
   keep(ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
-    { name: 'conversation.input.dock', id: 'dsh-workbench-find', order: 100, locale: '@miint-sunny/dsh-workbench' },
+    { name: 'conversation.input.dock', id: 'dsh-workbench-find', order: 100, locale: PACKAGE_NAME },
     props => h(FindDock, { ...props, app }))), '@miint-sunny/dsh-workbench/find: dock entry'))
   return () => {
     for (const dispose of disposers.splice(0).reverse()) dispose()
     findBar.reset()
   }
 }
+
+defineFeature('find', { inject: FIND_INJECT, zh: FIND_ZH, en: FIND_EN, mount: applyFind })

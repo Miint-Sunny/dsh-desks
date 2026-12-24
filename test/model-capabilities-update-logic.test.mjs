@@ -1,10 +1,11 @@
 /**
- * feat#301「更新能力数据」的纯函数：按改动清单改模型行、把各提供商的清单合在一起、能力数据的日期写法。
+ * 「更新能力数据」的纯函数：按改动清单改模型行、把各提供商的清单合在一起、能力数据的日期写法。
  * 最大输出 token 数（maxTokens）永远不填、不改：清单里不出现，写回的行里也不动。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { applyCapabilityChanges, capabilityDate, planCapabilityUpdate } from '../src/client/model-settings/capabilities-update.js'
+import { GEMINI, protocolReasoningLevels } from '../src/client/model-settings/protocol.js'
 
 /** 一份接口返回的能力数据：两个模型，一个带推理档位，一个只有窗口和输入类型。 */
 const DATA = {
@@ -37,7 +38,8 @@ test('按清单改行：只改清单里的字段，其余字段和没点到的�
 })
 
 test('DeepSeek 去掉图片输入时，一并去掉图片的上限字段（适配器在没有图片输入时会拒绝它们）', () => {
-  const rows = [{ id: 'ds-chat', inputModalities: ['text', 'image'], imagePixelBudget: 1000, imageMaxBytes: 2000, maxTokens: 8 }]
+  const rows = [{ id: 'ds-chat', inputModalities: ['text', 'image'], imagePixelBudget: 1000, imageTargetBytes: 2000, maxTokens: 8 }]
+  assert.deepEqual(applyCapabilityChanges(rows, [{ model: 'ds-chat', field: 'inputModalities', to: ['text', 'image'] }]), rows)
   const next = applyCapabilityChanges(rows, [{ provider: 'p', model: 'ds-chat', field: 'inputModalities', from: ['text', 'image'], to: ['text'] }])
   assert.deepEqual(next, [{ id: 'ds-chat', inputModalities: ['text'], maxTokens: 8 }])
 })
@@ -72,10 +74,10 @@ test('最大输出 token 数永远不出现在清单里，也永远不改：行�
 })
 
 test('协议只收某几档（Gemini API）时，能力数据里的档位对不上就不列、不改；对得上照列', () => {
-  const gemini = { levels: ['minimal', 'low', 'medium', 'high'], levelsOnly: true }
+  const gemini = protocolReasoningLevels(GEMINI, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
   const blocked = planCapabilityUpdate([{ provider: 'relay', rows: [{ id: 'relay-chat', contextWindow: 1, input: ['text'], reasoningEfforts: {} }], levelsFor: () => gemini }], DATA)
   assert.deepEqual(blocked.groups[0].changes.map(change => change.field), ['contextWindow', 'input'])
-  const fits = { ...DATA, modelsDev: { ...DATA.modelsDev, models: { 'relay-chat': { contextWindow: 1, input: ['text'], reasoningEfforts: { low: 'low', high: 'high' } } } } }
+  const fits = { ...DATA, modelsDev: { ...DATA.modelsDev, models: { 'relay-chat': { contextWindow: 1, input: ['text'], reasoningEfforts: { low: 'low', high: 'high', xhigh: 'xhigh' } } } } }
   const allowed = planCapabilityUpdate([{ provider: 'relay', rows: [{ id: 'relay-chat', contextWindow: 1, input: ['text'], reasoningEfforts: {} }], levelsFor: () => gemini }], fits)
   assert.deepEqual(allowed.groups[0].changes.map(change => change.field), ['reasoningEfforts'])
 })
@@ -96,7 +98,7 @@ test('数据日期：随包的 YYYY-MM-DD 和现抓的 ISO 时间都写成 MM-DD
   assert.equal(capabilityDate('12 月 10 日'), '12 月 10 日')
 })
 
-test('FW3-45 重名时能力差异写回实际有变化的行', () => {
+test('重名时能力差异写回实际有变化的行', () => {
   const rows = [128000, 2000].map(contextWindow => ({ id: 'plain-chat', input: ['text'], contextWindow }))
   const plan = planCapabilityUpdate([{ provider: 'p', rows }], DATA)
   const next = applyCapabilityChanges(rows, plan.groups[0].changes)

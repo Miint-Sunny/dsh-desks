@@ -1,5 +1,5 @@
 /**
- * 工作区信任（dsh-workbench/workspace-trust，feat#121）的网页端。
+ * 工作区信任（dsh-workbench/workspace-trust）的网页端。
  *
  * dsh-better-sidebar 打过工作台补丁后，它的 HtmlPreviewFrame 每次渲染都看 `globalThis.__dshWorkbenchHtmlPreviewFrame`：
  * 在时把预览交给这里的 WorkspaceTrustFrame（并把原来的预览框作为 Frame 传进来），不在时照原样渲染，原样渲染时
@@ -8,8 +8,11 @@
  * 每次打开或切换文档都重新预检；本次回答回来前不挂预览框。信任或撤销后版本号加一，预览框重新挂载、重新内联。
  *
  * 浏览器一侧只做便宜的分类（不是同一个会话的 /sidebar/html/ 地址直接拦下；没信任时不发请求），
- * 边界检查和读取都在宿主端（lib/workspace-trust-read.js）。设计见 docs/plans/2026-11-13-工作区信任.md。
+ * 边界检查和读取都在宿主端（lib/workspace-trust-read.js）。
  */
+import { WORKSPACE_TRUST_EN, WORKSPACE_TRUST_ZH } from './workspace-trust-copy.js'
+import { defineFeature } from './features.js'
+import { PACKAGE_NAME } from './package.js'
 import { classifyPreviewResource } from '../../lib/workspace-trust-route.js'
 import { mountModuleStyle } from './style.js'
 import { createConcurrencyGate, createTrustRecord, displayOfUrl, previewDocumentOf, previewInlines, previewInteractive, trustNoticeOf, TRUST_MAX_INFLIGHT } from './workspace-trust-model.js'
@@ -214,7 +217,7 @@ function createTrustReader({ client, documentUrl, documentRef, record }) {
       record.note({ reason: 'error', display })
       return undefined
     }
-    // 没信任：不发请求，只记一笔，说明条按它计数。
+    // 没有信任时不发请求，保持静态预览。
     if (!status.trusted) {
       record.note({ reason: 'untrusted', display })
       return undefined
@@ -240,7 +243,6 @@ function createTrustReader({ client, documentUrl, documentRef, record }) {
       record.note({ reason: 'limit', display })
       return undefined
     }
-    record.note({ display })
     return { bytes: result.bytes, mediaType: result.mediaType }
   }
 }
@@ -453,7 +455,7 @@ function applyWorkspaceTrust(app, options = {}) {
   })
   keep(ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
-      { name: 'settings.section', id: WORKSPACE_TRUST_PAGE, order: 41, label: () => t('trust.settings.title'), locale: '@miint-sunny/dsh-workbench' },
+      { name: 'settings.section', id: WORKSPACE_TRUST_PAGE, order: 41, label: () => t('trust.settings.title'), locale: PACKAGE_NAME },
       props => h(WorkspaceTrustSettings, { ...props, app }),
     )))
   keep(ctx.slots.inject('settings.section.icon', () =>
@@ -462,3 +464,5 @@ function applyWorkspaceTrust(app, options = {}) {
     for (const dispose of disposers.reverse()) dispose()
   }
 }
+
+defineFeature('workspace-trust', { zh: WORKSPACE_TRUST_ZH, en: WORKSPACE_TRUST_EN, mount: app => applyWorkspaceTrust(app) })

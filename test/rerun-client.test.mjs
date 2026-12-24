@@ -85,28 +85,28 @@ test('rerunTarget: notFound when the turn, its start, the question or the text i
   assert.deepEqual(rerunTarget(blank, 'm1'), { ok: false, reason: 'notFound' })
 })
 
-test('feat#299 rerunTarget: a question with non-text blocks, references or skills is replayed as queued, with no text to edit', () => {
-  const replayed = { ok: true, forkAtSeq: 4, text: undefined, replay: true }
+test('rerunTarget: a question with non-text blocks, references or skills is replayed as queued, with no text to edit', () => {
+  const replayed = { ok: true, forkAtSeq: 4, text: undefined, replay: true, messageId: 'q-original' }
   const shape = ({ turn: _turn, ...rest }) => rest
   const withImage = snapshotOf([turnOf(1, { startSeq: 5, tailMessageId: 'm1' })], new Map([[1, ['u1']]]), new Map([
-    ['u1', chatNode('user', { seq: 6, content: [{ type: 'text', text: '看这张图' }, { type: 'image', url: 'x' }] })],
+    ['u1', chatNode('user', { seq: 6, messageId: 'q-original', content: [{ type: 'text', text: '看这张图' }, { type: 'image', url: 'x' }] })],
   ]))
   assert.deepEqual(shape(rerunTarget(withImage, 'm1')), replayed)
   const withFile = snapshotOf([turnOf(1, { startSeq: 5, tailMessageId: 'm1' })], new Map([[1, ['u1']]]), new Map([
-    ['u1', chatNode('user', { seq: 6, content: [{ type: 'file', name: 'a.pdf' }] })],
+    ['u1', chatNode('user', { seq: 6, messageId: 'q-original', content: [{ type: 'file', name: 'a.pdf' }] })],
   ]))
   assert.deepEqual(shape(rerunTarget(withFile, 'm1')), replayed)
   const withReference = snapshotOf([turnOf(1, { startSeq: 5, tailMessageId: 'm1' })], new Map([[1, ['u1']]]), new Map([
-    ['u1', chatNode('user', { seq: 6, content: [{ type: 'text', text: '改成这样' }], referenceLabels: ['src/a.ts'] })],
+    ['u1', chatNode('user', { seq: 6, messageId: 'q-original', content: [{ type: 'text', text: '改成这样' }], referenceLabels: ['src/a.ts'] })],
   ]))
   assert.deepEqual(shape(rerunTarget(withReference, 'm1')), replayed)
   const withSkill = snapshotOf([turnOf(1, { startSeq: 5, tailMessageId: 'm1' })], new Map([[1, ['u1']]]), new Map([
-    ['u1', chatNode('user', { seq: 6, content: [{ type: 'text', text: '用这个技能' }], skillNames: ['ego-browser'] })],
+    ['u1', chatNode('user', { seq: 6, messageId: 'q-original', content: [{ type: 'text', text: '用这个技能' }], skillNames: ['ego-browser'] })],
   ]))
   assert.deepEqual(shape(rerunTarget(withSkill, 'm1')), replayed)
   // 多个 text 块拼在一起，照样是纯文本提问
   const twoTexts = snapshotOf([turnOf(1, { startSeq: 5, tailMessageId: 'm1' })], new Map([[1, ['u1']]]), new Map([
-    ['u1', chatNode('user', { seq: 6, content: [{ type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }] })],
+    ['u1', chatNode('user', { seq: 6, messageId: 'q-original', content: [{ type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }] })],
   ]))
   assert.deepEqual(shape(rerunTarget(twoTexts, 'm1')), { ok: true, forkAtSeq: 4, text: '第一段第二段', replay: false })
 })
@@ -465,7 +465,7 @@ test('placeRerunPopover: a container narrower than the popover still keeps it in
 
 const REPLAY_REQUEST = { sessionId: 'source-1', atSeq: 4, turn: 2, archiveOriginal: false }
 
-test('feat#299 forkAndReplay: forks, switches, asks the host to replay the inherited user message, never removes it or prompts', async () => {
+test('forkAndReplay: forks, switches, asks the host to replay the inherited user message, never removes it or prompts', async () => {
   const { deps, calls } = rerunDeps({
     title: '看图',
     inbox: { 'next-turn': [{ id: 's-1', source: { kind: 'system' } }, { id: 'q-original', source: { kind: 'user' } }], 'next-step': [] },
@@ -483,7 +483,7 @@ test('feat#299 forkAndReplay: forks, switches, asks the host to replay the inher
   assert.deepEqual(archiving.calls.archive, ['source-1'])
 })
 
-test('feat#299 forkAndReplay: without the inherited message, or when the host cannot replay, the child shows why and the original session stays', async () => {
+test('forkAndReplay: without the inherited message, or when the host cannot replay, the child shows why and the original session stays', async () => {
   const empty = rerunDeps()
   assert.deepEqual(await forkAndReplay(empty.deps, REPLAY_REQUEST), { outcome: 'replay-failed', childId: 'child-1' })
   assert.deepEqual(empty.calls.replays, [])
@@ -500,9 +500,9 @@ test('feat#299 forkAndReplay: without the inherited message, or when the host ca
   assert.deepEqual(kept.calls.archive, [])
 })
 
-// ---------- fix#353 RerunActions hooks order ----------
+// ---------- RerunActions hooks order ----------
 
-test('fix#353 RerunActions: turn/start 从不在已加载段变成在段内（及切回段外）重渲染时不触发 React #310/#300', async (t) => {
+test('RerunActions: turn/start 从不在已加载段变成在段内（及切回段外）重渲染时不触发 React #310/#300', async (t) => {
   const { loadClient } = await import('./react-harness.mjs')
   const client = loadClient(new URL('../lib/client.js', import.meta.url), {
     document: {
@@ -560,7 +560,7 @@ test('fix#353 RerunActions: turn/start 从不在已加载段变成在段内（�
   assert.equal(client.window.listenerCount('scroll'), 0)
 })
 
-test('FW4-12 重发失败时保留子会话新草稿、引用和附件，原文另存', async () => {
+test('重发失败时保留子会话新草稿、引用和附件，原文另存', async () => {
   for (const input of [{ draft: 'new text' }, { occurrences: ['quote'] }, { attachmentIds: ['a'] }]) {
     const { deps, calls } = rerunDeps({ input: { phase: 'plain', draft: '', ...input }, promptResult: { ok: false } })
     const kept = []
@@ -571,7 +571,7 @@ test('FW4-12 重发失败时保留子会话新草稿、引用和附件，原文�
   }
 })
 
-test('FW4-13 保存关闭归档后，迟到和失败读取不复活旧值', async t => {
+test('保存关闭归档后，迟到和失败读取不复活旧值', async t => {
   const { loadClient } = await import('./react-harness.mjs')
   const old = Promise.withResolvers()
   let gets = 0
@@ -594,13 +594,13 @@ test('FW4-13 保存关闭归档后，迟到和失败读取不复活旧值', asyn
   assert.equal((await store.load()).archiveOriginal, false)
 })
 
-for (const accepted of [false, true]) test('FW1-33 补 只读队列重试复用原子会话，接收后异常不重复 ' + accepted, async t => {
+for (const accepted of [false, true]) test('只读队列重试复用原子会话，接收后异常不重复 ' + accepted, async t => {
   const { applyRerunReplayRoute } = await import('../lib/rerun-state.js')
   const { loadClient, textOf } = await import('./react-harness.mjs')
   const original = { id: 'img', source: { kind: 'user' }, content: [{ type: 'image', data: 'fixture' }] }
   const queue = [original], sent = [], posts = []
   let attempts = 0, forks = 0, route, Dock
-  const agent = { status: 'idle', inbox: {
+  const agent = { session: { inheritedEventCount: 5, seq: 6, readEvents: async () => [] }, status: 'idle', inbox: {
     get nextTurn() { return Object.freeze([...queue]) },
     remove(id) { if (queue[0]?.id !== id) return false; queue.shift(); return true },
   }, followup(message) {
@@ -651,7 +651,7 @@ for (const accepted of [false, true]) test('FW1-33 补 只读队列重试复用�
   assert.deepEqual(sent, [original])
 })
 
-for (const order of ['failure-first', 'old-first', 'newer-success', 'local-save']) test('FW4-13 补 并发读不能用过期缓存决定归档 ' + order, async () => {
+for (const order of ['failure-first', 'old-first', 'newer-success', 'local-save']) test('并发读不能用过期缓存决定归档 ' + order, async () => {
   const { loadClient } = await import('./react-harness.mjs')
   const old = Promise.withResolvers(), next = Promise.withResolvers()
   const response = archiveOriginal => Response.json({ archiveOriginal })
@@ -671,4 +671,54 @@ for (const order of ['failure-first', 'old-first', 'newer-success', 'local-save'
   assert.equal((await first).archiveOriginal, false)
   assert.equal(store.get().archiveOriginal, false)
   assert.equal((await store.load()).archiveOriginal, true)
+})
+
+test('重放前核对聊天节点的消息 ID，不能改发队列中另一条用户消息', async () => {
+  const { deps, calls } = rerunDeps({ inbox: INHERITED_ORIGINAL })
+  const result = await forkAndReplay(deps, { ...REPLAY_REQUEST, messageId: 'other' })
+  assert.equal(result.outcome, 'replay-failed')
+  assert.deepEqual(calls.replays, [])
+  assert.deepEqual(calls.open, ['child-1'])
+})
+
+test('已创建副本后改名失败或等待就绪失败，重试复用已有副本', async () => {
+  for (const operation of [forkAndReplay, forkAndResend]) {
+    const { deps, calls } = rerunDeps({ inbox: INHERITED_ORIGINAL })
+    let childId, attempts = 0
+    deps.fork = async options => {
+      attempts++
+      options.onCreated('copy')
+      throw new Error('rename failed')
+    }
+    const request = { ...REQUEST, onCreated: id => { childId = id } }
+    await assert.rejects(operation(deps, request), /rename failed/)
+    assert.equal(childId, 'copy')
+    const using = deps.using
+    deps.using = (id, opts, run) => run({ ready: Promise.reject(new Error('offline')) })
+    await assert.rejects(operation(deps, { ...request, childId }), /offline/)
+    assert.equal(attempts, 1)
+    deps.using = using
+    await operation(deps, { ...request, childId })
+    assert.deepEqual(calls.open, ['copy'])
+    assert.equal(attempts, 1)
+  }
+})
+
+test('未能读取归档设置时不显示已关闭，重试读取成功后才允许编辑', async t => {
+  const { loadClient } = await import('./react-harness.mjs')
+  let online = false
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async () => online ? Response.json({ archiveOriginal: true }) : new Response(null, { status: 503 }),
+  })
+  const { react } = client, app = { t: k => k, rerunConfig: client.get('createRerunConfig')() }
+  react.mount(react.React.createElement(client.get('RerunConfigPage'), { app }))
+  t.after(() => react.unmount())
+  await react.settle()
+  assert.equal(react.all(n => n.type === 'ui.Checkbox').length, 0)
+  assert.equal(react.one(n => n.props.role === 'alert').children[0], 'rerun.form.unavailable')
+  assert.equal((await app.rerunConfig.load()).archiveOriginal, false)
+  online = true
+  react.fire(react.one(n => n.children.includes('rerun.retry')), 'onClick')
+  await react.settle()
+  assert.equal(react.one(n => n.type === 'ui.Checkbox').props.checked, true)
 })

@@ -1,5 +1,5 @@
 /**
- * 第 40 件阶段一（记录要安全）的服务层回归测试（lib/checkpoints.js）：
+ * 记录要安全：服务层测试（lib/checkpoints.js）。
  * 有内容过滤器的仓库不存 git 种类；数据目录在仓库里面时整个仓库不存检查点；
  * fs/*-intent 只在 files 种类（或还没分好类）时等、最多等 waitSeconds，迟到的捕获不记错内容；
  * 清理不删正在第一次快照的目录；files 种类 jsonl 增量追加；config 校验 waitSeconds 上限、
@@ -13,14 +13,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, fileToolChange, runGit } from './checkpoints-spawn.mjs'
 import { tempDirSync } from './helpers/temp-dir.mjs'
 
 const write = (path, text) => writeFile(path, text, 'utf8')
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 /**
- * 搭一套服务场景（第 40 件阶段一用）：可指定数据目录、subprocess、waitSeconds。
+ * 搭一套服务场景：可指定数据目录、subprocess、waitSeconds。
  * @param {{ home?: string, dataRoot?: string, subprocess?: object, waitSeconds?: number, persistence?: { header: { id: string } }[] }} [options]
  * @returns 情景。
  */
@@ -55,10 +55,7 @@ async function startTurn(service, sessionId, turn, cwd) {
 
 /** 模拟文件工具改一个文件：fs 钩子先跑（捕获），放行后才真的改，和提供方的顺序一样。 */
 async function toolWrites(service, exec, path, text) {
-  const intent = await service.onFsIntent({ path }, exec, async () => ({ version: 1 }))
-  if (text === null) await rm(path, { force: true })
-  else await writeFile(path, text)
-  return intent
+  return fileToolChange(service, exec, path, text)
 }
 
 test('记录：仓库里有内容过滤器时不存 git 种类，按 files 种类存（clean 过滤器一次都不跑）', async () => {
@@ -175,6 +172,10 @@ test('记录：快照迟迟分不好类时 fs 意图最多等 waitSeconds，迟�
     const entries = await scene.store.readEntries('s1')
     assert.deepEqual(entries[entries.length - 1].captures, {}, '迟到的捕获不记，不把改过的内容当改动前')
     assert.ok(scene.warnLog.some(message => message.includes('没赶上')), '跳过时记一条警告')
+    const again = { agent: exec.agent }
+    await scene.service.onPreExecute(again, () => 'ok')
+    await toolWrites(scene.service, again, join(ws, 'a.txt'), '第二次修改')
+    assert.deepEqual((await scene.store.readEntries('s1'))[0].captures, {}, '同轮重写也不能把中间版本认作原件')
   } finally {
     await rm(work, { recursive: true, force: true })
   }
@@ -246,12 +247,12 @@ test('记录：files 种类一轮碰很多文件，jsonl 增量追加不再翻�
     await mkdir(join(ws, 'src'), { recursive: true })
     for (let index = 0; index < 100; index += 1) {
       // 先过钩子（捕获时文件还不存在，记 absent），钩子放行后工具才写。
-      await scene.service.onFsIntent({ path: join(ws, 'src', `module-${index}.js`) }, exec, async () => 1)
-      await write(join(ws, 'src', `module-${index}.js`), `// ${index}\n`)
+      await toolWrites(scene.service, exec, join(ws, 'src', `module-${index}.js`), `// ${index}\n`)
     }
     const lines = (await readFile(join(scene.dataRoot, 's1', 'checkpoints-v2.jsonl'), 'utf8')).split('\n').filter(line => line !== '')
-    assert.equal(lines.length, 101, '一条开头加一百条增量')
-    assert.deepEqual(lines.slice(1).map(line => Object.keys(JSON.parse(line).captures).length), Array(100).fill(1), '不再每个文件抄整张表')
+    const rows = lines.slice(1).map(JSON.parse)
+    assert.equal(rows.filter(row => row.pendingCapture).length, 100)
+    assert.deepEqual(rows.filter(row => !row.pendingCapture).map(row => Object.keys(row.captures).length), Array(100).fill(1))
     const entries = await scene.store.readEntries('s1')
     assert.equal(Object.keys(entries[0].captures).length, 100, '读回来合成整张表')
     // 恢复照常能用：回到这一轮开始前，一百个文件都删掉。
@@ -263,7 +264,7 @@ test('记录：files 种类一轮碰很多文件，jsonl 增量追加不再翻�
   }
 })
 
-test('记录：钩子空目录固定在数据目录下，不在系统临时目录里一个个建（第 41 件第 2 项）', async () => {
+test('记录：钩子空目录固定在数据目录下，不在系统临时目录里一个个建', async () => {
   const work = mkdtempSync(join(tmpdir(), 'dwb-rec-'))
   try {
     const before = readdirSync(tmpdir()).filter(name => name.startsWith('dwb-git-hooks-')).length
@@ -325,4 +326,169 @@ test('记录：config 的 waitSeconds 超出 1–60 答 400，写失败答 500',
   } finally {
     await rm(work, { recursive: true, force: true })
   }
+})
+
+test('存点后启用内容过滤器时预览和确认都不再暂存文件，逐项撤销仍可用', async t => {
+  const repo = tempDirSync('dwb-filter-')
+  await runGit(repo, ['init'])
+  const subprocess = createLocalSubprocess()
+  const { service } = recordScenario({ subprocess })
+  t.after(() => service.dispose())
+  const note = join(repo, 'note.dat')
+  await write(note, 'before')
+  await startTurn(service, 's1', 1, repo)
+  await write(note, 'edited')
+  const p = await (await service.preview('s1', 1)).json()
+  const restore = () => service.restore('s1', 1, p.version, p.cwd, p.manifest)
+  const result = await (await restore()).json()
+  assert.equal(result.restored, 1)
+  await write(join(repo, '.gitattributes'), '*.dat filter=sample\n')
+  const spawn = subprocess.spawn
+  let adds = 0
+  subprocess.spawn = spec => {
+    if (spec.argv.includes('add')) adds++
+    return spawn(spec)
+  }
+  const preview = await service.preview('s1', 1)
+  const blocked = await restore()
+  assert.equal(adds, 0)
+  for (const response of [preview, blocked]) {
+    assert.equal(response.status, 409)
+    assert.equal((await response.json()).reason, 'content-filter')
+  }
+  assert.equal((await service.undo('s1', result.undoId)).status, 200)
+  assert.equal(await readFile(note, 'utf8'), 'edited')
+  assert.equal(adds, 0)
+})
+
+for (const when of ['初查', '队头复核']) {
+  for (const fault of ['不可读', '坏行']) test('清理时' + when + '遇到日志' + fault + '不按目录时间删除', async t => {
+    const { default: fs } = await import('node:fs/promises')
+    const { syncBuiltinESMExports } = await import('node:module')
+    const { store, service } = recordScenario({ persistence: [{ header: { id: 's' } }] })
+    t.after(() => service.dispose())
+    const dir = store.sessionDir('s'), log = join(dir, 'checkpoints-v2.jsonl')
+    const old = new Date(Date.now() - 16 * 86_400_000)
+    const entry = { kind: 'files', turn: 1, seq: 1, root: dir, time: old.getTime(), captures: {} }
+    await store.appendEntry('s', entry)
+    await utimes(dir, old, old)
+    if (when === '初查') await store.appendEntry('s', { ...entry, turn: 2, seq: 3, time: Date.now() })
+    const read = fs.readFile
+    let reads = 0
+    const hook = t.mock.method(fs, 'readFile', async (file, ...args) => {
+      if (file === log && ++reads >= (when === '初查' ? 1 : 2)) {
+        if (fault === '不可读') throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+        return JSON.stringify(entry) + '\n{"turn":2'
+      }
+      return read(file, ...args)
+    })
+    syncBuiltinESMExports()
+    try { await service.cleanup() } finally { hook.mock.restore(); syncBuiltinESMExports() }
+    assert.equal(reads, when === '初查' ? 1 : 2)
+    assert.deepEqual((await store.readEntries('s')).map(row => row.turn), when === '初查' ? [1, 2] : [1])
+    await service.cleanup()
+    assert.equal(existsSync(dir), when === '初查')
+  })
+}
+
+for (const source of ['全局属性', '被忽略的属性文件']) {
+  test(source + '中的过滤器阻止新建 Git 树，也阻止打开旧快照', async t => {
+    const home = tempDirSync('dwb-attr-home-'), repo = tempDirSync('dwb-attr-repo-')
+    const subprocess = createLocalSubprocess({ home })
+    const { service, store } = recordScenario({ subprocess })
+    t.after(() => service.dispose())
+    const git = async args => {
+      const r = await runGit(repo, args, { home })
+      assert.equal(r.exitCode, 0, r.stderr)
+      return r.stdout
+    }
+    await git(['init'])
+    const note = join(repo, 'note.txt')
+    await write(note, 'raw')
+    await startTurn(service, 's1', 1, repo)
+    const p = await (await service.preview('s1', 1)).json()
+    assert.equal(p.kind, 'git')
+    if (source === '全局属性') {
+      await write(join(home, 'attrs'), '*.txt filter=fixture\n')
+      await git(['config', '--global', 'core.attributesFile', join(home, 'attrs')])
+    } else {
+      await write(join(repo, '.gitignore'), '.gitattributes\n')
+      await write(join(repo, '.gitattributes'), '*.txt filter=fixture\n')
+    }
+    assert.match(await git(['check-attr', 'filter', '--', 'note.txt']), /filter: fixture/)
+    const spawn = subprocess.spawn
+    let adds = 0
+    subprocess.spawn = spec => {
+      if (spec.argv.includes('add')) adds++
+      return spawn(spec)
+    }
+    await write(note, 'changed')
+    await startTurn(service, 's1', 2, repo)
+    const result = await service.restore('s1', 1, p.version, p.cwd, p.manifest)
+    const preview = await service.preview('s1', 1)
+    await rm(note)
+    const missing = await service.preview('s1', 1)
+    assert.equal(adds, 0)
+    assert.deepEqual((await store.readEntries('s1')).map(entry => entry.kind), ['git', 'files'])
+    for (const response of [result, preview, missing]) {
+      assert.equal(response.status, 409)
+      assert.equal((await response.json()).reason, 'content-filter')
+    }
+  })
+}
+
+test('过滤器检查的候选或属性输出不完整时不建树', async t => {
+  const repo = tempDirSync('dwb-attr-truncated-')
+  await runGit(repo, ['init'])
+  await write(join(repo, 'a.txt'), 'raw')
+  for (const fault of ['ls-files', 'check-attr', 'short']) {
+    const subprocess = createLocalSubprocess()
+    const { store, service } = recordScenario({ subprocess })
+    t.after(() => service.dispose())
+    const spawn = subprocess.spawn
+    let adds = 0
+    subprocess.spawn = spec => {
+      if (spec.argv.includes('add')) adds++
+      const child = spawn(spec)
+      if (spec.argv.includes(fault === 'short' ? 'check-attr' : fault)) {
+        child.collected.stdout.readFrom = () => ({ text: '', lossy: fault !== 'short' })
+      }
+      return child
+    }
+    await startTurn(service, 's1', 1, repo)
+    assert.equal(adds, 0, fault)
+    assert.equal((await store.readEntries('s1')).some(row => row.kind === 'git'), false)
+  }
+})
+
+test('Git 忽略属性里的否定模式时仍能保存和预览，提示读取失败时不建树', async t => {
+  const repo = tempDirSync('dwb-attr-warning-')
+  await runGit(repo, ['init'])
+  await write(join(repo, '.gitattributes'), '!foo text\n')
+  await write(join(repo, 'note.txt'), 'before')
+  const check = await runGit(repo, ['check-attr', 'filter', '--', 'note.txt'])
+  assert.equal(check.exitCode, 0)
+  assert.match(check.stderr, /warning: Negative patterns/i)
+  const subprocess = createLocalSubprocess()
+  const { store, service } = recordScenario({ subprocess })
+  t.after(() => service.dispose())
+  await startTurn(service, 's1', 1, repo)
+  assert.deepEqual((await store.readEntries('s1')).map(row => row.kind), ['git'])
+  await write(join(repo, 'note.txt'), 'after')
+  const preview = await (await service.preview('s1', 1)).json()
+  assert.deepEqual(preview.files.map(row => row.path), ['note.txt'])
+
+  const spawn = subprocess.spawn
+  let adds = 0
+  subprocess.spawn = spec => {
+    if (spec.argv.includes('add')) adds++
+    const child = spawn(spec)
+    if (spec.argv.includes('check-attr')) {
+      child.collected.stderr.readFrom = () => ({ text: "warning: unable to access '.gitattributes'\n", lossy: false })
+    }
+    return child
+  }
+  await startTurn(service, 's1', 2, repo)
+  assert.equal(adds, 0)
+  assert.equal((await store.readEntries('s1')).length, 1)
 })

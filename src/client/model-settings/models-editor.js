@@ -2,19 +2,8 @@
 
 const CAPACITY_FIELDS = ['contextWindow', 'maxTokens']
 
-/** 没有整行拖动预览时的替身：浏览器用自己的拖动影像，结束时照常收尾。 */
-const NO_DRAG_PREVIEW = { start() {}, clear: () => true }
-/**
- * 整行拖动预览，和 DSH 官方模型页、工作区排序用的是同一个（ui.useRowDragPreview，0.2.2-rc.3 起有）。
- * 旧版 DSH 没有时退回浏览器默认的拖动影像。用 let 是为了测试能换成记录调用的替身。
- */
-let useRowDragPreview = typeof ui.useRowDragPreview === 'function' ? ui.useRowDragPreview : () => NO_DRAG_PREVIEW
-/** 没有 ui.AnimatedRows 的旧版 DSH：行照常排，移动时没有动画。 */
-function PlainRows({ className, children }) {
-  return h('div', { className }, children)
-}
-/** 行移动、增删时的动画（遵循系统的减少动态效果设置），也和官方模型页、工作区排序同一个组件。 */
-const RowsList = typeof ui.AnimatedRows === 'function' ? ui.AnimatedRows : PlainRows
+// 测试用记录调用的替身检查拖动开始和结束。
+let useRowDragPreview = ui.useRowDragPreview
 
 /** 一行的推理档位编辑：开关加「档位 / API 参数值」若干行。levelsOnly（Gemini API）时参数值固定等于档位名，不能改。 */
 function ReasoningEditor({ app, model, levels, levelsOnly = false, disabled, onChange, idBase }) {
@@ -193,7 +182,7 @@ function ModelsEditor(props) {
   const [failure, setFailure] = useState(undefined)
   const [menu, setMenu] = useState(undefined)
   const [dragSource, setDrag] = useState(undefined)
-  const preview = useRowDragPreview('dms-drag-preview') ?? NO_DRAG_PREVIEW
+  const preview = useRowDragPreview('dms-drag-preview')
   // 每行一个稳定的键：移动、删除时跟着行走，动画靠它认出同一行；展开状态和写到一半的容量文字也按这个键记，不按下标。
   // 这里自己的增删、移动在动手时就改好键；行数从外面变了（在选择器里删目录外的模型、恢复默认、取消）时，
   // 按模型 ID 把键对回同一个模型（ID 为空或重复的行拿新键），不按位置在末尾补上或截掉。
@@ -249,12 +238,16 @@ function ModelsEditor(props) {
     setExpanded(current => new Set([...current, key]))
     emit([...rows, newRow?.() ?? { id: '' }])
   }
-  /** 移动一行：键跟着行走，展开状态和写到一半的容量文字按键记，也跟着走。 */
-  const move = (from, to) => {
-    const next = moveModel(rows, from, to)
-    if (next.every((row, at) => row === rows[at])) return
-    keys.current = moveModel(keys.current, from, to)
-    emit(next)
+  // 每个伴随协议单独保存顺序。刚添加或更改协议的行可能与同组的其他行不相邻。
+  const sameGroup = (a, b) => protocolOptions === undefined || rows[a].__api === rows[b].__api
+  const groupAt = index => rows.flatMap((_, at) => sameGroup(index, at) ? [at] : [])
+  const move = (group, from, to) => {
+    if (from === to || to < 0 || to >= group.length) return
+    const moved = moveModel(group, from, to)
+    const order = rows.map((_, at) => at)
+    group.forEach((at, i) => { order[at] = moved[i] })
+    keys.current = order.map(at => keys.current[at])
+    emit(order.map(at => rows[at]))
   }
 
   const discovery = useRef(0)
@@ -308,6 +301,7 @@ function ModelsEditor(props) {
 
   const menuItems = (index) => {
     const model = rows[index]
+    const group = groupAt(index)
     const items = []
     if (onSetDefault !== undefined) {
       const saved = typeof model.id === 'string' && savedIds?.has(model.id) === true
@@ -318,8 +312,8 @@ function ModelsEditor(props) {
       }, { type: 'separator', id: 'sep-default' })
     }
     items.push(
-      { id: 'first', label: app.t('moveFirst'), disabled: disabled || index === 0 },
-      { id: 'last', label: app.t('moveLast'), disabled: disabled || index === rows.length - 1 },
+      { id: 'first', label: app.t('moveFirst'), disabled: disabled || index === group[0] },
+      { id: 'last', label: app.t('moveLast'), disabled: disabled || index === group.at(-1) },
       { type: 'separator', id: 'sep-remove' },
       { id: 'remove', label: app.t('removeModel'), danger: true, disabled },
     )
@@ -330,9 +324,10 @@ function ModelsEditor(props) {
     setMenu(undefined)
     if (index < 0 || disabled) return
     if (id === 'default') onSetDefault?.(rows[index].id, rows[index])
-    else if (id === 'first') move(index, 0)
-    else if (id === 'last') move(index, rows.length - 1)
-    else if (id === 'remove') removeRow(index)
+    else if (id === 'first' || id === 'last') {
+      const group = groupAt(index)
+      move(group, group.indexOf(index), id === 'first' ? 0 : group.length - 1)
+    } else if (id === 'remove') removeRow(index)
   }
   /** 右键一行，或聚焦后按菜单键、Shift+F10，都打开这一行的菜单。 */
   const rowMenuProps = index => ({
@@ -366,12 +361,14 @@ function ModelsEditor(props) {
       if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
       event.preventDefault()
       event.stopPropagation()
-      move(index, index + (event.key === 'ArrowUp' ? -1 : 1))
+      const group = groupAt(index)
+      const at = group.indexOf(index)
+      move(group, at, at + (event.key === 'ArrowUp' ? -1 : 1))
     },
   }, h(ui.IconDragHandleOutlineRegular, { size: 14 }))
   const dropProps = index => ({
     onDragOver: (event) => {
-      if (drag === undefined) return
+      if (drag === undefined || !sameGroup(drag.from, index)) return
       event.preventDefault()
       if (event.dataTransfer !== undefined) event.dataTransfer.dropEffect = 'move'
       const rect = event.currentTarget.getBoundingClientRect?.()
@@ -379,11 +376,13 @@ function ModelsEditor(props) {
       if (drag.over !== index || drag.half !== half) setDrag({ ...drag, over: index, half })
     },
     onDrop: (event) => {
-      if (drag === undefined) return
+      if (drag === undefined || !sameGroup(drag.from, index)) return
       event.preventDefault()
       const half = drag.over === index ? drag.half : 'before'
-      const target = half === 'before' ? index : index + 1
-      move(drag.from, drag.from < target ? target - 1 : target)
+      const group = groupAt(index)
+      const at = group.indexOf(drag.from)
+      const target = group.indexOf(index) + (half === 'before' ? 0 : 1)
+      move(group, at, at < target ? target - 1 : target)
       setDrag(undefined)
     },
     // 指针离开这一行（不是进到它里面的元素）时收起插入线，拖出列表外也不会留着。
@@ -410,7 +409,7 @@ function ModelsEditor(props) {
       : null,
     rows.length === 0 && !inherited && showSource ? h('p', { className: 'dms-hint' }, app.t('modelsEmpty')) : null,
     // 外面这层给 AnimatedRows 退场动画的浮层定位（它要求父元素是定位元素）。
-    rows.length === 0 ? null : h('div', { className: 'dms-models-wrap' }, h(RowsList, {
+    rows.length === 0 ? null : h('div', { className: 'dms-models-wrap' }, h(ui.AnimatedRows, {
       className: 'dms-models', rowKeys: keys.current, ready: true, resetKey: '',
     }, rows.map((model, index) => {
       const types = inputTypesOf(model, family, inputDefaults?.get(model.id))

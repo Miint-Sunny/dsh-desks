@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { presetText } from '../lib/preset-copy.js'
 
-test('chore139 sentence spacing follows the selector language', () => {
+test('预设说明区分默认加载方式与当前 LSP 状态，句间距符合界面语言', () => {
   const status = { ready: true, missing: [], mismatched: [] }
   for (const kind of ['coding', 'full']) {
     const zh = presetText('zh', kind, status, { mcpRows: [] }).description
     const en = presetText('en', kind, status, { mcpRows: [] }).description
+    assert.match(zh, /默认/)
+    assert.match(en, /by default/i)
     assert.match(zh, /。已启用 LSP。$/)
     assert.doesNotMatch(zh, /。\s/)
     assert.match(en, /\. LSP enabled\.$/)
@@ -22,7 +24,7 @@ const cases = [
   ['mcp loaded', { ready: true }, { mcpRows: [{ config: {} }] }, { zh: /共享 MCP/, en: /Shared MCP/ }],
 ]
 for (const locale of ['zh', 'en']) for (const [label, state, config, reason] of cases) {
-  test(`chore138 ${locale} ${label} describes mode and status in at most two short sentences`, () => {
+  test(`${locale} ${label} describes mode and status in at most two short sentences`, () => {
     for (const kind of ['coding', 'full']) {
       const status = { ready: false, appVersion: '0.2.8-rc.4', missing: [], mismatched: [], ...state }
       const text = presetText(locale, kind, status, { mcpRows: [], ...config })

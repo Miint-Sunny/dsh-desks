@@ -106,8 +106,8 @@ test('planViewState：只有同一调用正在待审时才显示状态', () => {
 })
 
 test('planRollupState：短计划不收起也没有按钮；长计划先收起，展开后按钮还在', () => {
-  assert.deepEqual(planRollupState(404, false), { collapsed: false, showsToggle: false }, '样稿第一节那份短计划不收')
-  assert.deepEqual(planRollupState(650, false), { collapsed: true, showsToggle: true }, '样稿第四节那份长计划要收')
+  assert.deepEqual(planRollupState(404, false), { collapsed: false, showsToggle: false }, '短计划不收')
+  assert.deepEqual(planRollupState(650, false), { collapsed: true, showsToggle: true }, '长计划要收')
   assert.deepEqual(planRollupState(650, true), { collapsed: false, showsToggle: true })
 })
 
@@ -402,7 +402,7 @@ test('keyedHooks.plans：聊天快照还没有时不抛错（返回 undefined，
   assert.equal(inject('s1').keyedHooks.plans('1'), undefined)
 })
 
-test('FW4-11 已排队重试绑定会话与审阅标识，不取消后来计划', async () => {
+test('已排队重试绑定会话与审阅标识，不取消后来计划', async () => {
   const calls = [], first = { ...reviewOf(calls), key: 'A' }
   const queuedFor = { sessionId: 's', key: 'A' }
   const retry = (sessionId, review) => sendReply({ sessionId, review, alreadyQueued: true, queuedFor, queue: queueOf(calls) })
@@ -412,4 +412,38 @@ test('FW4-11 已排队重试绑定会话与审阅标识，不取消后来计划'
   assert.deepEqual(calls, [])
   assert.equal((await retry('s', first)).state, 'sent')
   assert.equal(calls.length, 1)
+})
+
+test('待审计划从问题意图取调用号，识别根调用与嵌套调用，去重只影响当前计划', async t => {
+  const { loadClient, textOf } = await import('./react-harness.mjs')
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { ResizeObserver: class { observe() {} disconnect() {} } })
+  const { react } = client
+  t.after(() => react.unmount())
+  const pending = { kind: 'plan-review', callId: undefined, dismissal: 'cancel', questions: [{
+    id: 'plan-review', detail: planOf().markdown, options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-1' },
+  }] }
+  const status = new Map([['s', { pendingInteraction: pending }]])
+  const plans = [planOf(), planOf({ callId: 'other' })]
+  const root = called('call-1')
+  const snapshot = chatOf(1, [root])
+  snapshot.nodes.values = () => [{ kind: 'dsh-workbench-plan', id: 'call-1', location: { kind: 'turn', turn: { turn: 1 } } }]
+  snapshot.nodes.turnDataSource = () => ({ getSnapshot: () => plans })
+  const ctx = {
+    sessions: { binding: () => ({}) },
+    uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => snapshot, subscribe: () => () => {} }) }) },
+    uiSession: { sessionStatus: { getSnapshot: () => status, subscribe: () => () => {} } },
+  }
+  const h = react.React.createElement
+  const card = () => h(client.get('PlanCard'), { app: { t: key => key }, sessionId: 's', turn: 1, plan: plans[0],
+    useChat: select => select(snapshot), useSessionStatus: select => select(status) })
+  react.mount(card())
+  assert.match(textOf(react.one(n => n.type === 'article')), /plan\.state\.pending/)
+  root.data.root = { callId: 'run', subCalls: [{ callId: 'nested', subCalls: [{ callId: 'call-1', phase: 'start' }] }] }
+  assert.equal(planOutcomeOf(snapshot, 1, 'call-1'), 'open')
+  react.mount(h(client.get('PlanCardsWithoutInlineDuplicate'), { ctx, sessionId: 's', turn: { turn: 1 }, usePlans: () => plans,
+    Original: ({ usePlans }) => h('output', null, usePlans('1').map(item => item.callId).join(',')) }))
+  assert.equal(textOf(react.one(n => n.type === 'output')), 'other')
+  root.data.root.subCalls[0].subCalls[0].kind = 'tool-result'
+  assert.equal(planOutcomeOf(snapshot, 1, 'call-1'), 'closed')
 })

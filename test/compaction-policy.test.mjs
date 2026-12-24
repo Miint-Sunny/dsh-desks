@@ -6,7 +6,6 @@ import {
   fireDecision,
   officialLine,
   resumeDecision,
-  selectRegion,
 } from '../lib/compaction-policy.js'
 
 const armBase = { allowed: true, root: true, status: 'idle', turnKind: 'completed', idle: 300_000, used: 350_000 }
@@ -104,30 +103,6 @@ test('官方线按官方公式算', () => {
   assert.equal(officialLine({ window: null, output: 256_000, thresholdRatio: 0.8, headroomTokens: 65_536 }), null)
 })
 
-const nodes = [
-  { seq: 0, tokens: 100 },
-  { seq: 1, tokens: 500 },
-  { seq: 2, tokens: 500 },
-  { seq: 3, tokens: 500 },
-  { seq: 4, tokens: 500 },
-]
-
-test('选范围：留够尾部，不碰开头的系统提示词', () => {
-  const region = selectRegion({ nodes, firstIndex: 1, retain: 900, balancedBefore: () => true })
-  assert.deepEqual(region, { start: 1, end: 2 })
-})
-
-test('选范围：切点不拆工具调用，往前退', () => {
-  const region = selectRegion({ nodes, firstIndex: 1, retain: 900, balancedBefore: seq => seq !== 3 })
-  assert.deepEqual(region, { start: 1, end: 1 })
-})
-
-test('选范围：压不出东西时返回 null', () => {
-  assert.equal(selectRegion({ nodes, firstIndex: 1, retain: 5_000, balancedBefore: () => true }), null)
-  assert.equal(selectRegion({ nodes, firstIndex: 1, retain: 900, balancedBefore: () => false }), null)
-  assert.equal(selectRegion({ nodes: [], firstIndex: 0, retain: 0, balancedBefore: () => true }), null)
-})
-
 test('429 和过载算限流，要冷却；其它失败不算', () => {
   assert.equal(classifyFailure({ status: 429 }), 'rate')
   assert.equal(classifyFailure(new Error('the cell is at capacity')), 'rate')
@@ -135,4 +110,14 @@ test('429 和过载算限流，要冷却；其它失败不算', () => {
   assert.equal(classifyFailure(new Error('model overloaded')), 'rate')
   assert.equal(classifyFailure(new Error('stream idle timeout after 300000ms')), 'other')
   assert.equal(classifyFailure(undefined), 'other')
+})
+
+test('压缩失败从底层模型错误识别限流，普通摘要失败不冷却', () => {
+  const wrapped = failure => new Error('manual compaction could not produce a smaller summary', {
+    cause: Object.assign(new Error(failure.message), { failure }),
+  })
+  assert.equal(classifyFailure(wrapped({ code: 'PI_AI_ERROR', status: 429, message: 'busy' })), 'rate')
+  assert.equal(classifyFailure(wrapped({ code: 'RATE_LIMIT', message: 'busy' })), 'rate')
+  assert.equal(classifyFailure(wrapped({ code: 'PI_AI_ERROR', message: 'overloaded' })), 'rate')
+  assert.equal(classifyFailure(wrapped({ code: 'AUTH', status: 401, message: 'invalid key' })), 'other')
 })

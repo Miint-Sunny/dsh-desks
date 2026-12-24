@@ -1,5 +1,5 @@
 /**
- * 卡片 A 的网页部分（feat#160 改版；feat#335 改成选择卡片的行和状态）：在构建好的 lib/client.js 里挂这一轮
+ * 卡片 A 的网页部分：在构建好的 lib/client.js 里挂这一轮
  * 末尾的卡片区，宿主的动作路由用替身。卡片 A 和卡片 B 一样挂在这一轮末尾，待回答时整张卡片是重点，「新建会话」
  * 是推荐项（标 ⌘↵），「在当前会话处理」是另一行（焦点在页面上时标 Esc），选项行和菜单走 /act，失败时多一行
  * 原因和「重试」；⌘↵ 是下一步框的推荐动作，Esc 只在焦点在页面上时回答「在当前会话处理」；工具行按结果写，
@@ -101,7 +101,7 @@ async function mountTurn(t0, { cards = [pendingA], latestTurn = 2, host = fakeHo
   /** [文字, 状态, 强调, 停用, 行尾] */
   const shape = node => [textOf(findIn(node, 'dwb-ch-opt-label')), node.props['data-state'] ?? 'idle', node.props['data-emph'] !== undefined, node.props.disabled === true, findIn(node, 'dwb-ch-spin') === undefined ? (findIn(node, 'dwb-ch-opt-end')?.children.find(child => typeof child !== 'string')?.type ?? '') : 'spin']
   const alerts = () => react.all(node => node.props?.role === 'alert').map(textOf)
-  const retry = () => react.one(node => node.props?.className === 'dwb-ch-link', '「重试」')
+  const retry = () => findIn(react.one(node => node.props?.role === 'alert'), 'dwb-ch-link')
   return { client, react, app, rows, row, shape, alerts, retry, view, menu: () => react.one(node => node.type === 'ui.Menu', '「不再询问」菜单') }
 }
 
@@ -569,4 +569,23 @@ test('卡片 A 也有「选项」：没改就不带选项，改过就按选的�
   const offline = await mountTurn(t0)
   assert.equal(offline.react.one(node => node.props?.className === 'dwb-ch-btn dwb-scard-toggle', '「选项」').props.disabled, true)
   assert.deepEqual(offline.rows().map(node => node.props.disabled), [false, false])
+})
+
+test('询问卡选项初读失败后可单独重试，无法继承时可展开选项', async t0 => {
+  let reads = 0
+  const host = { fetch: async url => {
+    if (String(url) === ACT) return Response.json({ ok: false, error: { code: 'ask-not-inheritable', reason: 'permission' } }, { status: 409 })
+    if (++reads === 1) throw new Error('offline')
+    const choices = { workspaces: [], presets: [], models: [], permissions: [], worktree: false }
+    return Response.json({ ok: true, value: { current: {}, choices } })
+  } }
+  const { react, row } = await mountTurn(t0, { host })
+  const toggle = () => react.one(n => n.props?.className === 'dwb-ch-btn dwb-scard-toggle')
+  react.fire(row(0), 'onClick')
+  await react.settle()
+  assert.equal(toggle().props.disabled, true)
+  react.fire(react.one(n => n.type === 'button' && n.props?.className === 'dwb-ch-link' && n.props.disabled === false), 'onClick')
+  await react.settle()
+  assert.equal(reads, 2)
+  assert.equal(toggle().props.disabled, false)
 })

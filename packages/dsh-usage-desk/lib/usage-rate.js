@@ -7,8 +7,9 @@
  * 读不到、损坏或不是美元兑人民币时当没有，重新取；取失败不动原文件。
  * 原因只用代码（network、timeout、http、disallowed、invalid、aborted），界面文字由页面写。
  */
-import { mkdir, open, readFile, rename } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { writeFileAtomic } from './atomic-file.js'
 import { jsonResponse as json } from './data-dir.js'
 import { readBoundedResponseText } from './bounded-response.js'
 import { usageCalendar } from './usage-api-cost.js'
@@ -77,7 +78,7 @@ export async function readUsdCnyRate(dir, at, { allowStale = false } = {}) {
   try {
     const record = JSON.parse(text)
     if (!validRecord(record, at ?? Date.now())) return null
-    // fix#352 之前的缓存按用量统计的时区记 day：按取汇率的那一刻换算回本机日历日。
+    // 旧版缓存按用量统计的时区记 day：按取汇率的那一刻换算回本机日历日。
     const day = localDay(Date.parse(record.fetchedAt))
     if (at !== undefined && !allowStale && localDay(at) !== day) return null
     return { ...record, day }
@@ -87,16 +88,7 @@ export async function readUsdCnyRate(dir, at, { allowStale = false } = {}) {
 }
 
 async function writeUsdCnyRate(dir, record) {
-  await mkdir(dir, { recursive: true })
-  const target = join(dir, USD_CNY_RATE_FILE), temp = `${target}.${process.pid}-${Math.random().toString(36).slice(2)}.tmp`
-  const handle = await open(temp, 'w', 0o600)
-  try {
-    await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8')
-    await handle.sync()
-  } finally {
-    await handle.close()
-  }
-  await rename(temp, target)
+  await writeFileAtomic(join(dir, USD_CNY_RATE_FILE), `${JSON.stringify(record)}\n`, { mode: 0o600 })
 }
 
 /**

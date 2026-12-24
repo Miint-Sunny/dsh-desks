@@ -1,9 +1,9 @@
 /**
- * 工作区文件夹和权限（dsh-workbench/workspace-folders，feat#159）的设置文件：`<数据目录>/workspace-folders.json`，
+ * 工作区文件夹和权限（dsh-workbench/workspace-folders）的设置文件：`<数据目录>/workspace-folders.json`，
  * 形如 `{ "version": 1, "workspaces": { "<工作区 id>": { "externals": ["/abs"], "writableSubfolders": ["<子文件夹的工作区 id>"] } } }`。
  * 按工作区 id 存：官方「删除工作区」后再添加同一目录得到的是新工作区，旧设置不跟过去。
  * 官方的 registerWritableRoot 不写进会话日志、重启后要重新登记，所以要工作台自己存；会话加载时按这里重新登记。
- * 每次都重读文件（很小）；文件坏了按空设置处理，不写回。写入先写临时文件再改名（lib/data-dir.js 的 writeJsonConfig）。
+ * 读取时按文件元数据复用缓存。写入前严格重读，防止用空设置覆盖无法解析的文件。
  * 本模块不 import 任何 @deepseek-ai 包。
  */
 import { readFileSync, statSync } from 'node:fs'
@@ -75,11 +75,6 @@ export function createFoldersStore(dir) {
       return {}
     }
   }
-  /** 复制一份设置：每个工作区的两张表都换成新数组，改它不动缓存里的那份。 */
-  const copyOf = settings => Object.fromEntries(Object.entries(settings).map(([key, entry]) => [key, {
-    externals: [...entry.externals],
-    writableSubfolders: [...entry.writableSubfolders],
-  }]))
   /** 存回去；没有任何设置的工作区不留条目。 */
   const save = (settings) => {
     const workspaces = Object.fromEntries(Object.entries(settings)
@@ -98,8 +93,7 @@ export function createFoldersStore(dir) {
   }
   const edit = (id, change) => {
     if (!isId(id)) throw new Error('workspace id must be a non-empty string')
-    const current = readForWrite()
-    const settings = copyOf(current)
+    const settings = readForWrite()
     const entry = settings[id] ?? { externals: [], writableSubfolders: [] }
     if (change(entry) === false) return false
     settings[id] = entry
@@ -108,7 +102,6 @@ export function createFoldersStore(dir) {
   }
   return {
     read,
-    stamp,
     addExternal(id, path) {
       if (!isDir(path)) throw new Error('external folder must be an absolute path')
       edit(id, entry => (entry.externals.includes(path) ? false : void entry.externals.push(path)))
@@ -132,8 +125,7 @@ export function createFoldersStore(dir) {
     },
     prune(knownIds) {
       const known = new Set(knownIds)
-      // 和 edit 一样先复制再改：写盘失败时缓存里留着的是磁盘上的那份。
-      const settings = copyOf(readForWrite())
+      const settings = readForWrite()
       let changed = false
       for (const [id, entry] of Object.entries(settings)) {
         if (!known.has(id)) {

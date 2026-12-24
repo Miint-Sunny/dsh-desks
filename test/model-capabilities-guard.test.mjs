@@ -19,7 +19,7 @@ function dataset(mdIds, orIds, { day = '2026-12-01', context = 100000, value = 1
 
 const guard = (before, after, limits = LIMITS) => guardCapabilityUpdate(before, after, limits).data
 
-test('审查11 首刷采用随包基线，各来源严格不到70%才整份保留', () => {
+test('首刷采用随包基线，各来源严格不到70%才整份保留', () => {
   const previous = dataset(Array.from({ length: 10 }, (_, i) => `md-${i}`), Array.from({ length: 10 }, (_, i) => `or-${i}`))
   const boundary = guard(previous, dataset(Array.from({ length: 7 }, (_, i) => `md-${i}`), Array.from({ length: 7 }, (_, i) => `or-${i}`), { day: '2026-12-02', context: 120000 }))
   assert.equal(boundary.incompleteRefresh, undefined)
@@ -32,7 +32,7 @@ test('审查11 首刷采用随包基线，各来源严格不到70%才整份保�
   assert.deepEqual(held.openRouter.models, previous.openRouter.models)
 })
 
-test('审查12 models.dev拒收前保留OpenRouter原始快照，跨源去重不丢p', () => {
+test('models.dev拒收前保留OpenRouter原始快照，跨源去重不丢p', () => {
   const previous = dataset(['md-a', 'md-b', 'md-c'], ['p', 'q', 'r'])
   const next = dataset(['p'], ['p', 'q', 'r'], { day: '2026-12-02' })
   const held = guard(previous, next)
@@ -42,7 +42,7 @@ test('审查12 models.dev拒收前保留OpenRouter原始快照，跨源去重不
   assert.equal(held.sourceCounts.openRouter, 3)
 })
 
-test('审查第三处变异 只有OpenRouter大跌时保留该源且models.dev正常更新', () => {
+test('只有OpenRouter大跌时保留该源且models.dev正常更新', () => {
   const previous = dataset(['md-a', 'md-b', 'md-c'], ['p', 'q', 'r'])
   const next = dataset(['md-a', 'md-b', 'md-c', 'md-new'], ['x'], { day: '2026-12-02', context: 130000 })
   const held = guard(previous, next)
@@ -64,7 +64,7 @@ test('单字段到达倍率边界先保留旧值，下一次成功还相同采�
   assert.equal(second.incompleteRefresh, undefined)
 })
 
-test('审查11 中间一轮缺报价格保持旧价，后续百倍报价仍须两次确认', () => {
+test('中间一轮缺报价格保持旧价，后续百倍报价仍须两次确认', () => {
   const previous = dataset(['alpha', 'beta', 'gamma'], ['router'])
   const noPrice = dataset(['alpha', 'beta', 'gamma'], ['router'], { day: '2026-12-02' })
   delete noPrice.modelsDev.models.alpha.price
@@ -75,7 +75,7 @@ test('审查11 中间一轮缺报价格保持旧价，后续百倍报价仍须�
   assert.equal(officialPriceFor('alpha', guard(kept, hundred)).rates[0], 1)
 })
 
-test('审查13 文本限制保留但窗口限制移除时按实际窗口比较，两次相同后只移除窗口', () => {
+test('文本限制保留但窗口限制移除时按实际窗口比较，两次相同后只移除窗口', () => {
   const previous = dataset(['alpha', 'beta', 'gamma'], ['router'])
   const endpoint = endpointKey('https://relay.example/v1')
   previous.endpoints.narrowed = { [endpoint]: { alpha: { input: ['text'], contextWindow: 20000 } } }
@@ -90,7 +90,7 @@ test('审查13 文本限制保留但窗口限制移除时按实际窗口比较�
   assert.deepEqual(second.endpoints.narrowed[endpoint].alpha.input, ['text'])
 })
 
-test('审查7 模型消失保留最后全部真实数据，暂定值不会重新覆盖真实价', () => {
+test('模型消失保留最后全部真实数据，暂定值不会重新覆盖真实价', () => {
   const previous = dataset(['gpt-6.3-astra', 'beta', 'gamma', 'delta'], ['router'], { value: 6 })
   previous.modelsDev.models['gpt-6.3-astra'] = { ...previous.modelsDev.models['gpt-6.3-astra'], price: { cur: 'USD', rates: [6, 0.6, 12], from: 'openai' } }
   previous.sourceSnapshots.modelsDev.models['gpt-6.3-astra'] = structuredClone(previous.modelsDev.models['gpt-6.3-astra'])

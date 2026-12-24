@@ -7,6 +7,9 @@
  * 本模块不 import 任何 @deepseek-ai 包。
  */
 
+/** 工具结果和手动发布的预览最多列出前十条资源警告。 */
+export const PUBLISH_WARNINGS_SHOWN = 10
+
 /** 带词典键的报错：工具和网页端（词条 pages.err.<键>）共用。`{名字}` 由 params 填。 */
 export const PAGES_ERRORS = {
   zh: {
@@ -70,6 +73,7 @@ const PAGES_HOST_TEXT = {
     'noun-script': '脚本',
     'noun-style': '样式表',
     'noun-image': '图片',
+    'warn-root': '{url} 使用站点根路径，无法内联。请改用相对路径。',
     'warn-query': '{noun} {url} 的地址带 ? 或 #，没有内联；页面在沙箱里可能加载不了它。',
     'warn-escape': '{noun} {url} 有 %2f、%5c、%00 这类编码（解码后是路径分隔符或 NUL），没有内联；页面在沙箱里加载不了它。',
     'warn-outside': '{noun} {url} 在 HTML 所在目录之外，没有内联；页面在沙箱里加载不了它。',
@@ -94,6 +98,7 @@ const PAGES_HOST_TEXT = {
     'noun-script': 'Script',
     'noun-style': 'Stylesheet',
     'noun-image': 'Image',
+    'warn-root': 'Cannot inline {url} because it starts at the site root. Use a relative path.',
     'warn-query': '{noun} {url} has ? or # in its address and was not inlined. The page may not be able to load it in the sandbox.',
     'warn-escape': '{noun} {url} contains %2f, %5c or %00 (a path separator or NUL once decoded) and was not inlined. The page cannot load it in the sandbox.',
     'warn-outside': '{noun} {url} is outside the folder of the HTML file and was not inlined. The page cannot load it in the sandbox.',
@@ -149,7 +154,7 @@ const PAGES_KIB = 1024
 const PAGES_MIB = 1024 * 1024
 
 /**
- * 字节数的写法：不到 1 KB 写字节，不到 1 MiB 写 KB，再大写 MiB（样稿里的「182 KB」「6.2 MiB」）。
+ * 字节数的写法：不到 1 KB 写字节，不到 1 MiB 写 KB，再大写 MiB（如「182 KB」「6.2 MiB」）。
  * 宿主与客户端共用同一份实现。
  * @param {number} bytes 字节数。
  * @param {(n: number) => string} [bytesText] 不到 1 KB 时的写法；网页端按界面语言传。

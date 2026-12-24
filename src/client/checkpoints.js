@@ -1,7 +1,7 @@
 /**
- * 回到某条消息之前（dsh-workbench/checkpoints 的网页部分，计划第 10 项，第四批样稿 A–I）。
- * 宿主端（lib/checkpoints*.js）在每个顶层轮次开始前存工作区检查点；这里只走接口文档
- * docs/plans/2026-11-06-检查点接口.md 里的路由（/api/dsh-workbench.checkpoints.*）。
+ * 回到某条消息之前（dsh-workbench/checkpoints 的网页部分）。
+ * 宿主端（lib/checkpoints*.js）在每个顶层轮次开始前存工作区检查点；这里只走它的路由
+ * （/api/dsh-workbench.checkpoints.*）。
  *
  * 两个入口共用一个弹窗：回答下方的图标排（conversation.chat.assistant-actions，order 30，
  * 排在「重新生成」「编辑消息」的 20 后面）多一个时钟图标；没有最终回答的已结束轮次
@@ -19,15 +19,16 @@
  * 查这一条）。拼接时下面的 import 行被去掉，用的是同一个作用域里 rerun.js 的同名导出。
  * 图标和用语的规矩见 dsh-ui-guard 的 README。
  */
+import { PACKAGE_NAME, registerRowConfig } from './package.js'
 import { clearInheritedQueue, INBOX_WAIT_MS, rerunDepsOf } from './rerun.js'
-import { mountWindowFocusReload, workbenchPathBelow } from './features.js'
+import { mountWindowFocusReload, workbenchPathBelow, defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 import { settingsFormLabels } from './copy.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重；0.2.2-rc.1 的 app.asar 里核实过）。 */
 const CHECKPOINTS_INJECT = ['sessions', 'uiWorkspace', 'uiSession', 'remote.agentPresets']
 
-/** 本功能的中文界面文字；键以 `checkpoints.` 开头，原话照第四批样稿。 */
+/** 本功能的中文界面文字；键以 `checkpoints.` 开头。 */
 export const CHECKPOINTS_ZH = {
   'checkpoints.action': '回到这一轮开始前',
   'checkpoints.reason.running': '会话进行中，结束后才能回到这一轮开始前',
@@ -44,6 +45,7 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.reason.noUndo': '没有可撤销的恢复',
   'checkpoints.reason.unavailable': '检查点暂不可用：{reason}',
   'checkpoints.reason.rootUnverified': '无法确认保存检查点时的工作目录，不能恢复文件',
+  'checkpoints.reason.contentFilter': '仓库使用内容过滤器，无法从此检查点恢复文件。',
   'checkpoints.reason.forkOnly': '缺少可靠的目录记录，不能恢复文件。可以只分叉会话，文件保持不变。',
   'checkpoints.reason.forkDirectory': '无法在同一目录恢复文件并分叉会话，请重新预览后分别操作',
   'checkpoints.reason.currentUnverified': '无法确认当前工作目录，请重新打开会话后重试',
@@ -193,6 +195,7 @@ export const CHECKPOINTS_EN = {
   'checkpoints.reason.noUndo': 'There is no restore to undo',
   'checkpoints.reason.unavailable': 'Checkpoints are unavailable: {reason}',
   'checkpoints.reason.rootUnverified': 'Files cannot be restored because the checkpoint directory cannot be verified',
+  'checkpoints.reason.contentFilter': 'Files cannot be restored from this checkpoint while the repository uses content filters.',
   'checkpoints.reason.forkOnly': 'The directory history is incomplete. Files cannot be restored. You can fork the session without changing files.',
   'checkpoints.reason.forkDirectory': 'Cannot restore files and fork the session in the same directory. Preview again and use the separate actions',
   'checkpoints.reason.currentUnverified': 'Cannot verify the current working directory. Reopen the session and try again',
@@ -413,7 +416,7 @@ export function checkpointsQuestionOf(snapshot, turnNumber) {
   return ''
 }
 
-/** 弹窗副标题里提问最多显示的字数（样稿：「这一轮提问的前 30 个字」）。 */
+/** 弹窗副标题里提问最多显示的字数（「这一轮提问的前 30 个字」）。 */
 const CHECKPOINTS_QUESTION_CHARS = 30
 
 /**
@@ -441,7 +444,7 @@ function checkpointsLastTurn(entries) {
 
 /**
  * 这一轮能不能回到开始前。输入是 list 的回答（eligible、full、entries、undo）加会话状态和
- * 这一轮的坐标。轮次本身的原因先于环境原因（样稿 H：先「没有检查点」后「会话进行中」）：
+ * 这一轮的坐标。轮次本身的原因先于环境原因（先「没有检查点」后「会话进行中」）：
  * 等会话结束也救不了前者，提示要写救不了的那一个。full 只影响没有记录的新轮次（轮次号
  * 大于最后一条记录，或一条记录都没有），原因写成 'full'；expired 是弹窗里 preview 核对出
  * 已失效的轮次。undo 不影响入口（撤销那一行在弹窗里）。纯函数。
@@ -481,7 +484,7 @@ export function checkpointsEntryView(listState, { turn, seq, running }) {
   return checkpointAvailability({ ...listState.value, running, turn, seq, expired: listState.expired })
 }
 
-/** 原因 → 词条键（接口文档的 reason 表；not-eligible 和 no-checkpoint 同一句）。 */
+/** 原因 → 词条键（not-eligible 和 no-checkpoint 同一句）。 */
 const CHECKPOINTS_REASON_KEYS = {
   running: 'checkpoints.reason.running',
   'no-checkpoint': 'checkpoints.reason.noCheckpoint',
@@ -492,6 +495,7 @@ const CHECKPOINTS_REASON_KEYS = {
   'preview-changed': 'checkpoints.reason.previewChanged',
   'fork-directory': 'checkpoints.reason.forkDirectory',
   'root-unverified': 'checkpoints.reason.rootUnverified',
+  'content-filter': 'checkpoints.reason.contentFilter',
   'current-unverified': 'checkpoints.reason.currentUnverified',
   busy: 'checkpoints.reason.busy',
   'undo-stale': 'checkpoints.reason.undoStale',
@@ -590,7 +594,7 @@ function checkpointsInterruptedLine(failure) {
 // ---------- 纯函数：弹窗里的文字 ----------
 
 /**
- * 三种做法（样稿 C）：标题、说明和要不要分叉、要不要恢复文件。纯函数，文字由调用方过词典。
+ * 三种做法：标题、说明和要不要分叉、要不要恢复文件。纯函数，文字由调用方过词典。
  * @returns {{id: 'files' | 'fork' | 'both', label: string, hint: string, forks: boolean, restoresFiles: boolean}[]} 选项，按显示顺序。
  */
 export function restoreOptions() {
@@ -602,7 +606,7 @@ export function restoreOptions() {
 }
 
 /**
- * 主按钮的文字（样稿 C：「恢复文件」「分叉会话」「恢复文件并分叉会话」）。纯函数。
+ * 主按钮的文字（「恢复文件」「分叉会话」「恢复文件并分叉会话」）。纯函数。
  * @param {'files' | 'fork' | 'both'} option 选中的做法。
  * @returns {string} 词条键。
  */
@@ -661,7 +665,7 @@ export function fileRowView(file, { maxFileMB, undo = false } = {}) {
 }
 
 /**
- * 文件列表的表头（样稿 C、I）：会变的文件总数（含不能恢复的那几条，样稿 I 的「会变的 3 个
+ * 文件列表的表头：会变的文件总数（含不能恢复的那几条，「会变的 3 个
  * 文件」）、列出的行数合计、没列出来的条数。只列了前 50 条（truncated）时合计只覆盖列出来的，
  * 不准，所以不显示合计。纯函数。
  * @param {{files: object[], total: number, truncated: boolean}} preview preview 的回答。
@@ -704,7 +708,7 @@ function checkpointsRelativeDir(root, cwd) {
 }
 
 /**
- * 文件列表下面的说明句（样稿 C、F、I）：git 仓库写范围（会话目录不是仓库根时带上仓库名和
+ * 文件列表下面的说明句：git 仓库写范围（会话目录不是仓库根时带上仓库名和
  * 会话目录），不在 git 里写只记文件工具改过的文件；notes 里的 'gitignore-changed'、
  * 'lfs-or-filters' 各一句，不认识的忽略。纯函数。
  * @param {{kind: string, root: string, cwdInside: boolean, notes?: string[]}} preview preview 的回答。
@@ -744,7 +748,7 @@ function checkpointsSameDay(a, b) {
 }
 
 /**
- * 弹窗最上面的撤销那一行（样稿 E：「你在 21:07 恢复过一次，撤销」）：今天写时分，昨天写
+ * 弹窗最上面的撤销那一行（「你在 21:07 恢复过一次，撤销」）：今天写时分，昨天写
  * 「昨天」，更早写月日（检查点默认留 14 天，撤销点可能是几天前的）。按本地时区。纯函数。
  * @param {{time: number, turn?: number} | null | undefined} undo list 的 undo。
  * @param {number} now 现在的毫秒时间戳（测试注入）。
@@ -762,7 +766,7 @@ export function undoLine(undo, now) {
 }
 
 /**
- * 恢复或撤销结果的那一句（样稿 E、F）。撤销成功只写「已撤销。」：撤销有没写回的项时宿主答失败，弹窗走失败视图。纯函数。
+ * 恢复或撤销结果的那一句。撤销成功只写「已撤销。」：撤销有没写回的项时宿主答失败，弹窗走失败视图。纯函数。
  * @param {{restored: number, skipped: object[]}} result restore、undo 的回答。
  * @param {'restore' | 'undo'} kind 哪一种结果。
  * @returns {{key: string, params: Record<string, string>}} 词条和参数。
@@ -780,7 +784,7 @@ export function checkpointsResultLine(result, kind) {
 }
 
 /**
- * 分叉成功后新会话输入框上方那一行提示（样稿 G）。恢复后的状态没记全（afterIncomplete）时整句后面
+ * 分叉成功后新会话输入框上方那一行提示。恢复后的状态没记全（afterIncomplete）时整句后面
  * 接上弹窗里同一句提示：分叉成功弹窗就关了，这是用户唯一看得到的地方。纯函数。
  * @param {number} turn 轮次号。
  * @param {{restored: number, skipped: object[], afterIncomplete?: true} | undefined} restored 先恢复了文件时的结果；只分叉时 undefined。
@@ -845,7 +849,7 @@ function checkpointsPreviewChanges(preview) {
  */
 export function checkpointsConfirmTask(state) {
   const choice = state?.choice
-  if (state?.error?.reason === 'root-unverified') {
+  if (state?.error?.reason === 'root-unverified' || state?.error?.reason === 'content-filter') {
     return state.error.step !== 'undo' && state.forkAllowed ? 'fork' : undefined
   }
   if (choice === 'both' && !checkpointsCanCombine(state.preview)) return undefined
@@ -880,7 +884,8 @@ function checkpointsCanUndo(state) {
   const { phase } = state ?? {}
   if (phase === 'done') return state.restored?.undoId !== undefined && state.undone === undefined
   if (phase === 'loading' || phase === 'ready') return true
-  return phase === 'error' && (state.error?.step === 'preview' || state.error?.step === 'undo' || state.error?.undoId !== undefined)
+  return phase === 'error' && (state.error?.step === 'preview' || state.error?.step === 'undo' ||
+    state.error?.reason === 'content-filter' || state.error?.undoId !== undefined)
 }
 
 /**
@@ -897,7 +902,7 @@ function checkpointsFailureOf(failure) {
 }
 
 /**
- * 弹窗的状态机（样稿 C–I）。状态：closed、loading（正在算会变的文件）、ready、working、
+ * 弹窗的状态机。状态：closed、loading（正在算会变的文件）、ready、working、
  * done（只恢复文件的结果、撤销的结果）、error。异步结果（previewed、previewFailed、
  * succeeded、failed、undone）带打开时的 token，和当前的对不上就丢掉（关了又开时旧请求的
  * 回答）。working 时不响应关闭：宿主正在改文件，和 DSH 自己的弹窗一样等它做完。纯函数。
@@ -1000,9 +1005,12 @@ export function checkpointsDialogView(state, { undo, now, cwd, home, maxFileMB }
     return body
   }
 
-  if (state.error?.reason === 'root-unverified' && state.error.step !== 'undo') {
-    const key = state.forkAllowed ? 'checkpoints.reason.forkOnly' : 'checkpoints.reason.rootUnverified'
-    view.body.push({ kind: 'result', tone: 'error', text: { key } })
+  const filtered = state.error?.reason === 'content-filter'
+  if ((filtered || state.error?.reason === 'root-unverified') && state.error.step !== 'undo') {
+    const line = filtered && undoLine(undo, now)
+    if (line) view.undoLine = { text: line, disabled: false, working: false }
+    const text = !filtered && state.forkAllowed ? { key: 'checkpoints.reason.forkOnly' } : checkpointsReasonText(state.error)
+    view.body.push({ kind: 'result', tone: 'error', text })
     view.buttons.push(button('cancel', 'checkpoints.button.cancel', state.forkAllowed ? 'ghost' : 'primary', 'close'))
     if (state.forkAllowed) view.buttons.push(button('primary', 'checkpoints.button.fork', 'primary', 'confirm'))
     return view
@@ -1128,7 +1136,7 @@ export function checkpointsDialogView(state, { undo, now, cwd, home, maxFileMB }
 /** list 的缓存时长（毫秒）：同一个会话 5 秒内不重读。 */
 const CHECKPOINTS_LIST_TTL_MS = 5000
 
-/** 路由前缀（和 DSH 网页端同源，带登录 cookie；接口文档的路由表）。 */
+/** 路由前缀（和 DSH 网页端同源，带登录 cookie）。 */
 const CHECKPOINTS_ROUTE = 'api/dsh-workbench.checkpoints.'
 
 /** 异常的文字。 */
@@ -1189,7 +1197,7 @@ function checkpointsCauseData(source) {
 }
 
 /**
- * 失败回答里的数据字段（接口文档「失败的 reason」）：核过类型才留，类型不对的丢掉。errorCode、errorParams 是
+ * 失败回答里的数据字段：核过类型才留，类型不对的丢掉。errorCode、errorParams 是
  * 原因的错误码和参数，detail 是网页端记下的原文，cwd 是 not-in-repo 的工作目录；operation 是 'restore' 或 'undo' 时才和 changed 一起留，changed 是数组
  * 时只留字符串，不是数组（宿主答 null，不知道改了哪些）时为 null；撤销做了一部分时的 restored、skipped
  * 照 restore 的成功回答核；undoPointError 是撤销没做完时撤销进度没存上的错误码和参数。
@@ -1223,7 +1231,7 @@ function checkpointsFailureData(source) {
 
 /**
  * 客户端的数据层：宿主是真身，这里是缓存加订阅。所有调用的失败统一成 { ok: false, reason,
- * message } 加回答里的数据字段（checkpointsFailureData；接口文档的 reason 表）：fetch 抛错是
+ * message } 加回答里的数据字段（checkpointsFailureData）：fetch 抛错是
  * 'disconnected'，回答不是接口里的样子是 'failed'，HTTP 状态码同时记进 message 和 detail。
  * message 只供排查，界面上的句子由 checkpointsReasonText 写。list 每个会话缓存 5 秒；invalidate 作废（不清掉上一份，
  * 入口照旧显示），有入口挂着的会话马上重读，作废前发出的请求的回答丢掉（可能早于恢复）。
@@ -1407,16 +1415,21 @@ export function startCheckpointsRunWatcher(deps) {
 
 /**
  * 分叉出新会话、切过去、清掉继承来的排队消息，不重发（输入框留空），在新会话的输入框上方
- * 提示（样稿 G）。依赖全部注入，测试用假的。分叉失败（fork、持有子会话、等它就绪）抛出，
+ * 提示。依赖全部注入，测试用假的。分叉失败（fork、持有子会话、等它就绪）抛出，
  * 调用方写在弹窗里；排队消息清不掉不抛：子会话已经打开，在它的输入框上方报错。
  * @param {object} deps 依赖：fork、using、openSession、inputFor、t、warn；可选 inboxWaitMs。
- * @param {{sessionId: string, atSeq: number, turn: number, restored?: {restored: number, skipped: object[], afterIncomplete?: true}}} request 源会话、分叉点、轮次号（提示里用）、先恢复了文件时的结果。
+ * @param {{sessionId: string, atSeq: number, turn: number, childId?: string, onCreated?: (id: string) => void, restored?: {restored: number, skipped: object[], afterIncomplete?: true}}} request 源会话、分叉点、轮次号、重试时沿用的子会话、创建回调和恢复结果。
  * @returns {Promise<{outcome: 'forked' | 'queue-failed', childId: string}>} 结局。
  * @throws {Error} 分叉失败时。
  */
 export async function checkpointsForkSession(deps, request) {
-  const childId = request.childId ?? await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
-  request.onCreated?.(childId)
+  let childId = request.childId
+  if (childId === undefined) {
+    // 子会话创建后，挂接工作区或更新标题仍可能失败。创建时就记下 ID 供重试。
+    const onCreated = id => { childId = id; request.onCreated?.(id) }
+    const created = await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true, onCreated })
+    if (childId === undefined) onCreated(created)
+  }
   return deps.using(childId, { source: 'workbenchCheckpoints' }, async reference => {
     await reference.ready
     deps.openSession(childId)
@@ -1490,7 +1503,7 @@ export async function runCheckpointsTask(task, context, deps, dispatch) {
 
 // ---------- 行配置（宿主是真身） ----------
 
-/** 配置页里能改的数字（接口文档 config 一节；waitSeconds 不在页上，保存时原样带回去）。 */
+/** 配置页里能改的数字（waitSeconds 不在页上，保存时原样带回去）。 */
 const CHECKPOINTS_NUMBER_FIELDS = ['keepDays', 'maxStoreMB', 'maxFileMB']
 
 /**
@@ -1633,7 +1646,7 @@ function CheckpointsEntry({ app, api, variant, sessionId, target, question, runn
     }))
 }
 
-/** 弹窗：照 checkpointsDialogView 的描述渲染 ui.Modal（样稿 C–I；ui.Modal 自己 portal 到 body）。 */
+/** 弹窗：照 checkpointsDialogView 的描述渲染 ui.Modal（ui.Modal 自己 portal 到 body）。 */
 function CheckpointsDialog({ t, dialog, act, dispatch, subtitle, context }) {
   const view = checkpointsDialogView(dialog, context)
   const say = value => checkpointsSay(t, value)
@@ -1705,7 +1718,7 @@ function CheckpointsBlock({ t, block }) {
     h('span', null, say(block.text)))
 }
 
-/** 图标排条目（样稿 A）：从 messageId 找这一轮，找不到不渲染。钩子都在提前返回之前调用。 */
+/** 图标排条目：从 messageId 找这一轮，找不到不渲染。钩子都在提前返回之前调用。 */
 function CheckpointsAction(props) {
   const { app, api, sessionId, messageId, useChat, useSession, useAccess, useSessions } = props
   const target = useChat(snapshot => checkpointsTurnOf(snapshot, messageId), checkpointsSameTarget)
@@ -1718,7 +1731,7 @@ function CheckpointsAction(props) {
   return h(CheckpointsEntry, { app, api, variant: 'icon', sessionId, target, question, running, forkAllowed, cwd })
 }
 
-/** 轮次末尾的小按钮（样稿 B）：只给图标排不出现的已结束轮次；侧边对话不存检查点，不显示。钩子都在提前返回之前调用。 */
+/** 轮次末尾的小按钮：只给图标排不出现的已结束轮次；侧边对话不存检查点，不显示。钩子都在提前返回之前调用。 */
 function CheckpointsTail(props) {
   const { app, api, sessionId, turn, useChat, useSession, useAccess, useSessions } = props
   const target = checkpointsTailTarget(turn)
@@ -1732,7 +1745,7 @@ function CheckpointsTail(props) {
     h(CheckpointsEntry, { app, api, variant: 'button', sessionId, target, question, running, forkAllowed, cwd }))
 }
 
-/** 行配置页（样稿「插件页和配置」）：保留天数、每个会话最多占用、每个文件最多保存（接口文档 config 一节后加的 maxFileMB）、不保存这些预设的会话。 */
+/** 行配置页：保留天数、每个会话最多占用、每个文件最多保存（maxFileMB）、不保存这些预设的会话。 */
 function CheckpointsConfigPage({ app, api }) {
   const t = app.t
   const [loaded, setLoaded] = useState(undefined)
@@ -1891,18 +1904,13 @@ export function applyCheckpoints(app, { fetch: fetchImpl = (...args) => globalTh
   const keep = (dispose) => { disposers.push(dispose) }
   keep(ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register(
     // 排在「重新生成」「编辑消息」（rerun，order 20）后面；官方点赞点踩是 10。
-    { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-checkpoints', order: 30, locale: '@miint-sunny/dsh-workbench' },
+    { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-checkpoints', order: 30, locale: PACKAGE_NAME },
     (props) => h(CheckpointsAction, { app, api, ...props }))))
   keep(ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
     // 排在官方交付物、计划、日程、动作卡片（0、20）和收尾框（20）后面。
-    { name: 'conversation.chat.turnTail', id: 'dsh-workbench-checkpoints', order: 90, locale: '@miint-sunny/dsh-workbench' },
+    { name: 'conversation.chat.turnTail', id: 'dsh-workbench-checkpoints', order: 90, locale: PACKAGE_NAME },
     (props) => h(CheckpointsTail, { app, api, ...props }))))
-  // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
-  for (const key of ['@miint-sunny/dsh-workbench#dsh-workbench-checkpoints', 'dsh-desks#dsh-workbench-checkpoints']) {
-    keep(ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-      { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
-      (props) => h(CheckpointsConfigEntry, { app, api, ...props }))))
-  }
+  for (const dispose of registerRowConfig(ctx, 'checkpoints', (props) => h(CheckpointsConfigEntry, { app, api, ...props }))) keep(dispose)
   keep(ctx.effect(() => ctx.on('connection/reset', () => { api.invalidate() }), '@miint-sunny/dsh-workbench/checkpoints: refetch on reconnect'))
   keep(mountCheckpointsFocusReload(() => { api.invalidate() }))
   keep(ctx.effect(() => startCheckpointsRunWatcher({
@@ -1914,3 +1922,5 @@ export function applyCheckpoints(app, { fetch: fetchImpl = (...args) => globalTh
     for (const dispose of disposers.splice(0).reverse()) dispose()
   }
 }
+
+defineFeature('checkpoints', { inject: CHECKPOINTS_INJECT, zh: CHECKPOINTS_ZH, en: CHECKPOINTS_EN, mount: app => applyCheckpoints(app) })

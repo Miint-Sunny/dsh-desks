@@ -1,10 +1,10 @@
 /**
- * 网页发布（计划第 8 项）的网页部分：右侧栏的「页面」标签、侧边栏的「页面」整页、
+ * 网页发布的网页部分：右侧栏的「页面」标签、侧边栏的「页面」整页、
  * 对话里 publish_page 的工具行、文件预览里的「发布为页面」。页面放在
  * `<iframe sandbox>` 里用 Blob 地址加载（和 DSH 不同源，碰不到登录和接口）。页面里的脚本默认不运行：
- * 带脚本的页面上方出「运行脚本」，点过的那一版才给 `allow-scripts`（fix#173，见 lib/pages-scripts.js）；
+ * 带脚本的页面上方出「运行脚本」，点过的那一版才给 `allow-scripts`（见 lib/pages-scripts.js）；
  * 内容从 GET api/dsh-workbench.pages.html 拿，内联时叠的 CSP 把被拦的地址 postMessage
- * 给父窗口（dwb-csp），预览上方出提示条（样稿 E）。
+ * 给父窗口（dwb-csp），预览上方出提示条。
  *
  * 地址把页面和版本放在里面：`dsh-resource://wbpages/page/<页面 id>/<版本号>`，刷新后标签还在
  * （DSH 刷新后不保留标签的 params）。面板页里 openResource 会抛错（DSH 的行为），预览组件
@@ -13,13 +13,14 @@
  * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：
  * 模块之间共用同一个作用域，所以本模块的顶层名字都带 Pages/PAGES 标记，不能和别的模块重名。
  */
-import { workbenchPathBelow } from './features.js'
+import { PACKAGE_NAME } from './package.js'
+import { workbenchPathBelow, defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
-import { formatBytes, PAGES_ERRORS } from '../../lib/pages-error.js'
+import { formatBytes, PAGES_ERRORS, PUBLISH_WARNINGS_SHOWN } from '../../lib/pages-error.js'
 import { allowPagesScripts, pagesActiveContent, pagesPreviewHtml, pagesPreviewSandbox, pagesScriptsAllowed } from '../../lib/pages-scripts.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。remote.desktopFiles 的 open
- * 做「显示文件位置」（调研 E 第 8 节，0.2.2-rc.1 的 ui-open-in-app 同款）。 */
+ * 做「显示文件位置」（0.2.2-rc.1 的 ui-open-in-app 同款）。 */
 const PAGES_INJECT = ['sidebarRight', 'resources', 'layout', 'uiWorkspace', 'remote', 'remote.desktopFiles', 'sessions']
 
 /** 和工具共用的报错句子（lib/pages-error.js），词条键是 pages.err.<键>。 */
@@ -30,6 +31,8 @@ const PAGES_ZH = {
   'pages.panel': '页面',
   'pages.tab.fallback': '页面',
   'pages.tab.loading': '正在加载…',
+  'pages.tab.warnings': '资源警告（显示 {shown} 条，共 {count} 条）',
+  'pages.tab.readFailed': '无法加载此版本，请重试。',
   'pages.tab.missing': '此页面已被删除或文件已损坏',
   'pages.tab.copy': '复制 HTML',
   'pages.tab.copied': '已复制',
@@ -82,6 +85,8 @@ const PAGES_EN = {
   'pages.panel': 'Pages',
   'pages.tab.fallback': 'Page',
   'pages.tab.loading': 'Loading…',
+  'pages.tab.warnings': 'Resource warnings ({shown} of {count})',
+  'pages.tab.readFailed': 'Unable to load this version. Try again.',
   'pages.tab.missing': 'This page was deleted or its files are damaged',
   'pages.tab.copy': 'Copy HTML',
   'pages.tab.copied': 'Copied',
@@ -311,7 +316,7 @@ export function pagesMergeBlocked(known, blocked) {
 }
 
 /**
- * 工具行「内联了什么」的词典参数：没有资源时给 inlineNone 用。
+ * 工具行的版本资源计数。旧消息缺失整组计数时不展示。
  * @param {{ scripts?: number, styles?: number, images?: number } | undefined} assets 版本的 assets 计数。
  * @returns {{ any: boolean, scripts: number, styles: number, images: number }} 参数。
  */
@@ -403,15 +408,16 @@ async function pagesPost(name, body) {
  * 在右侧栏打开一个页面的标签。在面板页里 openResource 会抛错（DSH 的行为），调用前先回对话。
  * @param {string} pageId 页面 id。
  * @param {number} version 版本号。
- * @returns {void}
+ * @param {string[]} [warnings] 手动发布的资源警告，随本次导航传给预览。
  */
-function pagesOpen(pageId, version) {
+function pagesOpen(pageId, version, warnings) {
   try {
     pagesCtx.layout.selectPanel(null)
   } catch {
     // 不在面板里时也照走：openResource 自己会聚焦或新开标签。
   }
-  pagesCtx.sidebarRight.openResource(pagesAddress(pageId, version))
+  const params = warnings?.length ? { warnings: warnings.slice(0, PUBLISH_WARNINGS_SHOWN), count: warnings.length } : undefined
+  pagesCtx.sidebarRight.openResource(pagesAddress(pageId, version), { params })
 }
 
 /** 等信号中止。 */
@@ -422,14 +428,15 @@ function pagesWaitForAbort(signal) {
 
 /**
  * 页面预览：上面一排（版本下拉、复制 HTML、显示文件位置、删除），下面 iframe 和提示条；
- * 删除后出撤销条（样稿 B、E）。标签和面板页共用。
- * @param {{ page: object, version: number, onDeleted: () => void, onRestored: () => void }} props 预览属性。
+ * 删除时通知父组件保留当前页，避免共享列表刷新时卸载撤销条。
+ * @param {{ page: object, version: number, onDeleted: Function, onRemoved: Function, onRestored: Function, warningInfo?: object }} props 预览属性。
  * @returns {unknown} React 节点。
  */
-function PagesPreview({ page, version, onDeleted, onRestored }) {
+function PagesPreview({ page, version, onDeleted, onRestored, onRemoved, warningInfo }) {
   const [selected, setSelected] = useState(version)
   const [blobUrl, setBlobUrl] = useState(undefined)
   const [loadFailed, setLoadFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
   const [blocked, setBlocked] = useState([])
   const [blockedClosed, setBlockedClosed] = useState(false)
   // 这一版带不带脚本、点过「运行脚本」没有；拉到 HTML 之前都是 false，预览框不运行脚本。
@@ -437,7 +444,7 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
   const [copied, setCopied] = useState(false)
   const [actionError, setActionError] = useState(undefined)
   const [deleted, setDeleted] = useState(false)
-  // 删除后不马上重读列表：页面一从列表里消失，这个预览和它的撤销条就跟着卸载了。离开时（换页、关标签）才重读。
+  // 离开已删除的页面时刷新共享列表。
   const deletedRef = useRef(false)
   const mounted = useRef(true)
   useEffect(() => {
@@ -458,6 +465,7 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
 
   // 拉这一版的 HTML，建 Blob 地址；换版本和卸载时 revoke。上一版的拦截提示、「知道了」和操作报错不带到这一版。
   useEffect(() => {
+    if (deleted) return
     let revoked = false
     setLoadFailed(false)
     setBlocked([])
@@ -468,6 +476,10 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
       try {
         const response = await fetch(`api/dsh-workbench.pages.html?page=${encodeURIComponent(page.id)}&v=${selected}`, { credentials: 'same-origin' })
         if (revoked) return
+        if (response.status === 404) {
+          setLoadFailed('missing')
+          return
+        }
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const html = await response.text()
         // 已经换了版本或卸载：不再查脚本、不建地址。
@@ -480,7 +492,7 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
         setScripts({ active, allowed })
         setBlobUrl(url)
       } catch {
-        if (!revoked) setLoadFailed(true)
+        if (!revoked) setLoadFailed('error')
       }
     })()
     return () => {
@@ -490,7 +502,7 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
       htmlRef.current = ''
       setBlobUrl(undefined)
     }
-  }, [page.id, selected])
+  }, [page.id, selected, attempt, deleted])
 
   // 沙箱里叠的 CSP 把被拦的地址 postMessage 出来；只认自己 iframe 发的。换版本时 urlRef 先清空、再换成新地址，
   // 预览框换上新地址之前旧页面发来的上报不算；预览框按地址重建（key），旧页面的窗口跟着旧元素作废。
@@ -562,6 +574,7 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
       return
     }
     deletedRef.current = true
+    onRemoved?.(page)
     setDeleted(true)
   }
 
@@ -584,7 +597,7 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
   }
 
   if (deleted) {
-    // 刚删掉的页面只给撤销条（样稿 E）；「已删除或文件损坏」是页面本来就不在时的说法。
+    // 刚删掉的页面只给撤销条；「已删除或文件损坏」是页面本来就不在时的说法。
     return h('div', { className: 'dwb-pg-state' },
       actionError === undefined ? null : h('div', { className: 'dwb-pg-error', role: 'alert' }, actionError),
       h('div', { className: 'dwb-pg-undo' },
@@ -614,6 +627,11 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
         h(ui.IconTrashOutlineRegular, { size: 14 }),
         pagesT('pages.tab.delete'))),
     actionError === undefined ? null : h('div', { className: 'dwb-pg-error', role: 'alert' }, actionError),
+    selected === version && Array.isArray(warningInfo?.warnings) && warningInfo.warnings.length > 0
+      ? h('details', { className: 'dwb-pg-warnings' },
+        h('summary', null, pagesT('pages.tab.warnings', { shown: warningInfo.warnings.length, count: warningInfo.count })),
+        warningInfo.warnings.map((warning, index) => h('div', { key: index }, warning)))
+      : null,
     blocked.length > 0 && !blockedClosed
       ? h('div', { className: 'dwb-pg-blocked', role: 'alert' },
         h(ui.IconWarningOutlineRegular, { size: 14 }),
@@ -627,7 +645,9 @@ function PagesPreview({ page, version, onDeleted, onRestored }) {
         h('button', { type: 'button', className: 'dwb-pg-ghost', onClick: runScripts }, pagesT('pages.tab.runScripts')))
       : null,
     loadFailed
-      ? h('div', { className: 'dwb-pg-frame dwb-pg-frame-empty' }, pagesT('pages.tab.missing'))
+      ? h('div', { className: 'dwb-pg-frame dwb-pg-frame-empty', role: 'alert' },
+        pagesT(loadFailed === 'missing' ? 'pages.tab.missing' : 'pages.tab.readFailed'),
+        loadFailed === 'error' ? h('button', { type: 'button', className: 'dwb-pg-linkbtn', onClick: () => setAttempt(n => n + 1) }, pagesT('pages.panel.retry')) : null)
       : blobUrl === undefined
         ? h('div', { className: 'dwb-pg-frame dwb-pg-frame-empty' }, pagesT('pages.tab.loading'))
         : h('iframe', {
@@ -655,7 +675,8 @@ function PagesTabBody({ useTabInfo }) {
     return pagesStore.subscribe(() => { setSnapshot(pagesStore.get()) })
   }, [])
   const reload = useCallback(() => { void pagesStore.load() }, [])
-  const page = snapshot.pages.find(item => item.id === parsed?.pageId && item.corrupt !== true)
+  const [removed, setRemoved] = useState()
+  const page = removed?.id === parsed?.pageId ? removed : snapshot.pages.find(item => item.id === parsed?.pageId && item.corrupt !== true)
   const found = page?.versions?.some(item => item.n === parsed?.version) === true
   const [checked, setChecked] = useState()
   useEffect(() => {
@@ -671,7 +692,8 @@ function PagesTabBody({ useTabInfo }) {
   }
   const version = parsed.version
   return h('div', { className: 'dwb-pg-tab' },
-    h(PagesPreview, { page, version, onDeleted: reload, onRestored: reload }))
+    h(PagesPreview, { key: page.id, page, version, warningInfo: tab.navigation?.params, onRemoved: setRemoved,
+      onDeleted: reload, onRestored: async () => { await pagesStore.load(); setRemoved(undefined) } }))
 }
 
 /** 侧边栏面板按钮的图标。 */
@@ -680,14 +702,15 @@ function PagesPanelIcon({ size }) {
 }
 
 /**
- * 侧边栏「页面」整页：左边列表（搜索、最近更新在前），右边预览；空状态和读取失败各有说法
- * （样稿 C）。面板页里 openResource 会抛错（DSH 的行为），操作都在页面内做。
+ * 侧边栏「页面」整页：左边列表（搜索、最近更新在前），右边预览；空状态和读取失败各有说法。
+ * 面板页里 openResource 会抛错（DSH 的行为），操作都在页面内做。
  * @returns {unknown} React 节点。
  */
 function PagesPanelPage() {
   const [snapshot, setSnapshot] = useState(pagesStore?.get() ?? { status: 'loading', pages: [] })
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState(undefined)
+  const [removed, setRemoved] = useState()
   useEffect(() => {
     setSnapshot(pagesStore.get())
     return pagesStore.subscribe(() => { setSnapshot(pagesStore.get()) })
@@ -696,7 +719,7 @@ function PagesPanelPage() {
     void pagesStore.load()
   }, [])
   const pages = pagesFilterPages(snapshot.pages.filter(page => page.corrupt !== true), query)
-  const selected = pages.find(page => page.id === selectedId) ?? pages[0]
+  const selected = removed ?? pages.find(page => page.id === selectedId) ?? pages[0]
   return h('div', { className: 'dwb-pg-panel', 'data-dsh-workbench-pages-panel': '' },
     h('div', { className: 'dwb-pg-list' },
       h('div', { className: 'dwb-pg-search' },
@@ -704,7 +727,7 @@ function PagesPanelPage() {
         h('input', {
           type: 'text', value: query,
           placeholder: pagesT('pages.panel.search'), 'aria-label': pagesT('pages.panel.search'),
-          onChange: (event) => { setQuery(event.target.value) },
+          onChange: (event) => { setRemoved(undefined); setQuery(event.target.value) },
         })),
       snapshot.status === 'error'
         ? h('div', { className: 'dwb-pg-empty' },
@@ -723,7 +746,7 @@ function PagesPanelPage() {
                   type: 'button', className: 'dwb-pg-item',
                   'data-selected': selected?.id === page.id || undefined,
                   'aria-current': selected?.id === page.id ? 'true' : undefined,
-                  onClick: () => { setSelectedId(page.id) },
+                  onClick: () => { setRemoved(undefined); setSelectedId(page.id) },
                 },
                 h('span', { className: 'dwb-pg-itemtitle' }, page.title ?? page.id),
                 h('span', { className: 'dwb-pg-itemmeta' }, [
@@ -740,13 +763,14 @@ function PagesPanelPage() {
           page: selected,
           version: pagesLatestVersion(selected)?.n ?? 1,
           onDeleted: () => { void pagesStore.load() },
-          onRestored: () => { void pagesStore.load() },
+          onRemoved: setRemoved,
+          onRestored: async () => { await pagesStore.load(); setRemoved(undefined) },
         })))
 }
 
 /**
  * 对话里的工具行：成功时一行「已发布页面「标题」第 N 版 · 大小 · 内联了什么」加「打开」，
- * 失败整行变红写原因；展开看参数和结果原文（样稿 A、E）。元数据走工具结果的 meta
+ * 失败整行变红写原因；展开看参数和结果原文。元数据走工具结果的 meta
  * （presentationMeta，核实过：pipeline 把它记进 block.meta）。
  * @param {{ phase: string, block: object, t: Function }} props 工具行属性。
  * @returns {unknown} React 节点。
@@ -784,7 +808,7 @@ function PublishRow({ phase, block }) {
   const summary = [
     meta === undefined ? '' : pagesT('pages.version', { n: meta.n }),
     meta === undefined ? '' : pagesFormatBytes(meta.size ?? 0),
-    meta === undefined ? '' : pagesT('pages.inline', inline),
+    meta?.assets ? pagesT('pages.inline', inline) : '',
   ].filter(text => text !== '').join(' · ')
   return h('div', { 'data-tool': 'publish_page', 'data-state': 'ok' },
     h(ui.DisclosureRow, {
@@ -808,7 +832,7 @@ function PublishRow({ phase, block }) {
 }
 
 /**
- * 文件预览里的「发布为页面」按钮（样稿 D）：只在会话工作区里的 .html/.htm 上出现；
+ * 文件预览里的「发布为页面」按钮：只在会话工作区里的 .html/.htm 上出现；
  * 点了 POST publish（走和工具同一份读文件与内联），成功后在右侧栏打开页面标签。
  * @param {{ absolutePath?: string, sessionId?: string }} props 文件预览插槽属性（条目拿 absolutePath）。
  * @returns {unknown} React 节点。
@@ -816,20 +840,30 @@ function PublishRow({ phase, block }) {
 function PublishPageAction({ absolutePath, sessionId }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(undefined)
+  const request = useRef(0)
+  useEffect(() => {
+    setBusy(false)
+    setError(undefined)
+    return () => { request.current++ }
+  }, [absolutePath, sessionId])
   const cwd = pagesCtx.sessions.list.getSnapshot().byId[sessionId]?.cwd
   const relative = pagesShouldOfferPublish(absolutePath, cwd)
   if (relative === undefined) return null
-  const publish = async () => {
+  const publish = async (event) => {
+    const ctx = pagesCtx, mine = ++request.current
+    const trigger = event?.currentTarget
     setBusy(true)
     setError(undefined)
     const result = await pagesPost('publish', { sessionId, path: relative })
+    if (result.ok) void pagesStore.load()
+    if (request.current !== mine || ctx !== pagesCtx) return
     setBusy(false)
     if (!result.ok) {
       setError(result.message)
       return
     }
-    void pagesStore.load()
-    pagesOpen(result.page.id, result.page.n)
+    if (ctx.sidebarRight.mounted.getSnapshot() !== sessionId || trigger?.closest?.('[aria-hidden="true"]')) return
+    pagesOpen(result.page.id, result.page.n, result.warnings)
   }
   return h('span', { className: 'dwb-pg-docaction' },
     h('button', {
@@ -852,6 +886,8 @@ const PAGES_CSS = `
 .dwb-pg-error{flex:none;padding:5px 10px;font-size:12px;color:var(--dsw-alias-state-error-primary);border-bottom:.5px solid var(--dsw-alias-border-l3)}
 .dwb-pg-blocked{flex:none;display:flex;align-items:center;gap:8px;margin:8px 8px 0;padding:6px 10px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
 .dwb-pg-blocked svg{flex:none;color:var(--dsw-alias-state-warn-primary)}
+.dwb-pg-warnings{flex:none;max-height:25%;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;padding:6px 10px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}
+.dwb-pg-warnings summary{cursor:pointer}
 .dwb-pg-blockedtext{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
 .dwb-pg-scripts{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:8px 8px 0;padding:6px 10px;border-radius:var(--dsw-radius-lg);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}
 .dwb-pg-scripts svg{flex:none;color:var(--dsw-alias-label-secondary)}
@@ -936,33 +972,33 @@ export function applyPages(app) {
   keep(ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
     name: 'sidebar.right.pane.tab',
     key: PAGES_TAB_ID,
-    locale: '@miint-sunny/dsh-workbench',
+    locale: PACKAGE_NAME,
   }, PagesTabBody)), '@miint-sunny/dsh-workbench/pages: tab body'))
 
   keep(ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',
     id: PAGES_PANEL_ID,
     order: 21,
-    locale: '@miint-sunny/dsh-workbench',
+    locale: PACKAGE_NAME,
     label: () => pagesT('pages.panel'),
   }, PagesPanelIcon)), '@miint-sunny/dsh-workbench/pages: panel button'))
 
   keep(ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main',
     key: PAGES_PANEL_ID,
-    locale: '@miint-sunny/dsh-workbench',
+    locale: PACKAGE_NAME,
   }, PagesPanelPage)), '@miint-sunny/dsh-workbench/pages: panel page'))
 
   keep(ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
     name: 'tool.call.toolview',
     key: 'publish_page',
-    locale: '@miint-sunny/dsh-workbench',
+    locale: PACKAGE_NAME,
   }, PublishRow)), '@miint-sunny/dsh-workbench/pages: tool row'))
 
   keep(ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document.actions', () => ctx.slots.register({
     name: 'sidebar.right.tab.document.actions',
     id: 'dsh-workbench-pages',
-    locale: '@miint-sunny/dsh-workbench',
+    locale: PACKAGE_NAME,
   }, PublishPageAction)), '@miint-sunny/dsh-workbench/pages: document action'))
 
   void pagesStore.load()
@@ -973,3 +1009,5 @@ export function applyPages(app) {
     pagesT = undefined
   }
 }
+
+defineFeature('pages', { inject: PAGES_INJECT, zh: PAGES_ZH, en: PAGES_EN, mount: applyPages })

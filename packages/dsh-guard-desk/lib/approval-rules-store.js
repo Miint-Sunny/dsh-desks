@@ -3,7 +3,7 @@ import { open, mkdir, writeFile, rename, unlink, link } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { dirname, join, isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { rulesFail, approvalPattern, choosePattern, simpleArgv } from './approval-rules-state.js'
+import { GIT_STATUS_OPTIONS, rulesFail, approvalPattern, choosePattern, simpleArgv } from './approval-rules-state.js'
 // 两种许可分别持锁、排队、缓存；调用方只提供集合字段和条目校验。
 export function createApprovalStateFile(file, config, collection, validate) {
   const latest = Symbol()
@@ -239,7 +239,7 @@ export function createApprovalRuleStore(file, config) {
         r.pattern.fixed.some(
           (a) => typeof a !== 'string' || simpleArgv('x ' + a, config).length !== 2,
         ) ||
-        r.pattern.optional.some((a) => !['--short', '--branch'].includes(a)) ||
+        r.pattern.optional.some((a) => !GIT_STATUS_OPTIONS.includes(a)) ||
         new Set(r.pattern.optional).size !== r.pattern.optional.length ||
         (r.pattern.optional.length &&
           (r.pattern.fixed.length !== 1 ||
@@ -287,6 +287,8 @@ export function createApprovalRuleStore(file, config) {
                 r.identity === candidate.identity &&
                 JSON.stringify(r.pattern) === JSON.stringify(pattern),
             )
+          if (!same && rules.length >= config.maxRules) rulesFail('state-limit')
+          if (pattern.fixed.length + pattern.optional.length > config.maxArgs) rulesFail('state-limit')
           const rule = {
             id: same?.id ?? randomUUID(),
             projectKey: candidate.project.key,

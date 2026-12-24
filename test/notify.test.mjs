@@ -158,18 +158,23 @@ async function notifyAfterSaving(t, change, lang) {
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch, Notification, document: { hasFocus: () => false } })
   const listeners = new Set()
   let status = new Map([[s1, statusOf(true)]])
-  const dictionary = lang === undefined ? undefined : client.get(lang)
+  const dictionary = lang === undefined ? undefined : client.get(`({ ...SHARED_${lang.toUpperCase()}, ...NOTIFY_${lang.toUpperCase()} })`)
   const app = {
     t: (key, params) => dictionary === undefined ? key : dictionary[key].replace(/\{(\w+)\}/g, (_, name) => params[name]),
     ctx: {
       effect: (open) => { const close = open(); return () => { if (typeof close === 'function') close() } },
+      on: () => () => {},
       slots: { inject: (_, register) => { register(); return () => {} }, register: () => () => {} },
       uiSession: { sessionStatus: { getSnapshot: () => status, subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn) } } },
       sessions: {
         list: { getSnapshot: () => ({ byId: { [s1]: { displayTitle: '会话一', projectionValues: { agentPreset: 'default' } } } }) },
         retain: () => ({
           ready: Promise.resolve(), release() {},
-          binding: { eventSource: { getSnapshot: () => ({ entries: [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '改好了。' }] } } }] }) } },
+          binding: { eventSource: { getSnapshot: () => ({ entries: [
+            { type: 'event', event: { type: 'turn/start', data: { turn: 1 } } },
+            { type: 'event', event: { type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: '改好了。' }] } } } },
+            { type: 'event', event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
+          ] }) } },
         }),
       },
       remote: { agentPresets: { list: async () => ({ ok: true, value: { presets: [] } }) } },
@@ -212,7 +217,7 @@ test('TC-005 关掉「完成」事件并保存后，会话跑完不再通知', a
   assert.deepEqual(shown, [])
 })
 
-// ---------- 网页端：配置页里写到操作系统的三句按平台显示（fix#223）。平台是注入的 navigator 替身，不读本机 ----------
+// ---------- 网页端：配置页里写到操作系统的三句按平台显示。平台是注入的 navigator 替身，不读本机 ----------
 
 /** 配置页的概要、「显示回复的第一句」下的说明、权限说明。Mac 的原句一字不改；Windows 以外的平台照 Mac 的写。 */
 const PAGE_TEXT = {
@@ -251,7 +256,7 @@ const PAGE_TEXT = {
 async function notifyPageTexts(platform, lang) {
   const { loadClient, textOf } = await import('./react-harness.mjs')
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { navigator: { platform } })
-  const dictionary = client.get(lang)
+  const dictionary = client.get('NOTIFY_' + lang.toUpperCase())
   const app = {
     t: key => dictionary[key] ?? `（词典里没有 ${key}）`,
     notifyConfig: { load: async () => defaultNotifyConfig(), set() {} },
@@ -274,7 +279,7 @@ async function notifyPageTexts(platform, lang) {
   }
 }
 
-test('fix#223 配置页写到操作系统的三句按平台显示：Mac 照原句，Windows 写系统通知和「设置 → 系统 → 通知」，其他平台照 Mac', async () => {
+test('配置页写到操作系统的三句按平台显示：Mac 照原句，Windows 写系统通知和「设置 → 系统 → 通知」，其他平台照 Mac', async () => {
   for (const [platform, kind] of [['MacIntel', 'macos'], ['Win32', 'windows'], ['Linux x86_64', 'macos']]) {
     for (const lang of ['zh', 'en']) {
       const expected = PAGE_TEXT[kind][lang]
@@ -283,7 +288,7 @@ test('fix#223 配置页写到操作系统的三句按平台显示：Mac 照原�
   }
 })
 
-test('FW4-1 读取失败时配置页只给重试，成功后才允许保存', async t => {
+test('读取失败时配置页只给重试，成功后才允许保存', async t => {
   const { loadClient } = await import('./react-harness.mjs')
   let online = false
   const config = configOf({ excludedPresets: ['custom'] })
@@ -305,7 +310,7 @@ test('FW4-1 读取失败时配置页只给重试，成功后才允许保存', as
   assert.deepEqual(app.notifyConfig.get(), config)
 })
 
-test('FW4-2 通知预设补读晚到时不关闭较新的完成提醒', async () => {
+test('通知预设补读晚到时不关闭较新的完成提醒', async () => {
   const { loadClient } = await import('./react-harness.mjs')
   const shown = [], pending = Promise.withResolvers()
   let status = new Map(), change, preset
@@ -330,3 +335,79 @@ test('FW4-2 通知预设补读晚到时不关闭较新的完成提醒', async ()
   stop()
   assert.deepEqual(shown, ['notify.state.completed'])
 })
+
+async function watchNotifications(t, { online = true, showFirstLine = false } = {}) {
+  const { loadClient } = await import('./react-harness.mjs')
+  const shown = []
+  let status = new Map([[s1, statusOf(true)]])
+  let change, reset, released = 0
+  const reply = Promise.withResolvers()
+  const state = { online, front: false, preset: 'standard' }
+  const config = configOf({ showFirstLine })
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document: { hasFocus: () => state.front },
+    fetch: async () => state.online ? Response.json(config) : new Response(null, { status: 503 }),
+    Notification: class { constructor(_, { body }) { shown.push(body) } close() {} },
+  })
+  const entries = [
+    { type: 'event', event: { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '上轮' }] } } } },
+    { type: 'event', event: { type: 'turn/start', data: { turn: 2 } } },
+    { type: 'transient', event: { type: 'assistant/live-chunk', data: { turn: 2 } } },
+    { type: 'event', event: { type: 'assistant/message', data: { turn: 2, message: { content: [{ type: 'text', text: '本轮\n第二行' }] } } } },
+    { type: 'event', event: { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } } },
+  ]
+  const ctx = {
+    on(name, fn) { if (name === 'connection/reset') reset = fn; return () => { reset = undefined } },
+    effect: fn => fn(), slots: { inject: () => () => {} },
+    uiSession: { sessionStatus: { getSnapshot: () => status, subscribe(fn) { change = fn; return () => { change = undefined } } } },
+    sessions: {
+      list: { getSnapshot: () => ({ byId: { [s1]: { projectionValues: { agentPreset: state.preset } } } }) },
+      retain: () => ({ ready: reply.promise, release: () => released++, binding: { eventSource: { getSnapshot: () => ({ entries }) } } }),
+    },
+  }
+  const app = { ctx, t: (key, params) => params?.line ?? key }
+  const stop = client.get('applyNotify')(app)
+  t.after(stop)
+  const settle = () => client.react.settle()
+  await settle()
+  const emit = async value => { status = new Map([[s1, value]]); change?.(); await settle() }
+  return { app, state, shown, entries, config, emit, reset: async () => { reset?.(); await settle() },
+    finish: async () => { reply.resolve(); await settle(); assert.equal(released, 1) } }
+}
+
+test('订阅时已运行，首次变更为等待或完成时不漏发', async t => {
+  for (const kind of ['approval', 'question', 'completed']) {
+    const { emit, shown } = await watchNotifications(t)
+    await emit(kind === 'completed' ? statusOf(false) : statusOf(true, { key: 'now', kind }))
+    assert.deepEqual(shown, ['notify.state.' + kind])
+  }
+})
+
+test('通知配置首次读取失败保持静默，重连读到配置后恢复', async t => {
+  const { state, emit, shown, reset } = await watchNotifications(t, { online: false })
+  await emit(statusOf(true))
+  await emit(statusOf(false))
+  assert.deepEqual(shown, [])
+  state.online = true
+  await reset()
+  await emit(statusOf(true))
+  await emit(statusOf(false))
+  assert.deepEqual(shown, ['notify.state.completed'])
+})
+
+for (const during of ['前台', '事件关闭', '排除预设', '关闭正文', '无本轮回复', '正常']) {
+  test('等待通知正文时复核状态并释放引用：' + during, async t => {
+    const { app, state, config, entries, emit, shown, finish } = await watchNotifications(t, { showFirstLine: true })
+    await emit(statusOf(true))
+    await emit(statusOf(false))
+    if (during === '前台') state.front = true
+    if (during === '事件关闭') config.events.completed = false
+    if (during === '排除预设') config.excludedPresets = [state.preset]
+    if (during === '关闭正文') config.showFirstLine = false
+    if (during === '无本轮回复') entries.splice(3, 1)
+    app.notifyConfig.set(config)
+    await finish()
+    assert.deepEqual(shown, during === '正常' ? ['本轮']
+      : ['关闭正文', '无本轮回复'].includes(during) ? ['notify.state.completed'] : [])
+  })
+}

@@ -1,5 +1,5 @@
 /**
- * 宿主端往会话里交消息之前查它的来源（fix#271）。DSH 0.2.2 写会话日志时只拦 kind 是 'plugin' 的来源；
+ * 宿主端往会话里交消息之前查它的来源。DSH 0.2.2 写会话日志时只拦 kind 是 'plugin' 的来源；
  * 没有来源、来源不是对象、kind 不是非空字符串的消息照样写进日志，之后每次读日志都整份拒收
  * （format v4 message requires a producer-owned source kind），Host 重启后这个会话打不开。
  * 交给 Agent 句柄（followup、steer、inject）的消息和直接写进会话日志的消息都先过这一道；
@@ -39,5 +39,5 @@ export function assertWritableSource(message) {
   if (problem === undefined) return message
   const id = typeof message?.id === 'string' ? ` ${message.id} ` : ''
   const reason = message?.source?.kind === 'plugin' ? REFUSED : UNREADABLE
-  throw new Error(`dsh-workbench: 消息${id}不能交给会话：${problem}。${reason}。source 要写成对象 { kind: '插件自己的来源名', … }，kind 是非空字符串，不能是 'plugin'（fix#271）。`)
+  throw new Error(`dsh-workbench: 消息${id}不能交给会话：${problem}。${reason}。source 要写成对象 { kind: '插件自己的来源名', … }，kind 是非空字符串，不能是 'plugin'。`)
 }

@@ -158,7 +158,7 @@ function fakeCtx() {
     },
     sessions: { list: { getSnapshot: () => ({ byId: {} }) } },
     layout: { selectPanel() { log.selectPanel = true } },
-    sidebarRight: { openResource: (address) => { log.opened.push(address) } },
+    sidebarRight: { mounted: { getSnapshot: () => 's' }, openResource: (address) => { log.opened.push(address) } },
     remote: { desktopFiles: { open: async () => ({ ok: true }) } },
   }
   return { ctx, log }
@@ -379,18 +379,18 @@ test('C-005 换版本的那一刻旧页面又报了一条拦截，新版本不�
   assert.match(ui.banner()[0], /own\.js/)
 })
 
-// ---------- fix#173：页面里的脚本默认不运行 ----------
+// ---------- 页面里的脚本默认不运行 ----------
 
 /** 页面有一段仅标记本版已加载的脚本。 */
 const SCRIPTED = n => `<html><body>v${n}<script>document.body.dataset.version = '${n}'</script></body></html>`
 
-test('fix#173 不带脚本的页面不出「运行脚本」，预览框也不给 allow-scripts', async (t) => {
+test('不带脚本的页面不出「运行脚本」，预览框也不给 allow-scripts', async (t) => {
   const ui = await openPreview(t)
   assert.deepEqual(ui.scriptsBar(), [])
   assert.equal(ui.frame().props.sandbox, '')
 })
 
-test('fix#173 带脚本的页面默认不运行；点「运行脚本」后这一版才运行，并记在浏览器存储里', async (t) => {
+test('带脚本的页面默认不运行；点「运行脚本」后这一版才运行，并记在浏览器存储里', async (t) => {
   const browser = { localStorage: createMemoryStorage() }
   const ui = await openPreview(t, { html: SCRIPTED, browser })
   assert.equal(ui.scriptsBar().length, 1)
@@ -403,7 +403,7 @@ test('fix#173 带脚本的页面默认不运行；点「运行脚本」后这一
   assert.equal(reopened.frame().props.sandbox, 'allow-scripts')
 })
 
-test('fix#173 点过的只算那一版：换到第 2 版要重新点，换回第 1 版直接运行', async (t) => {
+test('点过的只算那一版：换到第 2 版要重新点，换回第 1 版直接运行', async (t) => {
   const ui = await openPreview(t, { html: SCRIPTED })
   await ui.click('pages.tab.runScripts')
   await ui.choose(2)
@@ -414,7 +414,7 @@ test('fix#173 点过的只算那一版：换到第 2 版要重新点，换回第
   assert.equal(ui.frame().props.sandbox, 'allow-scripts')
 })
 
-test('fix#173 浏览器存储不能用时，点「运行脚本」只在这次打开里运行', async (t) => {
+test('浏览器存储不能用时，点「运行脚本」只在这次打开里运行', async (t) => {
   const browser = { get localStorage() { throw new Error('storage denied') } }
   const ui = await openPreview(t, { html: SCRIPTED, browser })
   assert.equal(ui.frame().props.sandbox, '')
@@ -424,7 +424,7 @@ test('fix#173 浏览器存储不能用时，点「运行脚本」只在这次打
   assert.equal(reopened.frame().props.sandbox, '')
 })
 
-test('fix#173 预览框里的页面：不运行脚本时没有上报脚本，点「运行脚本」后换成完整的页面', async (t) => {
+test('预览框里的页面：不运行脚本时没有上报脚本，点「运行脚本」后换成完整的页面', async (t) => {
   const { resolveObjectURL } = await import('node:buffer')
   const { applyPageHardening } = await import('../lib/pages-csp.js')
   const ui = await openPreview(t, { html: n => applyPageHardening(SCRIPTED(n)) })
@@ -435,9 +435,9 @@ test('fix#173 预览框里的页面：不运行脚本时没有上报脚本，点
   assert.equal(ui.frame().props.sandbox, 'allow-scripts')
 })
 
-// ---------- fix#180：fix#173 审查留给网页的几处 ----------
+// ---------- 页面脚本的开关 ----------
 
-test('fix#180 换了版本以后，上一版晚到的内容不再建预览地址', async (t) => {
+test('换了版本以后，上一版晚到的内容不再建预览地址', async (t) => {
   let release
   const held = new Promise(resolve => { release = resolve })
   const made = []
@@ -456,7 +456,7 @@ test('fix#180 换了版本以后，上一版晚到的内容不再建预览地址
   assert.deepEqual(shown.map(text => (text.includes('v1') ? 'v1' : 'v2')), ['v2'])
 })
 
-test('FW4-8 新版地址未在本地列表时重读，只打开地址指定版', async t => {
+test('新版地址未在本地列表时重读，只打开地址指定版', async t => {
   const versions = [{ n: 1 }]
   const client = loadClient(new URL('../lib/client.js', import.meta.url), {
     fetch: async () => Response.json({ pages: [{ id: 'p', versions }] }),
@@ -476,7 +476,7 @@ test('FW4-8 新版地址未在本地列表时重读，只打开地址指定版',
   assert.equal(react.one(n => n.type === 'output').props.version, 2)
 })
 
-test('FW4-9 页面列表较早读取最后返回也不能删除新页面', async () => {
+test('页面列表较早读取最后返回也不能删除新页面', async () => {
   const older = Promise.withResolvers()
   let reads = 0
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: () => ++reads === 1 ? older.promise : Response.json({ pages: [{ id: 'new' }] }) })
@@ -488,7 +488,7 @@ test('FW4-9 页面列表较早读取最后返回也不能删除新页面', async
   assert.deepEqual(store.get().pages, [{ id: 'new' }])
 })
 
-test('FW4-10 删除成功前离开预览也会刷新一次列表', async t => {
+test('删除成功前离开预览也会刷新一次列表', async t => {
   const pending = Promise.withResolvers()
   let changes = 0
   const ui = await openPreview(t, { postAction: () => pending.promise, onDeleted: () => changes++ })
@@ -686,4 +686,122 @@ test('页面时间和字节单位按词典写', () => {
     assert.doesNotMatch(pagesFormatTime(new Date(at).getTime(), now, pagesEn), HAN, at)
   }
   assert.doesNotMatch(pagesFormatBytes(512, pagesEn), HAN)
+})
+
+for (const change of ['session', 'file', 'dispose']) test('手动发布成功后切走只刷新列表：' + change, async t => {
+  const { ctx, log } = fakeCtx()
+  let current = 's', loads = 0
+  ctx.sidebarRight.mounted = { getSnapshot: () => current }
+  ctx.sessions.list.getSnapshot = () => ({ byId: { s: { cwd: '/workspace' } } })
+  const pending = Promise.withResolvers()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: () => pending.promise })
+  client.set('pagesT', key => key)
+  client.set('pagesCtx', ctx)
+  client.set('pagesStore', { load: () => { loads++ } })
+  const { react } = client
+  t.after(() => react.unmount())
+  const action = name => react.React.createElement(client.get('PublishPageAction'), { sessionId: 's', absolutePath: '/workspace/' + name })
+  react.mount(action('a.html'))
+  const done = react.one(n => n.props.className === 'dwb-pg-publishbtn').props.onClick()
+  if (change === 'session') current = 'other'
+  if (change === 'file') react.update(action('b.html'))
+  if (change === 'dispose') { react.unmount(); client.set('pagesCtx', undefined) }
+  pending.resolve(Response.json({ ok: true, page: { id: 'report', n: 1 } }))
+  await done
+  assert.equal(loads, 1)
+  assert.deepEqual(log.opened, [])
+  assert.equal(log.selectPanel, undefined)
+})
+
+test('工具行不把旧消息缺失的内联计数当成零', t => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const { react } = client
+  t.after(() => react.unmount())
+  client.set('pagesT', (key, params) => key + JSON.stringify(params))
+  client.set('toolRowSummary', text => text)
+  for (const assets of [undefined, { scripts: 0, styles: 0, images: 0 }, { scripts: 1, styles: 2, images: 3 }]) {
+    const meta = { id: 'report', n: 1, size: 100, assets }
+    react.mount(react.React.createElement(client.get('PublishRow'), { phase: 'result', block: { kind: 'tool-result', meta } }))
+    const summary = react.one(n => n.type === 'ui.DisclosureRow').props.collapsedContent
+    assert.equal(summary.includes('pages.inline'), !!assets)
+    if (assets) assert.ok(summary.includes('"images":' + assets.images))
+  }
+})
+
+async function pageViews(t, { panel = false, responses = [] } = {}) {
+  const { ctx } = fakeCtx()
+  ctx.sessions.list.getSnapshot = () => ({ byId: { s: { cwd: '/work' } } })
+  const page = { id: 'p', title: 'report', versions: [{ n: 1, createdAt: 1 }, { n: 2, createdAt: 2 }] }
+  let deleted = false, navigation, reads = 0
+  ctx.sidebarRight.openResource = (address, options) => { navigation = { address, ...options } }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async url => {
+    if (url.includes('pages.list')) return Response.json({ pages: deleted ? [] : [page] })
+    if (url.includes('pages.delete')) deleted = true
+    if (url.includes('pages.restore')) deleted = false
+    if (url.includes('pages.publish')) return Response.json({ ok: true, page: { id: 'p', n: 2 }, warnings: ['missing.jpg'] })
+    if (url.includes('pages.html')) {
+      reads++
+      return responses.shift() ?? new Response('<h1>ok</h1>')
+    }
+    return Response.json({ ok: true })
+  } })
+  const { react } = client
+  t.after(() => react.unmount())
+  const store = client.get('createPagesClientStore')()
+  client.set('pagesT', key => key)
+  client.set('pagesStore', store)
+  client.set('pagesCtx', ctx)
+  const h = react.React.createElement
+  await store.load()
+  return {
+    react, store, reads: () => reads,
+    async publish() {
+      react.mount(h(client.get('PublishPageAction'), { sessionId: 's', absolutePath: '/work/report.html' }))
+      await react.one(n => n.props.className === 'dwb-pg-publishbtn').props.onClick()
+    },
+    async open() {
+      const tab = { contentId: pagesAddress('p', 2), navigation }
+      react.mount(panel ? h(client.get('PagesPanelPage')) : h(client.get('PagesTabBody'), { useTabInfo: () => ({ tab }) }))
+      await react.settle()
+    },
+    async click(label) {
+      react.fire(react.one(n => n.type === 'button' && textOf(n) === label, label), 'onClick')
+      await react.settle()
+    },
+    text: () => react.all(n => n.props.className === 'dwb-pg-preview').map(textOf).join(''),
+  }
+}
+
+test('手动发布打开的预览只在对应版本显示资源警告', async t => {
+  const page = await pageViews(t)
+  await page.publish()
+  await page.open()
+  assert.match(page.text(), /missing\.jpg/)
+  page.react.fire(page.react.one(n => n.type === 'select'), 'onChange', { target: { value: '1' } })
+  await page.react.settle()
+  assert.doesNotMatch(page.text(), /missing\.jpg/)
+})
+
+for (const panel of [false, true]) test('其他页面刷新列表不撤掉刚删除页面的撤销条：' + (panel ? '面板' : '标签'), async t => {
+  const page = await pageViews(t, { panel })
+  await page.open()
+  await page.click('pages.tab.delete')
+  await page.store.load()
+  await page.react.settle()
+  assert.equal(page.react.all(n => n.type === 'iframe').length, 0)
+  await page.click('pages.tab.undo')
+  assert.equal(page.store.get().pages[0].id, 'p')
+  assert.equal(page.react.one(n => n.type === 'iframe').props.sandbox, '')
+})
+
+test('正文临时失败后在原版本重试，404 仍显示缺失，重试不扩大脚本权限', async t => {
+  const page = await pageViews(t, { responses: [new Response('', { status: 503 }), new Response('<script>0</script>'), new Response('', { status: 404 })] })
+  await page.open()
+  assert.doesNotMatch(page.text(), /pages\.tab\.missing/)
+  await page.click('pages.panel.retry')
+  assert.equal(page.reads(), 2)
+  assert.equal(page.react.one(n => n.type === 'iframe').props.sandbox, '')
+  page.react.fire(page.react.one(n => n.type === 'select'), 'onChange', { target: { value: '1' } })
+  await page.react.settle()
+  assert.match(page.text(), /pages\.tab\.missing/)
 })

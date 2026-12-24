@@ -11,7 +11,7 @@ import { createPagesStore } from '../lib/pages-store.js'
 const dirOf = () => mkdtempSync(join(tmpdir(), 'dwb-pages-routes-'))
 
 /** 按插件里的写法组一个路由测试台：注册进假的 connection，工作区根由 roots 回答。 */
-function harness(roots) {
+function harness(roots, locale) {
   const dir = dirOf()
   const store = createPagesStore(join(dir, 'pages'))
   const routes = new Map()
@@ -26,7 +26,7 @@ function harness(roots) {
       },
     },
   }
-  const dispose = applyPagesRoutes(scope, { store, workspaceRootOf: async (sessionId) => roots[sessionId] })
+  const dispose = applyPagesRoutes(scope, { store, locale, workspaceRootOf: async (sessionId) => roots[sessionId] })
   return {
     dir,
     store,
@@ -115,7 +115,7 @@ test('publish 的路径例外：越界、绝对路径、符号链接逃出、非
   }
 })
 
-test('html：带 CSP 和 nosniff 的响应头，HEAD 答 200 空 body，坏参数 400，不存在 404', async () => {
+test('html：HEAD 核实已登记版本但不读正文，响应头与 GET 一致', async t => {
   const work = dirOf()
   const h = harness({ s1: work })
   try {
@@ -132,16 +132,23 @@ test('html：带 CSP 和 nosniff 的响应头，HEAD 答 200 空 body，坏参�
     assert.equal(get.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(get.headers.get('x-dns-prefetch-control'), 'off')
     assert.match(await get.text(), /看板/)
+    const read = t.mock.method(h.store, 'readVersion')
     const head = await htmlRoute.fetch(new Request(url, { method: 'HEAD' }))
     assert.equal(head.status, 200)
     assert.equal(await head.text(), '')
     assert.equal(head.headers.get('content-security-policy'), 'sandbox')
     assert.equal(head.headers.get('x-dns-prefetch-control'), 'off')
+    assert.equal(read.mock.callCount(), 0)
+    const stored = join(h.dir, 'pages', page.id)
+    writeFileSync(join(stored, 'v2.html'), 'orphan')
+    assert.equal((await htmlRoute.fetch(new Request(url.replace('&v=1', '&v=2'), { method: 'HEAD' }))).status, 404)
 
     assert.equal((await htmlRoute.fetch(new Request('http://dsh/api/dsh-workbench.pages.html?page=../x&v=1'))).status, 400)
     assert.equal((await htmlRoute.fetch(new Request('http://dsh/api/dsh-workbench.pages.html?page=a-1&v=0'))).status, 400)
     assert.equal((await htmlRoute.fetch(new Request(`http://dsh/api/dsh-workbench.pages.html?page=${page.id}&v=9`))).status, 404)
     assert.equal((await htmlRoute.fetch(new Request('http://dsh/api/dsh-workbench.pages.html?page=gone-1&v=1'))).status, 404)
+    rmSync(join(stored, 'v1.html'))
+    assert.equal((await htmlRoute.fetch(new Request(url, { method: 'HEAD' }))).status, 404)
   } finally {
     h.dispose()
     rmSync(work, { recursive: true, force: true })
@@ -183,4 +190,17 @@ test('list 和 delete/restore：列表答全部字段，删除后 404，恢复�
     h.dispose()
     rmSync(work, { recursive: true, force: true })
   }
+})
+
+test('手动发布的资源警告按界面语言返回', async t => {
+  const work = dirOf(), h = harness({ s: work }, () => 'en')
+  t.after(() => { h.dispose(); rmSync(work, { recursive: true, force: true }) })
+  writeFileSync(join(work, 'p.html'), '<img src="unknown.png">')
+  const reply = await h.route('publish').fetch(new Request('http://dsh/api', {
+    method: 'POST', body: JSON.stringify({ sessionId: 's', path: 'p.html' }),
+  }))
+  const result = await reply.json()
+  assert.equal(result.ok, true)
+  assert.match(result.warnings[0], /unknown\.png/)
+  assert.doesNotMatch(result.warnings[0], /\p{Script=Han}/u)
 })

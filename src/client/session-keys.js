@@ -1,15 +1,15 @@
 /**
- * 会话快捷键（dsh-workbench/session-keys 的网页部分，feat#316）。
+ * 会话快捷键（dsh-workbench/session-keys 的网页部分）。
  *
  * 全局快捷键：上一个／下一个会话（侧边栏顺序）、跳到侧边栏第 1–9 个会话、聚焦输入框。
  *    照 find.js、attention.js 的写法用 ctx.shortcuts.register，只声明桌面端的默认键。
- * 输入框里的 /btw：打开官方的侧边对话，和官方的 /side 是同一个（feat#340）；没装官方那个插件时不出现。
+ * 输入框里的 /btw：打开官方的侧边对话，和官方的 /side 是同一个；没装官方那个插件时不出现。
  *
  * 每个功能行一个模块，由 scripts/build-client.mjs 按顺序拼进 lib/client.js：模块之间共用同一个
  * 作用域，所以本模块的顶层名字都带 SessionKeys／SESSION_KEYS 标记，不能和别的模块重名。
  */
 import { sidebarNthId, sidebarStepId } from './session-keys-model.js'
-import { mainViewSessionId } from './features.js'
+import { mainViewSessionId, defineFeature } from './features.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。 */
 const SESSION_KEYS_INJECT = ['shortcuts', 'contextMenus', 'uiWorkspace', 'conversation', 'sidebarRight', 'commandUi']
@@ -38,6 +38,7 @@ const SESSION_KEYS_ZH = {
   'sessionKeys.focusInput': '聚焦输入框',
   'sessionKeys.openRight': '在右侧栏打开',
   'sessionKeys.sideChat': '侧边对话',
+  'sessionKeys.sideSource': '请在主区域打开此会话后再创建侧边对话',
   'sessionKeys.sideChatHint': '从当前位置分支，在右侧栏继续',
 }
 
@@ -49,6 +50,7 @@ const SESSION_KEYS_EN = {
   'sessionKeys.focusInput': 'Focus input',
   'sessionKeys.openRight': 'Open in right sidebar',
   'sessionKeys.sideChat': 'Side conversation',
+  'sessionKeys.sideSource': 'Open this session in the main area to start a side conversation.',
   'sessionKeys.sideChatHint': 'Branch here and continue in the right sidebar',
 }
 
@@ -71,7 +73,7 @@ function sessionKeysSidebarIds() {
 
 /**
  * 输入框里的 /btw：打开官方的侧边对话，和官方的 /side 是同一个。官方只把打开侧边对话交给它自己的命令和
- * 快捷键，这里执行它的快捷键命令，来源会话由它按输入框认；没装官方插件时不出现。
+ * 快捷键，这里执行它的快捷键命令，只在侧栏所属会话与命令来源一致时执行；没装官方插件时不出现。
  * @param {object} ctx 客户端上下文。
  * @param {(key: string) => string} t 词典。
  * @returns {object} commandUi 的命令。
@@ -85,9 +87,15 @@ export function sideChatCommand(ctx, t) {
     available: () => ctx.shortcuts.catalog.getSnapshot().some(row => row.id === SESSION_KEYS_SIDE_CHAT),
     ui: {
       kind: 'action',
-      run: () => {
+      run: ({ sessionId }) => {
+        const target = document.activeElement
+        if (ctx.sidebarRight.commandTarget(target)?.sessionId !== sessionId) {
+          const binding = ctx.sessions.binding(sessionId)
+          if (binding) ctx.conversation.input.for(binding.ctx).notify('error', t('sessionKeys.sideSource'))
+          return
+        }
         const owner = typeof ctx.shortcuts.invoke === 'function' ? ctx.shortcuts : ctx.shortcuts.registry
-        owner?.invoke?.(SESSION_KEYS_SIDE_CHAT, { region: 'editable', modal: null, target: document.activeElement })
+        owner?.invoke?.(SESSION_KEYS_SIDE_CHAT, { region: 'editable', modal: null, target })
       },
     },
   }
@@ -175,3 +183,5 @@ export function applySessionKeys(app) {
     for (const dispose of disposers.splice(0).reverse()) dispose()
   }
 }
+
+defineFeature('session-keys', { inject: SESSION_KEYS_INJECT, zh: SESSION_KEYS_ZH, en: SESSION_KEYS_EN, mount: applySessionKeys })

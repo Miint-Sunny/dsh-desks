@@ -7,34 +7,35 @@ window.__ModuleLoader__.load({
   const ReactDOM = require('react-dom')
   const ui = require('@deepseek-ai/dsh-client-ui-primitives')
   const { createElement: h, Fragment, useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore } = React
-  // ---- shared helpers ----
+  // ---- src/client/package.js ----
+  /** 网页端用到的包名。整包用这里的值；四个台打包时，scripts/build-packs.mjs 把 PACKAGE_NAME 换成各自的包名。 */
+
+  /** 本包的包名：词典的命名空间，也是 DSH 登记插槽时记下的模块名。 */
+  const PACKAGE_NAME = 'dsh-usage-desk'
+
+  /** 包名的最后一段，用在接口路径和 style 标记里。 */
+  const PACKAGE_ID = PACKAGE_NAME.split('/').at(-1)
+
+  /** 可能装着某一行的包：本包和合集。装合集时四个台是它的依赖，插件页只列合集。 */
+  const ROW_PACKAGES = [PACKAGE_NAME, 'dsh-desks']
+
   /**
-   * 输入框是不是空的：普通状态（不在发送、不在跑命令），没有文字、附件和引用。只有空格也算有字。
-   * @param {{phase: string, draft: string, attachmentIds: unknown[], occurrences: unknown[]} | undefined} snapshot DSH 输入框的状态。
-   * @returns {boolean} 是空的。
+   * 登记一行在插件页上的配置页。插件页按装上的包名加行 id 找，所以每个可能装着它的包名各登记一次。
+   * @param {object} ctx 客户端上下文。
+   * @param {string} row 行 id，不带 dsh-workbench- 前缀。
+   * @param {Function} component 配置页组件。
+   * @returns {(() => void)[]} 每次登记的撤销函数。
    */
-  function composerIsEmpty(snapshot) {
-    if (snapshot === undefined || snapshot === null) return false
-    return snapshot.phase === 'plain' && snapshot.draft === ''
-      && (snapshot.attachmentIds?.length ?? 0) === 0 && (snapshot.occurrences?.length ?? 0) === 0
+  function registerRowConfig(ctx, row, component) {
+    return ROW_PACKAGES.map(name => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
+      { name: 'plugins.row.config', key: `${name}#dsh-workbench-${row}`, locale: PACKAGE_NAME }, component)))
   }
 
-  /** 带登录 cookie 读一个 JSON 路由；回答状态码和解析好的内容。 */
-  async function fetchJson(path) {
-    const response = await fetch(path, { credentials: 'same-origin' })
-    let body
-    try {
-      body = await response.json()
-    } catch {
-      body = undefined
-    }
-    return { status: response.status, ok: response.ok, body }
-  }
   // ---- src/client/features.js ----
-  /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-usage-desk.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
+  /** 网页端怎么知道哪些行开着：问根行的 /api/dsh-workbench.features。只有 200（按回答更新）和 404（根行关了，按全关处理）会更新清单；网络错误、5xx、格式不对的答案都保留上一次的清单——窗口重新获得焦点等时机都会重读，偶发一次失败不该把各功能的界面撤掉、让官方界面跳回来。 */
 
   /** 功能清单接口的文档相对路径（和 DSH 网页端同源，带登录 cookie）。 */
-  const FEATURES_PATH = 'api/dsh-usage-desk.features'
+  const FEATURES_PATH = `api/${PACKAGE_ID}.features`
 
   /** 用量主页挂载时发布给命令面板的入口。整包和小包共用这个槽位名。 */
   const USAGE_PALETTE_SLOT = 'dsh-workbench.usage.palette'
@@ -321,6 +322,25 @@ window.__ModuleLoader__.load({
     }
   }
 
+  /** 各功能行的挂载函数，按登记顺序挂上：行 id → 挂载函数。 */
+  const FEATURE_UI = {}
+  /** 各功能要的 DSH 服务和中英文词典，登记时并进来，由入口（main.js）一次注入和注册。 */
+  const FEATURE_INJECT = new Set()
+  const FEATURE_COPY = { zh: {}, en: {} }
+
+  /**
+   * 登记一个功能行的网页部分，写在这个功能最后一个模块的末尾。
+   * @param {string} id 行 id，不带 dsh-workbench- 前缀。
+   * @param {{ mount: (app: object) => () => void, inject?: string[], zh?: Record<string, string>, en?: Record<string, string> }} feature
+   *   挂载函数（返回撤销函数）、要的 DSH 服务、词典。
+   */
+  function defineFeature(id, { mount, inject = [], zh = {}, en = {} }) {
+    FEATURE_UI[id] = mount
+    for (const service of inject) FEATURE_INJECT.add(service)
+    Object.assign(FEATURE_COPY.zh, zh)
+    Object.assign(FEATURE_COPY.en, en)
+  }
+
   /** 仅协调工作台内部的 Esc 处理，保留宿主停止快捷键。 */
   const dismissedPreviewEvents = new WeakSet()
 
@@ -340,8 +360,6 @@ window.__ModuleLoader__.load({
   .dwb-row-summary{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(24px + var(--dsh-content-font-delta,0px))}
   .dwb-row-summary[data-error]{color:var(--dsw-alias-state-error-primary)}
   .dwb-row-suffix{flex:none;display:inline-flex;align-items:center;margin-left:8px}
-  .dwb-row-link{margin:0;padding:0;border:none;background:none;font:inherit;color:inherit;cursor:pointer;text-decoration:underline dotted;text-decoration-thickness:1px;text-underline-offset:3px}
-  .dwb-row-link:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 
   .dwb-wrapup-close{flex:none;margin:-3px -3px -3px 0}
   .dwb-wrapup-other{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;min-width:0;border-radius:var(--dsw-radius-md);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
@@ -386,7 +404,7 @@ window.__ModuleLoader__.load({
   function mountStyle(ctx) {
     ctx.effect(() => {
       const style = document.createElement('style')
-      style.dataset.plugin = 'dsh-usage-desk-shared'
+      style.dataset.plugin = PACKAGE_ID + '-shared'
       style.textContent = CSS + ICON_ROW_CSS
       document.head.appendChild(style)
       return () => { style.remove() }
@@ -409,134 +427,27 @@ window.__ModuleLoader__.load({
   }
 
   // ---- src/client/copy.js ----
-  /** 网页端的全部界面文字。中文先写，英文对照；状态词照 DSH 的词典（已完成、进行中、待处理、等待审批、等待回答、计划待审）。 */
-
-  const zh = {
-    'wrap.summary': '这一轮的总结',
-    'wrap.disconnected': '和 DSH 的连接已断开',
-    'wrap.openFailed': '打开失败：{reason}',
-    'wrap.openFailed.unknown': '未知原因',
-    'wrap.toolRow': '收尾',
-    'wrap.close': '关闭',
-    'wrap.other': '输入其他答案',
-    'wrap.send': '发送消息',
-    'next.shortcut': '执行推荐的下一步（输入框为空时）',
-    'notify.state.completed': '已完成',
-    'notify.state.approval': '等待审批',
-    'notify.state.question': '等待回答',
-    'notify.state.planReview': '计划待审',
-    'notify.stateLine': '{state}：{line}',
-    'notify.page.summary': 'DSH 不在前台时发送 macOS 通知；点击通知打开对应会话。',
-    'notify.page.summaryWindows': 'DSH 不在前台时发送系统通知；点击通知打开对应会话。',
-    'notify.page.events': '会话进入这些状态时通知',
-    'notify.page.event.completed': '已完成',
-    'notify.page.event.approval': '等待审批',
-    'notify.page.event.question': '等待回答',
-    'notify.page.event.planReview': '计划待审',
-    'notify.page.presets': '不通知这些预设的会话',
-    'notify.page.other': '其他',
-    'notify.page.notifyForeground': 'DSH 在前台时也发送通知',
-    'notify.page.showFirstLine': '在通知里显示回复的第一句',
-    'notify.page.showFirstLineHint': 'macOS 通知中心会保留通知里的文字。',
-    'notify.page.showFirstLineHintWindows': 'Windows 通知中心会保留通知里的文字。',
-    'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在「系统设置 → 通知 → DeepSeek Harness」中修改。',
-    'notify.page.permissionInfoWindows': '可在「设置 → 系统 → 通知」中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启「请勿打扰」时，通知只进入通知中心，不弹出。',
+  /** 几个功能共用的界面文字：设置表单和会话状态。状态词照 DSH 的词典；各功能自己的文字写在各自的模块里。 */
+  const SHARED_ZH = {
     'form.save': '保存',
     'form.saving': '正在保存…',
     'form.saveFailed': '保存失败：{message}',
     'form.readOnly': '本部署的设置为只读。',
-    'notify.page.retry': '重试',
-    'notify.form.unavailable': '通知设置暂不可用',
-    'review.running': '会话进行中，结束后才能回退。仍可添加评论，发送的消息排在本轮之后。',
-    'review.loading': '正在读取本轮改动…',
-    'review.missingTitle': '本轮改动已不可用',
-    'review.missingBody': 'DSH 重启或会话卸载后，无法再查看或回退本轮改动。',
-    'review.revertedStrip': '已回退：{what}',
-    'review.commentAt': '评论 · 第 {line} 行',
-    'review.commentPlaceholder': '例如：这里改成只在提交时校验',
-    'review.commentAdd': '添加评论',
-    'review.commentSave': '保存',
-    'review.commentCancel': '取消',
-    'review.commentEdit': '编辑',
-    'review.commentDelete': '删除',
-    'review.selectLine': '选择第 {line} 行',
-    'review.commentAria': '在第 {line} 行添加评论',
-    'review.footerComments': '{n} 条评论',
-    'review.toDraft': '添加到输入框',
-    'review.toDraftFailed': '未能添加到输入框：输入框正在发送消息，请稍后重试。',
-    'review.send': '发送消息',
-    'review.queueSend': '排队发送',
-    'review.sendFailed': '发送失败：{reason}',
-    'review.disconnected': '和 DSH 的连接已断开',
     'session.status.running': '进行中',
     'session.status.approval': '等待审批',
     'session.status.planReview': '计划待审',
     'session.status.question': '等待回答',
-    'sessionTitle.retitle': '重新生成标题',
   }
 
-  const en = {
-    'wrap.summary': 'This turn’s summary',
-    'wrap.disconnected': 'the connection to DSH is down',
-    'wrap.openFailed': 'Open failed: {reason}',
-    'wrap.openFailed.unknown': 'unknown reason',
-    'wrap.toolRow': 'Wrap-up',
-    'wrap.close': 'Close',
-    'wrap.other': 'Enter another answer',
-    'wrap.send': 'Send message',
-    'next.shortcut': 'Run the recommended next step (when the composer is empty)',
-    'notify.state.completed': 'Completed',
-    'notify.state.approval': 'Waiting for approval',
-    'notify.state.question': 'Waiting for an answer',
-    'notify.state.planReview': 'Plan review',
-    'notify.stateLine': '{state}: {line}',
-    'notify.page.summary': 'Sends macOS notifications while DSH is not in the foreground. Clicking a notification opens its session.',
-    'notify.page.summaryWindows': 'Sends system notifications while DSH is not in the foreground. Clicking a notification opens its session.',
-    'notify.page.events': 'Notify when a session enters these states',
-    'notify.page.event.completed': 'Completed',
-    'notify.page.event.approval': 'Waiting for approval',
-    'notify.page.event.question': 'Waiting for an answer',
-    'notify.page.event.planReview': 'Plan review',
-    'notify.page.presets': 'Skip sessions on these agent presets',
-    'notify.page.other': 'Other',
-    'notify.page.notifyForeground': 'Also notify while DSH is in the foreground',
-    'notify.page.showFirstLine': 'Show the first line of the reply in the notification',
-    'notify.page.showFirstLineHint': 'macOS Notification Center keeps the text of notifications.',
-    'notify.page.showFirstLineHintWindows': 'Windows keeps the text of notifications in notification center.',
-    'notify.page.permissionInfo': 'macOS asks for notification permission the first time. Change it in System Settings → Notifications → DeepSeek Harness.',
-    'notify.page.permissionInfoWindows': 'Change notification permission in Settings → System → Notifications. DeepSeek Harness is listed there only after it sends its first notification. With Do not disturb on, notifications go to notification center without popping up.',
+  const SHARED_EN = {
     'form.save': 'Save',
     'form.saving': 'Saving…',
     'form.saveFailed': 'Save failed: {message}',
     'form.readOnly': 'This deployment stores settings read-only.',
-    'notify.page.retry': 'Retry',
-    'notify.form.unavailable': 'Notification settings are unavailable',
-    'review.running': 'The session is running; roll back after it finishes. Comments can still be added; sent messages queue after this turn.',
-    'review.loading': 'Reading this turn’s changes…',
-    'review.missingTitle': "This turn's changes are no longer available",
-    'review.missingBody': "After DSH restarts or the session is unloaded, this turn's changes cannot be viewed or rolled back.",
-    'review.revertedStrip': 'Rolled back {what}',
-    'review.commentAt': 'Comment · line {line}',
-    'review.commentPlaceholder': 'e.g. validate on submit instead',
-    'review.commentAdd': 'Add comment',
-    'review.commentSave': 'Save',
-    'review.commentCancel': 'Cancel',
-    'review.commentEdit': 'Edit',
-    'review.commentDelete': 'Delete',
-    'review.selectLine': 'Select line {line}',
-    'review.commentAria': 'Add comment on line {line}',
-    'review.footerComments': '{n} comments',
-    'review.toDraft': 'Add to input',
-    'review.toDraftFailed': 'Could not add it to the input: a message is being sent. Try again shortly.',
-    'review.send': 'Send message',
-    'review.queueSend': 'Queue send',
-    'review.sendFailed': 'Send failed: {reason}',
-    'review.disconnected': 'the connection to DSH is down',
     'session.status.running': 'Running',
     'session.status.approval': 'Waiting for approval',
     'session.status.planReview': 'Plan awaiting review',
     'session.status.question': 'Waiting for answer',
-    'sessionTitle.retitle': 'Regenerate title',
   }
 
   // 占位符后面的数量词组。动词和代词要跟着数量一起变，长词组优先。
@@ -610,11 +521,1641 @@ window.__ModuleLoader__.load({
     }
   }
 
+  // ---- src/client/controls.js ----
+  /** 设置页同款下拉菜单，选择后恢复触发按钮焦点。触发按钮的读屏名称是设置名加当前选的值。 */
+  function WorkbenchSelect({ label, value, options, onChange, disabled = false }) {
+    const [open, setOpen] = useState(false)
+    const id = React.useId()
+    const valueId = `${id}-value`
+    return h(
+      'div',
+      { className: 'dwb-select-field' },
+      h('span', { id }, label),
+      h(ui.Menu, {
+        open: open && !disabled,
+        onClose: () => setOpen(false),
+        items: options,
+        selectedId: value,
+        onSelect: (next) => {
+          onChange(next)
+          setOpen(false)
+        },
+        portal: true,
+        autoFocus: true,
+        minWidthFromAnchor: true,
+        anchor: h(
+          'button',
+          {
+            type: 'button',
+            className: 'dwb-select-trigger',
+            'aria-labelledby': `${id} ${valueId}`,
+            'aria-haspopup': 'menu',
+            'aria-expanded': open && !disabled,
+            disabled,
+            onClick: () => setOpen((current) => !current),
+          },
+          h('span', { id: valueId }, options.find((option) => option.id === value)?.label ?? value),
+          h(ui.IconChevronDownOutlineRegular, { size: 16 }),
+        ),
+      }),
+    )
+  }
+
+  /** 复用对话日期模板；记录列表保留月日，时间与对话一样使用 24 小时制。 */
+  function workbenchClock(time, t, now = Date.now()) {
+    const date = new Date(time)
+    const params = { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() }
+    const day = t(
+      date.getFullYear() === new Date(now).getFullYear() ? 'clock.md' : 'clock.ymd',
+      params,
+    )
+    const clock = [date.getHours(), date.getMinutes()]
+      .map((value) => String(value).padStart(2, '0'))
+      .join(':')
+    return `${day} ${clock}`
+  }
+
+  /** 使用官方折叠行；Escape 收起当前区块并把焦点放回标题。 */
+  function WorkbenchDisclosure({ title, children, ...props }) {
+    const [open, setOpen] = useState(false)
+    const root = useRef(null)
+    return h(
+      'div',
+      {
+        ref: root,
+        onKeyDown: (event) => {
+          if (event.key !== 'Escape' || !open) return
+          event.stopPropagation()
+          setOpen(false)
+          root.current?.querySelector('[data-disclosure-row]')?.focus()
+        },
+      },
+      h(
+        ui.DisclosureRow,
+        {
+          ...props,
+          title,
+          icon: h(ui.IconChevronRightOutlineRegular, { size: 14 }),
+          open,
+          expandable: true,
+          expandOnRowClick: true,
+          onToggle: () => setOpen((current) => !current),
+        },
+        children,
+      ),
+    )
+  }
+
+  /**
+   * 工具行折叠时标题后面的部分，照 DSH 自己的工具行（rc.3 的 ToolRow、TeamCommandRow）：先一个读屏不念的
+   * 分隔点，再接摘要，摘要过长时省略号截断。摘要为空时整段不出，标题后面也不留分隔点。
+   * @param {unknown} summary 摘要：文字或元素。
+   * @param {{error?: boolean, suffix?: unknown}} [options] error 为真时摘要用出错的颜色；suffix 是摘要后面
+   *   不参与截断的元素（例如「打开」按钮）。
+   * @returns {unknown} 交给 ui.DisclosureRow 的 collapsedContent；摘要为空时是 undefined。
+   */
+  function toolRowSummary(summary, { error = false, suffix } = {}) {
+    if (summary === undefined || summary === null || summary === '') return undefined
+    return h(Fragment, null,
+      h('span', { className: 'dwb-row-sep', 'data-shimmer-decoration': true, 'aria-hidden': true }),
+      h('span', { className: 'dwb-row-summary', 'data-error': error ? '' : undefined }, summary),
+      suffix === undefined ? null : h('span', { className: 'dwb-row-suffix' }, suffix))
+  }
+
+  // ---- src/client/context-copy.js ----
+  /** 上下文页和压缩设置的 locale；数据响应只含代码与数值。 */
+  const CONTEXT_ZH = {
+    'context.title': '上下文',
+    'context.guide': '查看当前会话的上下文构成、最近请求和压缩记录',
+    'context.refresh': '刷新',
+    'context.loading': '正在读取会话记录…',
+    'context.error': '无法读取上下文，请重试。',
+    'context.retry': '重试',
+    'context.empty': '还没有模型请求',
+    'context.used': '已用',
+    'context.res': '工具结果',
+    'context.reas': '推理',
+    'context.msg': '对话消息',
+    'context.comp': '压缩摘要',
+    'context.sub': '子智能体回报',
+    'context.other': '其他上下文注入',
+    'context.mcp': 'MCP 工具定义',
+    'context.builtin': '内置工具定义',
+    'context.sys': '系统提示词',
+    'context.mem': '记忆文件',
+    'context.skill': '技能',
+    'context.rt': '运行时上下文',
+    'context.since': '上次请求之后',
+    'context.gap': '估算差额',
+    'context.reserve': '输出预留',
+    'context.headroom': '压缩余量',
+    'context.free': '可用空间',
+    'context.idle': '空闲自动压缩',
+    'context.time': '空闲时长',
+    'context.off': '已关闭',
+    'context.rec': '推荐',
+    'context.minutes': '{n} 分钟',
+    'context.hours': '{n} 小时',
+    'context.warm': '缓存未过期',
+    'context.cold': '缓存已过期，约 {c}',
+    'context.lifeRange': '缓存约 {a} 分钟内有效，{b} 分钟后基本过期',
+    'context.lifeWarm': '缓存约 {a} 分钟内有效',
+    'context.lifeAtLeast': '间隔 {a} 分钟时缓存仍有效',
+    'context.lifeUnknown': '长间隔样本不足。',
+    'context.lifeNote.hours-days': '官方文档注明为数小时到数天。',
+    'context.lifeHead': '本机 {n} 次请求：按请求间隔统计的缓存命中',
+    'context.lifeBin': '{a}–{b} 分钟',
+    'context.lifeBinUnder': '{b} 分钟内',
+    'context.lifeBinOver': '{a} 分钟以上',
+    'context.scopeLine': '仅对当前会话生效；新会话使用设置中的默认值。',
+    'context.restoreDefault': '恢复默认',
+    'context.capArmed': '蓝色部分可压缩 {r}，压缩后约 {a}。{at} 压缩，费用约 {c}。',
+    'context.capArmedPlain': '蓝色部分可压缩 {r}，压缩后约 {a}。{at} 压缩。',
+    'context.capArmedExpired': '{at} 压缩。缓存已过期，费用约 {c}。',
+    'context.capArmedCold': '{at} 压缩。缓存已过期，费用约 {c}，为缓存有效时的 {x} 倍。',
+    'context.capBelow': '未达到 {t}，不压缩。',
+    'context.capOff': '空闲自动压缩已关闭。',
+    'context.capDone': '上下文压缩完成（{at}）：{b} → {a}。',
+    'context.capRunning': '运行中，不压缩。',
+    'context.capApproval': '等待审批，不压缩。',
+    'context.capAnswer': '等待回答，不压缩。',
+    'context.capPlan': '计划待审，不压缩。',
+    'context.capJob': '后台任务或子智能体运行中，不计为空闲；下一轮结束后重新判断。',
+    'context.capFailed': '上下文压缩失败（{why}，{at}）。不自动重试，下一轮结束后重新判断。',
+    'context.whyRate': '429',
+    'context.whyTimeout': '超过 2 分钟',
+    'context.whyError': '错误',
+    'context.capStale': '空闲已超过设定时长，缓存可能已过期，本次不压缩。',
+    'context.capSmall': '可压缩部分仅 {r}，本次不压缩。',
+    'context.capExcluded': '此预设未启用空闲自动压缩。',
+    'context.capSub': '子智能体不自动压缩。',
+    'context.capQueued': '已排队，前面的会话压缩完成后开始。',
+    'context.capCancelled': '本次压缩已取消，下一轮结束后重新判断。',
+    'context.capCooldown': '遇到限流，已暂停压缩；下一轮结束后重新判断。',
+    'context.capTurnFailed': '上一轮未正常结束，不压缩；下一轮结束后重新判断。',
+    'context.capInactive': '打开此会话后开始计时。',
+    'context.capNoWindow': '此模型未提供上下文窗口大小，不显示百分比和官方默认压缩线。',
+    'context.capDivergent': '同一请求的估算偏差较大，分类和节省量未校准。',
+    'context.capMedia': '{n} 项内容无法可靠估算，未按字符数计价。',
+    'context.capBaseline': '本次输入显著高于前 {days} 天的中位数 {median}（z = {z}）。',
+    'context.capBaselineBelow': '本次输入显著低于前 {days} 天的中位数 {median}（z = {z}）。',
+    'context.compacting': '正在压缩…',
+    'context.cancel': '取消',
+    'context.resNote': '占已用 {p}，最大 3 条共 {t}',
+    'context.toolsNote': '{n} 个未调用，{t}',
+    'context.toolCount': '{n} 个工具',
+    'context.calls': '调用 {n} 次',
+    'context.never': '未调用',
+    'context.shown': '显示 {n} / {t} 项',
+    'context.catalog': '技能目录 {n} 项',
+    'context.loaded': '已加载的技能',
+    'context.recent': '最近请求',
+    'context.recentNote': '最近 {n} 个请求 · 共 {t} 个',
+    'context.records': '压缩记录',
+    'context.kind.idle': '空闲',
+    'context.kind.auto': '自动',
+    'context.kind.manual': '手动',
+    'context.recordFailed': '失败',
+    'context.updated': '{at} 更新，本轮结束时刷新',
+    'context.runningFoot': '运行中，本轮结束时刷新',
+    'compaction.title': '压缩',
+    'compaction.loading': '正在读取设置…',
+    'compaction.loadError': '无法读取压缩设置，请重试。',
+    'compaction.saveError': '保存失败，请重试。',
+    'compaction.corrupt': '设置文件已损坏，当前显示默认值；下次保存时旧文件将重命名为 compaction.json.bad。',
+    'compaction.prompt': '压缩提示词',
+    'compaction.promptNote': '仅对标准模式、代码模式、全开模式生效；单次补充说明使用 /compact <说明>。',
+    'compaction.promptOfficial': '官方原文',
+    'compaction.promptSeven': '保留七项',
+    'compaction.promptSevenHint': '目标、计划、上一步、文件、决策、坑、下一步',
+    'compaction.promptCustom': '自定义',
+    'compaction.promptRestore': '恢复默认文字',
+    'compaction.save': '保存',
+    'compaction.saved': '已保存',
+    'compaction.customEmpty': '自定义提示词不能为空。',
+    'compaction.defaults': '新会话的默认',
+    'compaction.defaultsNote': '在上下文页修改的空闲自动压缩设置仅对该会话生效。',
+  }
+  const CONTEXT_EN = {
+    'context.title': 'Context',
+    'context.guide': "Inspect the current session's context composition, recent requests and compaction history",
+    'context.refresh': 'Refresh',
+    'context.loading': 'Reading session history…',
+    'context.error': 'Could not read context. Try again.',
+    'context.retry': 'Retry',
+    'context.empty': 'No model requests yet',
+    'context.used': 'used',
+    'context.res': 'Tool results',
+    'context.reas': 'Reasoning',
+    'context.msg': 'Messages',
+    'context.comp': 'Compaction summary',
+    'context.sub': 'Subagent reports',
+    'context.other': 'Other context injection',
+    'context.mcp': 'MCP tool definitions',
+    'context.builtin': 'Built-in tool definitions',
+    'context.sys': 'System prompt',
+    'context.mem': 'Memory files',
+    'context.skill': 'Skills',
+    'context.rt': 'Runtime context',
+    'context.since': 'Since last request',
+    'context.gap': 'Estimate gap',
+    'context.reserve': 'Output reserve',
+    'context.headroom': 'Compaction headroom',
+    'context.free': 'Free space',
+    'context.idle': 'Auto-compact when idle',
+    'context.time': 'Idle time',
+    'context.off': 'Off',
+    'context.rec': 'Recommended',
+    'context.minutes': '{n} min',
+    'context.hours': '{n} hours',
+    'context.warm': 'Cache still warm',
+    'context.cold': 'Cache expired, about {c}',
+    'context.lifeRange': 'Cache valid for about {a} min, mostly expired after {b} min',
+    'context.lifeWarm': 'Cache valid for about {a} min',
+    'context.lifeAtLeast': 'Cache still valid after a {a}-min gap',
+    'context.lifeUnknown': 'Not enough long-gap samples.',
+    'context.lifeNote.hours-days': ' Provider docs state hours to days.',
+    'context.lifeHead': '{n} requests on this computer: cache hits by request gap',
+    'context.lifeBin': '{a}–{b} min',
+    'context.lifeBinUnder': 'Under {b} min',
+    'context.lifeBinOver': 'Over {a} min',
+    'context.scopeLine': 'Applies to this session only. New sessions use the default in Settings.',
+    'context.restoreDefault': 'Reset to default',
+    'context.capArmed': '{r} in blue can be compacted, about {a} after. Compacts at {at}, costing about {c}.',
+    'context.capArmedPlain': '{r} in blue can be compacted, about {a} after. Compacts at {at}.',
+    'context.capArmedExpired': 'Compacts at {at}. The cache expired. Estimated cost {c}.',
+    'context.capArmedCold': 'Compacts at {at}. Cache expired: about {c}, {x} times the cost with a valid cache.',
+    'context.capBelow': 'Below {t}; no compaction.',
+    'context.capOff': 'Auto-compact when idle is off.',
+    'context.capDone': 'Context compacted ({at}): {b} to {a}.',
+    'context.capRunning': 'Running; no compaction.',
+    'context.capApproval': 'Waiting for approval; no compaction.',
+    'context.capAnswer': 'Waiting for answer; no compaction.',
+    'context.capPlan': 'Plan awaiting review; no compaction.',
+    'context.capJob': 'A background job or subagent is running, so the session is not idle. Rechecked after the next turn.',
+    'context.capFailed': 'Compaction failed ({why}, {at}). Not retried; rechecked after the next turn.',
+    'context.whyRate': '429',
+    'context.whyTimeout': 'over 2 min',
+    'context.whyError': 'error',
+    'context.capStale': 'Idle past the set time; the cache may have expired, so no compaction this time.',
+    'context.capSmall': 'Only {r} can be compacted; no compaction this time.',
+    'context.capExcluded': 'Auto-compact when idle is not enabled for this preset.',
+    'context.capSub': 'Subagents are not auto-compacted.',
+    'context.capQueued': 'Queued; starts after earlier sessions finish compacting.',
+    'context.capCancelled': 'This compaction was canceled. Rechecked after the next turn.',
+    'context.capCooldown': 'Rate limited; compaction is paused. Rechecked after the next turn.',
+    'context.capTurnFailed': 'The last turn did not end normally; no compaction. Rechecked after the next turn.',
+    'context.capInactive': 'Timing starts when this session is opened.',
+    'context.capNoWindow': 'This model does not provide a context window size, so percentages and the official default line are hidden.',
+    'context.capDivergent': 'The estimate differs widely from the same request; categories and savings are not calibrated.',
+    'context.capMedia': '{n} items cannot be reliably estimated and were not priced by character count.',
+    'context.capBaseline': 'This input is far above the {days}-day median of {median} (z = {z}).',
+    'context.capBaselineBelow': 'This input is far below the {days}-day median of {median} (z = {z}).',
+    'context.compacting': 'Compacting context…',
+    'context.cancel': 'Cancel',
+    'context.resNote': '{p} of used, largest 3 total {t}',
+    'context.toolsNote': '{n} never called, {t}',
+    'context.toolCount': '{n} tools',
+    'context.calls': 'Called {n} times',
+    'context.never': 'Never called',
+    'context.shown': 'Showing {n} of {t}',
+    'context.catalog': 'Skill catalog, {n} entries',
+    'context.loaded': 'Loaded skills',
+    'context.recent': 'Recent requests',
+    'context.recentNote': 'Last {n} of {t} requests',
+    'context.records': 'Compaction history',
+    'context.kind.idle': 'Idle',
+    'context.kind.auto': 'Auto',
+    'context.kind.manual': 'Manual',
+    'context.recordFailed': 'Failed',
+    'context.updated': 'Updated {at}, refreshes when this turn ends',
+    'context.runningFoot': 'Running, refreshes when this turn ends',
+    'compaction.title': 'Compaction',
+    'compaction.loading': 'Reading settings…',
+    'compaction.loadError': 'Could not read compaction settings. Try again.',
+    'compaction.saveError': 'Could not save. Try again.',
+    'compaction.corrupt': 'The settings file is damaged; defaults are shown. The next save renames the old file to compaction.json.bad.',
+    'compaction.prompt': 'Compaction prompt',
+    'compaction.promptNote': 'Applies only to the standard, coding and full presets. For a one-off addition, use /compact <text>.',
+    'compaction.promptOfficial': 'Official',
+    'compaction.promptSeven': 'Keep seven items',
+    'compaction.promptSevenHint': 'Goal, plan, last step, files, decisions, pitfalls, next steps',
+    'compaction.promptCustom': 'Custom',
+    'compaction.promptRestore': 'Reset to default text',
+    'compaction.save': 'Save',
+    'compaction.saved': 'Saved',
+    'compaction.customEmpty': 'The custom prompt cannot be empty.',
+    'compaction.defaults': 'Defaults for new sessions',
+    'compaction.defaultsNote': "Auto-compact settings changed on a session's Context page apply only to that session.",
+  }
+
+  // ---- src/client/context-model.js ----
+  /** 闲时压缩阈值的通用档位，独立于模型是否提供输出上限。 */
+  function idleThresholds({ min, step, max }) {
+    const tiers = []
+    for (let tier = min; tier <= max; tier += step) tiers.push(tier)
+    return tiers
+  }
+
+  // ---- src/client/context.js ----
+  /** 紧凑的上下文页：用量、按会话的压缩下拉、构成表；/context 与原生 guide 共享入口，兼容 better-sidebar。 */
+  const CONTEXT_INJECT = ['sidebarRight', 'resources', 'commandUi', 'uiSession']
+  const CONTEXT_TAB = 'dsh-workbench-context',
+    CONTEXT_PROTOCOL = 'wbcontext',
+    CONTEXT_PREFIX = 'dsh-resource://wbcontext/'
+  const CONTEXT_STYLE = `
+  .dwb-ctx {
+    --ctx-line: var(--dsw-alias-border-l2);
+    --ctx-muted: var(--dsw-alias-label-tertiary);
+    --ctx-second: var(--dsw-alias-label-secondary);
+    --ctx-res: var(--dsw-alias-bg-layer-2);
+    --ctx-track: var(--dsw-alias-interactive-bg-hover);
+    height: 100%;
+    overflow: auto;
+    color: var(--dsw-alias-label-primary);
+    font-size: 13px;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+    padding: 12px 14px;
+    box-sizing: border-box;
+  }
+  .dwb-ctx * {
+    box-sizing: border-box;
+    min-width: 0;
+  }
+  .dwb-ctx > * {
+    max-width: 560px;
+  }
+  .dwb-ctx p,
+  .dwb-ctx h3 {
+    margin: 0;
+  }
+  .dwb-ctx-use {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--ctx-second);
+  }
+  .dwb-ctx-use b {
+    color: var(--dsw-alias-label-primary);
+    font-weight: 500;
+    font-size: 14px;
+  }
+  .dwb-ctx-use > span:last-child {
+    color: var(--ctx-muted);
+    white-space: nowrap;
+  }
+  .dwb-ctx-meter {
+    position: relative;
+    height: 5px;
+    border-radius: var(--dsw-radius-xs);
+    background: var(--ctx-track);
+    margin: 8px 0;
+    overflow: hidden;
+  }
+  .dwb-ctx-fill {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    gap: 1px;
+  }
+  .dwb-ctx-meter i {
+    display: block;
+    height: 100%;
+    min-width: 2px;
+  }
+  .dwb-ctx-meter .dwb-ctx-reserved {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    background: var(--ctx-res);
+  }
+  .dwb-ctx-meter .dwb-ctx-tick {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--ctx-muted);
+    z-index: 1;
+  }
+  .dwb-ctx .is-blue {
+    background: var(--dsw-alias-chart-messages);
+  }
+  .dwb-ctx .is-g1 {
+    background: var(--dsw-alias-chart-tools);
+  }
+  .dwb-ctx .is-g2 {
+    background: var(--dsw-alias-chart-system);
+  }
+  .dwb-ctx .is-dim {
+    background: var(--ctx-res);
+    box-shadow: inset 0 0 0 1px var(--ctx-line);
+  }
+  .dwb-ctx .is-hollow {
+    box-shadow: inset 0 0 0 1px var(--ctx-muted);
+  }
+  .dwb-ctx-pick {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 30px;
+  }
+  .dwb-ctx-pick > span:first-child {
+    color: var(--ctx-second);
+  }
+  .dwb-ctx-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 4px 0 8px;
+    font: inherit;
+    border: 0;
+    border-radius: var(--dsw-radius-sm);
+    background: var(--dsw-alias-bg-module-platform);
+    color: var(--dsw-alias-label-primary);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .dwb-ctx-value {
+    color: var(--ctx-second);
+    white-space: nowrap;
+  }
+  .dwb-ctx-trigger:focus-visible,
+  .dwb-ctx-row:focus-visible,
+  .dwb-ctx-link:focus-visible,
+  .dwb-ctx-icon:focus-visible,
+  .dwb-ctx-state button:focus-visible {
+    outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+    outline-offset: 2px;
+  }
+  .dwb-ctx-cap {
+    margin-top: 4px !important;
+    font-size: 12px;
+    color: var(--ctx-muted);
+    line-height: 1.5;
+  }
+  .dwb-ctx-cap.is-warn {
+    color: var(--dsw-alias-state-warn-primary);
+  }
+  .dwb-ctx-link {
+    min-height: 0;
+    height: auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--dsw-alias-link);
+    font: inherit;
+    cursor: pointer;
+  }
+  .dwb-ctx-table {
+    margin-top: 10px;
+  }
+  .dwb-ctx-row {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr) auto 46px;
+    column-gap: 6px;
+    align-items: center;
+    width: 100%;
+    min-height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--dsw-radius-sm);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+  }
+  button.dwb-ctx-row {
+    cursor: pointer;
+  }
+  button.dwb-ctx-row:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+  .dwb-ctx-sw {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: block;
+  }
+  .dwb-ctx-name {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    overflow: hidden;
+    color: var(--ctx-second);
+  }
+  .dwb-ctx-name > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dwb-ctx-chev {
+    flex: none;
+    color: var(--ctx-muted);
+    display: inline-flex;
+  }
+  [aria-expanded='true'] > .dwb-ctx-name .dwb-ctx-chev,
+  [aria-expanded='true'] > .dwb-ctx-chev {
+    transform: rotate(90deg);
+  }
+  .dwb-ctx-num {
+    text-align: right;
+    white-space: nowrap;
+  }
+  .dwb-ctx-per {
+    text-align: right;
+    color: var(--ctx-muted);
+    font-size: 12px;
+  }
+  .dwb-ctx-note {
+    margin: 0 0 2px 20px !important;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .dwb-ctx-tail {
+    margin-top: 8px;
+  }
+  .dwb-ctx-tail .dwb-ctx-name {
+    color: var(--ctx-muted);
+  }
+  .dwb-ctx-tail .dwb-ctx-num {
+    color: var(--ctx-second);
+  }
+  .dwb-ctx-kids {
+    margin: 0 0 4px 20px;
+    display: grid;
+  }
+  .dwb-ctx-kid-head {
+    margin: 2px 0 !important;
+    font-size: 12px;
+    color: var(--ctx-muted);
+  }
+  .dwb-ctx-kid {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 20px;
+    font-size: 12px;
+    color: var(--ctx-second);
+  }
+  .dwb-ctx-kid > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dwb-ctx-kid small {
+    color: var(--ctx-muted);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .dwb-ctx-kid .dwb-ctx-num {
+    margin-left: auto;
+    padding-right: 52px;
+  }
+  .dwb-ctx-life {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    width: 100%;
+    min-height: 20px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--ctx-muted);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .dwb-ctx-life .dwb-ctx-chev {
+    margin-top: 3px;
+  }
+  .dwb-ctx-life + .dwb-ctx-kids .dwb-ctx-num {
+    padding-right: 0;
+  }
+  .dwb-ctx-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 24px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--ctx-second);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .dwb-ctx-group small {
+    margin-left: auto;
+    padding-right: 52px;
+    color: var(--ctx-muted);
+    font-size: 12px;
+  }
+  .dwb-ctx-spark {
+    display: flex;
+    align-items: flex-end;
+    gap: 1px;
+    height: 44px;
+    margin: 4px 52px 4px 0;
+  }
+  .dwb-ctx-spark i {
+    flex: 1;
+    min-width: 1px;
+    background: var(--dsw-alias-chart-messages);
+  }
+  .dwb-ctx-foot {
+    margin-top: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--ctx-muted);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .dwb-ctx-foot p {
+    overflow-wrap: anywhere;
+  }
+  .dwb-ctx-icon {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    border-radius: var(--dsw-radius-sm);
+    background: transparent;
+    color: var(--ctx-muted);
+    cursor: pointer;
+  }
+  .dwb-ctx-icon:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+  .dwb-ctx-state {
+    padding: 18px 0 8px;
+    display: grid;
+    gap: 6px;
+    justify-items: start;
+    color: var(--ctx-muted);
+  }
+  .dwb-ctx-state h3 {
+    color: var(--dsw-alias-label-primary);
+    font-size: 13px;
+    font-weight: 500;
+  }
+  `
+  // 设置和上下文页的压缩菜单都只在压缩行启用时出现。
+  const COMPACTION_STYLE = `
+  .dwb-ctx-opt {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .dwb-ctx-opt.is-dimmed > span:first-child {
+    color: var(--dsw-alias-label-tertiary);
+  }
+  .dwb-ctx-opt small {
+    color: var(--dsw-alias-label-tertiary);
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  .dwb-ctx-pill {
+    flex: none;
+    font-size: 12px;
+    line-height: 18px;
+    padding: 0 6px;
+    border: 0.5px solid var(--dsw-alias-border-l4);
+    border-radius: var(--dsw-radius-sm);
+    color: var(--dsw-alias-label-secondary);
+  }
+  .dwb-cs {
+    padding: 16px;
+    height: 100%;
+    overflow: auto;
+    box-sizing: border-box;
+    color: var(--dsw-alias-label-primary);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .dwb-cs-body {
+    display: grid;
+    gap: 24px;
+    max-width: 640px;
+  }
+  .dwb-cs-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .dwb-cs h2,
+  .dwb-cs h3,
+  .dwb-cs p {
+    margin: 0;
+  }
+  .dwb-cs h2,
+  .dwb-cs h3 {
+    font-size: 14px;
+    font-weight: 500;
+  }
+  .dwb-cs section {
+    display: grid;
+    gap: 10px;
+  }
+  .dwb-cs-note {
+    color: var(--dsw-alias-label-secondary);
+    font-size: 12px;
+  }
+  .dwb-cs-notice {
+    color: var(--dsw-alias-state-warn-primary);
+    font-size: 12px;
+  }
+  .dwb-cs textarea {
+    width: 100%;
+    min-height: 240px;
+    resize: vertical;
+    font: inherit;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--dsw-alias-label-primary);
+    background: var(--dsw-alias-bg-layer-1);
+    border: 0.5px solid var(--dsw-alias-border-l4);
+    border-radius: var(--dsw-radius-sm);
+    padding: 8px;
+    box-sizing: border-box;
+  }
+  .dwb-cs-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .dwb-cs-actions span {
+    margin-left: auto;
+    color: var(--dsw-alias-label-secondary);
+    font-size: 12px;
+  }
+  `
+  const CONTEXT_BLUE = ['res', 'reas', 'msg', 'comp', 'sub', 'other'],
+    CONTEXT_TOOLS = ['mcp', 'builtin'],
+    CONTEXT_FIXED = ['sys', 'mem', 'skill', 'rt']
+  const contextTokens = (value) => {
+    if (value === null || value === undefined) return '—'
+    const n = Math.round(value)
+    const scaled = (c) => (c >= 100 ? String(Math.round(c)) : String(Math.round(c * 10) / 10))
+    if (Math.abs(n) < 1e3) return String(n)
+    if (Math.abs(n) < 1e6) return `${scaled(n / 1e3)}K`
+    return `${scaled(n / 1e6)}M`
+  }
+  const contextPercent = (value, window) => (window ? `${((value / window) * 100).toFixed(1)}%` : '')
+  function contextMoney(value, cur) {
+    const symbol = cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : undefined
+    if (symbol === undefined) return null
+    return value < 0.005 ? `<${symbol}0.01` : symbol + (value < 10 ? value.toFixed(2) : value.toFixed(1))
+  }
+  const contextHourMinute = (time) => {
+    const date = new Date(time)
+    return [date.getHours(), date.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':')
+  }
+  /** 只解析本功能的会话资源；guide 页由所在会话决定。 */
+  function contextAddressSession(address, fallback) {
+    if (!address?.startsWith(CONTEXT_PREFIX)) return fallback
+    try {
+      const id = decodeURIComponent(address.slice(CONTEXT_PREFIX.length))
+      return /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id) ? id : undefined
+    } catch {
+      return undefined
+    }
+  }
+  /** 右对齐的小下拉，官方 ui.Menu。不能改时只显示值，不画箭头。 */
+  function ContextSelect({ label, value, valueLabel, options, onChange, disabled = false }) {
+    const [open, setOpen] = useState(false)
+    const id = React.useId()
+    if (disabled) return h('div', { className: 'dwb-ctx-pick' }, h('span', null, label), h('span', { className: 'dwb-ctx-value' }, valueLabel))
+    return h(
+      'div',
+      { className: 'dwb-ctx-pick' },
+      h('span', { id }, label),
+      h(ui.Menu, {
+        open,
+        onClose: () => setOpen(false),
+        items: options,
+        selectedId: value,
+        onSelect: (next) => {
+          setOpen(false)
+          onChange(next)
+        },
+        portal: true,
+        autoFocus: true,
+        align: 'end',
+        anchor: h(
+          'button',
+          {
+            type: 'button',
+            className: 'dwb-ctx-trigger',
+            'aria-labelledby': id,
+            'aria-haspopup': 'menu',
+            'aria-expanded': open,
+            onClick: () => setOpen((current) => !current),
+          },
+          h('span', null, valueLabel),
+          h(ui.IconChevronDownOutlineRegular, { size: 14 }),
+        ),
+      }),
+    )
+  }
+  function contextOption(id, label, { hint, rec, dimmed, pc, t } = {}) {
+    return {
+      id,
+      label: h(
+        'span',
+        { className: `dwb-ctx-opt${dimmed ? ' is-dimmed' : ''}` },
+        h('span', null, label),
+        pc ? h('small', null, pc) : null,
+        rec ? h('span', { className: 'dwb-ctx-pill' }, t('context.rec')) : null,
+        hint ? h('small', null, hint) : null,
+      ),
+    }
+  }
+  /** 可以点开的一块。Esc 收起。 */
+  function ContextDisclosure({ button, children, startOpen = false }) {
+    const [open, setOpen] = useState(startOpen)
+    return h(
+      Fragment,
+      null,
+      button({
+        'aria-expanded': open,
+        onClick: () => setOpen((value) => !value),
+        onKeyDown: (event) => {
+          if (event.key === 'Escape' && open) {
+            event.stopPropagation()
+            setOpen(false)
+          }
+        },
+      }),
+      open ? children : null,
+    )
+  }
+  const contextChevron = () =>
+    h(
+      'span',
+      { className: 'dwb-ctx-chev', 'aria-hidden': true },
+      h(ui.IconChevronRightOutlineRegular, { size: 12 }),
+    )
+  function ContextRow({ swatch, label, value, window, note, kids }) {
+    const cells = (extra) => [
+      h('span', { className: `dwb-ctx-sw${swatch ? ` is-${swatch}` : ''}`, key: 's' }),
+      h(
+        'span',
+        { className: 'dwb-ctx-name', key: 'n' },
+        h('span', null, label),
+        extra ? contextChevron() : null,
+      ),
+      h('span', { className: 'dwb-ctx-num', key: 'v' }, contextTokens(value)),
+      h('span', { className: 'dwb-ctx-per', key: 'p' }, window ? contextPercent(value, window) : '—'),
+    ]
+    const noteLine = note ? h('p', { className: 'dwb-ctx-note' }, note) : null
+    if (!kids) return h(Fragment, null, h('div', { className: 'dwb-ctx-row' }, ...cells(false)), noteLine)
+    return h(
+      ContextDisclosure,
+      {
+        button: (props) =>
+          h(
+            Fragment,
+            null,
+            h('button', { type: 'button', className: 'dwb-ctx-row', ...props }, ...cells(true)),
+            noteLine,
+          ),
+      },
+      h('div', { className: 'dwb-ctx-kids' }, kids),
+    )
+  }
+  const contextKid = (label, value, small) =>
+    h(
+      'div',
+      { className: 'dwb-ctx-kid', key: label },
+      h('span', null, label),
+      small ? h('small', null, small) : null,
+      value === undefined ? null : h('span', { className: 'dwb-ctx-num' }, value),
+    )
+  function contextExpansion(key, data, t) {
+    const calls = (n) => (n === 0 ? t('context.never') : t('context.calls', { n }))
+    // 子行是原始估算，按这一行的比例换算，加起来才和这一行对得上。
+    const scaled = (n) => contextTokens(Math.round(n * data.display.ratio))
+    if (key === 'res' && data.results.rows.length)
+      return [
+        h('p', { className: 'dwb-ctx-kid-head', key: 'h' }, t('context.shown', { n: data.results.rows.length, t: data.results.total })),
+        ...data.results.rows.map((row) => h('div', { className: 'dwb-ctx-kid', key: row.seq }, h('span', null, row.tool ?? '—'), h('span', { className: 'dwb-ctx-num' }, scaled(row.tokens)))),
+      ]
+    if (key === 'mcp' && data.groups.mcp.length)
+      return data.groups.mcp.map((group) =>
+        h(
+          ContextDisclosure,
+          {
+            key: group.server,
+            button: (props) =>
+              h(
+                'button',
+                { type: 'button', className: 'dwb-ctx-group', ...props },
+                contextChevron(),
+                h('span', null, group.server),
+                h('small', null, `${t('context.toolCount', { n: group.tools })} · ${scaled(group.tokens)}`),
+              ),
+          },
+          h(
+            'div',
+            { className: 'dwb-ctx-kids' },
+            group.rows.map((row) => contextKid(row.name.split('__').slice(2).join('__') || row.name, scaled(row.tokens), calls(row.calls))),
+          ),
+        ),
+      )
+    if (key === 'builtin' && data.groups.builtin.length)
+      return data.groups.builtin.map((row) => contextKid(row.name, scaled(row.tokens), calls(row.calls)))
+    if (key === 'skill' && (data.groups.skills.catalog || data.groups.skills.loaded.length))
+      return [
+        h('p', { className: 'dwb-ctx-kid-head', key: 'h' }, t('context.catalog', { n: data.groups.skills.catalog })),
+        ...(data.groups.skills.loaded.length ? [h('p', { className: 'dwb-ctx-kid-head', key: 'l' }, t('context.loaded')), ...data.groups.skills.loaded.map((name) => contextKid(name))] : []),
+      ]
+    if (key === 'mem' && data.groups.memory.length)
+      return data.groups.memory.map((path) => contextKid(path.split(/[\\/]/).slice(-2).join('/')))
+    return null
+  }
+  function contextCaption({ comp, data, reducible, after, cost, status, t, onCancel }) {
+    const lines = []
+    const add = (text, warn, action) =>
+      lines.push(
+        h(
+          'p',
+          { className: `dwb-ctx-cap${warn ? ' is-warn' : ''}`, key: lines.length },
+          text,
+          action ? ' ' : null,
+          action ? h('button', { type: 'button', className: 'dwb-ctx-link', onClick: action.run }, action.label) : null,
+        ),
+      )
+    const runtime = comp?.runtime
+    const settings = comp?.settings
+    if (comp) {
+      const state = runtime?.state
+      const inactive = comp.live === false
+      if (status?.pendingInteraction?.kind === 'approval') add(t('context.capApproval'))
+      else if (status?.pendingInteraction?.kind === 'question') add(t('context.capAnswer'))
+      else if (status?.pendingInteraction?.kind === 'plan-review') add(t('context.capPlan'))
+      else if (state === 'running' || status?.running) add(t('context.capRunning'))
+      else if (state === 'compacting') add(t('context.compacting'), false, { label: t('context.cancel'), run: onCancel })
+      else if (state === 'queued') add(t('context.capQueued'))
+      else if (state === 'armed') {
+        const at = contextHourMinute(runtime.dueAt)
+        const minutes = settings.idleMinutes
+        if (cost && comp.life?.goneAfter != null && minutes >= comp.life.goneAfter) {
+          const x = cost.warm > 0 ? Math.round(cost.cold / cost.warm * 10) / 10 : 0
+          add(t(x > 1 ? 'context.capArmedCold' : 'context.capArmedExpired', { at, c: contextMoney(cost.cold, cost.cur), x }), true)
+        }
+        else if (cost) add(t('context.capArmed', { r: contextTokens(reducible), a: contextTokens(after), at, c: contextMoney(cost.warm, cost.cur) }))
+        else add(t('context.capArmedPlain', { r: contextTokens(reducible), a: contextTokens(after), at }))
+      } else if (state === 'done') add(t('context.capDone', { at: contextHourMinute(runtime.at), b: contextTokens(runtime.before), a: contextTokens(runtime.after) }))
+      else if (state === 'failed') add(t('context.capFailed', { why: t(runtime.code === 'rate' ? 'context.whyRate' : runtime.code === 'timeout' ? 'context.whyTimeout' : 'context.whyError'), at: contextHourMinute(runtime.at) }), true)
+      else if (state === 'stale') add(t('context.capStale'))
+      else if (state === 'cancelled') add(t('context.capCancelled'))
+      else if (state === 'cooldown') add(t('context.capCooldown'))
+      else if (state === 'turn-failed') add(t('context.capTurnFailed'))
+      else if (state === 'activity') add(t('context.capJob'))
+      else if (state === 'small') add(t('context.capSmall', { r: contextTokens(reducible) }))
+      else if (state === 'below') add(t('context.capBelow', { t: contextTokens(settings.idle) }))
+      else if (state === 'excluded' || comp.excluded) add(t('context.capExcluded'))
+      else if (state === 'subagent' || comp.subagent) add(t('context.capSub'))
+      else if (inactive && settings.idle !== null) add(t('context.capInactive'))
+      else add(t('context.capOff'))
+    }
+    if (data.pressure.window == null) add(t('context.capNoWindow'))
+    if (data.lastRequest?.calibration === 'divergent') add(t('context.capDivergent'))
+    if (data.current.unknownMedia) add(t('context.capMedia', { n: data.current.unknownMedia }))
+    if (data.baseline.available && data.baseline.anomaly) {
+      const key = data.lastRequest.actual < data.baseline.median ? 'context.capBaselineBelow' : 'context.capBaseline'
+      add(t(key, { days: data.baseline.days, median: contextTokens(data.baseline.median), z: data.baseline.z == null ? '—' : data.baseline.z.toFixed(1) }), true)
+    }
+    return lines
+  }
+  function watchContextVisibility(listener) {
+    document.addEventListener('visibilitychange', listener)
+    return () => document.removeEventListener('visibilitychange', listener)
+  }
+  function ContextPanel({ sessionId, useTabInfo, app }) {
+    const { tab } = useTabInfo(),
+      t = app.t
+    const addressed = contextAddressSession(tab.contentId, sessionId)
+    const foreground = useSyncExternalStore(watchContextVisibility, () => document.visibilityState !== 'hidden')
+    const visible = foreground && tab.visible !== false
+    const compactionEnabled = useSyncExternalStore(app.store.subscribe, () => app.store.has('compaction'))
+    const [snapshot, setData] = useState(null),
+      [compState, setComp] = useState(null),
+      [error, setError] = useState(false),
+      [loading, setLoading] = useState(true),
+      [revision, refresh] = useState(0),
+      [readAt, setReadAt] = useState(null),
+      [status, setStatus] = useState(null),
+      [saveFailed, setSaveFailed] = useState(false)
+    const compTicket = useRef(0)
+    const comp = compactionEnabled && compState?.id === addressed ? compState.value : null
+    const data = snapshot?.sessionId === addressed ? snapshot : null
+    const provider = data?.provider ?? data?.lastRequest?.provider
+    const query = useCallback(
+      (id, route) => `/api/dsh-workbench.compaction?sessionId=${encodeURIComponent(id)}${route ? `&provider=${encodeURIComponent(route)}` : ''}`,
+      [],
+    )
+    useEffect(() => {
+      if (!visible) { setLoading(true); return }
+      if (!addressed) {
+        setError(true)
+        setLoading(false)
+        return
+      }
+      const controller = new AbortController()
+      setLoading(true)
+      setError(false)
+      let current = true
+      fetch(`/api/dsh-workbench.context?sessionId=${encodeURIComponent(addressed)}`, { signal: controller.signal })
+        .then(async (r) => {
+          if (!r.ok) throw new Error('context read')
+          return r.json()
+        })
+        .then((value) => {
+          if (!current) return
+          setData(value)
+          setReadAt(Date.now())
+        })
+        .catch(() => {
+          if (current && !controller.signal.aborted) setError(true)
+        })
+        .finally(() => {
+          if (current) setLoading(false)
+        })
+      return () => {
+        current = false
+        controller.abort()
+      }
+    }, [addressed, revision, visible])
+    // 压缩行可以单独启停。切换时只更新压缩控件，不重读会话。
+    useEffect(() => {
+      const read = ++compTicket.current
+      if (!compactionEnabled) {
+        setComp(null)
+        setSaveFailed(false)
+        return
+      }
+      if (!visible || !data || loading || error) return
+      const controller = new AbortController()
+      fetch(query(addressed, provider), { signal: controller.signal })
+        .then(response => response.ok ? response.json() : null)
+        .then(value => {
+          if (!controller.signal.aborted && read === compTicket.current) setComp({ id: addressed, value })
+        })
+        .catch(() => {
+          if (!controller.signal.aborted && read === compTicket.current) setError(true)
+        })
+      return () => controller.abort()
+    }, [compactionEnabled, visible, data, loading, error, addressed, provider, query])
+    // 这个会话从运行变空闲时刷新一次。不轮询。
+    useEffect(() => {
+      const source = app.ctx.uiSession?.sessionStatus
+      if (!source || !addressed) return
+      let running = source.getSnapshot().get(addressed)?.running === true
+      setStatus(source.getSnapshot().get(addressed) ?? null)
+      return source.subscribe(() => {
+        const next = source.getSnapshot().get(addressed) ?? null
+        setStatus(next)
+        const nextRunning = next?.running === true
+        if (running && !nextRunning) refresh((x) => x + 1)
+        running = nextRunning
+      })
+    }, [addressed, app])
+    // 等着压或正在压时，只在这两种状态下接着读：到点读，压的时候隔 2 秒读，结束或读失败就停。
+    // 依赖 comp 本身：每读回一次都是新对象，状态没变也会按它再安排下一次。
+    const runtimeState = comp?.runtime?.state
+    const dueAt = comp?.runtime?.dueAt
+    useEffect(() => {
+      if (!visible || !addressed) return
+      const waiting = runtimeState === 'compacting' || runtimeState === 'queued'
+      if (!waiting && runtimeState !== 'armed') return
+      let live = true
+      const delay = waiting ? 2000 : Math.max(1000, dueAt - Date.now() + 1000)
+      const timer = setTimeout(async () => {
+        const read = compTicket.current
+        const response = await fetch(query(addressed, provider)).catch(() => null)
+        if (!live || !response?.ok) return
+        const next = await response.json()
+        if (!live || read !== compTicket.current) return
+        setComp({ id: addressed, value: next })
+        if (next.runtime?.state === 'done') refresh((x) => x + 1)
+      }, delay)
+      return () => {
+        live = false
+        clearTimeout(timer)
+      }
+    }, [comp, addressed, provider, visible, query])
+    const post = async (body) => {
+      const mine = ++compTicket.current
+      const response = await fetch('/api/dsh-workbench.compaction', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: addressed, ...(provider ? { provider } : {}), ...body }),
+      }).catch(() => null)
+      const value = response?.ok ? await response.json().catch(() => null) : null
+      if (mine !== compTicket.current) return
+      setSaveFailed(!value)
+      if (value) setComp({ id: addressed, value })
+    }
+    const foot = (route) =>
+      h(
+        'footer',
+        { className: 'dwb-ctx-foot' },
+        h(
+          'div',
+          null,
+          route ? h('p', null, route) : null,
+          h('p', null, status?.running ? t('context.runningFoot') : readAt ? t('context.updated', { at: contextHourMinute(readAt) }) : ''),
+        ),
+        h(
+          'button',
+          { type: 'button', className: 'dwb-ctx-icon', 'aria-label': t('context.refresh'), disabled: loading, onClick: () => refresh((x) => x + 1) },
+          h(ui.IconRefreshOutlineRegular, { size: 14 }),
+        ),
+      )
+    let body
+    if (error)
+      body = h(
+        'div',
+        { className: 'dwb-ctx-state', role: 'alert' },
+        h('p', null, t('context.error')),
+        h(ui.Button, { variant: 'secondary', onClick: () => refresh((x) => x + 1) }, t('context.retry')),
+      )
+    else if (!data) body = h('p', { role: 'status' }, t('context.loading'))
+    else {
+      const window = data.pressure.window
+      const used = data.pressure.used ?? 0
+      const parts = data.display.parts
+      const allowed = comp ? comp.allowed ?? comp.presets.includes(data.preset ?? comp.defaultPreset) : false
+      const subagent = comp ? (comp.root === null ? data.origin === 'subagent' : !comp.root) : false
+      const compView = comp ? { ...comp, excluded: !allowed && !subagent, subagent } : null
+      const line = comp?.official?.official
+      const reserve = comp?.official?.output ?? data.maxOutput
+      const headroom = comp?.official?.headroom ?? null
+      const settings = comp?.settings
+      const reducible = data.display.reducible
+      const after = Math.max(0, used - reducible) + 2000
+      const cost = comp?.estimate === undefined ? data.estimate : comp.estimate
+      const blue = CONTEXT_BLUE.reduce((n, k) => n + parts[k], 0) + data.display.since
+      const g1 = CONTEXT_TOOLS.reduce((n, k) => n + parts[k], 0)
+      const g2 = CONTEXT_FIXED.reduce((n, k) => n + parts[k], 0)
+      const width = (value) => `${window ? ((value / window) * 100).toFixed(2) : 0}%`
+      const meter = window
+        ? h(
+            'div',
+            { className: 'dwb-ctx-meter', 'aria-hidden': true },
+            line !== null && line !== undefined ? h('span', { className: 'dwb-ctx-reserved', style: { left: width(line) } }) : null,
+            settings?.idle ? h('span', { className: 'dwb-ctx-tick', style: { left: width(settings.idle) } }) : null,
+            h(
+              'span',
+              { className: 'dwb-ctx-fill' },
+              blue > 0 ? h('i', { className: 'is-blue', style: { width: width(blue) } }) : null,
+              g1 > 0 ? h('i', { className: 'is-g1', style: { width: width(g1) } }) : null,
+              g2 > 0 ? h('i', { className: 'is-g2', style: { width: width(g2) } }) : null,
+            ),
+          )
+        : null
+      const pickers = (() => {
+        if (!comp || subagent) return null
+        const disabled = !allowed
+        const tiers = idleThresholds({ min: comp.tiers.min, step: comp.tiers.step, max: window ? Math.min(700_000, window) : 700_000 })
+        const idleOptions = [
+          contextOption('off', t('context.off'), { t }),
+          ...tiers.map((tier) => contextOption(String(tier), contextTokens(tier), { t, rec: tier === 300_000, pc: window ? `${Math.round((tier / window) * 100)}%` : undefined })),
+        ]
+        const life = comp.life
+        const timeHint = (minutes) => {
+          if (!life?.known) return {}
+          if (life.goneAfter !== null && minutes >= life.goneAfter) return { dimmed: true, hint: cost ? t('context.cold', { c: contextMoney(cost.cold, cost.cur) }) : undefined }
+          if (life.warmAtLeast !== null && minutes <= life.warmAtLeast) return { hint: t('context.warm') }
+          return {}
+        }
+        const minutesLabel = (minutes) => (minutes < 60 ? t('context.minutes', { n: minutes }) : t('context.hours', { n: minutes / 60 }))
+        const timeOptions = comp.idleMinutes.map((minutes) => contextOption(String(minutes), minutesLabel(minutes), { t, rec: minutes === 30, ...timeHint(minutes) }))
+        const set = (key) => (next) => post({ set: { [key]: next === 'off' ? null : Number(next) } })
+        const lifeLine = (() => {
+          if (settings.idle === null) return null
+          const note = comp.note ? t(`context.lifeNote.${comp.note}`) : ''
+          if (!life?.known) return h('p', { className: 'dwb-ctx-cap' }, `${t('context.lifeUnknown')}${note}`)
+          const text =
+            life.warmUntil !== null && life.goneAfter !== null
+              ? t('context.lifeRange', { a: life.warmUntil, b: life.goneAfter })
+              : life.warmUntil !== null
+                ? t('context.lifeWarm', { a: life.warmUntil })
+                : t('context.lifeAtLeast', { a: life.warmAtLeast })
+          return h(
+            ContextDisclosure,
+            {
+              button: (props) =>
+                h('button', { type: 'button', className: 'dwb-ctx-life', ...props }, contextChevron(), h('span', null, text)),
+            },
+            h(
+              'div',
+              { className: 'dwb-ctx-kids' },
+              h('p', { className: 'dwb-ctx-kid-head' }, t('context.lifeHead', { n: life.n.toLocaleString() })),
+              life.bins.map((bin) =>
+                contextKid(
+                  bin.from === 0 ? t('context.lifeBinUnder', { b: bin.to }) : bin.to === null ? t('context.lifeBinOver', { a: bin.from }) : t('context.lifeBin', { a: bin.from, b: bin.to }),
+                  `${bin.hit} / ${bin.n}`,
+                ),
+              ),
+            ),
+          )
+        })()
+        return h(
+          Fragment,
+          null,
+          h(ContextSelect, {
+            label: t('context.idle'),
+            value: settings.idle === null ? 'off' : String(settings.idle),
+            valueLabel: settings.idle === null ? t('context.off') : contextTokens(settings.idle),
+            options: idleOptions,
+            onChange: set('idle'),
+            disabled,
+          }),
+          settings.idle === null
+            ? null
+            : h(ContextSelect, {
+                label: t('context.time'),
+                value: String(settings.idleMinutes),
+                valueLabel: minutesLabel(settings.idleMinutes),
+                options: timeOptions,
+                onChange: set('idleMinutes'),
+                disabled,
+              }),
+          lifeLine,
+          settings.overridden
+            ? h(
+                'p',
+                { className: 'dwb-ctx-cap' },
+                t('context.scopeLine'),
+                ' ',
+                h('button', { type: 'button', className: 'dwb-ctx-link', onClick: () => post({ reset: true }) }, t('context.restoreDefault')),
+              )
+            : null,
+        )
+      })()
+      const captions = contextCaption({ comp: compView, data, reducible, after, cost, status, t, onCancel: () => post({ cancel: true }) })
+      const rows = Object.entries(parts)
+        .filter(([, value]) => value > 0.5)
+        .sort((a, b) => b[1] - a[1])
+      const swatchOf = (key) => (CONTEXT_BLUE.includes(key) ? 'blue' : CONTEXT_TOOLS.includes(key) ? 'g1' : 'g2')
+      const noteOf = (key) => {
+        if (key === 'res' && data.findings.resultsPriority) {
+          const top = data.results.rows.slice(0, 3).reduce((n, row) => n + row.tokens, 0)
+          return t('context.resNote', { p: `${Math.round((parts.res / Math.max(1, used)) * 100)}%`, t: contextTokens(Math.round(top * data.display.ratio)) })
+        }
+        if ((key === 'mcp' || (key === 'builtin' && !parts.mcp)) && data.findings.toolsPriority && data.display.unused[key].n > 0)
+          return t('context.toolsNote', { n: data.display.unused[key].n, t: contextTokens(data.display.unused[key].tokens) })
+        return null
+      }
+      const free = window ? Math.max(0, window - used - (reserve ?? 0) - (headroom ?? 65536)) : null
+      const maxHistory = Math.max(1, ...data.history.map((x) => x.input))
+      const table = h(
+        'div',
+        { className: 'dwb-ctx-table' },
+        rows.map(([key, value]) =>
+          h(ContextRow, { key, swatch: swatchOf(key), label: t(`context.${key}`), value, window, note: noteOf(key), kids: contextExpansion(key, data, t) }),
+        ),
+        data.display.since > 0 ? h(ContextRow, { key: 'since', swatch: 'blue', label: t('context.since'), value: data.display.since, window }) : null,
+        data.display.gap !== null ? h(ContextRow, { key: 'gap', swatch: 'hollow', label: t('context.gap'), value: data.display.gap, window }) : null,
+        window
+          ? h(
+              'div',
+              { className: 'dwb-ctx-tail' },
+              reserve ? h(ContextRow, { swatch: 'dim', label: t('context.reserve'), value: reserve, window }) : null,
+              h(ContextRow, { swatch: 'dim', label: t('context.headroom'), value: headroom ?? 65536, window }),
+              h(ContextRow, { label: t('context.free'), value: free, window }),
+            )
+          : null,
+      )
+      const empty = !data.lastRequest && data.current.raw === 0
+      body = h(
+        Fragment,
+        null,
+        h(
+          'div',
+          { className: 'dwb-ctx-use' },
+          data.pressure.percent === null ? h('b', null, `~${contextTokens(used)}`) : h('span', null, h('b', null, `${data.pressure.percent}%`), ` ${t('context.used')}`),
+          window ? h('span', null, `~${contextTokens(used)} / ${contextTokens(window)}`) : null,
+        ),
+        meter,
+        pickers,
+        comp && saveFailed ? h('p', { className: 'dwb-ctx-cap is-warn', role: 'alert' }, t('compaction.saveError')) : null,
+        captions,
+        empty
+          ? h('div', { className: 'dwb-ctx-state' }, h('h3', null, t('context.empty')))
+          : table,
+        data.history.length
+          ? h(
+              ContextDisclosure,
+              {
+                button: (props) =>
+                  h('button', { type: 'button', className: 'dwb-ctx-group', ...props }, contextChevron(), h('span', null, t('context.recent')), h('small', null, data.history.length)),
+              },
+              h(
+                'div',
+                { className: 'dwb-ctx-kids' },
+                h('p', { className: 'dwb-ctx-kid-head' }, t('context.recentNote', { n: data.history.length, t: data.historyTotal })),
+                h('div', { className: 'dwb-ctx-spark', 'aria-hidden': true }, data.history.map((x) => h('i', { key: x.seq, style: { height: `${(x.input / maxHistory) * 100}%` } }))),
+              ),
+            )
+          : null,
+        data.records.length
+          ? h(
+              ContextDisclosure,
+              {
+                button: (props) =>
+                  h('button', { type: 'button', className: 'dwb-ctx-group', ...props }, contextChevron(), h('span', null, t('context.records')), h('small', null, data.records.length)),
+              },
+              h(
+                'div',
+                { className: 'dwb-ctx-kids' },
+                data.records.map((record, i) =>
+                  h(
+                    'div',
+                    { className: 'dwb-ctx-kid', key: i },
+                    h('span', null, workbenchClock(record.at, app.clock)),
+                    h('small', null, record.ok ? t(`context.kind.${record.kind}`) : `${t(`context.kind.${record.kind}`)} · ${t('context.recordFailed')}`),
+                    h('span', { className: 'dwb-ctx-num' }, [record.before != null && record.after != null ? `${contextTokens(record.before)} → ${contextTokens(record.after)}` : null, record.cost != null ? contextMoney(record.cost, record.cur) : null].filter(Boolean).join(' · ') || '—'),
+                  ),
+                ),
+              ),
+            )
+          : null,
+        foot([data.provider, data.model].filter(Boolean).join(' / ')),
+      )
+    }
+    return h('div', { className: 'dwb-ctx', 'aria-busy': loading }, body)
+  }
+  /** 设置里的「压缩」：压缩提示词（默认官方原文，可以改全文）和新会话的默认。 */
+  function CompactionSettings({ app }) {
+    const t = app.t
+    const [data, setData] = useState(null),
+      [error, setError] = useState(null),
+      [draft, setDraft] = useState(''),
+      [editCustom, setEditCustom] = useState(false),
+      [saved, setSaved] = useState(false),
+      [revision, reload] = useState(0)
+    const ticket = useRef(0)
+    const locale = t('compaction.title') === 'Compaction' ? 'en' : 'zh'
+    useEffect(() => {
+      const controller = new AbortController()
+      const read = ++ticket.current
+      fetch('/api/dsh-workbench.compaction.settings', { signal: controller.signal })
+        .then((r) => {
+          if (!r.ok) throw new Error('read')
+          return r.json()
+        })
+        .then((value) => {
+          if (controller.signal.aborted || read !== ticket.current) return
+          setData(value)
+          setDraft(value.prompt.custom || value.seven[locale])
+          setError(null)
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setError(t('compaction.loadError'))
+        })
+      return () => controller.abort()
+    }, [revision, locale, t])
+    const save = async (body) => {
+      const mine = ++ticket.current
+      setSaved(false)
+      const response = await fetch('/api/dsh-workbench.compaction.settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null)
+      const value = response?.ok ? await response.json().catch(() => null) : null
+      if (mine !== ticket.current) return false
+      if (!value) {
+        setError(t('compaction.saveError'))
+        return false
+      }
+      setData(value)
+      setError(null)
+      return true
+    }
+    const head = h('header', { className: 'dwb-cs-head' }, h(ui.IconCompactOutlineRegular, { size: 16 }), h('h2', null, t('compaction.title')))
+    if (!data)
+      return h(
+        'div',
+        { className: 'dwb-cs' },
+        head,
+        error
+          ? h('div', { role: 'alert' }, h('p', { className: 'dwb-cs-notice' }, error), h(ui.Button, { variant: 'secondary', onClick: () => reload((x) => x + 1) }, t('context.retry')))
+          : h('p', { role: 'status' }, t('compaction.loading')),
+      )
+    const selection = editCustom ? 'custom' : data.prompt.selection
+    const tiers = idleThresholds({ min: data.tiers.min, step: data.tiers.step, max: 700_000 })
+    const tierOptions = (rec) => tiers.map((tier) => contextOption(String(tier), contextTokens(tier), { t, rec: tier === rec }))
+    const minutesLabel = (minutes) => (minutes < 60 ? t('context.minutes', { n: minutes }) : t('context.hours', { n: minutes / 60 }))
+    const trimmed = draft.trim()
+    const dirty = draft !== data.prompt.custom || selection !== data.prompt.selection
+    const defaults = data.defaults
+    const setDefault = (key) => (next) => save({ defaults: { [key]: next === 'off' ? null : Number(next) } })
+    return h(
+      'div',
+      { className: 'dwb-cs' },
+      head,
+      h(
+        'div',
+        { className: 'dwb-cs-body' },
+        data.reason === 'corrupt' ? h('p', { className: 'dwb-cs-notice', role: 'status' }, t('compaction.corrupt')) : null,
+        error ? h('p', { className: 'dwb-cs-notice', role: 'alert' }, error) : null,
+        h(
+          'section',
+          null,
+          h(WorkbenchSelect, {
+            label: t('compaction.prompt'),
+            value: selection,
+            options: [
+              { id: 'official', label: t('compaction.promptOfficial') },
+              contextOption('seven', t('compaction.promptSeven'), { t, hint: t('compaction.promptSevenHint') }),
+              { id: 'custom', label: t('compaction.promptCustom') },
+            ],
+            onChange: (next) => {
+              setSaved(false)
+              setEditCustom(next === 'custom')
+              if (next === 'custom' && !data.prompt.custom.trim()) return
+              void save({ prompt: { selection: next, locale } })
+            },
+          }),
+          h('p', { className: 'dwb-cs-note' }, t('compaction.promptNote')),
+          selection === 'custom'
+            ? h(
+                Fragment,
+                null,
+                h('textarea', {
+                  'aria-label': t('compaction.prompt'),
+                  value: draft,
+                  onChange: (event) => {
+                    setDraft(event.target.value)
+                    setSaved(false)
+                  },
+                }),
+                h(
+                  'div',
+                  { className: 'dwb-cs-actions' },
+                  h(
+                    ui.Button,
+                    {
+                      variant: 'secondary',
+                      disabled: !dirty || trimmed === '',
+                      onClick: async () => {
+                        if (await save({ prompt: { selection: 'custom', custom: draft, locale } })) setSaved(true)
+                      },
+                    },
+                    t('compaction.save'),
+                  ),
+                  h(
+                    ui.Button,
+                    {
+                      variant: 'ghost',
+                      onClick: () => {
+                        setDraft(data.seven[locale])
+                        setSaved(false)
+                      },
+                    },
+                    t('compaction.promptRestore'),
+                  ),
+                  trimmed === '' ? h('span', null, t('compaction.customEmpty')) : saved && !dirty ? h('span', { role: 'status' }, t('compaction.saved')) : null,
+                ),
+              )
+            : null,
+        ),
+        h(
+          'section',
+          null,
+          h('h3', null, t('compaction.defaults')),
+          h('p', { className: 'dwb-cs-note' }, t('compaction.defaultsNote')),
+          h(WorkbenchSelect, { label: t('context.idle'), value: defaults.idle === null ? 'off' : String(defaults.idle), options: [{ id: 'off', label: t('context.off') }, ...tierOptions(300_000)], onChange: setDefault('idle') }),
+          h(WorkbenchSelect, {
+            label: t('context.time'),
+            value: String(defaults.idleMinutes),
+            options: data.idleMinutes.map((minutes) => contextOption(String(minutes), minutesLabel(minutes), { t, rec: minutes === 30 })),
+            onChange: setDefault('idleMinutes'),
+          }),
+        ),
+      ),
+    )
+  }
+  /** 这一行（dsh-workbench-compaction）开着时才有的设置页。 */
+  function applyCompactionSettings(app) {
+    const { ctx, t } = app,
+      disposers = [],
+      keep = (d) => disposers.push(d)
+    keep(mountModuleStyle('dsh-workbench-compaction', COMPACTION_STYLE))
+    keep(
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          { name: 'settings.section', id: 'dsh-workbench-compaction', order: 25, label: () => t('compaction.title'), locale: PACKAGE_NAME },
+          (props) => h(CompactionSettings, { ...props, app }),
+        ),
+      ),
+    )
+    keep(
+      ctx.slots.inject('settings.section.icon', () =>
+        ctx.slots.register({ name: 'settings.section.icon', id: 'dsh-workbench-compaction' }, (props) => h(ui.IconCompactOutlineRegular, props)),
+      ),
+    )
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+  function applyContext(app) {
+    const { ctx, t } = app,
+      disposers = [],
+      keep = (d) => disposers.push(d)
+    keep(mountModuleStyle('dsh-workbench-context', CONTEXT_STYLE))
+    keep(
+      ctx.effect(
+        () =>
+          ctx.resources.register({
+            protocol: CONTEXT_PROTOCOL,
+            async *open(address, { signal }) {
+              if (!contextAddressSession(address)) throw new Error('Invalid context address')
+              yield { ok: true, value: { address } }
+              if (!signal.aborted)
+                await new Promise((resolve) =>
+                  signal.addEventListener('abort', resolve, { once: true }),
+                )
+            },
+          }),
+        'workbench context resource',
+      ),
+    )
+    keep(
+      ctx.effect(
+        () =>
+          ctx.sidebarRightTabs.register({
+            id: CONTEXT_TAB,
+            kind: CONTEXT_PROTOCOL,
+            patterns: [CONTEXT_PREFIX + '**'],
+            priority: 'extension',
+            title: () => t('context.title'),
+            guide: [
+              {
+                id: 'context',
+                order: 55,
+                title: () => t('context.title'),
+                description: () => t('context.guide'),
+                icon: (props) => h(ui.IconContextInjectionOutlineRegular, props),
+              },
+            ],
+          }),
+        'workbench context tab',
+      ),
+    )
+    keep(
+      ctx.effect(
+        () =>
+          ctx.slots.inject('sidebar.right.pane.tab', () =>
+            ctx.slots.register(
+              { name: 'sidebar.right.pane.tab', key: CONTEXT_TAB, locale: PACKAGE_NAME },
+              (props) => h(ContextPanel, { ...props, app }),
+            ),
+          ),
+        'workbench context pane',
+      ),
+    )
+    keep(
+      ctx.commandUi.register({
+        name: 'context',
+        label: () => t('context.title'),
+        description: () => t('context.guide'),
+        available: () => true,
+        ui: {
+          kind: 'action',
+          run: (session) =>
+            ctx.sidebarRight.openResource(CONTEXT_PREFIX + encodeURIComponent(session.sessionId)),
+        },
+      }),
+    )
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }
+
+  defineFeature('context', { inject: CONTEXT_INJECT, zh: CONTEXT_ZH, en: CONTEXT_EN, mount: applyContext })
+  defineFeature('compaction', { mount: applyCompactionSettings })
+
   // ---- lib/model-key.js ----
   /**
    * 模型 ID 的查表键：能力数据（lib/model-settings/capabilities.js）和用量价目（lib/usage-config.js 查官方价目表）用同一套规则，
    * 同一个模型经别的提供商、带「厂商/」前缀、版本号写成连字符或带中转站标记时都查到同一条。
-   * 网页端和宿主端共用：构建时拼进 lib/client.js（scripts/build-client.mjs 的 ORDER），「设置」和「用量」两个小包都带这个文件。
+   * 网页端和宿主端共用：构建时拼进 lib/client.js（scripts/client-bundle.mjs 的 CLIENT_ORDER），「设置」和「用量」两个小包都带这个文件。
    */
 
   /** 小写，去掉「厂商/」前缀。 */
@@ -2210,11 +3751,11 @@ window.__ModuleLoader__.load({
 
   // ---- lib/model-settings/capabilities.js ----
   /**
-   * 目录外模型的能力数据（feat#290）：「获取可用模型」添加只有提供商公布、安装包目录里没有的模型时，预填上下文窗口、输入类型和推理档位；最大输出只查不预填，原因见 withKnownCapabilities。
+   * 目录外模型的能力数据：「获取可用模型」添加只有提供商公布、安装包目录里没有的模型时，预填上下文窗口、输入类型和推理档位；最大输出只查不预填，原因见 withKnownCapabilities。
    * 两层：CURATED_CAPABILITIES 按各家官方文档整理，核对过的条目冲突时为准；标 provisional 的暂定条目在生成表收录同一模型时让位。GENERATED_CAPABILITIES 由 `scripts/model-capabilities.mjs update` 从 models.dev（各家原厂平台、编程套餐、OpenCode）和 OpenRouter 的模型列表生成，补其余模型和官方文档没写的字段。
    * 按模型 ID 查，不分大小写，忽略「厂商/」前缀，所以同一个模型经别的提供商（如 OpenCode Go 的 `minimax-m4`）也用同一条；带上提供商的 API 地址时，再按这家在 models.dev 里的写法收窄（不识图、窗口更小）。
    * 推理档位只放能直接发出的值：只能开关、按 token 预算的模型不预填档位；能关思考但没有明确「关」的参数值时不放 off。官方文档那一层的 reasoningEfforts 写 null 表示不预填档位（models.dev 有也不用）。
-   * 网页端与宿主共用这一份：构建时拼进 lib/client.js（scripts/build-client.mjs 的 ORDER），宿主用量统计也通过 officialPriceFor 读取原厂官方 API 标价；「设置」小包带全部 `lib/model-settings/`，「用量」小包只共用能力与价格数据及单缓存四个文件（test/build-packs.test.mjs）。
+   * 网页端与宿主共用这一份：构建时拼进 lib/client.js（scripts/client-bundle.mjs 的 CLIENT_ORDER），宿主用量统计也通过 officialPriceFor 读取原厂官方 API 标价；「设置」小包带全部 `lib/model-settings/`，「用量」小包只共用能力与价格数据及单缓存四个文件（test/build-packs.test.mjs）。
    */
 
   /** 五档全开、不能关思考：MiniMax M4、M3.1-Flash。 */
@@ -2229,7 +3770,7 @@ window.__ModuleLoader__.load({
   const CAPABILITY_MUSE_OPEN_LEVELS = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' }
 
   /**
-   * 按官方文档整理的条目，早期对照表见 docs/research/model-settings-04-推理参数官方文档对照.md（每条均带官方出处链接 source 和核对日期 checked）。
+   * 按官方文档整理的条目，每条都带官方出处链接 source 和核对日期 checked。
    * ids 是完整的模型 ID；prefixes 用于带日期后缀的 ID（火山方舟的 doubao-seed-2-1-pro-260915）。只写文档明确写了的字段，其余由生成的那一层补。
    * price（可选）为原厂官方 API 标价：{ cur: 'USD' | 'CNY', rates: [输入, 缓存读取, 输出, 缓存写入?], tiers?: [[起点, rates]], from, source, checked, freeUntil? }；免费期模型按正式版标价并用 freeUntil 标免费期截止日。
    * @type {ReadonlyArray<{ids?: string[], prefixes?: string[], contextWindow?: number, maxTokens?: number, input?: string[], reasoningEfforts?: Record<string, string> | null, price?: {cur: 'USD' | 'CNY', rates: number[], tiers?: Array<[number, number[]]>, from: string, source: string, checked: string, freeUntil?: string} | null, source: string, checked: string}>}
@@ -2280,7 +3821,7 @@ window.__ModuleLoader__.load({
     { ids: ['gpt-6.3-astra'], provisional: true, contextWindow: 1050000, maxTokens: 128000, input: ['text', 'image'], reasoningEfforts: CAPABILITY_FIVE_LEVELS, price: { cur: 'USD', rates: [8, 0.4, 40, 10], tiers: [[272000, [16, 0.8, 60, 20]]], from: 'openai', source: 'https://developers.openai.com/api/docs/models/gpt-6.3-astra', checked: '2026-12-12' }, source: 'https://developers.openai.com/api/docs/models/gpt-6.3-astra', checked: '2026-12-12' },
     { ids: ['gpt-5.6-cyber'], price: { cur: 'USD', rates: [12.5, 1.25, 75, 15.625], from: 'openai', source: 'https://developers.openai.com/api/docs/models/gpt-5.6-cyber', checked: '2026-12-10' }, source: 'https://developers.openai.com/api/docs/models/gpt-5.6-cyber', checked: '2026-12-10' },
     { ids: ['chat-latest'], contextWindow: 400000, maxTokens: 128000, input: ['text', 'image'], price: { cur: 'USD', rates: [5, 0.5, 30], from: 'openai', source: 'https://developers.openai.com/api/docs/models/chat-latest', checked: '2026-12-10' }, source: 'https://developers.openai.com/api/docs/models/chat-latest', checked: '2026-12-10' },
-    // Venice 官方文档核对（2026-12-10）：DSH 本机实际在用的无审查变体，models.dev 跟踪名单不含 Venice。
+    // Venice 官方文档核对（2026-12-10）：无审查变体，models.dev 跟踪名单不含 Venice。
     { ids: ['deepseek-v4-1-flash-1017-uncensored'], contextWindow: 1000000, maxTokens: 131072, input: ['text', 'image'], reasoningEfforts: { off: 'none', low: 'low', high: 'high', max: 'max' }, price: { cur: 'USD', rates: [0.33, 0.00825, 1.32], from: 'venice', source: 'https://docs.venice.ai/pricing.md', checked: '2026-12-10' }, source: 'https://docs.venice.ai/models/deepseek-v4-1-flash-1017-uncensored', checked: '2026-12-10' },
     { ids: ['deepseek-v4-1-flash-uncensored'], contextWindow: 1000000, maxTokens: 131072, input: ['text', 'image'], reasoningEfforts: { off: 'none', low: 'low', high: 'high', max: 'max' }, price: { cur: 'USD', rates: [0.33, 0.00825, 1.32], from: 'venice', source: 'https://docs.venice.ai/pricing.md', checked: '2026-12-10' }, source: 'https://docs.venice.ai/models/deepseek-v4-1-flash-uncensored', checked: '2026-12-10' },
     { ids: ['glm-5-3-flash-uncensored'], contextWindow: 1048576, maxTokens: 131072, input: ['text', 'image'], reasoningEfforts: CAPABILITY_THREE_LEVELS, price: { cur: 'USD', rates: [0.165, 0.033, 0.55], from: 'venice', source: 'https://docs.venice.ai/pricing.md', checked: '2026-12-10' }, source: 'https://docs.venice.ai/models/glm-5-3-flash-uncensored', checked: '2026-12-10' },
@@ -2454,7 +3995,7 @@ window.__ModuleLoader__.load({
   /**
    * 给一行补上已知的能力（knownCapabilities，按这家提供商的地址收窄），只补这一行没有的字段。推理档位只补 pi-ai 家族的行（DeepSeek 自己的适配器没有 reasoningEfforts）。
    * 最大输出不补：DSH 把模型行里写的 maxTokens 当作这一行每次请求的输出上限（没点名 maxTokens 的请求都带上），官方自动压缩也按它预留输出。
-   * 能力表里的上限是模型的最大输出，照写进去，输出上限接近窗口的模型（Kimi K3 等）切换模型时报错，自动压缩也失效。提供商的列表自己公布的输出上限同样不写入：调用方 adoptCandidate 不采纳候选的 maxTokens（fix#332），只有用户在编辑器里自己填的值会留下。
+   * 能力表里的上限是模型的最大输出，照写进去，输出上限接近窗口的模型（Kimi K3 等）切换模型时报错，自动压缩也失效。提供商的列表自己公布的输出上限同样不写入：调用方 adoptCandidate 不采纳候选的 maxTokens，只有用户在编辑器里自己填的值会留下。
    * @param {Record<string, unknown>} row 模型行。
    * @param {'pi-ai' | 'deepseek'} family 适配器家族。
    * @param {string} inputKey 这个家族写输入类型的字段名（models.js 的 inputField）。
@@ -2538,419 +4079,9 @@ window.__ModuleLoader__.load({
     return { changes, unknown }
   }
 
-  // ---- lib/model-settings/capabilities-prices.js ----
-  /** 原厂价格校验和按原始请求模型 ID 生成的每日锁价键，宿主与用量计价共用。 */
-
-  const CAPABILITY_PRICE_FIELDS = new Set(['cur', 'rates', 'tiers', 'from', 'source', 'freeUntil'])
-  const capabilityPriceRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value)
-  const capabilityPriceTuple = value => Array.isArray(value) && (value.length === 3 || value.length === 4)
-    && value.every(rate => typeof rate === 'number' && Number.isFinite(rate) && rate >= 0)
-  const capabilityPriceDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
-    && Number.isFinite(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value
-
-  /** 一个已归一的原厂价格是否合法，历史记录和能力表使用相同字段约束。 */
-  function isValidCapabilityPrice(value) {
-    if (!capabilityPriceRecord(value) || Object.keys(value).some(key => !CAPABILITY_PRICE_FIELDS.has(key))) return false
-    if (!['USD', 'CNY'].includes(value.cur) || !capabilityPriceTuple(value.rates)) return false
-    if (typeof value.from !== 'string' || value.from.length === 0) return false
-    if (value.source !== undefined && (typeof value.source !== 'string' || value.source.length === 0)) return false
-    if (value.freeUntil !== undefined && !capabilityPriceDate(value.freeUntil)) return false
-    if (value.tiers === undefined) return true
-    if (!Array.isArray(value.tiers) || value.tiers.length === 0) return false
-    let previous = 0
-    for (const tier of value.tiers) {
-      if (!Array.isArray(tier) || tier.length !== 2) return false
-      const [size, rates] = tier
-      if (!Number.isSafeInteger(size) || size <= previous || !capabilityPriceTuple(rates)) return false
-      previous = size
-    }
-    return true
-  }
-
-  /** 合法毫秒时间对应的 UTC 日期。 */
-  function capabilityPriceDay(time) {
-    if (typeof time !== 'number' || !Number.isFinite(time)) return undefined
-    const date = new Date(time)
-    return Number.isNaN(date.getTime()) ? undefined : date.toISOString().slice(0, 10)
-  }
-
-  /** 锁价只认请求中原始模型 ID，保留大小写、提供商前缀和所有变体标记。 */
-  function usagePriceKey(model, time) {
-    const day = capabilityPriceDay(time)
-    return day !== undefined && typeof model === 'string' && model.trim() !== '' ? `${day}\u0000${model}` : undefined
-  }
-
-  // ---- lib/usage-holidays.js ----
-  /**
-   * 中国法定节假日日期表，北京时间日历日，`YYYY-MM-DD`。
-   *
-   * DeepSeek 的高峰规则把法定节假日全天按闲时计费；日期由国务院逐年公布，无法从规则推导，
-   * 所以只有这张表。调休上班日刻意不收：提供方按日历日计费，调休上班的周六日和普通周末
-   * 一样全天闲时，收进来反而会把它们当工作日算成高峰。
-   *
-   * 来源与许可（两份声明都保留）：日期表转写自 @linxin666/dsh-usage 的
-   * `src/core/holidays.ts`（Apache-2.0，全文见 LICENSES/Apache-2.0.txt）；那张表的数据取自
-   * bastengao/chinese-holidays-node 的 `data/<year>.json`（MIT），只取 holiday 条目，
-   * 未引入其运行时代码或依赖。年份键沿上游：跨年的假日（如 2023 键下的 2022-12-31）
-   * 记在发布调度的那一年。
-   *
-   * 2027 年按国务院办公厅《关于2027年部分节假日安排的通知》（国办发明电〔2026〕10号）录入，
-   * 原文：https://www.gov.cn/zhengce/content/202611/content_7085101.htm
-   *
-   * 表覆盖到 HOLIDAY_TABLE_LAST_YEAR；更晚的年份没有条目，工作日按高峰计价——估算偏高
-   * 而非偏低，是更安全的误差方向。表过期后用配置 `peak.extraHolidays` 补充日期。
-   */
-
-  /** 按年份的法定节假日日期；最后一个年份等于 HOLIDAY_TABLE_LAST_YEAR。 */
-  const CN_PUBLIC_HOLIDAYS = {
-    2020: ['2020-01-24', '2020-01-25', '2020-01-26', '2020-01-27', '2020-01-28', '2020-01-29', '2020-01-30', '2020-04-04', '2020-04-05', '2020-04-06', '2020-05-01', '2020-05-02', '2020-05-03', '2020-05-04', '2020-05-05', '2020-06-25', '2020-06-26', '2020-06-27', '2020-10-01', '2020-10-02', '2020-10-03', '2020-10-04', '2020-10-05', '2020-10-06', '2020-10-07', '2020-10-08'],
-    2021: ['2021-01-01', '2021-01-02', '2021-01-03', '2021-02-11', '2021-02-12', '2021-02-13', '2021-02-14', '2021-02-15', '2021-02-16', '2021-02-17', '2021-04-03', '2021-04-04', '2021-04-05', '2021-05-01', '2021-05-02', '2021-05-03', '2021-05-04', '2021-05-05', '2021-06-12', '2021-06-13', '2021-06-14', '2021-09-19', '2021-09-20', '2021-09-21', '2021-10-01', '2021-10-02', '2021-10-03', '2021-10-04', '2021-10-05', '2021-10-06', '2021-10-07'],
-    2022: ['2022-01-01', '2022-01-02', '2022-01-03', '2022-01-31', '2022-02-01', '2022-02-02', '2022-02-03', '2022-02-04', '2022-02-05', '2022-02-06', '2022-04-03', '2022-04-04', '2022-04-05', '2022-04-30', '2022-05-01', '2022-05-02', '2022-05-03', '2022-05-04', '2022-06-03', '2022-06-04', '2022-06-05', '2022-09-10', '2022-09-11', '2022-09-12', '2022-10-01', '2022-10-02', '2022-10-03', '2022-10-04', '2022-10-05', '2022-10-06', '2022-10-07'],
-    2023: ['2022-12-31', '2023-01-01', '2023-01-02', '2023-01-21', '2023-01-22', '2023-01-23', '2023-01-24', '2023-01-25', '2023-01-26', '2023-01-27', '2023-04-29', '2023-04-30', '2023-05-01', '2023-05-02', '2023-05-03', '2023-06-22', '2023-06-23', '2023-06-24', '2023-09-29', '2023-09-30', '2023-10-01', '2023-10-02', '2023-10-03', '2023-10-04', '2023-10-05', '2023-10-06'],
-    2024: ['2023-12-30', '2023-12-31', '2024-01-01', '2024-02-10', '2024-02-11', '2024-02-12', '2024-02-13', '2024-02-14', '2024-02-15', '2024-02-16', '2024-02-17', '2024-04-04', '2024-04-05', '2024-04-06', '2024-05-01', '2024-05-02', '2024-05-03', '2024-05-04', '2024-05-05', '2024-06-08', '2024-06-09', '2024-06-10', '2024-09-15', '2024-09-16', '2024-09-17', '2024-10-01', '2024-10-02', '2024-10-03', '2024-10-04', '2024-10-05', '2024-10-06', '2024-10-07'],
-    2025: ['2025-01-28', '2025-01-29', '2025-01-30', '2025-01-31', '2025-02-01', '2025-02-02', '2025-02-03', '2025-02-04', '2025-04-04', '2025-04-05', '2025-04-06', '2025-05-01', '2025-05-02', '2025-05-03', '2025-05-04', '2025-05-05', '2025-05-31', '2025-06-01', '2025-06-02', '2025-10-01', '2025-10-02', '2025-10-03', '2025-10-04', '2025-10-05', '2025-10-06', '2025-10-07', '2025-10-08'],
-    2026: ['2026-01-01', '2026-01-02', '2026-01-03', '2026-02-15', '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-21', '2026-02-22', '2026-02-23', '2026-04-04', '2026-04-05', '2026-04-06', '2026-05-01', '2026-05-02', '2026-05-03', '2026-05-04', '2026-05-05', '2026-06-19', '2026-06-20', '2026-06-21', '2026-09-25', '2026-09-26', '2026-09-27', '2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04', '2026-10-05', '2026-10-06', '2026-10-07'],
-    2027: ['2027-01-01', '2027-01-02', '2027-01-03', '2027-02-05', '2027-02-06', '2027-02-07', '2027-02-08', '2027-02-09', '2027-02-10', '2027-02-11', '2027-02-12', '2027-02-13', '2027-04-03', '2027-04-04', '2027-04-05', '2027-05-01', '2027-05-02', '2027-05-03', '2027-05-04', '2027-05-05', '2027-06-09', '2027-09-15', '2027-10-01', '2027-10-02', '2027-10-03', '2027-10-04', '2027-10-05', '2027-10-06', '2027-10-07'],
-  }
-
-  /** 这张表覆盖到的最后一个年份；更晚的年份没有条目。 */
-  const HOLIDAY_TABLE_LAST_YEAR = 2027
-
-  /**
-   * 合成节假日判断集合：内置表加配置补充的日期。
-   * @param {Iterable<string>} [extra] 额外的 `YYYY-MM-DD` 日期（`peak.extraHolidays`），未给时只含内置表。
-   * @returns {Set<string>} 可用 `has(day)` 判断的日期集合。
-   */
-  function holidaySet(extra = []) {
-    return new Set([...Object.values(CN_PUBLIC_HOLIDAYS).flat(), ...extra])
-  }
-
-  // ---- lib/usage-api-cost.js ----
-  /**
-   * 按官方 API 价列出一段时间内用量等价 API 费用的纯函数（feat#338）：
-   * 选价顺序与用量页 lib/usage-config.js 的 priceFor 完全一致：
-   * 1) 先按配置的 prices（正则按顺序首次命中）；
-   * 2) 再套用 DeepSeek 默认人民币峰谷价等默认规则；
-   * 3) 最后读取每日原厂查表锁或按 capabilityKeys 查询能力表原厂价。
-   * 按币种分别合计、绝不换汇；未计价的模型单独列出；免费期模型按正式版标价计费并保留免费期截止日。
-   * 另按提供商分组（`providers`，用量页「等价的 API 费用」表用）：每家一行、展开是各模型；「模型请求」只数主请求
-   * （`kind` 为 main，没写 kind 的行也算），Token 和费用算这家全部的行（重试尝试、压缩也算钱）。
-   * 无 Node 依赖，拼进浏览器包 lib/client.js（整包与「用量」小包）。
-   */
-  function lookupUsageCatalogPrice(model, capabilities = GENERATED_CAPABILITIES) {
-    return officialPriceFor(model, capabilities)
-  }
-
-  /** DeepSeek 官方人民币价（元 / 百万 token：[输入, 缓存读取, 输出]），高峰时段按 on。经别家提供商、带中转站标记的 DeepSeek 模型也按这两条（正则）。其余模型查官方价目表。 */
-  const DEFAULT_USAGE_PRICES = [
-    { pattern: 'deepseek-v4-pro', cur: 'CNY', peak: true, off: [4.5, .15, 13.5], on: [9, .3, 27] },
-    { pattern: 'deepseek.*flash', cur: 'CNY', peak: true, off: [1, .02, 4], on: [2, .04, 8] },
-  ]
-
-  /** 默认高峰时段配置（北京时间工作日 9–12、14–18 时；法定节假日与 extraHolidays 全天闲时）。 */
-  const DEFAULT_USAGE_PEAK = {
-    timeZone: 'Asia/Shanghai',
-    weekdays: [1, 2, 3, 4, 5],
-    hours: [[9, 12], [14, 18]],
-    extraHolidays: [],
-  }
-
-  /** 创建分天、分小时的时区转换器。@param {string} timeZone IANA 时区。@returns {function(number): object} 日历字段。 */
-  function usageCalendar(timeZone) {
-    const formatter = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
-    const cache = new Map()
-    return time => {
-      const minute = Math.floor(time / 60000)
-      if (cache.has(minute)) return cache.get(minute)
-      const parts = Object.fromEntries(formatter.formatToParts(time).map(p => [p.type, p.value]))
-      const day = `${parts.year}-${parts.month}-${parts.day}`
-      const result = { day, month: day.slice(0, 7), hour: Number(parts.hour), wd: (new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7, hm: `${parts.hour}:${parts.minute}` }
-      cache.set(minute, result)
-      return result
-    }
-  }
-
-  /** 某个时刻是不是高峰时段的判断；法定节假日（内置表加 extraHolidays）全天闲时，缺合法时间戳时返回 false。 */
-  function createPeakChecker(peak = DEFAULT_USAGE_PEAK) {
-    const rule = peak ?? DEFAULT_USAGE_PEAK
-    const at = usageCalendar(rule.timeZone ?? DEFAULT_USAGE_PEAK.timeZone)
-    const holidays = holidaySet(rule.extraHolidays ?? [])
-    const weekdays = Array.isArray(rule.weekdays) ? rule.weekdays : DEFAULT_USAGE_PEAK.weekdays
-    const hours = Array.isArray(rule.hours) ? rule.hours : DEFAULT_USAGE_PEAK.hours
-    return time => {
-      if (typeof time !== 'number' || !Number.isFinite(time)) return false
-      const b = at(time)
-      return weekdays.includes((b.wd + 1) % 7) && !holidays.has(b.day) && hours.some(([from, to]) => b.hour >= from && b.hour < to)
-    }
-  }
-
-  /**
-   * 统一选价顺序：先配置的 prices（带编译好的 re，按顺序首次命中），再按 capabilityKeys 查统一能力数据的原厂价；都没有时 undefined。
-   * @param {string | null | undefined} model 模型 ID。
-   * @param {ReadonlyArray<object>} table 配置的 prices，带编译好的 re。
-   * @param {object} [capabilities] 能力与价格数据集，默认 GENERATED_CAPABILITIES。
-   * @param {number} [time] 请求发生的毫秒时间，用于按原始模型 ID 读取已持久化的每日单价。
-   * @returns {{ cur: 'CNY' | 'USD', off: number[], on?: number[], peak?: boolean, tiers?: Array<[number, number[]]>, from?: string, source?: string, freeUntil?: string } | undefined}
-   */
-  function resolveUsagePrice(model, table, capabilities = GENERATED_CAPABILITIES, time) {
-    return resolveUsagePriceRecord(model, table, capabilities, time)?.price
-  }
-
-  /** 用户价格、默认规则、已保存的原厂价与当前原厂价按同一顺序选用。规则始终使用当前配置。 */
-  function resolveUsagePriceRecord(model, table, capabilities = GENERATED_CAPABILITIES, time, peakRule = DEFAULT_USAGE_PEAK, explicitPrices = true) {
-    if (!model) return undefined
-    const configured = table.find(item => item.re.test(model))
-    if (configured) return { price: { ...configured, from: explicitPrices ? 'config' : 'default' }, peakRule }
-    const fallback = DEFAULT_USAGE_PRICES.find(item => new RegExp(item.pattern).test(model))
-    if (fallback) return { price: { ...fallback, from: 'default' }, peakRule }
-    const key = usagePriceKey(model, time)
-    const saved = key === undefined ? undefined : capabilities?.usagePrices?.[key]
-    const official = saved ?? lookupUsageCatalogPrice(model, capabilities)
-    if (official === undefined) return undefined
-    const { rates, ...metadata } = official
-    return { price: { ...metadata, off: rates }, peakRule }
-  }
-
-  /** 一次请求用的那一档：输入（含缓存读取和写入）超过档位起点时整次按那一档，取起点最大的一档。 */
-  function apiCostTierRates(tiers, base, prompt) {
-    if (!Array.isArray(tiers) || tiers.length === 0) return base
-    let chosen = base
-    for (const [size, rates] of tiers) {
-      if (prompt > size) chosen = rates
-    }
-    return chosen
-  }
-
-  function apiCostNonNeg(value) {
-    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
-  }
-
-  function apiCostEmptyTokens() {
-    return { input: 0, rd: 0, wr: 0, out: 0, total: 0 }
-  }
-
-  /** 按提供商、按模型累计的计数：全部行数、主请求数和 token。 */
-  function apiCostCounts() {
-    return { requests: 0, mainRequests: 0, tokens: apiCostEmptyTokens() }
-  }
-
-  function apiCostCountsAdd(counts, isMain, input, rd, wr, out) {
-    counts.requests++
-    if (isMain) counts.mainRequests++
-    apiCostAddTokens(counts.tokens, input, rd, wr, out)
-  }
-
-  /** 没有提供商 ID 的行归到 provider 为 null 的那一组，排在最后。 */
-  const apiCostProviderOf = row => (typeof row.p === 'string' && row.p !== '' ? row.p : null)
-  function apiCostByRequestsDesc(a, b) {
-    return b.mainRequests - a.mainRequests || b.requests - a.requests || (a.model ?? '').localeCompare(b.model ?? '')
-  }
-
-  function apiCostAddTokens(target, input, rd, wr, out) {
-    target.input += input
-    target.rd += rd
-    target.wr += wr
-    target.out += out
-    target.total += input + rd + wr + out
-  }
-
-  /**
-   * 列出一段时间内一组用量行的等价 API 费用（纯函数，不改原数组，分币种合计、不换汇）。
-   * 选价顺序与用量页 priceFor 相同：当前配置、默认规则、每日锁定或能力表原厂价。
-   *
-   * @param {ReadonlyArray<{ m?: string | null, input?: number, rd?: number, wr?: number, out?: number, prompt?: number, t?: number, p?: string | null }>} rows 用量行（字段与 usage-digest.js 一致；缺省的 token 字段按 0，缺省的 prompt 按 input + rd + wr）。
-   * @param {{ capabilities?: object, config?: { prices?: ReadonlyArray<object>, peak?: object }, prices?: ReadonlyArray<object>, peak?: object, from?: number, to?: number, providers?: ReadonlyArray<string> }} [options]
-   *   - `capabilities`：能力与原厂价格数据集（可传 `/api/dsh-workbench.model-capabilities` 返回的实时/缓存数据，省略时用随包 `GENERATED_CAPABILITIES`）。
-   *   - `config`：可选的用量配置对象（`parseUsageConfig` / `readUsageConfig` 返回值）；提供时默认取其中的 `prices` 与 `peak`。
-   *   - `prices`：可选的正则价目表覆盖（优先于 `config.prices`，省略时默认 `DEFAULT_USAGE_PRICES`，即 DeepSeek 官方人民币峰/闲价；显式传 `[]` 时使用默认规则与原厂价）。
-   *   - `peak`：可选的高峰时段规则覆盖（优先于 `config.peak`，省略时默认 `DEFAULT_USAGE_PEAK` + 中国法定节假日表）。
-   *   - `from` / `to`：可选毫秒时间戳闭区间 `[from, to]`；提供任一端时，跳过缺少合法时间戳 `t` 的行。
-   *   - `providers`：可选提供商 ID 列表；提供时仅计入 `row.p` 在该列表内的行。
-   * 行的 `kind` 是 `main`（或没写）时算一次「模型请求」；重试尝试（attempt）和压缩（compaction）的行只进 Token 和费用。
-   * @returns {{
-   *   totals: Record<string, number>,
-   *   models: Array<{ model: string, requests: number, mainRequests: number, tokens: Tokens, cur: 'USD' | 'CNY', cost: number, costIn: number, costRd: number, costOut: number, from: string, source?: string, freeUntil?: string }>,
-   *   unpriced: Array<{ model: string | null, requests: number, mainRequests: number, tokens: Tokens }>,
-   *   unpricedModels: string[],
-   *   freePeriodModels: Array<{ model: string, freeUntil: string, cur: 'USD' | 'CNY', cost: number, source?: string }>,
-   *   providers: Array<{
-   *     provider: string | null,
-   *     requests: number,
-   *     mainRequests: number,
-   *     tokens: Tokens,
-   *     totals: Record<string, number>,
-   *     models: Array<{ model: string, requests: number, mainRequests: number, tokens: Tokens, cur: 'USD' | 'CNY', cost: number, from: string, source?: string, freeUntil?: string }>,
-   *     unpriced: Array<{ model: string | null, requests: number, mainRequests: number, tokens: Tokens }>,
-   *   }>,
-   *   requests: number,
-   *   mainRequests: number,
-   *   pricedRequests: number,
-   *   unpricedRequests: number,
-   * }} 分币种等价 API 费用合计、按模型明细、未计价模型清单、免费期提示和按提供商的分组（按模型请求数从多到少，展开的模型一样）。
-   * `Tokens` 是 `{ input, rd, wr, out, total }`。合计行的模型请求数和 Token 是全部行的和，含未计价的和没有模型名的行。
-   * `providers` 里各家的 `totals` 加起来等于顶层的 `totals`。
-   */
-  function equivalentApiCost(rows, options = {}) {
-    const dataset = options?.capabilities ?? GENERATED_CAPABILITIES
-    const rawPrices = options?.prices ?? options?.config?.prices ?? DEFAULT_USAGE_PRICES
-    const table = (Array.isArray(rawPrices) ? rawPrices : []).map(p => (p.re instanceof RegExp ? p : { ...p, re: new RegExp(p.pattern) }))
-    const hasFrom = typeof options?.from === 'number' && Number.isFinite(options.from)
-    const hasTo = typeof options?.to === 'number' && Number.isFinite(options.to)
-    const providerSet = Array.isArray(options?.providers) ? new Set(options.providers) : null
-
-    const priceCache = new Map()
-    let checkPeak
-    const totalsMap = new Map()
-    const pricedByModel = new Map()
-    const unpricedByModel = new Map()
-    const byProvider = new Map()
-    let requests = 0
-    let mainRequests = 0
-    let pricedRequests = 0
-    let unpricedRequests = 0
-
-    for (const row of Array.isArray(rows) ? rows : []) {
-      if (!row || typeof row !== 'object') continue
-      if (hasFrom || hasTo) {
-        if (typeof row.t !== 'number' || !Number.isFinite(row.t)) continue
-        if (hasFrom && row.t < options.from) continue
-        if (hasTo && row.t > options.to) continue
-      }
-      if (providerSet !== null && !providerSet.has(row.p)) continue
-
-      const isMain = row.kind == null || row.kind === 'main'
-      requests++
-      if (isMain) mainRequests++
-      const input = apiCostNonNeg(row.input)
-      const rd = apiCostNonNeg(row.rd)
-      const wr = apiCostNonNeg(row.wr)
-      const out = apiCostNonNeg(row.out)
-      const prompt = typeof row.prompt === 'number' && Number.isFinite(row.prompt) && row.prompt >= 0
-        ? row.prompt
-        : input + rd + wr
-      const model = typeof row.m === 'string' ? row.m : ''
-      const provider = apiCostProviderOf(row)
-      let group = byProvider.get(provider)
-      if (!group) {
-        group = { provider, ...apiCostCounts(), totals: {}, models: new Map(), unpriced: new Map() }
-        byProvider.set(provider, group)
-      }
-      apiCostCountsAdd(group, isMain, input, rd, wr, out)
-
-      const cacheKey = `${model}\u0000${capabilityPriceDay(row.t) ?? ''}`
-      if (!priceCache.has(cacheKey)) priceCache.set(cacheKey, resolveUsagePriceRecord(model, table, dataset, row.t,
-        options?.peak ?? options?.config?.peak ?? DEFAULT_USAGE_PEAK,
-        options?.explicitPrices ?? (options?.config?.[Symbol.for('dsh-workbench.usage.explicitPrices')] === true || Object.hasOwn(options, 'prices'))))
-      const record = priceCache.get(cacheKey)
-      const price = record?.price
-
-      if (price === undefined) {
-        unpricedRequests++
-        for (const [bucket, key] of [[unpricedByModel, model], [group.unpriced, model]]) {
-          let entry = bucket.get(key)
-          if (!entry) {
-            entry = { model: model || null, ...apiCostCounts() }
-            bucket.set(key, entry)
-          }
-          apiCostCountsAdd(entry, isMain, input, rd, wr, out)
-        }
-        continue
-      }
-
-      pricedRequests++
-      // 一次统计共用一套峰谷规则，不分时段的价格无需查询日历。
-      if (price.peak) checkPeak ??= createPeakChecker(record.peakRule)
-      const base = price.peak && checkPeak(row.t) ? price.on : price.off
-      const rates = apiCostTierRates(price.tiers, base, prompt)
-      const costIn = (input * rates[0] + wr * (rates[3] ?? rates[0])) / 1e6
-      const costRd = (rd * rates[1]) / 1e6
-      const costOut = (out * rates[2]) / 1e6
-      const cost = costIn + costRd + costOut
-
-      totalsMap.set(price.cur, (totalsMap.get(price.cur) ?? 0) + cost)
-      group.totals[price.cur] = (group.totals[price.cur] ?? 0) + cost
-      const modelCurrency = `${model}\u0000${price.cur}`
-      let entry = pricedByModel.get(modelCurrency)
-      if (!entry) {
-        entry = {
-          model,
-          ...apiCostCounts(),
-          cur: price.cur,
-          cost: 0,
-          costIn: 0,
-          costRd: 0,
-          costOut: 0,
-          from: price.from,
-          ...(price.source ? { source: price.source } : {}),
-          ...(price.freeUntil ? { freeUntil: price.freeUntil } : {}),
-        }
-        pricedByModel.set(modelCurrency, entry)
-      }
-      apiCostCountsAdd(entry, isMain, input, rd, wr, out)
-      entry.costIn += costIn
-      entry.costRd += costRd
-      entry.costOut += costOut
-      entry.cost += cost
-      let own = group.models.get(modelCurrency)
-      if (!own) {
-        own = {
-          model,
-          ...apiCostCounts(),
-          cur: price.cur,
-          cost: 0,
-          from: price.from,
-          ...(price.source ? { source: price.source } : {}),
-          ...(price.freeUntil ? { freeUntil: price.freeUntil } : {}),
-        }
-        group.models.set(modelCurrency, own)
-      }
-      apiCostCountsAdd(own, isMain, input, rd, wr, out)
-      own.cost += cost
-    }
-
-    const totals = Object.fromEntries([...totalsMap.entries()].sort(([a], [b]) => a.localeCompare(b)))
-    const models = [...pricedByModel.values()].sort((a, b) => b.cost - a.cost || b.tokens.total - a.tokens.total || a.model.localeCompare(b.model))
-    const unpriced = [...unpricedByModel.values()].sort((a, b) => b.tokens.total - a.tokens.total || (a.model ?? '').localeCompare(b.model ?? ''))
-    const providers = [...byProvider.values()]
-      .map(group => ({
-        provider: group.provider,
-        requests: group.requests,
-        mainRequests: group.mainRequests,
-        tokens: group.tokens,
-        totals: Object.fromEntries(Object.entries(group.totals).sort(([a], [b]) => a.localeCompare(b))),
-        models: [...group.models.values()].sort(apiCostByRequestsDesc),
-        unpriced: [...group.unpriced.values()].sort(apiCostByRequestsDesc),
-      }))
-      .sort((a, b) => b.mainRequests - a.mainRequests || b.requests - a.requests || Number(a.provider === null) - Number(b.provider === null) || (a.provider ?? '').localeCompare(b.provider ?? ''))
-    const unpricedModels = [...unpricedByModel.keys()].filter(Boolean).sort()
-    const freePeriodModels = models
-      .filter(item => item.freeUntil !== undefined)
-      .map(item => ({
-        model: item.model,
-        freeUntil: item.freeUntil,
-        cur: item.cur,
-        cost: item.cost,
-        ...(item.source ? { source: item.source } : {}),
-      }))
-      .sort((a, b) => a.model.localeCompare(b.model))
-
-    return {
-      totals,
-      models,
-      unpriced,
-      unpricedModels,
-      freePeriodModels,
-      providers,
-      requests,
-      mainRequests,
-      pricedRequests,
-      unpricedRequests,
-    }
-  }
-
   // ---- lib/usage-money.js ----
   /**
-   * 分币种的金额：`{ CNY: 数, USD: 数 }`，没有的币种不出现。用量页的金额一律是所用价格自己币种的数，不折算（feat#338 补充）；
+   * 分币种的金额：`{ CNY: 数, USD: 数 }`，没有的币种不出现。用量页的金额一律是所用价格自己币种的数，不折算；
    * 有可用汇率时，统计里另算一份人民币的。宿主和网页共用，都是纯函数。
    */
 
@@ -2997,11 +4128,6 @@ window.__ModuleLoader__.load({
     const money = {}, correction = {}
     for (const item of list) for (const [cur, amount] of Object.entries(item ?? {})) moneyAdd(money, cur, amount, correction)
     return money
-  }
-
-  /** 有没有一个币种不是 0。@param {Record<string, number> | null | undefined} money 合计。@returns {boolean} */
-  function moneyHas(money) {
-    return Object.values(money ?? {}).some(amount => amount !== 0)
   }
 
   /**
@@ -3104,7 +4230,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 一个金额合计怎么写（feat#338 补充）：用量页的金额都是各币种自己的数。没有汇率时分币种写（usageMoneyList）；
+   * 一个金额合计怎么写：用量页的金额都是各币种自己的数。没有汇率时分币种写（usageMoneyList）；
    * 概览有有效汇率时折成人民币，里面有美元的带「≈」（参考汇率是约数），只有人民币的就是人民币的数。
    * @param {Record<string, number> | null | undefined} money 币种 → 金额。
    * @param {number | null | undefined} rate 1 美元换多少人民币；没有时 null。
@@ -3175,7 +4301,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 监控下面那句「最大来源」（feat#338 补充）：没有汇率时每个有额外费用的币种一句，各按自己币种的占比和最大的原因；
+   * 监控下面那句「最大来源」：没有汇率时每个有额外费用的币种一句，各按自己币种的占比和最大的原因；
    * 有汇率时折成人民币说一句。心跳唤醒是「距上次请求超过 1 小时」里的一部分，所以它和其余原因比，不和包含它的那一项比；
    * 比其余原因都大时说心跳唤醒，否则说这个币种里最大的那个原因。
    * @param {{missXMoney: Record<string, number>, T: {money: Record<string, number>}, missBy: Array<{why: string, money: Record<string, number>}>, wakeInfo: {n: number, extraMoney: Record<string, number>}}} data 接口的总览。
@@ -3198,15 +4324,13 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 等价的 API 费用表的行：每家提供商一行，带它下面要说明的两件事——没有官方价格的模型（有多少次模型请求没计入）、
-   * 还在免费期的模型（免费期已经过了的不写）。未计价的非主请求保留在分项中。
-   * @param {object | undefined} apiCost 接口总览的 `apiCost`（`equivalentApiCost` 的结果）。
+   * 每家提供商一行。未计价的请求单列，免费期只显示尚未过期的模型。
+   * @param {object | undefined} apiCost 接口总览的 `apiCost`。
    * @param {string} today 接口给的今天（YYYY-MM-DD）。
-   * @returns {Array<{provider: string | null, requests: number, tokens: number, totals: Record<string, number>, models: object[], unpriced: object[], notes: Array<object>}>} 顺序同接口。
+   * @returns {Array<{provider: string | null, requests: number, tokens: number, totals: Record<string, number>, models: object[], unpriced: object[], free: object[]}>} 顺序同接口。
    */
   function usageApiCostGroups(apiCost, today) {
     return (apiCost?.providers ?? []).map(group => {
-      const unpriced = group.unpriced.filter(item => item.mainRequests > 0)
       const free = group.models.filter(item => item.freeUntil !== undefined && item.freeUntil >= today)
       return {
         provider: group.provider,
@@ -3217,10 +4341,7 @@ window.__ModuleLoader__.load({
         unpricedRequests: group.unpriced.reduce((n, item) => n + (item.requests ?? item.mainRequests ?? 0), 0),
         models: group.models,
         unpriced: group.unpriced,
-        notes: [
-          ...(unpriced.length > 0 ? [{ kind: 'unpriced', models: unpriced.map(item => item.model), n: unpriced.reduce((sum, item) => sum + item.mainRequests, 0) }] : []),
-          ...free.map(item => ({ kind: 'free', model: item.model, until: item.freeUntil })),
-        ],
+        free,
       }
     })
   }
@@ -3264,20 +4385,6 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 「没有当天价格记录」的日子写成一句话要用的字段：一天写那天，多天写起止和天数；起止跨年时两端带年份。
-   * @param {string[]} dates `YYYY-MM-DD`，不要求有序。
-   * @returns {{key: 'one', day: string} | {key: 'many', from: string, to: string, n: number} | null} 没有缺的日子时是 null。
-   */
-  function usagePriceGap(dates) {
-    if (dates.length === 0) return null
-    const sorted = [...dates].sort()
-    const first = sorted[0], last = sorted.at(-1)
-    if (sorted.length === 1) return { key: 'one', day: usageMonthDay(first) }
-    const sameYear = first.slice(0, 4) === last.slice(0, 4)
-    return { key: 'many', from: sameYear ? usageMonthDay(first) : first, to: sameYear ? usageMonthDay(last) : last, n: sorted.length }
-  }
-
-  /**
    * p 值的显示，照统计惯例省掉小数点前的 0。
    * @param {number | null | undefined} p p 值。
    * @returns {string} 例如 p < .001、p = .053；没有值时是空串。
@@ -3299,7 +4406,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 提供方的显示名：概览的 `providerNames`（宿主按模型设置页同一个来源查好的，feat#338 补充）；查不到的原样写 ID。
+   * 提供方的显示名：概览的 `providerNames`（宿主按模型设置页同一个来源查好的）；查不到的原样写 ID。
    * @param {string} id 接口里的提供方 id。
    * @param {string} [fallback] id 缺失时使用的本地化名称。
    * @param {Record<string, string>} [names] 概览的 `providerNames`。
@@ -3524,15 +4631,19 @@ window.__ModuleLoader__.load({
 
   /**
    * 侧边栏卡片现在要不要读一次。卡片没有定时器，只在事件发生时问这个函数：挂载、窗口回到前台、有会话结束、展开。
-   * 窗口不在前台时不读，事情记下来，等回到前台再读。
-   * @param {{readAt: number | null, dirty: boolean, focused: boolean, now: number}} state 上次读到的时间、之后有没有会话结束、窗口在不在前台、现在。
+   * 第一次直接读。之后窗口不在前台时只记下变化，自动重试按上次尝试时间限频，首读失败后主动展开可立即重试。
+   * @param {{readAt: number | null, attemptedAt?: number | null, snapshot?: object, dirty: boolean, focused: boolean, manual?: boolean, now: number}} state 上次读到和尝试的时间、概览、待更新状态、前台状态、是否主动展开和当前时间。
    * @returns {boolean} 要不要读。
    */
-  function usageCardShouldRead({ readAt, dirty, focused, now, snapshot }) {
-    if (readAt === null) return true
+  function usageCardShouldRead({ readAt, attemptedAt = readAt, dirty, focused, manual, now, snapshot }) {
+    if (attemptedAt === null) return true
     if (!focused) return false
-    if (snapshot?.todayStart != null ? !usageSameDay(snapshot, now) : usageLocalDay(readAt) !== usageLocalDay(now)) return true
-    return dirty && now - readAt >= USAGE_CARD_MIN_GAP_MS
+    if (readAt === null) return manual === true || now - attemptedAt >= USAGE_CARD_MIN_GAP_MS
+    if (attemptedAt <= readAt) {
+      if (snapshot?.period?.until != null && now >= snapshot.period.until) return true
+      if (snapshot?.todayStart != null ? !usageSameDay(snapshot, now) : usageLocalDay(readAt) !== usageLocalDay(now)) return true
+    }
+    return dirty && now - Math.max(readAt, attemptedAt) >= USAGE_CARD_MIN_GAP_MS
   }
 
   /** 概览的日界由宿主按统计时区提供，跨夏令时时一天不一定是 24 小时。 */
@@ -3578,7 +4689,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 卡片上的额度：每家一行，写 5 小时和本周两个窗口（feat#289）。
+   * 卡片上的额度：每家一行，写 5 小时和本周两个窗口。
    * 两个窗口都没有（只有本月）的那一家不上卡片，本月只在用量主页显示。
    * @param {Array<{id: string, name: string, windows: Array<{key: string, percent?: number, resetsAt?: string}>}>} plans usageBalanceBlock 的 plans。
    * @returns {Array<{id: string, name: string, h5?: {percent: number, resetsAt?: string}, week?: {percent: number, resetsAt?: string}}>} 每家一行；没有的窗口不给。
@@ -3595,17 +4706,6 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 本机时区今天零点。
-   * @param {number} now 毫秒时间。
-   * @returns {number} 零点的毫秒时间。
-   */
-  function usageLocalMidnight(now) {
-    const at = new Date(now)
-    at.setHours(0, 0, 0, 0)
-    return at.getTime()
-  }
-
-  /**
    * 按 Esc 时卡片做什么。对话框和菜单优先；焦点在输入框里时 Esc 归输入框，除非鼠标正停在卡片上。
    * @param {{open: boolean, pageActive: boolean, hovering: boolean, typing: boolean, blocked: boolean}} state 卡片展开没有、用量主页开着没有、鼠标在不在卡片上、焦点在不在输入框里、有没有对话框或菜单。
    * @returns {'collapse' | 'close-page' | null} 收起卡片、回到会话，或者不管。
@@ -3619,7 +4719,6 @@ window.__ModuleLoader__.load({
 
   const USAGE_RMB_KEY = 'dsh-workbench.usage.rmb'
   let usageRmbRecord = null
-  const usageRmbListeners = new Set()
 
   /** 本机日历日 `YYYY-MM-DD`。@param {number} at 毫秒时间。@returns {string} 日期。 */
   function usageLocalDay(at) {
@@ -3654,7 +4753,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 记下（或清掉）汇率记录，并通知订阅的组件。
+   * 记下或清掉本机的汇率记录。
    * @param {{rate: number, date: string, day: string, fetchedAt?: string} | null} record 记录；null 是清掉。
    * @returns {void}
    */
@@ -3666,13 +4765,6 @@ window.__ModuleLoader__.load({
     } catch {
       // 存储被禁用时这次会话里照样能用，只是下次不记得。
     }
-    for (const listener of usageRmbListeners) listener()
-  }
-
-  /** 订阅汇率记录的变化。@param {() => void} listener 回调。@returns {() => void} 退订。 */
-  function usageRmbSubscribe(listener) {
-    usageRmbListeners.add(listener)
-    return () => { usageRmbListeners.delete(listener) }
   }
 
   usageRmbLoad()
@@ -3681,7 +4773,6 @@ window.__ModuleLoader__.load({
   /**
    * 用量页的图：范围、格子、柱子和图下面的数字。都是纯函数，不碰 DOM，界面在 usage.js。
    * 时间从左往右。图和统计使用同一指标，连续天数来自全部历史。
-   * 方案在 docs/plans/2026-11-07-用量页热力图.md。
    */
 
   const USAGE_CHART_DAY_MS = 86400000
@@ -3947,7 +5038,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 范围里的日期，升序。合计保留零 Token 的请求，活跃日再按指标过滤。
+   * 范围里的日期，升序。活跃日按当前指标过滤。
    * @param {object} data 用量接口的回答。
    * @param {'30' | '365' | 'all'} range 范围。
    * @returns {string[]} 日期。
@@ -3959,16 +5050,6 @@ window.__ModuleLoader__.load({
 
   function usageRangeDays(data, range, metric = 'tokens', rate) {
     return usageRecordedDays(data, range).filter(day => usageUseValue(data.year[day], metric, rate) > 0)
-  }
-
-  /**
-   * 范围的合计，只算最右边这一段。
-   * @param {object} data 用量接口的回答。
-   * @param {'30' | '365' | 'all'} range 范围。
-   * @returns {{tokens: number, money: Record<string, number>, n: number}} 合计。
-   */
-  function usageRangeTotals(data, range) {
-    return usageSumUse(usageRecordedDays(data, range).map(day => data.year[day]))
   }
 
   /**
@@ -4404,7 +5485,6 @@ window.__ModuleLoader__.load({
     "usage.details.today": "今日 {value} Token · 截至同一小时结束的累计基线中位数 {median} Token · {days} 天基线",
     'usage.heat.keyboard': '方向键移动；Home、End 跳到第一格、最后一格；Enter 或空格选中，再按一次或按 Esc 取消选中。',
 
-    'usage.panel': '用量主页',
     'usage.card.today': '今日用量',
     'usage.card.open': '打开用量主页',
     'usage.card.expand': '固定用量卡片',
@@ -4446,7 +5526,7 @@ window.__ModuleLoader__.load({
     'usage.hero.singleUnit': 'Token',
     'usage.hero.total': '{day} 起累计 · 估算费用 {cost}',
     'usage.hero.range': '{title} · 估算费用 {cost}',
-    // feat#338 补充：按概览返回的汇率换算，无汇率时分币种展示。
+    // 按概览返回的汇率换算，无汇率时分币种展示。
     'usage.cur.USD': '美元',
     'usage.cur.CNY': '人民币',
     'usage.flow.read': '缓存读取',
@@ -4689,7 +5769,6 @@ window.__ModuleLoader__.load({
     "usage.details.today": "Today {value} tokens · Median through the end of the same hour {median} tokens · {days} baseline days",
     'usage.heat.keyboard': 'Use arrow keys to move, Home and End for the first and last cell, Enter or Space to select, and Enter or Esc again to clear.',
 
-    'usage.panel': 'Usage',
     'usage.card.today': 'Today',
     'usage.card.open': 'Open usage',
     'usage.card.expand': 'Pin the usage card',
@@ -5136,7 +6215,7 @@ window.__ModuleLoader__.load({
   .dwb-us-mr{display:grid;grid-column:1/-1;grid-template-columns:subgrid;gap:0 8px;align-items:center;min-height:23px;border-top:.5px solid var(--dwb-us-b1);font-size:12px;line-height:18px;color:var(--dwb-us-t3)}
   .dwb-us-mr .ml{overflow-wrap:anywhere;color:var(--dwb-us-t3)}
   .dwb-us-mr .bars{width:100%;height:18px;display:block}
-  /* 监控里金额那一项没有汇率时每个币种一条并排的柱子，左边一个币种符号（feat#338 补充）。 */
+  /* 监控里金额那一项没有汇率时每个币种一条并排的柱子，左边一个币种符号。 */
   .dwb-us-ms{display:flex;align-items:center;gap:4px;min-width:0}
   .dwb-us-ms .bars{flex:1 1 auto;min-width:0}
   .dwb-us-mc{font-style:normal;font-size:10px;line-height:1;color:var(--dwb-us-t3);font-variant-numeric:tabular-nums;flex:none}
@@ -5195,7 +6274,7 @@ window.__ModuleLoader__.load({
   .dwb-us-pd{grid-column:1/-1;font-size:12px;line-height:18px;color:var(--dwb-us-t3)}
   .dwb-us-pd code{color:var(--dwb-us-t2)}
 
-  /* feat#338 补充：这一块不留大块空白——左栏上下放两块，右栏一块占两行，表整行。 */
+  /* 这一块不留大块空白——左栏上下放两块，右栏一块占两行，表整行。 */
   .dwb-us-pan{display:grid;gap:2px;align-content:start}
   .dwb-us-pan h6{margin:0 0 3px;font-size:13px;line-height:20px;font-weight:500;color:var(--dwb-us-t1)}
   .dwb-us-pan h6 span{font-weight:400;font-size:12px;color:var(--dwb-us-cap);margin-left:8px}
@@ -5212,7 +6291,7 @@ window.__ModuleLoader__.load({
   .dwb-us-gt{display:block;height:6px;border-radius:var(--dsw-radius-xs);background:var(--dsw-alias-bg-layer-2);overflow:hidden}
   .dwb-us-gt i{display:block;height:100%}
 
-  /* 等价的 API 费用（feat#338）：占第四个面板的位置，整行宽。每一行都是同一套四列网格（提供商或模型、模型请求、Token、按官方 API 价），
+  /* 等价的 API 费用：占第四个面板的位置，整行宽。每一行都是同一套四列网格（提供商或模型、模型请求、Token、按官方 API 价），
      外层每家一行和展开的模型一行上下对齐；数字右对齐、等宽。行线照上面的表格（--dwb-us-b1、--dwb-us-b2），表头和合计行的底色照 DSH 统计页。 */
 
   .dwb-us-scroll{overflow-x:auto;max-width:100%;overscroll-behavior-x:contain;scrollbar-width:thin}
@@ -5296,7 +6375,7 @@ window.__ModuleLoader__.load({
   const USAGE_RANGE_KEY = 'dsh-workbench.usage.range'
   const USAGE_DETAILS_KEY = 'dsh-workbench.usage.details'
   /**
-   * 图的指标：token、估算费用、模型请求。金额各是各币种的数（feat#338 补充），所以估算费用没有汇率时每个有的币种一项（`c:USD`，名字写币种），
+   * 图的指标：token、估算费用、模型请求。金额各是各币种的数，所以估算费用没有汇率时每个有的币种一项（`c:USD`，名字写币种），
    * 有汇率时合成一项（`c`，页面按汇率折）。
    * @param {Record<string, number>} money 累计的金额（各币种）。
    * @param {number | null | undefined} [rate] 汇率。
@@ -5920,9 +6999,10 @@ window.__ModuleLoader__.load({
   /**
    * 读左栏「余额与额度」的数据。这一行关着时不发请求。
    * @param {boolean} refresh 是否绕过宿主的缓存（点刷新时）。
+   * @param {() => boolean} [needsSpend] 主页还在等这次查询时才读本机估算。卡片不显示差额。
    * @returns {Promise<object | null>} 未启用或没有配置时返回 null，接口失败单独标记。
    */
-  async function usageFetchBalance(refresh, withSpend = true) {
+  async function usageFetchBalance(refresh, needsSpend) {
     if (!usageStore.has('quota')) return null
     let quota
     try {
@@ -5931,7 +7011,7 @@ window.__ModuleLoader__.load({
       return { failed: true }
     }
     let local = null
-    if (withSpend && quota.spend != null) {
+    if (quota.spend != null && needsSpend?.()) {
       try {
         local = await usageFetchJson(`${USAGE_COST_PATH}?providers=deepseek-official&since=${quota.spend.since}`)
       } catch {
@@ -5939,6 +7019,37 @@ window.__ModuleLoader__.load({
       }
     }
     return usageBalanceBlock(quota, local)
+  }
+
+  /** 额度行或提供商配置变化时先作废旧查询，窗口隐藏期间只记下待查状态。 */
+  function watchUsageQuota(clear, read) {
+    const store = usageStore
+    let enabled = store.has('quota')
+    const resume = () => {
+      document.removeEventListener('visibilitychange', resume)
+      if (!enabled || store !== usageStore) return
+      if (document.visibilityState === 'hidden') document.addEventListener('visibilitychange', resume)
+      else read()
+    }
+    const reset = () => {
+      clear()
+      resume()
+    }
+    const offQuota = store.subscribe(() => {
+      const next = store.has('quota')
+      if (next === enabled) return
+      enabled = next
+      reset()
+    })
+    const offProviders = usageCtx.remote?.$on?.('settings/document-updated', ns => {
+      if (enabled && ns === 'llm-pi-ai') reset()
+    })
+    resume()
+    return () => {
+      offQuota()
+      offProviders?.()
+      document.removeEventListener('visibilitychange', resume)
+    }
   }
 
   /** 接口整体失败只算一次，无法推断本次失败的套餐数。 */
@@ -6093,7 +7204,7 @@ window.__ModuleLoader__.load({
     ]
     const flowTotal = summary.tokens
     const share = part => usagePercent(flowTotal === 0 ? null : part.v / flowTotal)
-    // 金额各币种自己的数（feat#338 补充）；有汇率时折成人民币，标题里写明汇率和参考汇率的日子。
+    // 金额各币种自己的数；有汇率时折成人民币，标题里写明汇率和参考汇率的日子。
     const missing = summary.priceMissing ?? []
     const cost = Object.keys(summary.money).length ? usageMoneyText(summary.money, rate) : missing.length ? t('usage.details.noPrice') : '—'
     const unpriced = missing.length > 0 ? t('usage.hero.unpriced', { n: missing.length }) : ''
@@ -6231,7 +7342,7 @@ window.__ModuleLoader__.load({
 
   function UsageLever({ data, rate }) {
     const t = usageT
-    // 金额各币种自己的数（feat#338 补充）：没有汇率时每个币种一句，有汇率时折成人民币一句。
+    // 金额各币种自己的数：没有汇率时每个币种一句，有汇率时折成人民币一句。
     const levers = usageMissLevers(data, rate)
     if (levers.length === 0) return null
     const approx = rate != null && data.missXMoney?.USD > 0 ? '≈ ' : ''
@@ -6372,7 +7483,7 @@ window.__ModuleLoader__.load({
     const t = usageT
     const wake = data.wakeInfo
     return h('div', { className: 'dwb-us-pan dwb-us-pg-miss' },
-      // 金额各币种自己的数（feat#338 补充）；有汇率时折成人民币。
+      // 金额各币种自己的数；有汇率时折成人民币。
       h('h6', null, t('usage.miss.title'), ' ', h('b', null, usageMoneyText(data.missXMoney, rate))),
       data.missBy.map((row, index) => h('div', { className: `dwb-us-rw${index === 0 ? ' lead' : ''}`, key: row.why },
         h('span', { className: 'dwb-us-tr' }, t(`usage.miss.${row.why}`)),
@@ -6460,7 +7571,6 @@ window.__ModuleLoader__.load({
       groups.map((group) => {
         const key = group.provider ?? ''
         const name = usageProviderName(group.provider, t('usage.models.unknown'), usageProviderNames(data.providerNames))
-        const free = group.notes.filter(note => note.kind === 'free')
         return h('div', { className: 'dwb-us-pc', key },
           h('div', { className: 'dwb-us-kv dwb-us-pc-h' },
             h('span', { className: 'dwb-us-tr' }, name),
@@ -6468,7 +7578,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dwb-us-cap' }, h(UsageDotted, { text: t('usage.pcost.volume', { requests: usageCount(group.requests), tokens: usageTokens(group.tokens) }) })),
           group.models.map(item => modelRow(`${item.model}-${item.cur}`, item, money(item.cost, item.cur))),
           group.unpriced.map(item => modelRow(`u-${JSON.stringify(item.model)}`, item, t('usage.details.noPrice'))),
-          free.map(note => h('div', { className: 'dwb-us-cap', key: note.model }, t('usage.apiCost.free', { model: note.model, until: usageMonthDay(note.until) }))))
+          group.free.map(note => h('div', { className: 'dwb-us-cap', key: note.model }, t('usage.apiCost.free', { model: note.model, until: usageMonthDay(note.freeUntil) }))))
       }))
   }
 
@@ -6594,9 +7704,9 @@ window.__ModuleLoader__.load({
     const value = (row, key) => key.split('.').reduce((v, k) => v?.[k], row)
     const query = search.trim().toLocaleLowerCase()
     const rows = list.filter(row => `${nameOf(row)} ${row.name ?? ''} ${row.ws ?? ''} ${row.preset ?? ''}`.toLocaleLowerCase().includes(query))
-    // 金额各币种自己的数（feat#338 补充）：没有汇率时不同币种的数没法比大小，这一列不能排；有汇率时按人民币排。
+    // 金额各币种自己的数：没有汇率时不同币种的数没法比大小，这一列不能排；有汇率时按人民币排。
     const sortable = key => key !== 'money' || rate != null
-    // 正按费用排着时汇率没了（表开着的时候过了日子再刷新）：这一列不能排了，排序就停下、清掉，不按只剩人民币的数悄悄排（feat#338 复核要改的一处）；和图那边指标不在了回到 token 一样，汇率回来也不自己回来。
+    // 正按费用排着时汇率没了（表开着的时候过了日子再刷新）：这一列不能排了，排序就停下、清掉，不按只剩人民币的数悄悄排；和图那边指标不在了回到 token 一样，汇率回来也不自己回来。
     const activeSort = sortable(sort) ? sort : null
     useEffect(() => { if (sort !== null && activeSort === null) setSort(null) }, [sort, activeSort])
     const sortValue = (row, key) => (key === 'money' ? (Object.keys(row.money ?? {}).length ? moneyToCny(row.money, rate) : null) : value(row, key))
@@ -6667,7 +7777,6 @@ window.__ModuleLoader__.load({
   function UsagePage() {
     const t = usageT
     const [scope, setScope] = useState('all')
-    const currentScope = useRef('all')
     const [view, setView] = useState('overview')
     const [range, setRange] = useState(usageStoredRange)
     // 全页只用人民币：每次读概览都带 rmb=1，宿主自动查询并缓存汇率，无可用记录时分币种显示。
@@ -6685,7 +7794,6 @@ window.__ModuleLoader__.load({
     }, [view])
     const load = useCallback(async (target) => {
       const mine = ++ticket.current
-      currentScope.current = target
       setScope(target)
       setLoading(true)
       setFailedScope(null)
@@ -6710,7 +7818,6 @@ window.__ModuleLoader__.load({
           setLoading(false)
           setFailedScope(target)
           const previous = shown.current?.scope ?? target
-          currentScope.current = previous
           setScope(previous)
         }
       }
@@ -6718,8 +7825,9 @@ window.__ModuleLoader__.load({
     const balanceTicket = useRef(0)
     const loadBalance = useCallback(async (fresh) => {
       const mine = ++balanceTicket.current
-      const block = await usageFetchBalance(fresh)
-      if (alive.current && mine === balanceTicket.current) setBalance(previous => usageNextBalance(previous, block))
+      const current = () => alive.current && mine === balanceTicket.current
+      const block = await usageFetchBalance(fresh, current)
+      if (current()) setBalance(previous => usageNextBalance(previous, block))
     }, [])
     useEffect(() => {
       alive.current = true
@@ -6727,11 +7835,13 @@ window.__ModuleLoader__.load({
         void fetch('api/dsh-workbench.model-capabilities/open', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
       }
       void load('all')
-      void loadBalance(false)
-      return () => { alive.current = false }
+      const off = watchUsageQuota(() => {
+        balanceTicket.current++
+        setBalance(null)
+      }, () => { void loadBalance(false) })
+      return () => { alive.current = false; off() }
     }, [load, loadBalance])
     const choose = (next) => {
-      currentScope.current = next
       setScope(next)
       if (!Object.hasOwn(byScope, next) || !usageSameDay(byScope[next], Date.now())) {
         setByScope(current => Object.fromEntries(Object.entries(current).filter(([key]) => key !== next)))
@@ -6850,7 +7960,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 展开后那几行的文字和数字。每行只写一个短的值、不换行；细节放进 tip，悬停时显示，也进卡片的无障碍名称（feat#289）。
+   * 展开后那几行的文字和数字。每行只写一个短的值、不换行；细节放进 tip，悬停时显示，也进卡片的无障碍名称。
    * @param {{today: object | null, extra: {block: object | null} | null, period: {peak: boolean, until: number | null} | undefined, queried: string | undefined}} facts 卡片的数据。
    * @returns {Array<{key: string, label: string, value?: string, parts?: Array<{text: string, tone?: string}>, tone?: string, gap?: boolean, tip?: string}>} 每行一个对象；parts 是额度的两个百分比，各自带颜色。
    */
@@ -6892,7 +8002,7 @@ window.__ModuleLoader__.load({
       if (block.balances.length && (official?.pricedRequests || official?.unpricedRequests)) {
         add({ key: 'official', label: t('usage.card.official'), value: usageChargeText(t, official, rate) })
       }
-      if (block.balances.length > 0 && period !== undefined && period.until !== null) {
+      if (block.balances.length > 0 && period?.until > Date.now()) {
         const time = usageResetTime(new Date(period.until).toISOString())
         add({ key: 'peak', label: t(period.peak ? 'usage.card.peak' : 'usage.card.offPeak', { time }) })
       }
@@ -6935,7 +8045,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 卡片展开后的一行。有 tip 时用 DSH 的 ui.Tooltip 悬停显示（feat#289）：细节只用提示，不用卡片，也没有可点的东西。
+   * 卡片展开后的一行。有 tip 时用 DSH 的 ui.Tooltip 悬停显示：细节只用提示，不用卡片，也没有可点的东西。
    * @param {{row: {label: string, value?: string, parts?: Array<{text: string, tone?: string}>, tone?: string, gap?: boolean, tip?: string}}} props usageCardRows 的一行。
    * @returns {object} 这一行。
    */
@@ -6969,22 +8079,23 @@ window.__ModuleLoader__.load({
     const subscribePanel = useCallback(listener => usageCtx.layout.panelInfo.subscribe(listener), [])
     const active = React.useSyncExternalStore(subscribePanel, () => usageCtx.layout.panelInfo.getSnapshot().activePanelId === USAGE_PANEL_ID)
     const open = pinned || (hover && !quiet)
-    const sync = useRef({ readAt: null, extraAt: null, extraRevision: 0, revision: 0, dirty: false, busy: false, open, hover: false, alive: false })
+    const sync = useRef({ readAt: null, attemptedAt: null, extraAt: null, extraRevision: 0, revision: 0, dirty: false, busy: false, open, hover: false, alive: false })
     sync.current.open = open
     const readExtra = useCallback(async (force) => {
       const state = sync.current
+      if (!usageStore.has('quota') || document.visibilityState === 'hidden') return
       const now = Date.now()
       if (!force && state.extraAt !== null && now - state.extraAt < USAGE_CARD_MIN_GAP_MS) return
       state.extraAt = now
       const revision = ++state.extraRevision
-      // 卡片不显示余额差额，跳过 usage.cost(since=quota.spend.since) 请求。
-      const block = await usageFetchBalance(false, false)
+      const block = await usageFetchBalance(false)
       if (state.alive && revision === state.extraRevision) setExtra(previous => ({ block: usageNextBalance(previous?.block, block) }))
     }, [])
     const read = useCallback(async () => {
       const state = sync.current
       if (state.busy) return
       const revision = ++state.revision
+      state.attemptedAt = Date.now()
       state.busy = true
       if (state.open && state.alive) void readExtra(true)
       state.dirty = false
@@ -7001,10 +8112,10 @@ window.__ModuleLoader__.load({
       }
       if (state.revision === revision) state.busy = false
     }, [readExtra])
-    const consider = useCallback(() => {
+    const consider = useCallback((manual) => {
       const state = sync.current
       const focused = document.visibilityState === 'visible' && document.hasFocus()
-      if (usageCardShouldRead({ readAt: state.readAt, snapshot: state.snapshot, dirty: state.dirty, focused, now: Date.now() })) void read()
+      if (usageCardShouldRead({ ...state, focused, manual: manual === true, now: Date.now() })) void read()
     }, [read])
     const collapse = useCallback(() => {
       usageCardSavePinned(false)
@@ -7012,8 +8123,14 @@ window.__ModuleLoader__.load({
       setQuiet(sync.current.hover)
     }, [])
     useEffect(() => {
-      if (!wide) return undefined
       const state = sync.current
+      if (!wide) {
+        // 图标栏不订阅会话和提供商，恢复宽栏时按间隔补读。
+        state.dirty = true
+        state.extraAt = null
+        setExtra(null)
+        return
+      }
       state.alive = true
       const status = usageCtx.uiSession.sessionStatus
       let before = status.getSnapshot()
@@ -7047,6 +8164,7 @@ window.__ModuleLoader__.load({
         if (data === null) {
           // 分组里改变了折算方式，不能把这个分组的数字当作全量数据。
           state.readAt = null
+          state.snapshot = null
           state.dirty = true
           setOverview(null)
           if (document.visibilityState === 'visible' && document.hasFocus()) void read()
@@ -7059,8 +8177,11 @@ window.__ModuleLoader__.load({
         if (state.open) void readExtra(true)
       }
       consider()
-      // read 已并行读取余额，未触发概览时才单独补读。
-      if (state.open && !state.busy) void readExtra(false)
+      const offQuota = watchUsageQuota(() => {
+        state.extraRevision++
+        state.extraAt = null
+        setExtra(null)
+      }, () => { if (state.open) void readExtra(false) })
       return () => {
         state.alive = false
         state.extraRevision++
@@ -7068,6 +8189,7 @@ window.__ModuleLoader__.load({
         state.busy = false
         usageCardSink = null
         offStatus()
+        offQuota()
         window.removeEventListener('focus', consider)
         document.removeEventListener('visibilitychange', consider)
         document.removeEventListener('keydown', onKey)
@@ -7086,8 +8208,8 @@ window.__ModuleLoader__.load({
         }, h(ui.IconDataOutlineRegular, null)))
     }
     const reveal = () => {
+      consider(true)
       void readExtra(false)
-      consider()
     }
     const toggle = () => {
       if (pinned) {
@@ -7156,13 +8278,13 @@ window.__ModuleLoader__.load({
     disposers.push(ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
       name: 'sidebar.footer.action',
       id: USAGE_CARD_ID,
-      locale: 'dsh-usage-desk',
+      locale: PACKAGE_NAME,
     }, UsageCard)), '@miint-sunny/dsh-workbench/usage: sidebar card'))
     disposers.push(ctx.effect(() => ctx.slots.inject('main', function* () {
       yield ctx.slots.register({
         name: 'main',
         key: USAGE_PANEL_ID,
-        locale: 'dsh-usage-desk',
+        locale: PACKAGE_NAME,
         children: { [USAGE_PALETTE_SLOT]: { kind: 'list', scope: 'root' } },
       }, UsagePage)
       yield ctx.slots.register({
@@ -7179,1611 +8301,7 @@ window.__ModuleLoader__.load({
     }
   }
 
-  // ---- src/client/controls.js ----
-  /** 设置页同款下拉菜单，选择后恢复触发按钮焦点。触发按钮的读屏名称是设置名加当前选的值。 */
-  function WorkbenchSelect({ label, value, options, onChange, disabled = false }) {
-    const [open, setOpen] = useState(false)
-    const id = React.useId()
-    const valueId = `${id}-value`
-    return h(
-      'div',
-      { className: 'dwb-select-field' },
-      h('span', { id }, label),
-      h(ui.Menu, {
-        open: open && !disabled,
-        onClose: () => setOpen(false),
-        items: options,
-        selectedId: value,
-        onSelect: (next) => {
-          onChange(next)
-          setOpen(false)
-        },
-        portal: true,
-        autoFocus: true,
-        minWidthFromAnchor: true,
-        anchor: h(
-          'button',
-          {
-            type: 'button',
-            className: 'dwb-select-trigger',
-            'aria-labelledby': `${id} ${valueId}`,
-            'aria-haspopup': 'menu',
-            'aria-expanded': open && !disabled,
-            disabled,
-            onClick: () => setOpen((current) => !current),
-          },
-          h('span', { id: valueId }, options.find((option) => option.id === value)?.label ?? value),
-          h(ui.IconChevronDownOutlineRegular, { size: 16 }),
-        ),
-      }),
-    )
-  }
-
-  /** 复用对话日期模板；记录列表保留月日，时间与对话一样使用 24 小时制。 */
-  function workbenchClock(time, t, now = Date.now()) {
-    const date = new Date(time)
-    const params = { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() }
-    const day = t(
-      date.getFullYear() === new Date(now).getFullYear() ? 'clock.md' : 'clock.ymd',
-      params,
-    )
-    const clock = [date.getHours(), date.getMinutes()]
-      .map((value) => String(value).padStart(2, '0'))
-      .join(':')
-    return `${day} ${clock}`
-  }
-
-  /** 使用官方折叠行；Escape 收起当前区块并把焦点放回标题。 */
-  function WorkbenchDisclosure({ title, children, ...props }) {
-    const [open, setOpen] = useState(false)
-    const root = useRef(null)
-    return h(
-      'div',
-      {
-        ref: root,
-        onKeyDown: (event) => {
-          if (event.key !== 'Escape' || !open) return
-          event.stopPropagation()
-          setOpen(false)
-          root.current?.querySelector('[data-disclosure-row]')?.focus()
-        },
-      },
-      h(
-        ui.DisclosureRow,
-        {
-          ...props,
-          title,
-          icon: h(ui.IconChevronRightOutlineRegular, { size: 14 }),
-          open,
-          expandable: true,
-          expandOnRowClick: true,
-          onToggle: () => setOpen((current) => !current),
-        },
-        children,
-      ),
-    )
-  }
-
-  /**
-   * 工具行折叠时标题后面的部分，照 DSH 自己的工具行（rc.3 的 ToolRow、TeamCommandRow）：先一个读屏不念的
-   * 分隔点，再接摘要，摘要过长时省略号截断。摘要为空时整段不出，标题后面也不留分隔点。
-   * @param {unknown} summary 摘要：文字或元素。
-   * @param {{error?: boolean, suffix?: unknown}} [options] error 为真时摘要用出错的颜色；suffix 是摘要后面
-   *   不参与截断的元素（例如「打开」按钮）。
-   * @returns {unknown} 交给 ui.DisclosureRow 的 collapsedContent；摘要为空时是 undefined。
-   */
-  function toolRowSummary(summary, { error = false, suffix } = {}) {
-    if (summary === undefined || summary === null || summary === '') return undefined
-    return h(Fragment, null,
-      h('span', { className: 'dwb-row-sep', 'data-shimmer-decoration': true, 'aria-hidden': true }),
-      h('span', { className: 'dwb-row-summary', 'data-error': error ? '' : undefined }, summary),
-      suffix === undefined ? null : h('span', { className: 'dwb-row-suffix' }, suffix))
-  }
-
-  // ---- src/client/context-copy.js ----
-  /** 上下文页和压缩设置的 locale；数据响应只含代码与数值。 */
-  const CONTEXT_ZH = {
-    'context.title': '上下文',
-    'context.guide': '查看当前会话的上下文构成、最近请求和压缩记录',
-    'context.refresh': '刷新',
-    'context.loading': '正在读取会话记录…',
-    'context.error': '无法读取上下文，请重试。',
-    'context.retry': '重试',
-    'context.empty': '还没有模型请求',
-    'context.used': '已用',
-    'context.res': '工具结果',
-    'context.reas': '推理',
-    'context.msg': '对话消息',
-    'context.comp': '压缩摘要',
-    'context.sub': '子智能体回报',
-    'context.other': '其他上下文注入',
-    'context.mcp': 'MCP 工具定义',
-    'context.builtin': '内置工具定义',
-    'context.sys': '系统提示词',
-    'context.mem': '记忆文件',
-    'context.skill': '技能',
-    'context.rt': '运行时上下文',
-    'context.since': '上次请求之后',
-    'context.gap': '估算差额',
-    'context.reserve': '输出预留',
-    'context.headroom': '压缩余量',
-    'context.free': '可用空间',
-    'context.idle': '空闲自动压缩',
-    'context.time': '空闲时长',
-    'context.off': '已关闭',
-    'context.rec': '推荐',
-    'context.minutes': '{n} 分钟',
-    'context.hours': '{n} 小时',
-    'context.warm': '缓存未过期',
-    'context.cold': '缓存已过期，约 {c}',
-    'context.lifeRange': '缓存约 {a} 分钟内有效，{b} 分钟后基本过期',
-    'context.lifeWarm': '缓存约 {a} 分钟内有效',
-    'context.lifeAtLeast': '间隔 {a} 分钟时缓存仍有效',
-    'context.lifeUnknown': '长间隔样本不足。',
-    'context.lifeNote.hours-days': '官方文档注明为数小时到数天。',
-    'context.lifeHead': '本机 {n} 次请求：按请求间隔统计的缓存命中',
-    'context.lifeBin': '{a}–{b} 分钟',
-    'context.lifeBinUnder': '{b} 分钟内',
-    'context.lifeBinOver': '{a} 分钟以上',
-    'context.scopeLine': '仅对当前会话生效；新会话使用设置中的默认值。',
-    'context.restoreDefault': '恢复默认',
-    'context.capArmed': '蓝色部分可压缩 {r}，压缩后约 {a}。{at} 压缩，费用约 {c}。',
-    'context.capArmedPlain': '蓝色部分可压缩 {r}，压缩后约 {a}。{at} 压缩。',
-    'context.capArmedExpired': '{at} 压缩。缓存已过期，费用约 {c}。',
-    'context.capArmedCold': '{at} 压缩。缓存已过期，费用约 {c}，为缓存有效时的 {x} 倍。',
-    'context.capBelow': '未达到 {t}，不压缩。',
-    'context.capOff': '空闲自动压缩已关闭。',
-    'context.capDone': '上下文压缩完成（{at}）：{b} → {a}。',
-    'context.capRunning': '运行中，不压缩。',
-    'context.capApproval': '等待审批，不压缩。',
-    'context.capAnswer': '等待回答，不压缩。',
-    'context.capPlan': '计划待审，不压缩。',
-    'context.capJob': '后台任务或子智能体运行中，不计为空闲；下一轮结束后重新判断。',
-    'context.capFailed': '上下文压缩失败（{why}，{at}）。不自动重试，下一轮结束后重新判断。',
-    'context.whyRate': '429',
-    'context.whyTimeout': '超过 2 分钟',
-    'context.whyError': '错误',
-    'context.capStale': '空闲已超过设定时长，缓存可能已过期，本次不压缩。',
-    'context.capSmall': '可压缩部分仅 {r}，本次不压缩。',
-    'context.capExcluded': '此预设未启用空闲自动压缩。',
-    'context.capSub': '子智能体不自动压缩。',
-    'context.capQueued': '已排队，前面的会话压缩完成后开始。',
-    'context.capCancelled': '本次压缩已取消，下一轮结束后重新判断。',
-    'context.capCooldown': '遇到限流，已暂停压缩；下一轮结束后重新判断。',
-    'context.capTurnFailed': '上一轮未正常结束，不压缩；下一轮结束后重新判断。',
-    'context.capInactive': '打开此会话后开始计时。',
-    'context.capNoWindow': '此模型未提供上下文窗口大小，不显示百分比和官方默认压缩线。',
-    'context.capDivergent': '同一请求的估算偏差较大，分类和节省量未校准。',
-    'context.capMedia': '{n} 项内容无法可靠估算，未按字符数计价。',
-    'context.capBaseline': '本次输入显著高于前 {days} 天的中位数 {median}（z = {z}）。',
-    'context.compacting': '正在压缩…',
-    'context.cancel': '取消',
-    'context.resNote': '占已用 {p}，最大 3 条共 {t}',
-    'context.toolsNote': '{n} 个未调用，{t}',
-    'context.toolCount': '{n} 个工具',
-    'context.calls': '调用 {n} 次',
-    'context.never': '未调用',
-    'context.shown': '显示 {n} / {t} 项',
-    'context.catalog': '技能目录 {n} 项',
-    'context.loaded': '已加载的技能',
-    'context.recent': '最近请求',
-    'context.recentNote': '最近 {n} 个请求 · 共 {t} 个',
-    'context.records': '压缩记录',
-    'context.kind.idle': '空闲',
-    'context.kind.auto': '自动',
-    'context.kind.manual': '手动',
-    'context.recordFailed': '失败',
-    'context.updated': '{at} 更新，本轮结束时刷新',
-    'context.runningFoot': '运行中，本轮结束时刷新',
-    'compaction.title': '压缩',
-    'compaction.loading': '正在读取设置…',
-    'compaction.loadError': '无法读取压缩设置，请重试。',
-    'compaction.saveError': '保存失败，请重试。',
-    'compaction.corrupt': '设置文件已损坏，当前显示默认值；下次保存时旧文件将重命名为 compaction.json.bad。',
-    'compaction.prompt': '压缩提示词',
-    'compaction.promptNote': '仅对标准模式、代码模式、全开模式生效；单次补充说明使用 /compact <说明>。',
-    'compaction.promptOfficial': '官方原文',
-    'compaction.promptSeven': '保留七项',
-    'compaction.promptSevenHint': '目标、计划、上一步、文件、决策、坑、下一步',
-    'compaction.promptCustom': '自定义',
-    'compaction.promptRestore': '恢复默认文字',
-    'compaction.save': '保存',
-    'compaction.saved': '已保存',
-    'compaction.customEmpty': '自定义提示词不能为空。',
-    'compaction.defaults': '新会话的默认',
-    'compaction.defaultsNote': '在上下文页修改的空闲自动压缩设置仅对该会话生效。',
-  }
-  const CONTEXT_EN = {
-    'context.title': 'Context',
-    'context.guide': "Inspect the current session's context composition, recent requests and compaction history",
-    'context.refresh': 'Refresh',
-    'context.loading': 'Reading session history…',
-    'context.error': 'Could not read context. Try again.',
-    'context.retry': 'Retry',
-    'context.empty': 'No model requests yet',
-    'context.used': 'used',
-    'context.res': 'Tool results',
-    'context.reas': 'Reasoning',
-    'context.msg': 'Messages',
-    'context.comp': 'Compaction summary',
-    'context.sub': 'Subagent reports',
-    'context.other': 'Other context injection',
-    'context.mcp': 'MCP tool definitions',
-    'context.builtin': 'Built-in tool definitions',
-    'context.sys': 'System prompt',
-    'context.mem': 'Memory files',
-    'context.skill': 'Skills',
-    'context.rt': 'Runtime context',
-    'context.since': 'Since last request',
-    'context.gap': 'Estimate gap',
-    'context.reserve': 'Output reserve',
-    'context.headroom': 'Compaction headroom',
-    'context.free': 'Free space',
-    'context.idle': 'Auto-compact when idle',
-    'context.time': 'Idle time',
-    'context.off': 'Off',
-    'context.rec': 'Recommended',
-    'context.minutes': '{n} min',
-    'context.hours': '{n} hours',
-    'context.warm': 'Cache still warm',
-    'context.cold': 'Cache expired, about {c}',
-    'context.lifeRange': 'Cache valid for about {a} min, mostly expired after {b} min',
-    'context.lifeWarm': 'Cache valid for about {a} min',
-    'context.lifeAtLeast': 'Cache still valid after a {a}-min gap',
-    'context.lifeUnknown': 'Not enough long-gap samples.',
-    'context.lifeNote.hours-days': ' Provider docs state hours to days.',
-    'context.lifeHead': '{n} requests on this computer: cache hits by request gap',
-    'context.lifeBin': '{a}–{b} min',
-    'context.lifeBinUnder': 'Under {b} min',
-    'context.lifeBinOver': 'Over {a} min',
-    'context.scopeLine': 'Applies to this session only. New sessions use the default in Settings.',
-    'context.restoreDefault': 'Reset to default',
-    'context.capArmed': '{r} in blue can be compacted, about {a} after. Compacts at {at}, costing about {c}.',
-    'context.capArmedPlain': '{r} in blue can be compacted, about {a} after. Compacts at {at}.',
-    'context.capArmedExpired': 'Compacts at {at}. The cache expired. Estimated cost {c}.',
-    'context.capArmedCold': 'Compacts at {at}. Cache expired: about {c}, {x} times the cost with a valid cache.',
-    'context.capBelow': 'Below {t}; no compaction.',
-    'context.capOff': 'Auto-compact when idle is off.',
-    'context.capDone': 'Context compacted ({at}): {b} to {a}.',
-    'context.capRunning': 'Running; no compaction.',
-    'context.capApproval': 'Waiting for approval; no compaction.',
-    'context.capAnswer': 'Waiting for answer; no compaction.',
-    'context.capPlan': 'Plan awaiting review; no compaction.',
-    'context.capJob': 'A background job or subagent is running, so the session is not idle. Rechecked after the next turn.',
-    'context.capFailed': 'Compaction failed ({why}, {at}). Not retried; rechecked after the next turn.',
-    'context.whyRate': '429',
-    'context.whyTimeout': 'over 2 min',
-    'context.whyError': 'error',
-    'context.capStale': 'Idle past the set time; the cache may have expired, so no compaction this time.',
-    'context.capSmall': 'Only {r} can be compacted; no compaction this time.',
-    'context.capExcluded': 'Auto-compact when idle is not enabled for this preset.',
-    'context.capSub': 'Subagents are not auto-compacted.',
-    'context.capQueued': 'Queued; starts after earlier sessions finish compacting.',
-    'context.capCancelled': 'This compaction was canceled. Rechecked after the next turn.',
-    'context.capCooldown': 'Rate limited; compaction is paused. Rechecked after the next turn.',
-    'context.capTurnFailed': 'The last turn did not end normally; no compaction. Rechecked after the next turn.',
-    'context.capInactive': 'Timing starts when this session is opened.',
-    'context.capNoWindow': 'This model does not provide a context window size, so percentages and the official default line are hidden.',
-    'context.capDivergent': 'The estimate differs widely from the same request; categories and savings are not calibrated.',
-    'context.capMedia': '{n} items cannot be reliably estimated and were not priced by character count.',
-    'context.capBaseline': 'This input is far above the {days}-day median of {median} (z = {z}).',
-    'context.compacting': 'Compacting context…',
-    'context.cancel': 'Cancel',
-    'context.resNote': '{p} of used, largest 3 total {t}',
-    'context.toolsNote': '{n} never called, {t}',
-    'context.toolCount': '{n} tools',
-    'context.calls': 'Called {n} times',
-    'context.never': 'Never called',
-    'context.shown': 'Showing {n} of {t}',
-    'context.catalog': 'Skill catalog, {n} entries',
-    'context.loaded': 'Loaded skills',
-    'context.recent': 'Recent requests',
-    'context.recentNote': 'Last {n} of {t} requests',
-    'context.records': 'Compaction history',
-    'context.kind.idle': 'Idle',
-    'context.kind.auto': 'Auto',
-    'context.kind.manual': 'Manual',
-    'context.recordFailed': 'Failed',
-    'context.updated': 'Updated {at}, refreshes when this turn ends',
-    'context.runningFoot': 'Running, refreshes when this turn ends',
-    'compaction.title': 'Compaction',
-    'compaction.loading': 'Reading settings…',
-    'compaction.loadError': 'Could not read compaction settings. Try again.',
-    'compaction.saveError': 'Could not save. Try again.',
-    'compaction.corrupt': 'The settings file is damaged; defaults are shown. The next save renames the old file to compaction.json.bad.',
-    'compaction.prompt': 'Compaction prompt',
-    'compaction.promptNote': 'Applies only to the standard, coding and full presets. For a one-off addition, use /compact <text>.',
-    'compaction.promptOfficial': 'Official',
-    'compaction.promptSeven': 'Keep seven items',
-    'compaction.promptSevenHint': 'Goal, plan, last step, files, decisions, pitfalls, next steps',
-    'compaction.promptCustom': 'Custom',
-    'compaction.promptRestore': 'Reset to default text',
-    'compaction.save': 'Save',
-    'compaction.saved': 'Saved',
-    'compaction.customEmpty': 'The custom prompt cannot be empty.',
-    'compaction.defaults': 'Defaults for new sessions',
-    'compaction.defaultsNote': "Auto-compact settings changed on a session's Context page apply only to that session.",
-  }
-
-  // ---- src/client/context-model.js ----
-  /** 闲时压缩阈值的通用档位，独立于模型是否提供输出上限。 */
-  function idleThresholds({ min, step, max }) {
-    const tiers = []
-    for (let tier = min; tier <= max; tier += step) tiers.push(tier)
-    return tiers
-  }
-
-  // ---- src/client/context.js ----
-  /** 紧凑的上下文页：用量、按会话的压缩下拉、构成表；/context 与原生 guide 共享入口，兼容 better-sidebar。 */
-  const CONTEXT_INJECT = ['sidebarRight', 'resources', 'commandUi', 'uiSession']
-  const CONTEXT_TAB = 'dsh-workbench-context',
-    CONTEXT_PROTOCOL = 'wbcontext',
-    CONTEXT_PREFIX = 'dsh-resource://wbcontext/'
-  const CONTEXT_STYLE = `
-  .dwb-ctx {
-    --ctx-line: var(--dsw-alias-border-l2);
-    --ctx-muted: var(--dsw-alias-label-tertiary);
-    --ctx-second: var(--dsw-alias-label-secondary);
-    --ctx-res: var(--dsw-alias-bg-layer-2);
-    --ctx-track: var(--dsw-alias-interactive-bg-hover);
-    height: 100%;
-    overflow: auto;
-    color: var(--dsw-alias-label-primary);
-    font-size: 13px;
-    line-height: 1.5;
-    font-variant-numeric: tabular-nums;
-    padding: 12px 14px;
-    box-sizing: border-box;
-  }
-  .dwb-ctx * {
-    box-sizing: border-box;
-    min-width: 0;
-  }
-  .dwb-ctx > * {
-    max-width: 560px;
-  }
-  .dwb-ctx p,
-  .dwb-ctx h3 {
-    margin: 0;
-  }
-  .dwb-ctx-use {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-    color: var(--ctx-second);
-  }
-  .dwb-ctx-use b {
-    color: var(--dsw-alias-label-primary);
-    font-weight: 500;
-    font-size: 14px;
-  }
-  .dwb-ctx-use > span:last-child {
-    color: var(--ctx-muted);
-    white-space: nowrap;
-  }
-  .dwb-ctx-meter {
-    position: relative;
-    height: 5px;
-    border-radius: var(--dsw-radius-xs);
-    background: var(--ctx-track);
-    margin: 8px 0;
-    overflow: hidden;
-  }
-  .dwb-ctx-fill {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    gap: 1px;
-  }
-  .dwb-ctx-meter i {
-    display: block;
-    height: 100%;
-    min-width: 2px;
-  }
-  .dwb-ctx-meter .dwb-ctx-reserved {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    right: 0;
-    background: var(--ctx-res);
-  }
-  .dwb-ctx-meter .dwb-ctx-tick {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 1px;
-    background: var(--ctx-muted);
-    z-index: 1;
-  }
-  .dwb-ctx .is-blue {
-    background: var(--dsw-alias-chart-messages);
-  }
-  .dwb-ctx .is-g1 {
-    background: var(--dsw-alias-chart-tools);
-  }
-  .dwb-ctx .is-g2 {
-    background: var(--dsw-alias-chart-system);
-  }
-  .dwb-ctx .is-dim {
-    background: var(--ctx-res);
-    box-shadow: inset 0 0 0 1px var(--ctx-line);
-  }
-  .dwb-ctx .is-hollow {
-    box-shadow: inset 0 0 0 1px var(--ctx-muted);
-  }
-  .dwb-ctx-pick {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    min-height: 30px;
-  }
-  .dwb-ctx-pick > span:first-child {
-    color: var(--ctx-second);
-  }
-  .dwb-ctx-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 24px;
-    padding: 0 4px 0 8px;
-    font: inherit;
-    border: 0;
-    border-radius: var(--dsw-radius-sm);
-    background: var(--dsw-alias-bg-module-platform);
-    color: var(--dsw-alias-label-primary);
-    white-space: nowrap;
-    cursor: pointer;
-  }
-  .dwb-ctx-value {
-    color: var(--ctx-second);
-    white-space: nowrap;
-  }
-  .dwb-ctx-trigger:focus-visible,
-  .dwb-ctx-row:focus-visible,
-  .dwb-ctx-link:focus-visible,
-  .dwb-ctx-icon:focus-visible,
-  .dwb-ctx-state button:focus-visible {
-    outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-    outline-offset: 2px;
-  }
-  .dwb-ctx-opt {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .dwb-ctx-opt.is-dimmed > span:first-child {
-    color: var(--dsw-alias-label-tertiary);
-  }
-  .dwb-ctx-opt small {
-    color: var(--dsw-alias-label-tertiary);
-    font-size: 12px;
-    line-height: 1.35;
-  }
-  .dwb-ctx-pill {
-    flex: none;
-    font-size: 12px;
-    line-height: 18px;
-    padding: 0 6px;
-    border: 0.5px solid var(--dsw-alias-border-l4);
-    border-radius: var(--dsw-radius-sm);
-    color: var(--dsw-alias-label-secondary);
-  }
-  .dwb-ctx-cap {
-    margin-top: 4px !important;
-    font-size: 12px;
-    color: var(--ctx-muted);
-    line-height: 1.5;
-  }
-  .dwb-ctx-cap.is-warn {
-    color: var(--dsw-alias-state-warn-primary);
-  }
-  .dwb-ctx-link {
-    min-height: 0;
-    height: auto;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--dsw-alias-link);
-    font: inherit;
-    cursor: pointer;
-  }
-  .dwb-ctx-table {
-    margin-top: 10px;
-  }
-  .dwb-ctx-row {
-    display: grid;
-    grid-template-columns: 14px minmax(0, 1fr) auto 46px;
-    column-gap: 6px;
-    align-items: center;
-    width: 100%;
-    min-height: 24px;
-    padding: 0;
-    border: 0;
-    border-radius: var(--dsw-radius-sm);
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    text-align: left;
-  }
-  button.dwb-ctx-row {
-    cursor: pointer;
-  }
-  button.dwb-ctx-row:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
-  .dwb-ctx-sw {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    display: block;
-  }
-  .dwb-ctx-name {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    overflow: hidden;
-    color: var(--ctx-second);
-  }
-  .dwb-ctx-name > span:first-child {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .dwb-ctx-chev {
-    flex: none;
-    color: var(--ctx-muted);
-    display: inline-flex;
-  }
-  [aria-expanded='true'] > .dwb-ctx-name .dwb-ctx-chev,
-  [aria-expanded='true'] > .dwb-ctx-chev {
-    transform: rotate(90deg);
-  }
-  .dwb-ctx-num {
-    text-align: right;
-    white-space: nowrap;
-  }
-  .dwb-ctx-per {
-    text-align: right;
-    color: var(--ctx-muted);
-    font-size: 12px;
-  }
-  .dwb-ctx-note {
-    margin: 0 0 2px 20px !important;
-    font-size: 12px;
-    line-height: 1.4;
-  }
-  .dwb-ctx-tail {
-    margin-top: 8px;
-  }
-  .dwb-ctx-tail .dwb-ctx-name {
-    color: var(--ctx-muted);
-  }
-  .dwb-ctx-tail .dwb-ctx-num {
-    color: var(--ctx-second);
-  }
-  .dwb-ctx-kids {
-    margin: 0 0 4px 20px;
-    display: grid;
-  }
-  .dwb-ctx-kid-head {
-    margin: 2px 0 !important;
-    font-size: 12px;
-    color: var(--ctx-muted);
-  }
-  .dwb-ctx-kid {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 20px;
-    font-size: 12px;
-    color: var(--ctx-second);
-  }
-  .dwb-ctx-kid > span:first-child {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .dwb-ctx-kid small {
-    color: var(--ctx-muted);
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  .dwb-ctx-kid .dwb-ctx-num {
-    margin-left: auto;
-    padding-right: 52px;
-  }
-  .dwb-ctx-life {
-    display: flex;
-    align-items: flex-start;
-    gap: 4px;
-    width: 100%;
-    min-height: 20px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--ctx-muted);
-    font: inherit;
-    font-size: 12px;
-    text-align: left;
-    cursor: pointer;
-  }
-  .dwb-ctx-life .dwb-ctx-chev {
-    margin-top: 3px;
-  }
-  .dwb-ctx-life + .dwb-ctx-kids .dwb-ctx-num {
-    padding-right: 0;
-  }
-  .dwb-ctx-group {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    min-height: 24px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--ctx-second);
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-  }
-  .dwb-ctx-group small {
-    margin-left: auto;
-    padding-right: 52px;
-    color: var(--ctx-muted);
-    font-size: 12px;
-  }
-  .dwb-ctx-spark {
-    display: flex;
-    align-items: flex-end;
-    gap: 1px;
-    height: 44px;
-    margin: 4px 52px 4px 0;
-  }
-  .dwb-ctx-spark i {
-    flex: 1;
-    min-width: 1px;
-    background: var(--dsw-alias-chart-messages);
-  }
-  .dwb-ctx-foot {
-    margin-top: 10px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    color: var(--ctx-muted);
-    font-size: 12px;
-    line-height: 1.5;
-  }
-  .dwb-ctx-foot p {
-    overflow-wrap: anywhere;
-  }
-  .dwb-ctx-icon {
-    flex: none;
-    width: 24px;
-    height: 24px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
-    border: 0;
-    border-radius: var(--dsw-radius-sm);
-    background: transparent;
-    color: var(--ctx-muted);
-    cursor: pointer;
-  }
-  .dwb-ctx-icon:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
-  .dwb-ctx-state {
-    padding: 18px 0 8px;
-    display: grid;
-    gap: 6px;
-    justify-items: start;
-    color: var(--ctx-muted);
-  }
-  .dwb-ctx-state h3 {
-    color: var(--dsw-alias-label-primary);
-    font-size: 13px;
-    font-weight: 500;
-  }
-  .dwb-cs {
-    padding: 16px;
-    height: 100%;
-    overflow: auto;
-    box-sizing: border-box;
-    color: var(--dsw-alias-label-primary);
-    font-size: 13px;
-    line-height: 1.5;
-  }
-  .dwb-cs-body {
-    display: grid;
-    gap: 24px;
-    max-width: 640px;
-  }
-  .dwb-cs-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 16px;
-  }
-  .dwb-cs h2,
-  .dwb-cs h3,
-  .dwb-cs p {
-    margin: 0;
-  }
-  .dwb-cs h2,
-  .dwb-cs h3 {
-    font-size: 14px;
-    font-weight: 500;
-  }
-  .dwb-cs section {
-    display: grid;
-    gap: 10px;
-  }
-  .dwb-cs-note {
-    color: var(--dsw-alias-label-secondary);
-    font-size: 12px;
-  }
-  .dwb-cs-notice {
-    color: var(--dsw-alias-state-warn-primary);
-    font-size: 12px;
-  }
-  .dwb-cs textarea {
-    width: 100%;
-    min-height: 240px;
-    resize: vertical;
-    font: inherit;
-    font-size: 12px;
-    line-height: 1.5;
-    color: var(--dsw-alias-label-primary);
-    background: var(--dsw-alias-bg-layer-1);
-    border: 0.5px solid var(--dsw-alias-border-l4);
-    border-radius: var(--dsw-radius-sm);
-    padding: 8px;
-    box-sizing: border-box;
-  }
-  .dwb-cs-actions {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-  .dwb-cs-actions span {
-    margin-left: auto;
-    color: var(--dsw-alias-label-secondary);
-    font-size: 12px;
-  }
-  `
-  const CONTEXT_BLUE = ['res', 'reas', 'msg', 'comp', 'sub', 'other'],
-    CONTEXT_TOOLS = ['mcp', 'builtin'],
-    CONTEXT_FIXED = ['sys', 'mem', 'skill', 'rt']
-  const contextTokens = (value) => {
-    if (value === null || value === undefined) return '—'
-    const n = Math.round(value)
-    const scaled = (c) => (c >= 100 ? String(Math.round(c)) : String(Math.round(c * 10) / 10))
-    if (Math.abs(n) < 1e3) return String(n)
-    if (Math.abs(n) < 1e6) return `${scaled(n / 1e3)}K`
-    return `${scaled(n / 1e6)}M`
-  }
-  const contextPercent = (value, window) => (window ? `${((value / window) * 100).toFixed(1)}%` : '')
-  function contextMoney(value, cur) {
-    const symbol = cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : undefined
-    if (symbol === undefined) return null
-    return value < 0.005 ? `<${symbol}0.01` : symbol + (value < 10 ? value.toFixed(2) : value.toFixed(1))
-  }
-  const contextHourMinute = (time) => {
-    const date = new Date(time)
-    return [date.getHours(), date.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':')
-  }
-  /** 缓存还在和过期时压一次的钱。摘要按 2000 token、新内容按 600 token 算。 */
-  const contextCompactCost = (used, prices) =>
-    prices && (prices.cur === 'USD' || prices.cur === 'CNY')
-      ? {
-          cur: prices.cur,
-          warm: (used * prices.hit + 600 * prices.miss + 2000 * prices.out) / 1e6,
-          cold: ((used + 600) * prices.miss + 2000 * prices.out) / 1e6,
-        }
-      : null
-  /** 只解析本功能的会话资源；guide 页由所在会话决定。 */
-  function contextAddressSession(address, fallback) {
-    if (!address?.startsWith(CONTEXT_PREFIX)) return fallback
-    try {
-      const id = decodeURIComponent(address.slice(CONTEXT_PREFIX.length))
-      return /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id) ? id : undefined
-    } catch {
-      return undefined
-    }
-  }
-  /** 右对齐的小下拉，官方 ui.Menu。不能改时只显示值，不画箭头。 */
-  function ContextSelect({ label, value, valueLabel, options, onChange, disabled = false }) {
-    const [open, setOpen] = useState(false)
-    const id = React.useId()
-    if (disabled) return h('div', { className: 'dwb-ctx-pick' }, h('span', null, label), h('span', { className: 'dwb-ctx-value' }, valueLabel))
-    return h(
-      'div',
-      { className: 'dwb-ctx-pick' },
-      h('span', { id }, label),
-      h(ui.Menu, {
-        open,
-        onClose: () => setOpen(false),
-        items: options,
-        selectedId: value,
-        onSelect: (next) => {
-          setOpen(false)
-          onChange(next)
-        },
-        portal: true,
-        autoFocus: true,
-        align: 'end',
-        anchor: h(
-          'button',
-          {
-            type: 'button',
-            className: 'dwb-ctx-trigger',
-            'aria-labelledby': id,
-            'aria-haspopup': 'menu',
-            'aria-expanded': open,
-            onClick: () => setOpen((current) => !current),
-          },
-          h('span', null, valueLabel),
-          h(ui.IconChevronDownOutlineRegular, { size: 14 }),
-        ),
-      }),
-    )
-  }
-  function contextOption(id, label, { hint, rec, dimmed, pc, t } = {}) {
-    return {
-      id,
-      label: h(
-        'span',
-        { className: `dwb-ctx-opt${dimmed ? ' is-dimmed' : ''}` },
-        h('span', null, label),
-        pc ? h('small', null, pc) : null,
-        rec ? h('span', { className: 'dwb-ctx-pill' }, t('context.rec')) : null,
-        hint ? h('small', null, hint) : null,
-      ),
-    }
-  }
-  /** 可以点开的一块。Esc 收起。 */
-  function ContextDisclosure({ button, children, startOpen = false }) {
-    const [open, setOpen] = useState(startOpen)
-    return h(
-      Fragment,
-      null,
-      button({
-        'aria-expanded': open,
-        onClick: () => setOpen((value) => !value),
-        onKeyDown: (event) => {
-          if (event.key === 'Escape' && open) {
-            event.stopPropagation()
-            setOpen(false)
-          }
-        },
-      }),
-      open ? children : null,
-    )
-  }
-  const contextChevron = () =>
-    h(
-      'span',
-      { className: 'dwb-ctx-chev', 'aria-hidden': true },
-      h(ui.IconChevronRightOutlineRegular, { size: 12 }),
-    )
-  function ContextRow({ swatch, label, value, window, note, kids }) {
-    const cells = (extra) => [
-      h('span', { className: `dwb-ctx-sw${swatch ? ` is-${swatch}` : ''}`, key: 's' }),
-      h(
-        'span',
-        { className: 'dwb-ctx-name', key: 'n' },
-        h('span', null, label),
-        extra ? contextChevron() : null,
-      ),
-      h('span', { className: 'dwb-ctx-num', key: 'v' }, contextTokens(value)),
-      h('span', { className: 'dwb-ctx-per', key: 'p' }, window ? contextPercent(value, window) : '—'),
-    ]
-    const noteLine = note ? h('p', { className: 'dwb-ctx-note' }, note) : null
-    if (!kids) return h(Fragment, null, h('div', { className: 'dwb-ctx-row' }, ...cells(false)), noteLine)
-    return h(
-      ContextDisclosure,
-      {
-        button: (props) =>
-          h(
-            Fragment,
-            null,
-            h('button', { type: 'button', className: 'dwb-ctx-row', ...props }, ...cells(true)),
-            noteLine,
-          ),
-      },
-      h('div', { className: 'dwb-ctx-kids' }, kids),
-    )
-  }
-  const contextKid = (label, value, small) =>
-    h(
-      'div',
-      { className: 'dwb-ctx-kid', key: label },
-      h('span', null, label),
-      small ? h('small', null, small) : null,
-      value === undefined ? null : h('span', { className: 'dwb-ctx-num' }, value),
-    )
-  function contextExpansion(key, data, t) {
-    const calls = (n) => (n === 0 ? t('context.never') : t('context.calls', { n }))
-    // 子行是原始估算，按这一行的比例换算，加起来才和这一行对得上。
-    const scaled = (n) => contextTokens(Math.round(n * data.display.ratio))
-    if (key === 'res' && data.results.rows.length)
-      return [
-        h('p', { className: 'dwb-ctx-kid-head', key: 'h' }, t('context.shown', { n: data.results.rows.length, t: data.results.total })),
-        ...data.results.rows.map((row) => h('div', { className: 'dwb-ctx-kid', key: row.seq }, h('span', null, row.tool ?? '—'), h('span', { className: 'dwb-ctx-num' }, scaled(row.tokens)))),
-      ]
-    if (key === 'mcp' && data.groups.mcp.length)
-      return data.groups.mcp.map((group) =>
-        h(
-          ContextDisclosure,
-          {
-            key: group.server,
-            button: (props) =>
-              h(
-                'button',
-                { type: 'button', className: 'dwb-ctx-group', ...props },
-                contextChevron(),
-                h('span', null, group.server),
-                h('small', null, `${t('context.toolCount', { n: group.tools })} · ${scaled(group.tokens)}`),
-              ),
-          },
-          h(
-            'div',
-            { className: 'dwb-ctx-kids' },
-            group.rows.map((row) => contextKid(row.name.split('__').slice(2).join('__') || row.name, scaled(row.tokens), calls(row.calls))),
-          ),
-        ),
-      )
-    if (key === 'builtin' && data.groups.builtin.length)
-      return data.groups.builtin.map((row) => contextKid(row.name, scaled(row.tokens), calls(row.calls)))
-    if (key === 'skill' && (data.groups.skills.catalog || data.groups.skills.loaded.length))
-      return [
-        h('p', { className: 'dwb-ctx-kid-head', key: 'h' }, t('context.catalog', { n: data.groups.skills.catalog })),
-        ...(data.groups.skills.loaded.length ? [h('p', { className: 'dwb-ctx-kid-head', key: 'l' }, t('context.loaded')), ...data.groups.skills.loaded.map((name) => contextKid(name))] : []),
-      ]
-    if (key === 'mem' && data.groups.memory.length)
-      return data.groups.memory.map((path) => contextKid(path.split(/[\\/]/).slice(-2).join('/')))
-    return null
-  }
-  function contextCaption({ comp, data, reducible, after, cost, status, t, onCancel }) {
-    const lines = []
-    const add = (text, warn, action) =>
-      lines.push(
-        h(
-          'p',
-          { className: `dwb-ctx-cap${warn ? ' is-warn' : ''}`, key: lines.length },
-          text,
-          action ? ' ' : null,
-          action ? h('button', { type: 'button', className: 'dwb-ctx-link', onClick: action.run }, action.label) : null,
-        ),
-      )
-    const runtime = comp?.runtime
-    const settings = comp?.settings
-    if (comp) {
-      const state = runtime?.state
-      const inactive = comp.live === false
-      if (status?.pendingInteraction?.kind === 'approval') add(t('context.capApproval'))
-      else if (status?.pendingInteraction?.kind === 'question') add(t('context.capAnswer'))
-      else if (status?.pendingInteraction?.kind === 'plan-review') add(t('context.capPlan'))
-      else if (state === 'running' || status?.running) add(t('context.capRunning'))
-      else if (state === 'compacting') add(t('context.compacting'), false, { label: t('context.cancel'), run: onCancel })
-      else if (state === 'queued') add(t('context.capQueued'))
-      else if (state === 'armed') {
-        const at = contextHourMinute(runtime.dueAt)
-        const minutes = settings.idleMinutes
-        if (cost && comp.life?.goneAfter != null && minutes >= comp.life.goneAfter) {
-          const x = cost.warm > 0 ? Math.round(cost.cold / cost.warm * 10) / 10 : 0
-          add(t(x > 1 ? 'context.capArmedCold' : 'context.capArmedExpired', { at, c: contextMoney(cost.cold, cost.cur), x }), true)
-        }
-        else if (cost) add(t('context.capArmed', { r: contextTokens(reducible), a: contextTokens(after), at, c: contextMoney(cost.warm, cost.cur) }))
-        else add(t('context.capArmedPlain', { r: contextTokens(reducible), a: contextTokens(after), at }))
-      } else if (state === 'done') add(t('context.capDone', { at: contextHourMinute(runtime.at), b: contextTokens(runtime.before), a: contextTokens(runtime.after) }))
-      else if (state === 'failed') add(t('context.capFailed', { why: t(runtime.code === 'rate' ? 'context.whyRate' : runtime.code === 'timeout' ? 'context.whyTimeout' : 'context.whyError'), at: contextHourMinute(runtime.at) }), true)
-      else if (state === 'stale') add(t('context.capStale'))
-      else if (state === 'cancelled') add(t('context.capCancelled'))
-      else if (state === 'cooldown') add(t('context.capCooldown'))
-      else if (state === 'turn-failed') add(t('context.capTurnFailed'))
-      else if (state === 'activity') add(t('context.capJob'))
-      else if (state === 'small') add(t('context.capSmall', { r: contextTokens(reducible) }))
-      else if (state === 'below') add(t('context.capBelow', { t: contextTokens(settings.idle) }))
-      else if (state === 'excluded' || comp.excluded) add(t('context.capExcluded'))
-      else if (state === 'subagent' || comp.subagent) add(t('context.capSub'))
-      else if (inactive && settings.idle !== null) add(t('context.capInactive'))
-      else add(t('context.capOff'))
-    }
-    if (data.pressure.window == null) add(t('context.capNoWindow'))
-    if (data.lastRequest?.calibration === 'divergent') add(t('context.capDivergent'))
-    if (data.current.unknownMedia) add(t('context.capMedia', { n: data.current.unknownMedia }))
-    if (data.baseline.available && data.baseline.anomaly)
-      add(t('context.capBaseline', { days: data.baseline.days, median: contextTokens(data.baseline.median), z: data.baseline.z == null ? '—' : data.baseline.z.toFixed(1) }), true)
-    return lines
-  }
-  function ContextPanel({ sessionId, useTabInfo, app }) {
-    const { tab } = useTabInfo(),
-      t = app.t
-    const addressed = contextAddressSession(tab.contentId, sessionId)
-    const [snapshot, setData] = useState(null),
-      [compState, setComp] = useState(null),
-      [error, setError] = useState(false),
-      [loading, setLoading] = useState(true),
-      [revision, refresh] = useState(0),
-      [readAt, setReadAt] = useState(null),
-      [status, setStatus] = useState(null),
-      [saveFailed, setSaveFailed] = useState(false)
-    const compTicket = useRef(0)
-    const comp = compState?.id === addressed ? compState.value : null
-    const data = snapshot?.sessionId === addressed ? snapshot : null
-    const provider = data?.provider ?? data?.lastRequest?.provider
-    const query = useCallback(
-      (id, route) => `/api/dsh-workbench.compaction?sessionId=${encodeURIComponent(id)}${route ? `&provider=${encodeURIComponent(route)}` : ''}`,
-      [],
-    )
-    useEffect(() => {
-      if (tab.visible === false) return
-      if (!addressed) {
-        setError(true)
-        setLoading(false)
-        return
-      }
-      const controller = new AbortController()
-      setLoading(true)
-      setError(false)
-      let current = true
-      const read = ++compTicket.current
-      fetch(`/api/dsh-workbench.context?sessionId=${encodeURIComponent(addressed)}`, { signal: controller.signal })
-        .then(async (r) => {
-          if (!r.ok) throw new Error('context read')
-          return r.json()
-        })
-        .then(async (value) => {
-          if (!current) return
-          setData(value)
-          setReadAt(Date.now())
-          // 这一行关掉时路由是 404：下拉不出现，表还在。
-          const response = await fetch(query(addressed, value.provider ?? value.lastRequest?.provider), { signal: controller.signal })
-          const valueRead = response.ok ? await response.json() : null
-          if (current && read === compTicket.current) setComp({ id: addressed, value: valueRead })
-        })
-        .catch(() => {
-          if (current && !controller.signal.aborted) setError(true)
-        })
-        .finally(() => {
-          if (current) setLoading(false)
-        })
-      return () => {
-        current = false
-        controller.abort()
-      }
-    }, [addressed, revision, tab.visible, query])
-    // 这个会话从运行变空闲时刷新一次。不轮询。
-    useEffect(() => {
-      const source = app.ctx.uiSession?.sessionStatus
-      if (!source || !addressed) return
-      let running = source.getSnapshot().get(addressed)?.running === true
-      setStatus(source.getSnapshot().get(addressed) ?? null)
-      return source.subscribe(() => {
-        const next = source.getSnapshot().get(addressed) ?? null
-        setStatus(next)
-        const nextRunning = next?.running === true
-        if (running && !nextRunning) refresh((x) => x + 1)
-        running = nextRunning
-      })
-    }, [addressed, app])
-    // 等着压或正在压时，只在这两种状态下接着读：到点读，压的时候隔 2 秒读，结束或读失败就停。
-    // 依赖 comp 本身：每读回一次都是新对象，状态没变也会按它再安排下一次。
-    const runtimeState = comp?.runtime?.state
-    const dueAt = comp?.runtime?.dueAt
-    useEffect(() => {
-      if (tab.visible === false || !addressed) return
-      const waiting = runtimeState === 'compacting' || runtimeState === 'queued'
-      if (!waiting && runtimeState !== 'armed') return
-      let live = true
-      const delay = waiting ? 2000 : Math.max(1000, dueAt - Date.now() + 1000)
-      const timer = setTimeout(async () => {
-        const read = compTicket.current
-        const response = await fetch(query(addressed, provider)).catch(() => null)
-        if (!live || !response?.ok) return
-        const next = await response.json()
-        if (!live || read !== compTicket.current) return
-        setComp({ id: addressed, value: next })
-        if (next.runtime?.state === 'done') refresh((x) => x + 1)
-      }, delay)
-      return () => {
-        live = false
-        clearTimeout(timer)
-      }
-    }, [comp, addressed, provider, tab.visible, query])
-    const post = async (body) => {
-      const mine = ++compTicket.current
-      const response = await fetch('/api/dsh-workbench.compaction', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId: addressed, ...(provider ? { provider } : {}), ...body }),
-      }).catch(() => null)
-      const value = response?.ok ? await response.json().catch(() => null) : null
-      if (mine !== compTicket.current) return
-      setSaveFailed(!value)
-      if (value) setComp({ id: addressed, value })
-    }
-    const foot = (route) =>
-      h(
-        'footer',
-        { className: 'dwb-ctx-foot' },
-        h(
-          'div',
-          null,
-          route ? h('p', null, route) : null,
-          h('p', null, status?.running ? t('context.runningFoot') : readAt ? t('context.updated', { at: contextHourMinute(readAt) }) : ''),
-        ),
-        h(
-          'button',
-          { type: 'button', className: 'dwb-ctx-icon', 'aria-label': t('context.refresh'), disabled: loading, onClick: () => refresh((x) => x + 1) },
-          h(ui.IconRefreshOutlineRegular, { size: 14 }),
-        ),
-      )
-    let body
-    if (error)
-      body = h(
-        'div',
-        { className: 'dwb-ctx-state', role: 'alert' },
-        h('p', null, t('context.error')),
-        h(ui.Button, { variant: 'secondary', onClick: () => refresh((x) => x + 1) }, t('context.retry')),
-      )
-    else if (!data) body = h('p', { role: 'status' }, t('context.loading'))
-    else {
-      const window = data.pressure.window
-      const used = data.pressure.used ?? 0
-      const parts = data.display.parts
-      const allowed = comp ? comp.allowed ?? comp.presets.includes(data.preset ?? comp.defaultPreset) : false
-      const subagent = comp ? (comp.root === null ? data.origin === 'subagent' : !comp.root) : false
-      const compView = comp ? { ...comp, excluded: !allowed && !subagent, subagent } : null
-      const line = comp?.official?.official ?? data.threshold.tokens
-      const reserve = comp?.official?.output ?? data.maxOutput
-      const headroom = comp?.official?.headroom ?? null
-      const settings = comp?.settings
-      const reducible = data.display.reducible
-      const after = Math.max(0, used - reducible) + 2000
-      const cost = contextCompactCost(used, data.prices)
-      const blue = CONTEXT_BLUE.reduce((n, k) => n + parts[k], 0) + data.display.since
-      const g1 = CONTEXT_TOOLS.reduce((n, k) => n + parts[k], 0)
-      const g2 = CONTEXT_FIXED.reduce((n, k) => n + parts[k], 0)
-      const width = (value) => `${window ? ((value / window) * 100).toFixed(2) : 0}%`
-      const meter = window
-        ? h(
-            'div',
-            { className: 'dwb-ctx-meter', 'aria-hidden': true },
-            line !== null && line !== undefined ? h('span', { className: 'dwb-ctx-reserved', style: { left: width(line) } }) : null,
-            settings?.idle ? h('span', { className: 'dwb-ctx-tick', style: { left: width(settings.idle) } }) : null,
-            h(
-              'span',
-              { className: 'dwb-ctx-fill' },
-              blue > 0 ? h('i', { className: 'is-blue', style: { width: width(blue) } }) : null,
-              g1 > 0 ? h('i', { className: 'is-g1', style: { width: width(g1) } }) : null,
-              g2 > 0 ? h('i', { className: 'is-g2', style: { width: width(g2) } }) : null,
-            ),
-          )
-        : null
-      const pickers = (() => {
-        if (!comp || subagent) return null
-        const disabled = !allowed
-        const tiers = idleThresholds({ min: comp.tiers.min, step: comp.tiers.step, max: window ? Math.min(700_000, window) : 700_000 })
-        const idleOptions = [
-          contextOption('off', t('context.off'), { t }),
-          ...tiers.map((tier) => contextOption(String(tier), contextTokens(tier), { t, rec: tier === 300_000, pc: window ? `${Math.round((tier / window) * 100)}%` : undefined })),
-        ]
-        const life = comp.life
-        const timeHint = (minutes) => {
-          if (!life?.known) return {}
-          if (life.goneAfter !== null && minutes >= life.goneAfter) return { dimmed: true, hint: cost ? t('context.cold', { c: contextMoney(cost.cold, cost.cur) }) : undefined }
-          if (life.warmAtLeast !== null && minutes <= life.warmAtLeast) return { hint: t('context.warm') }
-          return {}
-        }
-        const minutesLabel = (minutes) => (minutes < 60 ? t('context.minutes', { n: minutes }) : t('context.hours', { n: minutes / 60 }))
-        const timeOptions = comp.idleMinutes.map((minutes) => contextOption(String(minutes), minutesLabel(minutes), { t, rec: minutes === 30, ...timeHint(minutes) }))
-        const set = (key) => (next) => post({ set: { [key]: next === 'off' ? null : Number(next) } })
-        const lifeLine = (() => {
-          if (settings.idle === null) return null
-          const note = comp.note ? t(`context.lifeNote.${comp.note}`) : ''
-          if (!life?.known) return h('p', { className: 'dwb-ctx-cap' }, `${t('context.lifeUnknown')}${note}`)
-          const text =
-            life.warmUntil !== null && life.goneAfter !== null
-              ? t('context.lifeRange', { a: life.warmUntil, b: life.goneAfter })
-              : life.warmUntil !== null
-                ? t('context.lifeWarm', { a: life.warmUntil })
-                : t('context.lifeAtLeast', { a: life.warmAtLeast })
-          return h(
-            ContextDisclosure,
-            {
-              button: (props) =>
-                h('button', { type: 'button', className: 'dwb-ctx-life', ...props }, contextChevron(), h('span', null, text)),
-            },
-            h(
-              'div',
-              { className: 'dwb-ctx-kids' },
-              h('p', { className: 'dwb-ctx-kid-head' }, t('context.lifeHead', { n: life.n.toLocaleString() })),
-              life.bins.map((bin) =>
-                contextKid(
-                  bin.from === 0 ? t('context.lifeBinUnder', { b: bin.to }) : bin.to === null ? t('context.lifeBinOver', { a: bin.from }) : t('context.lifeBin', { a: bin.from, b: bin.to }),
-                  `${bin.hit} / ${bin.n}`,
-                ),
-              ),
-            ),
-          )
-        })()
-        return h(
-          Fragment,
-          null,
-          h(ContextSelect, {
-            label: t('context.idle'),
-            value: settings.idle === null ? 'off' : String(settings.idle),
-            valueLabel: settings.idle === null ? t('context.off') : contextTokens(settings.idle),
-            options: idleOptions,
-            onChange: set('idle'),
-            disabled,
-          }),
-          settings.idle === null
-            ? null
-            : h(ContextSelect, {
-                label: t('context.time'),
-                value: String(settings.idleMinutes),
-                valueLabel: minutesLabel(settings.idleMinutes),
-                options: timeOptions,
-                onChange: set('idleMinutes'),
-                disabled,
-              }),
-          lifeLine,
-          settings.overridden
-            ? h(
-                'p',
-                { className: 'dwb-ctx-cap' },
-                t('context.scopeLine'),
-                ' ',
-                h('button', { type: 'button', className: 'dwb-ctx-link', onClick: () => post({ reset: true }) }, t('context.restoreDefault')),
-              )
-            : null,
-        )
-      })()
-      const captions = contextCaption({ comp: compView, data, reducible, after, cost, status, t, onCancel: () => post({ cancel: true }) })
-      const rows = Object.entries(parts)
-        .filter(([, value]) => value > 0.5)
-        .sort((a, b) => b[1] - a[1])
-      const swatchOf = (key) => (CONTEXT_BLUE.includes(key) ? 'blue' : CONTEXT_TOOLS.includes(key) ? 'g1' : 'g2')
-      const noteOf = (key) => {
-        if (key === 'res' && data.findings.resultsPriority) {
-          const top = data.results.rows.slice(0, 3).reduce((n, row) => n + row.tokens, 0)
-          return t('context.resNote', { p: `${Math.round((parts.res / Math.max(1, used)) * 100)}%`, t: contextTokens(Math.round(top * data.display.ratio)) })
-        }
-        if ((key === 'mcp' || (key === 'builtin' && !parts.mcp)) && data.findings.toolsPriority && data.display.unused[key].n > 0)
-          return t('context.toolsNote', { n: data.display.unused[key].n, t: contextTokens(data.display.unused[key].tokens) })
-        return null
-      }
-      const free = window ? Math.max(0, window - used - (reserve ?? 0) - (headroom ?? 65536)) : null
-      const maxHistory = Math.max(1, ...data.history.map((x) => x.input))
-      const table = h(
-        'div',
-        { className: 'dwb-ctx-table' },
-        rows.map(([key, value]) =>
-          h(ContextRow, { key, swatch: swatchOf(key), label: t(`context.${key}`), value, window, note: noteOf(key), kids: contextExpansion(key, data, t) }),
-        ),
-        data.display.since > 0 ? h(ContextRow, { key: 'since', swatch: 'blue', label: t('context.since'), value: data.display.since, window }) : null,
-        data.display.gap !== null ? h(ContextRow, { key: 'gap', swatch: 'hollow', label: t('context.gap'), value: data.display.gap, window }) : null,
-        window
-          ? h(
-              'div',
-              { className: 'dwb-ctx-tail' },
-              reserve ? h(ContextRow, { swatch: 'dim', label: t('context.reserve'), value: reserve, window }) : null,
-              h(ContextRow, { swatch: 'dim', label: t('context.headroom'), value: headroom ?? 65536, window }),
-              h(ContextRow, { label: t('context.free'), value: free, window }),
-            )
-          : null,
-      )
-      const empty = !data.lastRequest && data.current.raw === 0
-      body = h(
-        Fragment,
-        null,
-        h(
-          'div',
-          { className: 'dwb-ctx-use' },
-          data.pressure.percent === null ? h('b', null, `~${contextTokens(used)}`) : h('span', null, h('b', null, `${data.pressure.percent}%`), ` ${t('context.used')}`),
-          window ? h('span', null, `~${contextTokens(used)} / ${contextTokens(window)}`) : null,
-        ),
-        meter,
-        pickers,
-        saveFailed ? h('p', { className: 'dwb-ctx-cap is-warn', role: 'alert' }, t('compaction.saveError')) : null,
-        captions,
-        empty
-          ? h('div', { className: 'dwb-ctx-state' }, h('h3', null, t('context.empty')))
-          : table,
-        data.history.length
-          ? h(
-              ContextDisclosure,
-              {
-                button: (props) =>
-                  h('button', { type: 'button', className: 'dwb-ctx-group', ...props }, contextChevron(), h('span', null, t('context.recent')), h('small', null, data.history.length)),
-              },
-              h(
-                'div',
-                { className: 'dwb-ctx-kids' },
-                h('p', { className: 'dwb-ctx-kid-head' }, t('context.recentNote', { n: data.history.length, t: data.historyTotal })),
-                h('div', { className: 'dwb-ctx-spark', 'aria-hidden': true }, data.history.map((x) => h('i', { key: x.seq, style: { height: `${(x.input / maxHistory) * 100}%` } }))),
-              ),
-            )
-          : null,
-        data.records.length
-          ? h(
-              ContextDisclosure,
-              {
-                button: (props) =>
-                  h('button', { type: 'button', className: 'dwb-ctx-group', ...props }, contextChevron(), h('span', null, t('context.records')), h('small', null, data.records.length)),
-              },
-              h(
-                'div',
-                { className: 'dwb-ctx-kids' },
-                data.records.map((record, i) =>
-                  h(
-                    'div',
-                    { className: 'dwb-ctx-kid', key: i },
-                    h('span', null, workbenchClock(record.at, app.clock)),
-                    h('small', null, record.ok ? t(`context.kind.${record.kind}`) : `${t(`context.kind.${record.kind}`)} · ${t('context.recordFailed')}`),
-                    h('span', { className: 'dwb-ctx-num' }, [record.before != null && record.after != null ? `${contextTokens(record.before)} → ${contextTokens(record.after)}` : null, record.cost != null ? contextMoney(record.cost, record.cur) : null].filter(Boolean).join(' · ') || '—'),
-                  ),
-                ),
-              ),
-            )
-          : null,
-        foot([data.provider, data.model].filter(Boolean).join(' / ')),
-      )
-    }
-    return h('div', { className: 'dwb-ctx', 'aria-busy': loading }, body)
-  }
-  /** 设置里的「压缩」：压缩提示词（默认官方原文，可以改全文）和新会话的默认。 */
-  function CompactionSettings({ app }) {
-    const t = app.t
-    const [data, setData] = useState(null),
-      [error, setError] = useState(null),
-      [draft, setDraft] = useState(''),
-      [editCustom, setEditCustom] = useState(false),
-      [saved, setSaved] = useState(false),
-      [revision, reload] = useState(0)
-    const ticket = useRef(0)
-    const locale = t('compaction.title') === 'Compaction' ? 'en' : 'zh'
-    useEffect(() => {
-      const controller = new AbortController()
-      const read = ++ticket.current
-      fetch('/api/dsh-workbench.compaction.settings', { signal: controller.signal })
-        .then((r) => {
-          if (!r.ok) throw new Error('read')
-          return r.json()
-        })
-        .then((value) => {
-          if (controller.signal.aborted || read !== ticket.current) return
-          setData(value)
-          setDraft(value.prompt.custom || value.seven[locale])
-          setError(null)
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setError(t('compaction.loadError'))
-        })
-      return () => controller.abort()
-    }, [revision, locale, t])
-    const save = async (body) => {
-      const mine = ++ticket.current
-      setSaved(false)
-      const response = await fetch('/api/dsh-workbench.compaction.settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null)
-      const value = response?.ok ? await response.json().catch(() => null) : null
-      if (mine !== ticket.current) return false
-      if (!value) {
-        setError(t('compaction.saveError'))
-        return false
-      }
-      setData(value)
-      setError(null)
-      return true
-    }
-    const head = h('header', { className: 'dwb-cs-head' }, h(ui.IconCompactOutlineRegular, { size: 16 }), h('h2', null, t('compaction.title')))
-    if (!data)
-      return h(
-        'div',
-        { className: 'dwb-cs' },
-        head,
-        error
-          ? h('div', { role: 'alert' }, h('p', { className: 'dwb-cs-notice' }, error), h(ui.Button, { variant: 'secondary', onClick: () => reload((x) => x + 1) }, t('context.retry')))
-          : h('p', { role: 'status' }, t('compaction.loading')),
-      )
-    const selection = editCustom ? 'custom' : data.prompt.selection
-    const tiers = idleThresholds({ min: data.tiers.min, step: data.tiers.step, max: 700_000 })
-    const tierOptions = (rec) => tiers.map((tier) => contextOption(String(tier), contextTokens(tier), { t, rec: tier === rec }))
-    const minutesLabel = (minutes) => (minutes < 60 ? t('context.minutes', { n: minutes }) : t('context.hours', { n: minutes / 60 }))
-    const trimmed = draft.trim()
-    const dirty = draft !== data.prompt.custom || selection !== data.prompt.selection
-    const defaults = data.defaults
-    const setDefault = (key) => (next) => save({ defaults: { [key]: next === 'off' ? null : Number(next) } })
-    return h(
-      'div',
-      { className: 'dwb-cs' },
-      head,
-      h(
-        'div',
-        { className: 'dwb-cs-body' },
-        data.reason === 'corrupt' ? h('p', { className: 'dwb-cs-notice', role: 'status' }, t('compaction.corrupt')) : null,
-        error ? h('p', { className: 'dwb-cs-notice', role: 'alert' }, error) : null,
-        h(
-          'section',
-          null,
-          h(WorkbenchSelect, {
-            label: t('compaction.prompt'),
-            value: selection,
-            options: [
-              { id: 'official', label: t('compaction.promptOfficial') },
-              contextOption('seven', t('compaction.promptSeven'), { t, hint: t('compaction.promptSevenHint') }),
-              { id: 'custom', label: t('compaction.promptCustom') },
-            ],
-            onChange: (next) => {
-              setSaved(false)
-              setEditCustom(next === 'custom')
-              if (next === 'custom' && !data.prompt.custom.trim()) return
-              void save({ prompt: { selection: next, custom: data.prompt.custom, locale } })
-            },
-          }),
-          h('p', { className: 'dwb-cs-note' }, t('compaction.promptNote')),
-          selection === 'custom'
-            ? h(
-                Fragment,
-                null,
-                h('textarea', {
-                  'aria-label': t('compaction.prompt'),
-                  value: draft,
-                  onChange: (event) => {
-                    setDraft(event.target.value)
-                    setSaved(false)
-                  },
-                }),
-                h(
-                  'div',
-                  { className: 'dwb-cs-actions' },
-                  h(
-                    ui.Button,
-                    {
-                      variant: 'secondary',
-                      disabled: !dirty || trimmed === '',
-                      onClick: async () => {
-                        if (await save({ prompt: { selection: 'custom', custom: draft, locale } })) setSaved(true)
-                      },
-                    },
-                    t('compaction.save'),
-                  ),
-                  h(
-                    ui.Button,
-                    {
-                      variant: 'ghost',
-                      onClick: () => {
-                        setDraft(data.seven[locale])
-                        setSaved(false)
-                      },
-                    },
-                    t('compaction.promptRestore'),
-                  ),
-                  trimmed === '' ? h('span', null, t('compaction.customEmpty')) : saved && !dirty ? h('span', { role: 'status' }, t('compaction.saved')) : null,
-                ),
-              )
-            : null,
-        ),
-        h(
-          'section',
-          null,
-          h('h3', null, t('compaction.defaults')),
-          h('p', { className: 'dwb-cs-note' }, t('compaction.defaultsNote')),
-          h(WorkbenchSelect, { label: t('context.idle'), value: defaults.idle === null ? 'off' : String(defaults.idle), options: [{ id: 'off', label: t('context.off') }, ...tierOptions(300_000)], onChange: setDefault('idle') }),
-          h(WorkbenchSelect, {
-            label: t('context.time'),
-            value: String(defaults.idleMinutes),
-            options: data.idleMinutes.map((minutes) => contextOption(String(minutes), minutesLabel(minutes), { t, rec: minutes === 30 })),
-            onChange: setDefault('idleMinutes'),
-          }),
-        ),
-      ),
-    )
-  }
-  /** 这一行（dsh-workbench-compaction）开着时才有的设置页。 */
-  function applyCompactionSettings(app) {
-    const { ctx, t } = app,
-      disposers = [],
-      keep = (d) => disposers.push(d)
-    keep(
-      ctx.slots.inject('settings.section', () =>
-        ctx.slots.register(
-          { name: 'settings.section', id: 'dsh-workbench-compaction', order: 25, label: () => t('compaction.title'), locale: 'dsh-usage-desk' },
-          (props) => h(CompactionSettings, { ...props, app }),
-        ),
-      ),
-    )
-    keep(
-      ctx.slots.inject('settings.section.icon', () =>
-        ctx.slots.register({ name: 'settings.section.icon', id: 'dsh-workbench-compaction' }, (props) => h(ui.IconCompactOutlineRegular, props)),
-      ),
-    )
-    return () => {
-      for (const dispose of disposers.reverse()) dispose()
-    }
-  }
-  function applyContext(app) {
-    const { ctx, t } = app,
-      disposers = [],
-      keep = (d) => disposers.push(d)
-    keep(mountModuleStyle('dsh-workbench-context', CONTEXT_STYLE))
-    keep(
-      ctx.effect(
-        () =>
-          ctx.resources.register({
-            protocol: CONTEXT_PROTOCOL,
-            async *open(address, { signal }) {
-              if (!contextAddressSession(address)) throw new Error('Invalid context address')
-              yield { ok: true, value: { address } }
-              if (!signal.aborted)
-                await new Promise((resolve) =>
-                  signal.addEventListener('abort', resolve, { once: true }),
-                )
-            },
-          }),
-        'workbench context resource',
-      ),
-    )
-    keep(
-      ctx.effect(
-        () =>
-          ctx.sidebarRightTabs.register({
-            id: CONTEXT_TAB,
-            kind: CONTEXT_PROTOCOL,
-            patterns: [CONTEXT_PREFIX + '**'],
-            priority: 'extension',
-            title: () => t('context.title'),
-            guide: [
-              {
-                id: 'context',
-                order: 55,
-                title: () => t('context.title'),
-                description: () => t('context.guide'),
-                icon: (props) => h(ui.IconContextInjectionOutlineRegular, props),
-              },
-            ],
-          }),
-        'workbench context tab',
-      ),
-    )
-    keep(
-      ctx.effect(
-        () =>
-          ctx.slots.inject('sidebar.right.pane.tab', () =>
-            ctx.slots.register(
-              { name: 'sidebar.right.pane.tab', key: CONTEXT_TAB, locale: 'dsh-usage-desk' },
-              (props) => h(ContextPanel, { ...props, app }),
-            ),
-          ),
-        'workbench context pane',
-      ),
-    )
-    keep(
-      ctx.commandUi.register({
-        name: 'context',
-        label: () => t('context.title'),
-        description: () => t('context.guide'),
-        available: () => true,
-        ui: {
-          kind: 'action',
-          run: (session) =>
-            ctx.sidebarRight.openResource(CONTEXT_PREFIX + encodeURIComponent(session.sessionId)),
-        },
-      }),
-    )
-    return () => {
-      for (const dispose of disposers.reverse()) dispose()
-    }
-  }
+  defineFeature('usage', { inject: USAGE_INJECT, zh: USAGE_ZH, en: USAGE_EN, mount: applyUsage })
 
   // ---- lib/model-settings/key-ref.js ----
   /** 凭据名的规则，宿主端（discover.js）和页面（src/client/model-settings/ 的 status.js 等，构建时拼进 lib/client.js）共用这一份；移植自 DSH 0.2.1-rc.5 内置模型页（MIT，见 NOTICE）。 */
@@ -8879,18 +8397,19 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 插件认为 DSH 允许写在条目上的兼容开关。这份清单是照 DSH 0.2.2-rc.2 抄的（dsh-llm-pi-ai catalog.ts 的
-   * COMPLETIONS/RESPONSES/ANTHROPIC_COMPAT_GATE 里标 offer 的；标 withhold 的是 pi-ai 按厂商自己设的，写了 DSH 不认），
-   * 不是运行时从 DSH 读的：DSH 改了允许的字段时要跟着改这里，package.json 里 engines.dsh 的上限（<0.3.0）就是为此兜底。Gemini API 没有兼容开关。
+   * 只复制 dsh-llm-pi-ai 的 catalog.ts 为相应协议标为 offer 的字段，withhold 由 pi-ai 管理。
+   * DSH 没有运行时查询接口，升级兼容范围时需逐协议核对 COMPAT_GATES。
    */
   const OFFERED_COMPAT = {
     'openai-completions': ['supportsStore', 'supportsDeveloperRole', 'supportsReasoningEffort', 'supportsUsageInStreaming', 'supportsFinishReason', 'maxTokensField',
-      'requiresToolResultName', 'requiresAssistantAfterToolResult', 'requiresThinkingAsText', 'requiresReasoningContentOnAssistantMessages', 'thinkingFormat',
+      'requiresToolResultName', 'requiresAssistantAfterToolResult', 'requiresNonNullAssistantContent', 'requiresToolsWithToolHistory',
+      'requiresThinkingAsText', 'requiresReasoningContentOnAssistantMessages', 'thinkingFormat',
       'chatTemplateKwargs', 'chatTemplateArgs', 'supportsThinkingTokenBudget', 'thinkingTokenBudgetField', 'vllmPriority', 'supportsStrictMode', 'cacheControlFormat',
-      'supportsLongCacheRetention'],
-    'openai-responses': ['supportsDeveloperRole', 'supportsMaxOutputTokens', 'supportsStrictMode', 'supportsLongCacheRetention'],
+      'promptCacheKeyMode', 'supportsLongCacheRetention'],
+    'openai-responses': ['supportsDeveloperRole', 'supportsMaxOutputTokens', 'supportsStrictMode', 'promptCacheKeyMode', 'supportsLongCacheRetention'],
     'anthropic-messages': ['supportsEagerToolInputStreaming', 'supportsLongCacheRetention', 'supportsCacheControlOnTools', 'supportsTemperature', 'forceAdaptiveThinking',
-      'allowEmptySignature', 'supportsStrictTools'],
+      'allowEmptySignature', 'supportsStrictTools', 'supportsMessageThreads', 'supportsMidConvoSystemMessages', 'supportsMidConvoToolChanges'],
+    'google-generative-ai': ['supportsStrictMode'],
   }
 
   /**
@@ -9004,8 +8523,8 @@ window.__ModuleLoader__.load({
   // ---- lib/base-url.js ----
   /**
    * API 地址的比较写法。模型页按它认出照火山方舟的预设建的自定义提供商（src/client/model-settings/catalog.js 的 presetMatching），
-   * 余额与额度按它认出用 feat#274 的卡片建的 MiniMax M Plan 提供商（lib/minimax-m-plan.js 的 mPlanSiteOf）。
-   * 宿主端直接 import，构建时拼进网页包（scripts/build-client.mjs 的 ORDER）。
+   * 余额与额度按它认出用 MiniMax 卡片建的 M Plan 提供商（lib/minimax-m-plan.js 的 mPlanSiteOf）。
+   * 宿主端直接 import，构建时拼进网页包（scripts/client-bundle.mjs 的 CLIENT_ORDER）。
    */
 
   /**
@@ -9040,11 +8559,11 @@ window.__ModuleLoader__.load({
 
   // ---- lib/minimax-m-plan.js ----
   /**
-   * MiniMax M Plan 的两个站点：DSH 自带的那条路由、取订阅 Key 的套餐详情页、额度接口，以及 feat#274 的卡片给自定义提供商写的 API 地址。
-   * M Plan 和按量计费用同一套 API 地址，只是密钥不同：订阅 Key 以 sk-cp- 开头，两种密钥不通用（feat#277）。
+   * MiniMax M Plan 的两个站点：DSH 自带的那条路由、取订阅 Key 的套餐详情页、额度接口，以及 MiniMax 卡片给自定义提供商写的 API 地址。
+   * M Plan 和按量计费用同一套 API 地址，只是密钥不同：订阅 Key 以 sk-cp- 开头，两种密钥不通用。
    * 地址照官方文档（2026-12-03 核对 platform.minimax.cn/docs/m-plan 的「开通订阅」「常见问题」和 guides/text-generation）。
    * 模型页 MiniMax 卡片的「获取 API 密钥」链接（src/client/model-settings/catalog.js）和余额与额度的查询（lib/quota-adapters.js）都从这里取；
-   * 宿主端直接 import，构建时拼进网页包（scripts/build-client.mjs 的 ORDER）。
+   * 宿主端直接 import，构建时拼进网页包（scripts/client-bundle.mjs 的 CLIENT_ORDER）。
    */
 
   /** 订阅 Key 的前缀。 */
@@ -9052,7 +8571,7 @@ window.__ModuleLoader__.load({
 
   /**
    * cn 是国内站（minimax.cn），intl 是国际站（minimax.io）。route 是 DSH 自带的路由：minimax-cn 的 API 地址是 api.minimaxi.com，
-   * 和 api.minimax.cn 是同一套服务。baseURL 是 feat#274 的卡片给自定义提供商写的 API 地址，余额与额度按它认出这样建的提供商。
+   * 和 api.minimax.cn 是同一套服务。baseURL 是 MiniMax 卡片给自定义提供商写的 API 地址，余额与额度按它认出这样建的提供商。
    */
   const M_PLAN_SITES = {
     cn: {
@@ -9174,13 +8693,13 @@ window.__ModuleLoader__.load({
   }
 
   // ---- src/client/model-settings/protocol.js ----
-  /** API 协议的规则：Gemini API 的两条（照 DSH 0.2.2-rc.2 官方 protocol-rules.ts，MIT，见 NOTICE），和自动识别时按什么顺序问。 */
+  /** API 协议规则与自动识别顺序。Gemini API 限制与 DSH 的 protocol-rules.ts 一致（MIT，见 NOTICE）。 */
 
   /** Gemini 原生协议的标识符。 */
   const GEMINI = 'google-generative-ai'
 
-  /** Gemini API 只接受这四档，参数值和档位同名。 */
-  const GEMINI_LEVELS = ['minimal', 'low', 'medium', 'high']
+  /** Gemini API 的参数值必须与档位同名。实际选项还需与设置允许的档位取交集。 */
+  const GEMINI_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh']
 
   /**
    * 这种协议没有密钥就不能用。DSH 照样注册这样的路由，第一次请求才失败，所以页面自己拦。
@@ -9416,7 +8935,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 「获取可用模型」的候选写成一行，带上提供商公布的上下文窗口和输入类型；目录外的模型再按能力数据（lib/model-settings/capabilities.js）补上缺的容量、输入类型和推理档位。
-   * 候选里的 maxTokens 不采纳（fix#332）：那是模型的最大输出，写进行里会被 DSH 当作每次请求的输出上限；用户要在编辑器里自己填。
+   * 候选里的 maxTokens 不采纳：那是模型的最大输出，写进行里会被 DSH 当作每次请求的输出上限；用户要在编辑器里自己填。
    * @param {{ id: string, name?: string, contextWindow?: number, maxTokens?: number, inputModalities?: string[], origin?: string }} candidate 候选；origin 是 discovery.js mergeCandidates 标的来源。
    * @param {'pi-ai' | 'deepseek'} family 适配器家族，决定输入类型写在哪个字段。
    * @param {string} [endpoint] 提供商的 API 地址：能力数据按这家的写法收窄（capabilities.js 的 knownCapabilities）。
@@ -9430,7 +8949,7 @@ window.__ModuleLoader__.load({
       ...candidate.contextWindow === undefined ? {} : { contextWindow: candidate.contextWindow },
       ...candidate.inputModalities === undefined ? {} : { [inputField(family)]: [...candidate.inputModalities] },
     }
-    // 只有提供商公布、安装包目录里没有的模型（自定义地址的也是）按能力数据补上缺的字段（feat#290）；目录里的模型照目录。
+    // 只有提供商公布、安装包目录里没有的模型（自定义地址的也是）按能力数据补上缺的字段；目录里的模型照目录。
     return candidate.origin === 'provider' || candidate.origin === 'endpoint' ? withKnownCapabilities(row, family, inputField(family), endpoint, capabilitiesData) : row
   }
 
@@ -9549,6 +9068,7 @@ window.__ModuleLoader__.load({
     const next = { ...model, [inputField(family)]: [...types] }
     if (family === 'deepseek' && !types.includes('image')) {
       delete next.imagePixelBudget
+      delete next.imageTargetBytes
       delete next.imageMaxBytes
     }
     return next
@@ -9912,7 +9432,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 目录里的提供商，一行目录外的模型缺上下文窗口：DSH 用这一家的默认窗口，压缩的时机可能不对，界面上标「数据不全」。
-   * 缺最大输出不算：DSH 把行里写的 maxTokens 当作每次请求的输出上限和压缩时预留的输出，不写才是常态（chore#295）。
+   * 缺最大输出不算：DSH 把行里写的 maxTokens 当作每次请求的输出上限和压缩时预留的输出，不写才是常态。
    * @param {object} model 模型行。
    * @param {ReadonlySet<string> | undefined} catalogIds 安装包目录里这一家的模型 ID；自定义的提供商传 undefined（它的数据本来就由用户填）。
    * @returns {boolean} 数据不全时为 true。
@@ -9943,7 +9463,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 火山方舟：三种都是 OpenAI Chat Completions，按 Agent Plan、Coding Plan、API 排。
-   * 地址、获取 API 密钥的页面和模型名照方舟文档（2026-11-19 核对，docs/research/03-火山方舟.md）；两种套餐的地址没有模型列表接口，所以预先填 ark-code-latest。
+   * 地址、获取 API 密钥的页面和模型名照方舟文档（2026-11-19 核对）；两种套餐的地址没有模型列表接口，所以预先填 ark-code-latest。
    */
   const ARK_PRESETS = [
     { label: 'Agent Plan', name: '火山方舟 Agent Plan', nameEn: 'Volcengine Ark Agent Plan', route: 'ark-agent-plan', baseURL: 'https://ark.cn-beijing.volces.com/api/plan/v3', api: 'openai-completions',
@@ -9991,7 +9511,7 @@ window.__ModuleLoader__.load({
         { route: 'moonshotai', label: '国际', labelEn: 'International', tag: '国际', tagEn: 'International', domain: 'api.moonshot.ai' },
         { route: 'kimi-coding', label: 'Kimi Coding', tag: 'Kimi Coding', domain: 'api.kimi.com' },
       ] },
-    // M Plan 和按量计费用同一套 API 地址，只是密钥不同，所以订阅 Key 也填在这两条线路上；获取 API 密钥指向套餐详情页（feat#277）。
+    // M Plan 和按量计费用同一套 API 地址，只是密钥不同，所以订阅 Key 也填在这两条线路上；获取 API 密钥指向套餐详情页。
     { id: 'minimax', name: 'MiniMax', keywords: ['minimax', 'm plan', 'mplan', '稀宇'], category: 'domestic', color: '#d1475d', initials: 'M', variantLabel: '站点', variantLabelEn: 'Region',
       variantNote: 'M Plan 的 API 密钥（套餐详情页里的订阅 Key，以 sk-cp- 开头）也在这里填写。它与按量计费的 API 密钥不通用，每个站点只能填写其中一种。',
       variantNoteEn: 'Also enter M Plan API keys here (the Subscription Key on the plan details page, which starts with sk-cp-). They do not work interchangeably with pay-as-you-go API keys, and each region takes only one of the two.',
@@ -10067,7 +9587,7 @@ window.__ModuleLoader__.load({
   const CATEGORIES = ['common', 'added', 'domestic', 'intl', 'aggregator', 'cloud', 'all']
 
   /**
-   * 「常用」的条目和顺序（feat#190），「自定义模型 API」由页面放在最前面。字符串是条目的 ID；带 routes 的只列这几条线路，
+   * 「常用」的条目和顺序，「自定义模型 API」由页面放在最前面。字符串是条目的 ID；带 routes 的只列这几条线路，
    * 可以借别家的线路（Gemini 借 Vertex AI，Vertex AI 同时还在「云服务」里）。目录里没有的跳过。
    */
   const COMMON = [
@@ -10297,8 +9817,10 @@ window.__ModuleLoader__.load({
   function entriesIn(entries, category) {
     if (category === 'all') return entries
     if (category === 'common') {
-      const byId = new Map(entries.map(entry => [entry.family.id, entry]))
-      const variants = entries.flatMap(entry => entry.variants)
+      // 自定义线路的 Provider ID 可能与产品 ID 同名，常用只从内置产品和预设选线路。
+      const products = entries.filter(entry => entry.kind !== 'custom' && entry.kind !== 'other')
+      const byId = new Map(products.map(entry => [entry.family.id, entry]))
+      const variants = products.flatMap(entry => entry.variants)
       return COMMON.flatMap((spec) => {
         const { id, routes } = typeof spec === 'string' ? { id: spec, routes: undefined } : spec
         const home = byId.get(id)
@@ -10369,7 +9891,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 还有哪些提供商从这个凭据名读 key：配置里点名了凭据的按点名的；没点名的按目录给的环境变量名和内置页派生的名字（页面也按这些名字找它的 key）。
-   * 删除提供商、新建自定义提供商前查它：有别人在用，凭据就不删；新建的 ID 派生出这个名字时，要选共用还是单独存一把（feat#174）。
+   * 删除提供商、新建自定义提供商前查它：有别人在用，凭据就不删；新建的 ID 派生出这个名字时，要选共用还是单独存一把。
    * @param {readonly object[]} rows 拼好的行。
    * @param {string} ref 凭据名。
    * @param {string} self 自己的路由标识符，不算在内。
@@ -10423,7 +9945,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 凭据名被别的提供商用着、这一家要单独存一把时的新凭据名：原名去掉 `_API_KEY` 加 `_2_API_KEY`，
-   * 已经有哪一行点名、派生或按目录环境变量名读它，或者凭据库/环境里已经存在，就换成 3、4……（feat#174）。
+   * 已经有哪一行点名、派生或按目录环境变量名读它，或者凭据库/环境里已经存在，就换成 3、4……。
    * @param {readonly object[]} rows 拼好的行。
    * @param {string} ref 被占用的凭据名。
    * @param {Iterable<string>} [extraTaken] 额外已知已被占用的凭据名（例如 credentials.describe 查出的现有凭据或环境变量）。
@@ -10438,7 +9960,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 凭据库里这个凭据名的状态，从点名它、派生出它或检查过它的那一行取；选「共用」时据此判断对方存没存密钥（feat#174）。
+   * 凭据库里这个凭据名的状态，从点名它、派生出它或检查过它的那一行取；选「共用」时据此判断对方存没存密钥。
    * @param {readonly object[]} rows 拼好的行。
    * @param {string} ref 凭据名。
    * @returns {{ configured?: boolean, source?: string, masked?: string } | undefined} 状态；没有哪一行带着它时 undefined。
@@ -10503,12 +10025,13 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 卡片和详情页头部的状态。按顺序取第一个成立的：检查失败、已登录、目录出错、密钥。
+   * 卡片和详情页头部的状态。按顺序取第一个成立的：已停用、检查失败、已登录、目录出错、密钥。
    * @param {object} row 拼好的行。
    * @param {{ check?: { ok: boolean, reason?: string, status?: number, message?: string }, catalogFailure?: string, credentialError?: string | null }} [extra] 这次打开设置后的检查结果和模型目录的错误。
    * @returns {{ tone: 'ok' | 'warn' | 'err' | 'idle', key: string, vars?: Record<string, string> }} 颜色和文案键。
    */
   function rowStatus(row, extra = {}) {
+    if (row.disabled) return { tone: 'idle', key: 'statusDisabled' }
     if (extra.check?.ok === false) return { tone: 'err', key: 'statusCheckFailed' }
     if (row.entry.provider === 'deepseek-account') return { tone: 'ok', key: 'statusSignedIn' }
     // 配置在、DSH 却没有把它注册成路由：有原因写原因，没原因也说清是没在运行，不再落到下面的密钥状态。
@@ -10563,7 +10086,7 @@ window.__ModuleLoader__.load({
   /**
    * 详情页密钥框的状态，照官方 rc.2：凭据文件里存着的显示打码预览、能清除；环境变量来的只说明来源；都没有时未配置。
    * @param {object} row 拼好的行。
-   * @param {readonly string[]} users 还在用同一个凭据名的别的提供商（credentialUsers 的结果）；有人在用时不能在这里清除（TS-001）。
+   * @param {readonly string[]} users 还在用同一个凭据名的别的提供商（credentialUsers 的结果）；有人在用时不能在这里清除。
    * @returns {{ state: 'saved' | 'env' | 'unset', ref: string, masked?: string, envHint?: string, canClear: boolean }} 状态。
    */
   function keyViewOf(row, users) {
@@ -10711,6 +10234,15 @@ window.__ModuleLoader__.load({
     shortnoModel: '没有可用的模型', shortother: '{message}',
     customized: '自定义设置', customizedSummary: 'API 地址、重试策略和 ID', credentialName: '凭据名',
     advancedHint: '其余字段在 cordis.patch.yml 中，请直接编辑对应段。',
+    providerEnabled: '启用', statusDisabled: '已停用', variantDisabled: '{label}（已停用）',
+    providerEnabledHint: '停用后，模型不在模型菜单中显示，也不查询余额和额度。API 密钥和设置保留。',
+    providerDirty: '请先保存或取消修改，再切换启用状态。',
+    providerDisableTitle: '停用 {provider}？', providerDisable: '停用',
+    providerDisableDescription: '默认模型 {model} 属于此提供商。停用后，新建会话需要重新选择模型。',
+    providerReadFailed: '无法读取已停用的提供商。请重试。',
+    providerWriteFailed: '无法更改提供商设置。请重试。',
+    providerChanged: '提供商设置已更改。请确认当前设置后重试。',
+    providerCleanupFailed: '提供商已启用，但未能清除停用时保存的副本。',
     deleteProvider: '删除 {provider}', deleteTitle: '删除 {provider}？',
     deleteDescription: '删除 {provider} 会移除其配置；其使用的凭证（如有）由其他位置管理，将会保留。',
     deleteDescriptionWithCredential: '删除 {provider} 会移除其配置和存储的 API 密钥。', deleting: '正在删除 {provider}…',
@@ -10731,7 +10263,7 @@ window.__ModuleLoader__.load({
     keyRetryOccupied: '凭据名 {ref} 已有值。', keyRetryTarget: '将改用凭据名 {ref}。',
     keyProbeFailed: '无法确认凭据名是否可用，请重试。',
     keyCheckPending: '保存 API 密钥后才能检查。', fetchNeedsSave: '保存 API 密钥和 API 地址的修改后才能获取。', protocolNeedsKey: 'Gemini API 需要 API 密钥。',
-    modelReasoningLevelsOnly: '此 API 协议仅接受 minimal、low、medium 和 high 档位，且每个档位的 API 参数值须与档位名称相同。请修改或删除其他档位。',
+    modelReasoningLevelsOnly: 'Gemini API 仅支持 minimal、low、medium、high 和 xhigh，参数值须与档位名称相同。请修改或删除不符合要求的档位。',
     retryPolicy: '重试策略', retryModeDefault: '默认（{mode}）', retryModeNormal: '仅临时错误', retryModeAlways: '所有错误',
     retryAlwaysHint: '失败的请求会持续重试，直到成功或本轮被停止。', retryMaxRetries: '最大重试次数', retryCodes: '错误码',
     retryCodeEmptyResponse: '空响应', retryCodeRateLimit: '请求限流', retryCodeServer: '服务器错误', retryCodeTimeout: '超时', retryCodeTransport: '网络错误',
@@ -10759,6 +10291,7 @@ window.__ModuleLoader__.load({
     modelOutsideCatalog: '「{ids}」不在安装包目录中。{provider} 的模型协议不统一，DSH 无法确定其使用的协议：请先从模型目录中删除，再在「目录外的模型」中添加并选择协议。',
     modelInCatalog: '「{id}」在安装包目录中，可删除此行，改用上方的「获取可用模型」将其加入模型目录。',
     saveNeedsApi: '保存失败：DSH 无法确定模型「{model}」使用的协议。{provider} 的模型协议不统一，目录外的模型需添加到「目录外的模型」中并选定协议。',
+    saveRouteNeedsApi: '无法保存模型“{model}”。请在 {provider} 的配置中指定 API 协议。',
     onlyFromProviderVia: '仅提供商返回 · 按 {protocol} 添加', deleteDescriptionWithCompanions: '目录外的模型（{names}）也一并删除。',
     onlyFromProviderUnusabletemplate: '仅提供商返回 · {protocol} 的地址要由环境变量拼出，不能添加目录外的模型',
     onlyFromProviderUnusablenoBase: '仅提供商返回 · 安装包目录里没有 {protocol} 的统一地址，不能添加目录外的模型',
@@ -10776,7 +10309,7 @@ window.__ModuleLoader__.load({
     defaultDangling: '默认模型 {model} 所在的条目已删除，该模型现位于「{name}」中。', defaultRepair: '设为默认模型',
     deleteCredentialLeft: '配置已删除，存储的 API 密钥 {ref} 未能删除：{message}',
     defaultMoved: '默认模型 {model} 已改到「{name}」下。', defaultMoveFailed: '默认模型 {model} 的协议已更改，默认设置未能同步更新：{reason}。请在「目录外的模型」中重新设为默认模型。',
-    // 「更新能力数据」（feat#301）：入口、改动清单和结果提示。
+    // 「更新能力数据」：入口、改动清单和结果提示。
     capUpdate: '更新模型能力参数',
     capChangeCount: '{count} 处不同',
     capDataDate: '数据日期 {date}',
@@ -10936,6 +10469,15 @@ window.__ModuleLoader__.load({
     shortnoModel: 'No model available', shortother: '{message}',
     customized: 'Customized settings', customizedSummary: 'API endpoint, retry policy, provider ID', credentialName: 'Credential name',
     advancedHint: 'Other fields live in cordis.patch.yml; edit the matching section there.',
+    providerEnabled: 'Enabled', statusDisabled: 'Disabled', variantDisabled: '{label} (disabled)',
+    providerEnabledHint: 'Disabling this provider hides its models from the model menu and stops balance and quota checks. Your API key and settings are saved.',
+    providerDirty: 'Save or cancel your changes before switching this provider on or off.',
+    providerDisableTitle: 'Disable {provider}?', providerDisable: 'Disable provider',
+    providerDisableDescription: 'The default model, {model}, uses this provider. You’ll need to choose another model for new sessions.',
+    providerReadFailed: 'Unable to load disabled providers. Try again.',
+    providerWriteFailed: 'Unable to change provider settings. Try again.',
+    providerChanged: 'Provider settings changed. Review the current settings and try again.',
+    providerCleanupFailed: 'The provider is enabled, but the saved copy of its settings could not be removed.',
     deleteProvider: 'Delete {provider}', deleteTitle: 'Delete {provider}?',
     deleteDescription: 'Deleting {provider} removes its configuration; credentials it uses (if any) are managed elsewhere and are kept.',
     deleteDescriptionWithCredential: 'Deleting {provider} removes its configuration and its stored API key.', deleting: 'Deleting {provider}…',
@@ -10956,7 +10498,7 @@ window.__ModuleLoader__.load({
     keyRetryOccupied: 'The credential name {ref} is already in use. ', keyRetryTarget: 'The new credential name will be {ref}.',
     keyProbeFailed: 'Could not confirm an available credential name. Try again.',
     keyCheckPending: 'Save the API key before checking.', fetchNeedsSave: 'Save the API key and API endpoint changes before fetching.', protocolNeedsKey: 'The Gemini API needs an API key.',
-    modelReasoningLevelsOnly: 'This API protocol accepts only the minimal, low, medium and high levels, and each API value must equal its level name. Change or remove the other levels.',
+    modelReasoningLevelsOnly: 'The Gemini API accepts only minimal, low, medium, high and xhigh. Each API value must match its level name. Change or remove any invalid levels.',
     retryPolicy: 'Retry policy', retryModeDefault: 'Default ({mode})', retryModeNormal: 'Transient errors only', retryModeAlways: 'All errors',
     retryAlwaysHint: 'Failed requests keep retrying until they succeed or the turn is stopped.', retryMaxRetries: 'Maximum retries', retryCodes: 'Error codes',
     retryCodeEmptyResponse: 'Empty response', retryCodeRateLimit: 'Rate limited', retryCodeServer: 'Server error', retryCodeTimeout: 'Timeout', retryCodeTransport: 'Network error',
@@ -10984,6 +10526,7 @@ window.__ModuleLoader__.load({
     modelOutsideCatalog: '“{ids}” is not in the installed catalog. {provider} mixes API protocols, so DSH cannot tell which one it uses: remove it from the model list, then add it under “Models outside the catalog” and pick a protocol.',
     modelInCatalog: '“{id}” is in the installed catalog. You can remove this row and add it to the model list with “Fetch available models” above.',
     saveNeedsApi: 'Save failed: DSH cannot tell which protocol model “{model}” uses. {provider} mixes API protocols, so add models outside its catalog under “Models outside the catalog” and pick a protocol.',
+    saveRouteNeedsApi: 'Cannot save model “{model}”. Set the API protocol in the settings for {provider}.',
     onlyFromProviderVia: 'Only from the provider · added via {protocol}', deleteDescriptionWithCompanions: 'Its models outside the catalog ({names}) are deleted too.',
     onlyFromProviderUnusabletemplate: 'Only from the provider · the {protocol} endpoint is built from environment variables, so models outside the catalog cannot be added',
     onlyFromProviderUnusablenoBase: 'Only from the provider · the catalog has no single {protocol} endpoint, so models outside the catalog cannot be added',
@@ -11001,7 +10544,7 @@ window.__ModuleLoader__.load({
     defaultDangling: 'The default model {model} still points at a deleted entry; it is now under “{name}”.', defaultRepair: 'Set as default model',
     deleteCredentialLeft: 'The configuration was deleted, but the stored API key {ref} could not be removed: {message}',
     defaultMoved: 'The default model {model} now sits under “{name}”.', defaultMoveFailed: 'The default model {model} changed protocol and could not follow: {reason}. Set it as default again under Models outside the catalog.',
-    // Update capability data (feat#301): entry, change list and result notices.
+    // Update capability data: entry, change list and result notices.
     capUpdate: 'Update model capability data',
     capChangeCount: '{count} differences',
     capDataDate: 'Data from {date}',
@@ -11071,6 +10614,10 @@ window.__ModuleLoader__.load({
   .dms-state[data-tone="warn"] { --dms-tone: var(--dsw-alias-state-warn-primary); }
   .dms-state[data-tone="err"] { --dms-tone: var(--dsw-alias-state-error-primary); }
   .dms-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dms-tone); flex: 0 0 auto; transform: translateY(-1px); }
+  .dms-enable { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .dms-enable .dms-label { justify-content: space-between; cursor: pointer; }
+  .dms-enable .dms-hint { text-wrap: balance; }
+  .dms-enable .dms-label:has(:disabled) { cursor: default; }
   .dms-chev { color: var(--dsw-alias-label-caption); flex: none; }
   .dms-crumb { align-self: flex-start; display: inline-flex; align-items: center; gap: 2px; border: 0; background: none; padding: 0; font: inherit;
     font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
@@ -11086,7 +10633,7 @@ window.__ModuleLoader__.load({
   .dms-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .dms-label { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); display: flex; gap: 8px; align-items: center; }
   .dms-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
-  /* 凭据名被占用时的两选一（feat#174）：选中只靠圆点，悬停只改底色；选项下面的密钥框和选项文字对齐。 */
+  /* 凭据名被占用时的两选一：选中只靠圆点，悬停只改底色；选项下面的密钥框和选项文字对齐。 */
   .dms-opts { display: flex; flex-direction: column; gap: 2px; }
   .dms-opt { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; align-items: start; width: 100%; padding: 6px 8px; border: 0; border-radius: var(--dsw-radius-md);
     background: none; font: inherit; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); text-align: left; cursor: pointer; }
@@ -11108,7 +10655,7 @@ window.__ModuleLoader__.load({
   .dms-follow-list { margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
   .dms-spread { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
   /* 底色跟设置窗口的内容区一致：这一页挂在 DSH 的设置窗口里，面板底色是 layer-2（官方 SettingsRoot.module.css 的 .panel）。
-     以前用页面底色 bg-base，在设置窗口里就是一块比周围深的黑框（fix#392）。 */
+     以前用页面底色 bg-base，在设置窗口里就是一块比周围深的黑框。 */
   .dms-foot { position: sticky; bottom: 0; z-index: 1; display: flex; justify-content: flex-end; gap: 8px; align-items: center; flex-wrap: wrap;
     padding: 12px 0 4px; border-top: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-2); }
   .dms-foot .dms-note { margin-right: auto; }
@@ -11150,7 +10697,6 @@ window.__ModuleLoader__.load({
   .dms-pv-hit:disabled { cursor: default; }
   .dms-pv-hit:focus-visible, .dms-cat:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
   .dms-pv > :not(.dms-pv-hit) { position: relative; pointer-events: none; }
-  .dms-pv-extension { grid-column: 1 / -1; min-width: 0; pointer-events: auto; }
   .dms-pv .dms-chip, .dms-pv .dms-pv-side button, .dms-pv .dms-link { pointer-events: auto; }
   .dms-pv-side { display: flex; align-items: center; gap: 10px; min-width: 0; }
   /* 行右边的状态最多两行，放不下用省略号截断。这里不是弹性布局，圆点跟着文字排，间距用外边距。 */
@@ -11253,7 +10799,7 @@ window.__ModuleLoader__.load({
     .dms-prow { grid-template-columns: minmax(0, 1fr) 28px; gap: 4px 10px; }
     .dms-prow .dms-caps { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; }
   }
-  /* 「更新能力数据」（feat#301）：入口在模型页标题行右边、「切换模型时提示」开关左边；详情页在标题行右边。 */
+  /* 「更新能力数据」：入口在模型页标题行右边、「切换模型时提示」开关左边；详情页在标题行右边。 */
   .dms-head-side { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0; }
   .dms-cap-entry { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
   .dms-cap-entry button { white-space: normal; }
@@ -11285,7 +10831,6 @@ window.__ModuleLoader__.load({
   .dms-cunkp { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--dsw-alias-label-secondary); }
   .dms-cempty { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; }
   .dms-cempty-title { margin: 0; font-size: 14px; line-height: 22px; font-weight: 500; }
-  .dms-cissues { padding: 8px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-state-warn-tertiary); }
   /* 窄窗口：模型一行，字段和值一行。 */
   @media (max-width: 600px) {
     .dms-crow { grid-template-columns: 76px minmax(0, 1fr) 16px minmax(0, 1fr); gap: 4px 8px; }
@@ -11296,6 +10841,8 @@ window.__ModuleLoader__.load({
   .dms-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   /* 按这一页实际能用的宽度换排法：rc.5 的设置对话框在窄窗口里仍保留左栏，内容区可能只有一两百像素。 */
   @container (max-width: 460px) {
+    .dms-headrow { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+    .dms-headrow > .dms-cap-entry { grid-column: 1 / -1; }
     .dms-pick { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
     /* 窄时分类排成一行，照 DSH 设置页自己的窄导航条：放不下的露出半个、横向滑动，不显示滚动条。 */
     .dms-cats { flex-direction: row; max-height: none; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }
@@ -11326,8 +10873,38 @@ window.__ModuleLoader__.load({
   // ---- src/client/model-settings/store.js ----
   /** 页面数据：提供商目录、设置命名空间、凭据状态和模型目录拼成一份快照，再加上这次打开设置后的检查结果。读取顺序照 DSH 内置模型页（MIT，见 NOTICE）。 */
 
+  /** 只补目录和凭据引用，不能把停用设置合进可写的 llm-pi-ai 快照。 */
+  function withDisabledProviders(directory, namespace, { saved = [], order = [] }) {
+    const entries = [...directory]
+    const profiles = new Map()
+    const groups = new Map()
+    const live = namespace?.value.providers ?? {}
+    for (const group of saved) {
+      groups.set(group.provider, group)
+      if (Object.hasOwn(live, group.provider)) continue
+      for (const profile of group.routes) {
+        const { provider, displayName, baseURL } = profile
+        if (Object.hasOwn(live, provider)) continue
+        profiles.set(provider, profile)
+        const index = entries.findIndex(item => item.provider === provider)
+        if (index >= 0) {
+          const entry = entries[index]
+          entries[index] = { ...entry, displayName: displayName ?? entry.displayName }
+        } else {
+          // 自定义线路在官方目录中按配置顺序排在内置目录后面。
+          const next = entries.findIndex(item => item.declared && order.indexOf(item.provider) > order.indexOf(provider))
+          entries.splice(next < 0 ? entries.length : next, 0, {
+            provider, displayName: displayName ?? provider, defaultBaseURL: baseURL, declared: true,
+            settingsNs: 'llm-pi-ai', settingsPath: ['providers', provider],
+          })
+        }
+      }
+    }
+    return { entries, profiles, groups }
+  }
+
   /**
-   * 建一份页面数据。所有读写都走 DSH 自己的接口，插件不另存任何东西。
+   * 建一份页面数据。停用的线路由宿主按 profile 单独保存。
    * @param {object} ctx 客户端上下文（需要 remote、configForms、settingsSchema）。
    * @returns {object} 快照、订阅、刷新和写入操作。
    */
@@ -11341,6 +10918,7 @@ window.__ModuleLoader__.load({
       for (const listener of listeners) listener()
     }
     let generation = 0
+    let dirty = false
     let credentialVersion = 0
     let capabilityVersion = 0
     let pending = []
@@ -11355,33 +10933,39 @@ window.__ModuleLoader__.load({
 
     async function read(current) {
       if (state.status !== 'ready') publish({ status: 'loading', error: null })
-      const [registered, declared] = await Promise.all([ctx.remote.llm.listProviders(), ctx.remote.llm.listConfigurableProviders(), describe.ensure()])
+      const [registered, declared, stored] = await Promise.all([
+        ctx.remote.llm.listProviders(), ctx.remote.llm.listConfigurableProviders(),
+        post('providers', { action: 'list' }), describe.ensure(),
+      ])
       if (current !== generation) return
       if (!registered.ok) return fail(registered.error.message)
       if (!declared.ok) return fail(declared.error.message)
       const mirrored = describe.getSnapshot()
       if (mirrored.view === undefined) return fail(mirrored.error ?? 'settings unavailable')
       const namespaces = new Map(mirrored.view.namespaces.map(view => [view.ns, view]))
-      let rows = joinDirectory(registered.value, declared.value).map((entry) => {
+      const piAi = namespaces.get('llm-pi-ai')
+      const { entries, profiles, groups } = withDisabledProviders(declared.value, piAi, stored.ok ? stored : {})
+      let rows = joinDirectory(registered.value, entries).map((entry) => {
         const namespace = namespaces.get(entry.settingsNs)
-        const profile = namespace === undefined ? undefined : schema.getPath(namespace.value, entry.settingsPath)
+        const disabled = profiles.has(entry.provider)
+        const profile = disabled ? profiles.get(entry.provider) : namespace && schema.getPath(namespace.value, entry.settingsPath)
         const ref = entry.provider === 'deepseek-account' || typeof profile !== 'object' || profile === null ? undefined : profile.apiKeyEnv
         const baseURL = typeof profile === 'object' && profile !== null && typeof profile.baseURL === 'string' ? profile.baseURL : undefined
         const api = typeof profile === 'object' && profile !== null && typeof profile.api === 'string' ? profile.api : undefined
         return {
           // 手工声明的路由没有目录给的默认地址，卡片的域名从它自己的 API 地址来。
           entry: baseURL === undefined || entry.defaultBaseURL !== undefined ? entry : { ...entry, defaultBaseURL: baseURL },
+          disabled, savedGroup: groups.get(entry.provider),
           configured: namespace !== undefined && (entry.settingsPath.length === 0 || profile !== undefined),
           removable: namespace !== undefined && entry.settingsPath.length > 0
-            && schema.hasPath(namespace.user, entry.settingsPath) && !schema.hasPath(namespace.base, entry.settingsPath),
+            && (disabled || schema.hasPath(namespace.user, entry.settingsPath)) && !schema.hasPath(namespace.base, entry.settingsPath),
           apiKeyEnv: typeof ref === 'string' && ref.length > 0 ? ref : undefined,
           // 协议：Gemini API 没有密钥不能用，列表状态要按它判断。
           ...api === undefined ? {} : { api },
         }
       })
       // 协议混合的提供商的伴随条目：列表上并进原提供商，凭据名的判断视同原提供商。
-      const piAi = namespaces.get('llm-pi-ai')
-      rows = markCompanions(rows, route => (piAi === undefined ? undefined : schema.getPath(piAi.value, ['providers', route])))
+      rows = markCompanions(rows, route => profiles.get(route) ?? (piAi && schema.getPath(piAi.value, ['providers', route])))
       const catalogAnswer = await ctx.remote.models.catalog()
       if (current !== generation) return
       const catalog = catalogAnswer.ok ? catalogAnswer.value : undefined
@@ -11425,11 +11009,12 @@ window.__ModuleLoader__.load({
         const previous = state.checks.get(provider)
         if (previous && previous.input === row.checkInput && !credentialError) checks.set(provider, previous)
       }
-      publish({ status: 'ready', error: null, credentialError, writable: mirrored.view.writable, rows, namespaces, catalog, checks })
+      publish({ status: 'ready', error: null, credentialError, providerReadError: !stored.ok, writable: mirrored.view.writable, rows, namespaces, catalog, checks })
     }
 
     /** 刷新一次；同时在等的调用都在最新一次读完后结束。 */
     function load() {
+      dirty = false
       const current = ++generation
       return new Promise((resolve, reject) => {
         pending.push({ resolve, reject })
@@ -11452,7 +11037,7 @@ window.__ModuleLoader__.load({
       } catch (error) { return { ok: false, reason: 'other', message: message(error) } }
     }
     /**
-     * 能力数据的两个接口（feat#301）：GET 读当前生效的数据，永远不联网；POST 现抓一次（models.dev 和 OpenRouter）。
+     * 能力数据的两个接口：GET 读当前生效的数据，永远不联网；POST 现抓一次（models.dev 和 OpenRouter）。
      * 失败时带上原因（上游原话或 HTTP 状态码），不抛错；现抓失败不会动原来的缓存。
      * @param {string} path 接口地址。
      * @param {'GET' | 'POST'} method 请求方法。
@@ -11522,6 +11107,11 @@ window.__ModuleLoader__.load({
           return response.ok ? { kind: 'found', models: response.value } : { kind: 'refused', message: response.error.message }
         } catch (error) { return { kind: 'refused', message: message(error) } }
       },
+      async changeProvider(request) {
+        const answer = await post('providers', request)
+        await describe.load?.()
+        return answer
+      },
       check: (provider, model) => post('check', { provider, model }),
       /** 目录里的提供商向提供商请求一次模型列表。只传 Provider ID：地址、协议和密钥都由宿主端从已保存的配置和凭据里取，密钥不到浏览器。 */
       discoverLive: provider => post('discover', { provider }),
@@ -11537,16 +11127,10 @@ window.__ModuleLoader__.load({
       getSnapshot: () => state,
       subscribe(listener) {
         listeners.add(listener)
+        if (dirty) void load()
         return () => { listeners.delete(listener) }
       },
       load,
-      /** 页面打开时读一次当前生效的能力数据（不联网）：「获取可用模型」新加的行按它预填。读不到时快照里没有，照随包的那一份。 */
-      async loadCapabilities() {
-        const mine = ++capabilityVersion
-        const answer = await operations.capabilities()
-        if (mine === capabilityVersion && answer.ok) publish({ capabilities: answer.data })
-        return answer
-      },
       /** 每次打开页面通知宿主一次；是否过期、是否抓取由宿主决定，失败继续用已有数据。 */
       async openCapabilities() {
         const mine = ++capabilityVersion
@@ -11557,10 +11141,12 @@ window.__ModuleLoader__.load({
       },
       /** 现抓成功后换成新数据。 */
       setCapabilities(capabilities) { capabilityVersion++; publish({ capabilities }) },
-      /** 这次打开设置后再刷新时才读；还没打开过的页面不因为后台变动去读。 */
+      /** 模型页关闭时只记变化。合并同批推送，写入前后的主动读取始终立即执行。 */
       refreshIfLoaded(credentialsChanged = false) {
         if (credentialsChanged) credentialVersion++
-        if (state.status !== 'idle') void load()
+        if (dirty || state.status === 'idle') return
+        dirty = true
+        if (listeners.size) queueMicrotask(() => { if (dirty && listeners.size) void load() })
       },
       setCheck(provider, result) {
         const checks = new Map(state.checks)
@@ -12112,7 +11698,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 顺次用 `credentials.describe` 跳过凭据库/环境里已经存在的名字（没人引用的旧凭据或环境变量，feat#174）。
+   * 顺次用 `credentials.describe` 跳过凭据库/环境里已经存在的名字（没人引用的旧凭据或环境变量）。
    * 每批最多查 16 个候选（远低于服务端 64 的单批上限），找到第一个 `configured === false` 的即停，查不到可用的名字时停下。
    * @param {(refs: string[]) => Promise<{ ok: boolean, value?: Record<string, { configured?: boolean }> }>} describeCredentials 查询接口。
    * @param {readonly object[]} rows 拼好的行。
@@ -12135,7 +11721,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 为「单独存一把 / 只替换这一家」算新凭据名；有冲突且注入了 `describeCredentials` 时顺便查凭据库躲开未引用的旧凭据（feat#174）。
+   * 为「单独存一把 / 只替换这一家」算新凭据名；有冲突且注入了 `describeCredentials` 时顺便查凭据库躲开未引用的旧凭据。
    * @param {object} app 插件的共享对象。
    * @param {readonly object[]} rows 拼好的行。
    * @param {string} ref 原凭据名。
@@ -12189,7 +11775,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 添加提供商时凭据名被别的提供商用着：两个选项、选了以后存到哪个凭据名、选项下面要不要出密钥框（feat#174）。
+   * 添加提供商时凭据名被别的提供商用着：两个选项、选了以后存到哪个凭据名、选项下面要不要出密钥框。
    * 说明只写在选中的那一项下面。
    * @param {object} app 插件的共享对象。
    * @param {object} snapshot 页面快照。
@@ -12271,7 +11857,7 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/model-settings/capabilities-update.js ----
   /**
-   * 「更新能力数据」（feat#301）：把各提供商的模型行按能力数据算出改动清单，确认后改行。
+   * 「更新能力数据」：把各提供商的模型行按能力数据算出改动清单，确认后改行。
    * 改的字段只有上下文窗口、输入类型和推理等级；最大输出 token 数（maxTokens）永远不填、不改。
    */
 
@@ -12324,7 +11910,7 @@ window.__ModuleLoader__.load({
 
   /**
    * 各提供商按能力数据算出的改动清单：每家一组，另有合计和查不到能力数据的模型。
-   * @param {readonly { provider: string, rows: readonly Record<string, unknown>[], endpoint?: string, family?: 'pi-ai' | 'deepseek', levelsFor?: (row: Record<string, unknown>) => { levels: readonly string[], levelsOnly: boolean } }[]} targets 要检查的提供商。
+   * @param {readonly { provider: string, rows: readonly Record<string, unknown>[], endpoint?: string, endpoints?: readonly (string | undefined)[], family?: 'pi-ai' | 'deepseek', levelsFor?: (row: Record<string, unknown>) => { levels: readonly string[], levelsOnly: boolean } }[]} targets 每组共用一个地址，伴随条目则按行提供地址。
    * @param {object} [data] 能力数据（接口返回的对象）；省略时用随包的那一份。
    * @returns {{ groups: { target: object, changes: object[], unknown: object[] }[], changes: number, models: number, unknown: { provider: string, model: string }[] }}
    *   changes 是改动处数，models 是有改动的模型数（按提供商分别计），unknown 是查不到能力数据的模型。
@@ -12337,7 +11923,8 @@ window.__ModuleLoader__.load({
     for (const target of targets) {
       const diff = { changes: [], unknown: [] }
       target.rows.forEach((row, index) => {
-        const result = diffModelCapabilities([row], data, { provider: target.provider, endpoint: target.endpoint, family: target.family })
+        const endpoint = target.endpoints?.[index] ?? target.endpoint
+        const result = diffModelCapabilities([row], data, { provider: target.provider, endpoint, family: target.family })
         diff.changes.push(...result.changes.map(change => ({ ...change, index })))
         diff.unknown.push(...result.unknown)
       })
@@ -12609,7 +12196,7 @@ window.__ModuleLoader__.load({
    * @returns {object[]} 行。
    */
   function capableRows(snapshot) {
-    return snapshot.rows.filter(row => row.configured === true && row.entry.provider !== 'deepseek-account' && snapshot.namespaces.get(row.entry.settingsNs) !== undefined)
+    return snapshot.rows.filter(row => row.configured === true && !row.disabled && row.entry.provider !== 'deepseek-account' && snapshot.namespaces.get(row.entry.settingsNs) !== undefined)
   }
 
   /** schema 给的全部推理档位；读不到时当作没有（Gemini API 这时什么档位都不写）。 */
@@ -12742,7 +12329,7 @@ window.__ModuleLoader__.load({
    * API 密钥框，照 DSH 0.2.2-rc.2 官方 ApiKeyInput（MIT，见 NOTICE）的行为：
    * 已保存的密钥只显示 DSH 给的打码预览，不能复制、剪切，看不到原文；输入就是替换，输入时可以点眼睛看刚输入的值；
    * 清除暂存到页面的「保存」时执行。官方只能在框里按 Backspace 或 Delete 清除，这里另放一个一直看得见的「清除」，按键也照样支持。
-   * 点「清除」或按 Backspace、Delete 之后输入框照样能输入，焦点就在输入框里，可以直接粘贴新密钥（fix#392，照官方：清除后直接进编辑态）；
+   * 点「清除」或按 Backspace、Delete 之后输入框照样能输入，焦点就在输入框里，可以直接粘贴新密钥（照官方：清除后直接进编辑态）；
    * 只有清除已经执行过（draft.committed）才禁用。清除后输入又删空，回到「保存后清除」，只有「撤销」回到已保存。
    *
    * draft 的三种值：undefined 没动；字符串是新输入的；`{ remove: true }` 是要清除。
@@ -12759,7 +12346,7 @@ window.__ModuleLoader__.load({
    * @param {string | undefined} props.hint 框下面的一行说明。
    * @param {'hint' | 'warn' | 'err'} [props.hintTone] 说明的颜色。
    * @param {boolean} [props.invalid] 格式不对时标红。
-   * @param {boolean} [props.bare] 不出「API 密钥」标签那一行，输入框用它当无障碍名称；放在上面已经有标签的选项下面时用（feat#174）。
+   * @param {boolean} [props.bare] 不出「API 密钥」标签那一行，输入框用它当无障碍名称；放在上面已经有标签的选项下面时用。
    */
   function ApiKeyInput({ app, id, view, draft, onDraft, disabled, hint, hintTone = 'hint', invalid = false, bare = false }) {
     const [revealed, setRevealed] = useState(false)
@@ -13063,26 +12650,14 @@ window.__ModuleLoader__.load({
    * 一行：图标、名字和标签、下面一行、右边。onOpen 给了时整行是一个按钮（盖在下面的透明按钮），线路按钮和登录按钮叠在它上面；
    * 这时看得见的文字不再给读屏，整行按钮的 label 写全名字、标签、说明和状态。
    */
-  function ProviderRowShell({ id, index, icon, name, tags, body, side, label, onOpen, disabled, card, active, extras }) {
+  function ProviderRowShell({ id, index, icon, name, tags, body, side, label, onOpen, disabled, card, active }) {
     return h('li', { className: card ? 'dms-pv dms-pv-card' : 'dms-pv', 'data-entry': id, 'data-index': index, 'data-active': active ? 'true' : undefined },
       onOpen === undefined ? null : h('button', { type: 'button', className: 'dms-pv-hit', 'aria-label': label, disabled, onClick: onOpen }),
       icon,
       h('span', { className: 'dms-main' },
         h('span', { className: 'dms-name', 'aria-hidden': onOpen === undefined ? undefined : 'true' }, name, (tags ?? []).map(tag => h('span', { key: tag, className: 'dms-tag' }, tag))),
         body),
-      h('span', { className: 'dms-pv-side' }, side),
-      extras === undefined || extras.length === 0 ? null : h('div', { className: 'dms-pv-extension' }, extras))
-  }
-
-  function providerCardSlot(renderSlot, row) {
-    if (renderSlot === undefined || row?.entry.settingsNs === undefined || row.entry.settingsNs === '') return null
-    const keyConfigured = row.credential?.configured === true || row.derivedCredential?.configured === true
-      || Object.values(row.credentialChecks ?? {}).some(check => check.configured === true)
-    return renderSlot('settings.models.provider-card', {
-      provider: row.entry,
-      configured: row.configured,
-      keyConfigured,
-    }, { entryKey: row.entry.settingsNs })
+      h('span', { className: 'dms-pv-side' }, side))
   }
 
   /** 状态：正常时只有绿点（文字在整行按钮的 label 里），有问题才写字。 */
@@ -13118,13 +12693,12 @@ window.__ModuleLoader__.load({
   }
 
   /** 「已添加」里的一行：一条线路，内容照原来的列表卡片。 */
-  function AddedRow({ app, snapshot, row, go, index, active, renderSlot }) {
+  function AddedRow({ app, snapshot, row, go, index, active }) {
     const { meta, status, tags, line, label } = addedRowData(app, snapshot, row)
     return h(ProviderRowShell, {
       id: row.entry.provider, index, icon: h(Icon, { meta }), name: meta.name, tags, active,
       body: line.length === 0 ? null : h('span', { className: 'dms-meta', 'aria-hidden': 'true' }, line),
       side: h(Fragment, null, h(RowState, { status }), h(Chevron)),
-      extras: [providerCardSlot(renderSlot, row)].filter(Boolean),
       label,
       onOpen: () => go({ page: 'detail', provider: row.entry.provider }),
     })
@@ -13145,12 +12719,12 @@ window.__ModuleLoader__.load({
       const row = variant.added ? snapshot.rows.find(candidate => candidate.entry.provider === variant.provider) : undefined
       const status = row === undefined ? undefined : rowStatusOf(app, snapshot, row)
       const rawLabel = variant.label ?? variant.route
-      const chipText = variant.added ? app.t('variantAdded', { label: rawLabel }) : rawLabel
-      const chipLabel = [entry.name, chipText, status?.text].filter(Boolean).join(' ')
+      const chipText = variant.added ? app.t(row?.disabled ? 'variantDisabled' : 'variantAdded', { label: rawLabel }) : rawLabel
+      const chipLabel = [entry.name, chipText, row?.disabled ? undefined : status?.text].filter(Boolean).join(' ')
       return { variant, status, rawLabel, chipText, chipLabel }
     })
     const addedStatuses = variants.filter(item => item.status !== undefined)
-    const problems = addedStatuses.filter(item => item.status.tone !== 'ok').map(item => ({
+    const problems = addedStatuses.filter(item => item.status.tone !== 'ok' && item.status.key !== 'statusDisabled').map(item => ({
       ...item.status,
       text: app.t('variantStatus', { label: item.rawLabel, status: item.status.text }),
     }))
@@ -13159,13 +12733,8 @@ window.__ModuleLoader__.load({
   }
 
   /** 分类里的一家：一条线路时写说明和状态，几条线路时每条一个按钮。 */
-  function EntryRow({ app, snapshot, entry, go, canAdd, index, active, renderSlot }) {
+  function EntryRow({ app, snapshot, entry, go, canAdd, index, active }) {
     const meta = { color: entry.family.color, initials: entry.family.initials }
-    const extras = entry.variants.flatMap(variant => {
-      const row = snapshot.rows.find(candidate => candidate.entry.provider === (variant.provider ?? variant.route))
-      const slot = providerCardSlot(renderSlot, row)
-      return slot === null ? [] : [slot]
-    })
     const single = entry.variants.length === 1 ? entry.variants[0] : undefined
     const main = mainVariant(entry)
     const open = () => go(variantRoute(main))
@@ -13175,7 +12744,6 @@ window.__ModuleLoader__.load({
         id: entry.family.id, index, icon: h(Icon, { meta }), name: entry.name, tags, active,
         body: line.length === 0 ? null : h('span', { className: 'dms-meta', 'aria-hidden': 'true' }, line),
         side: h(Fragment, null, status === undefined ? null : h(RowState, { status }), h(Chevron)),
-        extras,
         label,
         onOpen: open, disabled: !single.added && !canAdd,
       })
@@ -13189,7 +12757,6 @@ window.__ModuleLoader__.load({
         }, chipText))),
         problems.length === 0 ? null : h('span', { className: 'dms-states', 'aria-hidden': 'true' }, problems.map(status => h(State, { key: status.text, status })))),
       side: h(Chevron),
-      extras,
       label,
       onOpen: open, disabled: !main.added && !canAdd,
     })
@@ -13299,7 +12866,7 @@ window.__ModuleLoader__.load({
     return multiEntryData(app, snapshot, item.entry).label
   }
 
-  function ListPage({ app, snapshot, go, saved, notice, renderSlot }) {
+  function ListPage({ app, snapshot, go, saved, notice }) {
     const [category, setCategoryState] = useState(() => app.memory?.category ?? 'common')
     const [query, setQuery] = useState('')
     const [active, setActive] = useState(-1)
@@ -13381,7 +12948,8 @@ window.__ModuleLoader__.load({
     const anyUsable = snapshot.rows.some(providerUsable)
     const savedRow = saved === undefined ? undefined : snapshot.rows.find(row => row.entry.provider === saved)
     const rowFor = (item, index) => {
-      const shared = { key: item.row?.entry.provider ?? item.entry?.family.id ?? 'custom', app, go, index, active: focused && index === current, renderSlot }
+      const key = item.row ? `added:${item.row.entry.provider}` : item.custom ? 'custom' : `${item.entry.kind}:${item.entry.family.id}`
+      const shared = { key, app, go, index, active: focused && index === current }
       if (item.row !== undefined) return h(AddedRow, { ...shared, snapshot, row: item.row })
       if (item.custom) return h(CustomEntryRow, { ...shared, canAdd })
       if (item.entry.family.id === 'deepseek-account') return h(AccountRow, { ...shared, entry: item.entry, account })
@@ -13390,6 +12958,9 @@ window.__ModuleLoader__.load({
     return h(Fragment, null,
       title,
       snapshot.writable ? null : h('p', { className: 'dms-note dms-warn' }, app.t('readOnly')),
+      snapshot.providerReadError ? h('div', { className: 'dms-row' },
+        h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t('providerReadFailed')),
+        h('button', { type: 'button', className: 'dms-link', onClick: () => { void app.store.load() } }, app.t('retry'))) : null,
       savedRow === undefined ? null : h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, app.t('saved', { provider: metaOf(app, savedRow).name })),
       capNotice === undefined ? null : h('p', { className: `dms-note ${capNotice.ok ? 'dms-ok' : 'dms-err'}`, role: capNotice.ok ? 'status' : 'alert', 'aria-live': 'polite' }, capNotice.text),
       notice === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, notice),
@@ -13411,8 +12982,7 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'dms-empty' },
               h('p', { className: 'dms-intro' }, app.t('noMatch', { query: query.trim() })),
               h(ui.Button, { variant: 'outline', size: 'sm', disabled: !canAdd, onClick: () => go({ page: 'custom', name: query.trim() }) }, app.t('addWithCustom')))
-            : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))),
-      renderSlot?.('settings.models.footer', {}))
+            : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))))
   }
 
   // ---- src/client/model-settings/add.js ----
@@ -13469,7 +13039,7 @@ window.__ModuleLoader__.load({
     const [revision, setRevision] = useState(namespace?.revision)
     const occupied = !committed && (variant.added || row?.configured || namespace?.revision !== revision)
     const keyed = row === undefined || needsKey(row)
-    // 别的提供商在配置里点名了这个派生凭据名：直接存会盖掉它的密钥，先让人选共用还是单独存一把（TS-001、feat#174）。
+    // 别的提供商在配置里点名了这个派生凭据名：直接存会盖掉它的密钥，先让人选共用还是单独存一把。
     const ref = committedRef ?? deriveKeyRef(route)
     const sharers = keyed ? credentialNamedBy(snapshot.rows, ref, route) : []
     const [share, setShare] = useKeySharing(ref, sharers)
@@ -13542,7 +13112,7 @@ window.__ModuleLoader__.load({
       h(Crumb, { label: app.t('back'), onClick: () => go({ page: 'list' }) }),
       h(HeadRow, { meta: entry.family, name: meta.name, tags: meta.tag === undefined ? [] : [meta.tag], domain: variant.domain }),
       entry.variants.length > 1 ? h('div', { className: 'dms-field' },
-        // 线路用下拉不用分段控件（fix#354）：DSH 的 SegmentedControl 把选中的底块按轨道等分摆，
+        // 线路用下拉不用分段控件：DSH 的 SegmentedControl 把选中的底块按轨道等分摆，
         // 线路名长、条数多时（如小米的四条）排不进轨道，各项改按文字宽度排，底块就和选中的那一项对不上。
         h('label', { className: 'dms-label', htmlFor: 'dms-variant' }, entry.family.variantLabel ?? entry.family.name),
         h('select', {
@@ -13606,7 +13176,7 @@ window.__ModuleLoader__.load({
     // 配置写好以后这个 ID 是这里刚建的：设置推送让页面重读，它出现在已有提供商里，不再算重名，存密钥失败后还能重试。
     const routeFailure = committed ? undefined : routeIdFailure(routeId, taken)
     const routeError = routeFailure === undefined ? undefined : app.t(routeFailure)
-    // 这个 ID 派生出的凭据名已经有别的提供商在读：直接存会盖掉它的密钥，先让人选共用还是单独存一把，也可以换个 ID（TS-001、feat#174）。
+    // 这个 ID 派生出的凭据名已经有别的提供商在读：直接存会盖掉它的密钥，先让人选共用还是单独存一把，也可以换个 ID。
     const ref = committedRef ?? deriveKeyRef(routeId)
     const sharers = routeId.length === 0 || routeFailure !== undefined ? [] : credentialUsers(snapshot.rows, ref, routeId)
     const [share, setShare] = useKeySharing(ref, sharers)
@@ -13713,7 +13283,7 @@ window.__ModuleLoader__.load({
             : `${app.t('protocol')}${punctuation(app).colon}${app.t('protocolDetected', { name: protocolLabel(app, protocol) })}`),
           h('button', { type: 'button', className: 'dms-link', disabled: locked, onClick: () => { setChosen(protocol); setProtocolMode('manual') } }, app.t('changeProtocol')))
         : h('div', { className: 'dms-field' },
-          // 协议用下拉不用分段控件（fix#354，照 DSH 官方模型页的协议选择）：四种协议名排成一行放不进分段控件的轨道，
+          // 协议用下拉不用分段控件（照 DSH 官方模型页的协议选择）：四种协议名排成一行放不进分段控件的轨道，
           // 底块按等分摆，就和选中的那一项对不上，最后一项还被裁掉。
           h('label', { className: 'dms-label', htmlFor: 'dms-custom-protocol' }, app.t('protocol')),
           h('select', {
@@ -13753,19 +13323,8 @@ window.__ModuleLoader__.load({
 
   const CAPACITY_FIELDS = ['contextWindow', 'maxTokens']
 
-  /** 没有整行拖动预览时的替身：浏览器用自己的拖动影像，结束时照常收尾。 */
-  const NO_DRAG_PREVIEW = { start() {}, clear: () => true }
-  /**
-   * 整行拖动预览，和 DSH 官方模型页、工作区排序用的是同一个（ui.useRowDragPreview，0.2.2-rc.3 起有）。
-   * 旧版 DSH 没有时退回浏览器默认的拖动影像。用 let 是为了测试能换成记录调用的替身。
-   */
-  let useRowDragPreview = typeof ui.useRowDragPreview === 'function' ? ui.useRowDragPreview : () => NO_DRAG_PREVIEW
-  /** 没有 ui.AnimatedRows 的旧版 DSH：行照常排，移动时没有动画。 */
-  function PlainRows({ className, children }) {
-    return h('div', { className }, children)
-  }
-  /** 行移动、增删时的动画（遵循系统的减少动态效果设置），也和官方模型页、工作区排序同一个组件。 */
-  const RowsList = typeof ui.AnimatedRows === 'function' ? ui.AnimatedRows : PlainRows
+  // 测试用记录调用的替身检查拖动开始和结束。
+  let useRowDragPreview = ui.useRowDragPreview
 
   /** 一行的推理档位编辑：开关加「档位 / API 参数值」若干行。levelsOnly（Gemini API）时参数值固定等于档位名，不能改。 */
   function ReasoningEditor({ app, model, levels, levelsOnly = false, disabled, onChange, idBase }) {
@@ -13944,7 +13503,7 @@ window.__ModuleLoader__.load({
     const [failure, setFailure] = useState(undefined)
     const [menu, setMenu] = useState(undefined)
     const [dragSource, setDrag] = useState(undefined)
-    const preview = useRowDragPreview('dms-drag-preview') ?? NO_DRAG_PREVIEW
+    const preview = useRowDragPreview('dms-drag-preview')
     // 每行一个稳定的键：移动、删除时跟着行走，动画靠它认出同一行；展开状态和写到一半的容量文字也按这个键记，不按下标。
     // 这里自己的增删、移动在动手时就改好键；行数从外面变了（在选择器里删目录外的模型、恢复默认、取消）时，
     // 按模型 ID 把键对回同一个模型（ID 为空或重复的行拿新键），不按位置在末尾补上或截掉。
@@ -14000,12 +13559,16 @@ window.__ModuleLoader__.load({
       setExpanded(current => new Set([...current, key]))
       emit([...rows, newRow?.() ?? { id: '' }])
     }
-    /** 移动一行：键跟着行走，展开状态和写到一半的容量文字按键记，也跟着走。 */
-    const move = (from, to) => {
-      const next = moveModel(rows, from, to)
-      if (next.every((row, at) => row === rows[at])) return
-      keys.current = moveModel(keys.current, from, to)
-      emit(next)
+    // 每个伴随协议单独保存顺序。刚添加或更改协议的行可能与同组的其他行不相邻。
+    const sameGroup = (a, b) => protocolOptions === undefined || rows[a].__api === rows[b].__api
+    const groupAt = index => rows.flatMap((_, at) => sameGroup(index, at) ? [at] : [])
+    const move = (group, from, to) => {
+      if (from === to || to < 0 || to >= group.length) return
+      const moved = moveModel(group, from, to)
+      const order = rows.map((_, at) => at)
+      group.forEach((at, i) => { order[at] = moved[i] })
+      keys.current = order.map(at => keys.current[at])
+      emit(order.map(at => rows[at]))
     }
 
     const discovery = useRef(0)
@@ -14059,6 +13622,7 @@ window.__ModuleLoader__.load({
 
     const menuItems = (index) => {
       const model = rows[index]
+      const group = groupAt(index)
       const items = []
       if (onSetDefault !== undefined) {
         const saved = typeof model.id === 'string' && savedIds?.has(model.id) === true
@@ -14069,8 +13633,8 @@ window.__ModuleLoader__.load({
         }, { type: 'separator', id: 'sep-default' })
       }
       items.push(
-        { id: 'first', label: app.t('moveFirst'), disabled: disabled || index === 0 },
-        { id: 'last', label: app.t('moveLast'), disabled: disabled || index === rows.length - 1 },
+        { id: 'first', label: app.t('moveFirst'), disabled: disabled || index === group[0] },
+        { id: 'last', label: app.t('moveLast'), disabled: disabled || index === group.at(-1) },
         { type: 'separator', id: 'sep-remove' },
         { id: 'remove', label: app.t('removeModel'), danger: true, disabled },
       )
@@ -14081,9 +13645,10 @@ window.__ModuleLoader__.load({
       setMenu(undefined)
       if (index < 0 || disabled) return
       if (id === 'default') onSetDefault?.(rows[index].id, rows[index])
-      else if (id === 'first') move(index, 0)
-      else if (id === 'last') move(index, rows.length - 1)
-      else if (id === 'remove') removeRow(index)
+      else if (id === 'first' || id === 'last') {
+        const group = groupAt(index)
+        move(group, group.indexOf(index), id === 'first' ? 0 : group.length - 1)
+      } else if (id === 'remove') removeRow(index)
     }
     /** 右键一行，或聚焦后按菜单键、Shift+F10，都打开这一行的菜单。 */
     const rowMenuProps = index => ({
@@ -14117,12 +13682,14 @@ window.__ModuleLoader__.load({
         if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
         event.preventDefault()
         event.stopPropagation()
-        move(index, index + (event.key === 'ArrowUp' ? -1 : 1))
+        const group = groupAt(index)
+        const at = group.indexOf(index)
+        move(group, at, at + (event.key === 'ArrowUp' ? -1 : 1))
       },
     }, h(ui.IconDragHandleOutlineRegular, { size: 14 }))
     const dropProps = index => ({
       onDragOver: (event) => {
-        if (drag === undefined) return
+        if (drag === undefined || !sameGroup(drag.from, index)) return
         event.preventDefault()
         if (event.dataTransfer !== undefined) event.dataTransfer.dropEffect = 'move'
         const rect = event.currentTarget.getBoundingClientRect?.()
@@ -14130,11 +13697,13 @@ window.__ModuleLoader__.load({
         if (drag.over !== index || drag.half !== half) setDrag({ ...drag, over: index, half })
       },
       onDrop: (event) => {
-        if (drag === undefined) return
+        if (drag === undefined || !sameGroup(drag.from, index)) return
         event.preventDefault()
         const half = drag.over === index ? drag.half : 'before'
-        const target = half === 'before' ? index : index + 1
-        move(drag.from, drag.from < target ? target - 1 : target)
+        const group = groupAt(index)
+        const at = group.indexOf(drag.from)
+        const target = group.indexOf(index) + (half === 'before' ? 0 : 1)
+        move(group, at, at < target ? target - 1 : target)
         setDrag(undefined)
       },
       // 指针离开这一行（不是进到它里面的元素）时收起插入线，拖出列表外也不会留着。
@@ -14161,7 +13730,7 @@ window.__ModuleLoader__.load({
         : null,
       rows.length === 0 && !inherited && showSource ? h('p', { className: 'dms-hint' }, app.t('modelsEmpty')) : null,
       // 外面这层给 AnimatedRows 退场动画的浮层定位（它要求父元素是定位元素）。
-      rows.length === 0 ? null : h('div', { className: 'dms-models-wrap' }, h(RowsList, {
+      rows.length === 0 ? null : h('div', { className: 'dms-models-wrap' }, h(ui.AnimatedRows, {
         className: 'dms-models', rowKeys: keys.current, ready: true, resetKey: '',
       }, rows.map((model, index) => {
         const types = inputTypesOf(model, family, inputDefaults?.get(model.id))
@@ -14396,6 +13965,61 @@ window.__ModuleLoader__.load({
       }))
   }
 
+  /** 开关独立于底栏，确认框保留点开时的默认模型和版本。 */
+  function ProviderToggle({ app, row, namespace, meta, dirty, busy, setSwitching, selection, readError }) {
+    const [confirmation, setConfirmation] = useState()
+    const [failure, setFailure] = useState()
+    const writing = useRef(false)
+    const blocked = dirty || busy || readError === true
+    const { provider } = row.entry
+    const write = async request => {
+      if (blocked || writing.current) return
+      writing.current = true
+      setSwitching(true)
+      setConfirmation(undefined)
+      setFailure(undefined)
+      try {
+        const result = await app.ops.changeProvider(request)
+        await app.store.load()
+        if (!result.ok) {
+          const latest = app.store.getSnapshot().rows.find(item => item.entry.provider === provider)
+          const cleanup = request.action === 'enable' && latest?.savedGroup && !latest.disabled
+          setFailure(cleanup ? 'providerCleanupFailed' : result.reason === 'conflict' ? 'providerChanged' : 'providerWriteFailed')
+        } else app.store.setCheck(provider, undefined)
+      } finally {
+        writing.current = false
+        setSwitching(false)
+      }
+    }
+    const request = { provider, revision: namespace.revision, stamp: row.savedGroup?.stamp }
+    const change = next => {
+      if (blocked || writing.current) return
+      const action = next ? 'enable' : 'disable'
+      if (!next && selection) setConfirmation({ ...request, action, confirmedModel: selection.model })
+      else void write({ ...request, action })
+    }
+    const close = () => setConfirmation(undefined)
+    const label = app.t('providerEnabled')
+    const hint = 'dms-enabled-' + provider
+    return h('div', { className: 'dms-enable' },
+      h('label', { className: 'dms-label' }, label, h(ui.Switch, {
+        label, checked: !row.disabled, disabled: blocked, onChange: change, describedBy: hint,
+      })),
+      h('span', { id: hint, className: 'dms-hint' }, app.t(readError ? 'providerReadFailed' : dirty ? 'providerDirty' : 'providerEnabledHint')),
+      readError ? h('div', null, h('button', { type: 'button', className: 'dms-link', onClick: () => { void app.store.load() } }, app.t('retry')))
+        : failure ? h('div', { className: 'dms-row' },
+        h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t(failure)),
+        failure === 'providerCleanupFailed' ? h('button', { type: 'button', className: 'dms-link', disabled: blocked,
+          onClick: () => { void write({ ...request, action: 'enable' }) } }, app.t('retry')) : null) : null,
+      confirmation ? h(ui.Modal, {
+        open: true, title: app.t('providerDisableTitle', { provider: meta.name }), closeLabel: app.t('close'),
+        description: app.t('providerDisableDescription', { model: confirmation.confirmedModel }), onClose: close,
+        footer: h(Fragment, null,
+          h(ui.Button, { variant: 'outline', onClick: close }, app.t('cancel')),
+          h(ui.Button, { variant: 'primary', disabled: blocked, onClick: () => { void write(confirmation) } }, app.t('providerDisable'))),
+      }) : null)
+  }
+
   function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     const schema = app.schema
     const provider = row.entry.provider
@@ -14419,11 +14043,11 @@ window.__ModuleLoader__.load({
     // 密钥的草稿：undefined 没动；字符串是新输入的；清除时记下当时所见的凭据名和修订号。
     const [keyDraft, setKeyDraft] = useState(undefined)
     const keyDirty = keyDraft !== undefined
-    // 换密钥时别的提供商也在用这个凭据名：选 both 两边一起换，only 只给这一家另起凭据名（feat#174）。
+    // 换密钥时别的提供商也在用这个凭据名：选 both 两边一起换，only 只给这一家另起凭据名。
     const [replacement, setReplacement] = useState(undefined)
     // 配置已把这一家改点名到新凭据名、但后面的 storeCredential 失败且快照还没重读时记住它，防止切回旧凭据名或再次递增。
     const [committedKeyRef, setCommittedKeyRef] = useState(undefined)
-    // ---- 目录外的模型（协议混合的提供商的伴随条目，Provider ID 为 <这一家>--<协议简称>）----
+    // ---- 目录外的模型（协议混合的提供商的伴随条目，Provider ID 为 <这一家>--<协议简称>） ----
     // 只认插件自己建的（lib/companion.js 的 ownCompanion）；自定义的提供商不认，手写的同形条目不列出、不改、不跟着删。
     const companionsOf = (view) => {
       if (declared || family !== 'pi-ai') return {}
@@ -14469,7 +14093,7 @@ window.__ModuleLoader__.load({
     const catalogBaseRows = catalogRowsWithOverrides(installedCatalogRows, catalogOverrides)
     // 打开详情时读一次安装包目录，只为拿每个模型默认的输入类型和「数据不全」的判断：DSH 本机回答，不发请求（官方页同样这样做）。
     useEffect(() => {
-      if (family !== 'pi-ai' || declared) return undefined
+      if (row.disabled || family !== 'pi-ai' || declared) return undefined
       let live = true
       void app.ops.discoverModels(namespace.ns, { provider }).then(answer => {
         if (!live) return
@@ -14477,18 +14101,18 @@ window.__ModuleLoader__.load({
         setInherited(answer.kind === 'found' ? answer.models : [])
       }).catch(() => { if (live) setCatalogFailed(true) })
       return () => { live = false }
-    }, [provider])
+    }, [provider, row.disabled])
     // 协议混合的提供商要知道目录里每个模型的协议、每种协议的地址和兼容开关：宿主端只读安装包目录，不发请求。
     // 读不到也记下来（{ ok: false }）：有伴随条目时要在页面上说，并且不让保存，免得沿用旧地址。
     const [catalogInfo, setCatalogInfo] = useState(undefined)
     useEffect(() => {
-      if (family !== 'pi-ai' || declared || app.ops.catalogProtocols === undefined) return undefined
+      if (row.disabled || family !== 'pi-ai' || declared || app.ops.catalogProtocols === undefined) return undefined
       let live = true
       void app.ops.catalogProtocols(provider)
         .then((answer) => { if (live) setCatalogInfo(answer?.ok === true ? answer : { ok: false }) })
         .catch(() => { if (live) setCatalogInfo({ ok: false }) })
       return () => { live = false }
-    }, [provider])
+    }, [provider, row.disabled])
     const effectiveProfile = effectiveModelProfile(inheritedProfile, draft)
     const ownModels = hasFixedModels(draft) ? modelDrafts(draft.models) : undefined
     const fixedModels = hasFixedModels(effectiveProfile)
@@ -14504,14 +14128,17 @@ window.__ModuleLoader__.load({
     const protocol = draft.api ?? fallback.api
     const rootSchema = useMemo(() => schema.rehydrate(namespace.schema), [namespace.schema])
     // schema 允许的全部档位。目录里的提供商自己的模型沿用目录的档位，不给控件（照官方）。它的目录外模型按行用 schemaLevels：
-    // 协议混合时在伴随条目上；只走一种协议时（feat#288）写在这一家自己的模型列表里，按目录那一种协议给档位。
+    // 协议混合时在伴随条目上；只走一种协议时写在这一家自己的模型列表里，按目录那一种协议给档位。
     const schemaLevels = useMemo(() => reasoningLevelsOf(schema, namespace), [namespace.schema])
     const allLevels = declared ? schemaLevels : []
     const reasoning = protocolReasoningLevels(protocol, allLevels)
-    const catalogApi = catalogInfo?.ok === true && catalogInfo.mixed !== true ? Object.keys(catalogInfo.protocols ?? {})[0] : undefined
+    // DSH 优先采用线路指定的协议。只有未指定协议且目录混用协议时，目录外模型才需要伴随条目。
+    const mixedCatalog = family === 'pi-ai' && !declared && catalogInfo?.ok === true && catalogInfo.mixed === true
+    const needsCompanion = mixedCatalog && protocol === undefined
+    const catalogApi = catalogInfo?.ok === true && !mixedCatalog ? Object.keys(catalogInfo.protocols ?? {})[0] : undefined
     // 目录外的行按这一家的协议给档位；协议还没读到或读不到时不给控件（Gemini 原生接口只收其中几档，不能先全部放开）。
     const ownProtocol = protocol ?? catalogApi
-    const ownReasoning = model => (catalogIds !== undefined && !mixedCatalog && !catalogIds.has(model.id)
+    const ownReasoning = model => (catalogIds !== undefined && !needsCompanion && !catalogIds.has(model.id)
       ? (ownProtocol === undefined ? { levels: [], levelsOnly: false } : protocolReasoningLevels(ownProtocol, schemaLevels))
       : reasoning)
     const protocols = useMemo(() => declared ? protocolChoicesOf(schema, namespace) : [], [declared, namespace.schema])
@@ -14526,7 +14153,9 @@ window.__ModuleLoader__.load({
     const keyRef = keyRefOf(row)
     const effectiveKeyRef = committedKeyRef ?? keyRef
     // 自己的伴随条目用同一个凭据名，不算「别的提供商在用」：清除、换密钥对两边同时生效。
-    const ownRoutes = new Set(Object.keys(companionsOf(namespace)))
+    const ownRoutes = new Set(row.disabled
+      ? row.savedGroup.routes.map(item => item.provider).filter(id => id !== provider)
+      : Object.keys(companionsOf(namespace)))
     const notOwnCompanion = route => !ownRoutes.has(route)
     // 伴随条目的路由被别的条目占着（用户手写的、或我们建的被改了显示名）：协议 → 列表上看得到的名字。这种协议不可选，绝不写那个条目。
     const occupied = useMemo(() => {
@@ -14547,7 +14176,7 @@ window.__ModuleLoader__.load({
     const keyText = typeof keyDraft === 'string' ? keyDraft : ''
     const keyValue = keyText.trim()
     const keyFailure = apiKeyFailure(keyText)
-    // 存这把新密钥会改到别的提供商也在用的凭据名（点名的，或已配置且按目录环境变量读取的非同源入口）：能改 apiKeyEnv 的命名空间让人选两边一起换或只换这一家，改不了的照旧拦下（TS-001、feat#174）。
+    // 存这把新密钥会改到别的提供商也在用的凭据名（点名的，或已配置且按目录环境变量读取的非同源入口）：能改 apiKeyEnv 的命名空间让人选两边一起换或只换这一家，改不了的照旧拦下。
     const canSetKeyRef = namespace.ns === 'llm-pi-ai' || namespace.ns === 'llm-deepseek' || schema.nodeAtPath(rootSchema, [...path, 'apiKeyEnv']) !== undefined
     const replaceSharers = keyValue.length > 0 ? credentialReplaceSharers(snapshot.rows, effectiveKeyRef, row).filter(notOwnCompanion) : []
     const sharing = JSON.stringify([effectiveKeyRef, ...replaceSharers.slice().sort()])
@@ -14619,7 +14248,7 @@ window.__ModuleLoader__.load({
       effectiveKeyRef, keyDraft, row.checkInput,
     ])
     const discover = family !== 'pi-ai' ? undefined
-      : !declared ? catalogDiscover(app, namespace.ns, provider, meta.name, catalogInfo?.ok === true && catalogInfo.mixed === true ? { ...catalogInfo, occupied } : undefined)
+      : !declared ? catalogDiscover(app, namespace.ns, provider, meta.name, needsCompanion ? { ...catalogInfo, occupied } : undefined)
         : endpointDiscover(app, namespace.ns, { provider, baseURL: urlNow, ...keyValue.length > 0 ? { apiKey: keyValue } : {} },
           probeOrder,
           (api) => { if (protocolMode === 'auto' && api !== protocol) setField('api', api) })
@@ -14654,12 +14283,13 @@ window.__ModuleLoader__.load({
     const companionApis = [...new Set(companionDraft.map(model => model.__api))].sort()
     // 协议下拉里能选的：目录里能用的协议（地址统一、不要专用请求头）。
     const companionOptions = [...new Set([...Object.keys(catalogProtocols ?? {}), ...companionApis])]
-    /** 保存后每种协议的模型（去掉 __api、__from）。 */
-    const companionWanted = () => {
+    /** 只有同一协议内的顺序会写回配置。检查待保存的修改时也按协议比较。 */
+    const modelsByApi = rows => {
       const wanted = {}
-      for (const model of companionDraft) (wanted[model.__api] ??= []).push(companionModelOf(model))
+      for (const model of rows) (wanted[model.__api] ??= []).push(companionModelOf(model))
       return wanted
     }
+    const companionWanted = modelsByApi(companionDraft)
     /** 写入时每种协议的地址和兼容开关；没有地址的协议不给（这时不让保存）。 */
     const companionEntriesFor = profile => Object.fromEntries(companionApis.flatMap((api) => {
       const url = addressFor(api, profile)
@@ -14671,7 +14301,7 @@ window.__ModuleLoader__.load({
     const compatStale = api => catalogProtocols?.[api] !== undefined && companionBase[companionRoute(provider, api)] !== undefined
       && sortedJson(companionBase[companionRoute(provider, api)].compat) !== sortedJson(catalogProtocols[api].compat)
     const compatText = compat => (Object.keys(compat).length === 0 ? app.t('compatNone') : Object.entries(compat).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(', '))
-    const companionDirty = addressChanged || companionApis.some(compatStale) || JSON.stringify(companionDraft) !== JSON.stringify(companionRowsOf(companionBase))
+    const companionDirty = addressChanged || companionApis.some(compatStale) || sortedJson(companionWanted) !== sortedJson(modelsByApi(companionRowsOf(companionBase)))
     const dirty = JSON.stringify(draft) !== JSON.stringify(base.original ?? {}) || keyDirty || companionDirty
     const companionsInvolved = Object.keys(companionBase).length > 0 || companionDraft.length > 0
     // 有伴随条目时，目录读不到（或还在读）就不让保存：凭据名、地址都要按目录核对，不能只改一半。
@@ -14680,20 +14310,15 @@ window.__ModuleLoader__.load({
         : catalogInfo.ok !== true ? app.t('companionCatalogMissing')
           : companionApis.filter(api => occupied[api] !== undefined).map(api => app.t('companionOccupied', { protocol: protocolLabel(app, api), name: occupied[api] }))[0]
             ?? companionApis.filter(api => addressFor(api, draft) === undefined).map(api => app.t('companionNoAddress', { protocol: protocolLabel(app, api) }))[0]
-    // 目录外的模型挂在我们手工声明的伴随条目上，和自定义的提供商一样能写推理等级；档位按各行自己的协议给（Gemini API 只收四档）。
+    // 伴随条目可以使用不同协议，推理等级需要逐行校验。
     const companionReasoning = model => protocolReasoningLevels(model.__api, schemaLevels)
     const companionFailure = companionDraft.length === 0 ? undefined
       : validateModels(companionDraft.map(companionModelOf)) ?? validateReasoningByRow(companionDraft, companionReasoning)
-    // ---- 协议混合的提供商手动添加模型（fix#205）----
-    // 目录里的模型分属不同协议时，整家没有共同的协议，DSH 不知道目录外的模型走哪一种，写进这一家自己的模型目录会被拒绝保存。
-    // 所以这时「添加模型」不往这一家自己的目录里加，改加到「目录外的模型」里，每行选协议，保存时写进那种协议的伴随条目。
-    const mixedCatalog = family === 'pi-ai' && !declared && catalogInfo?.ok === true && catalogInfo.mixed === true
     const catalogModelIds = new Set(mixedCatalog ? (catalogInfo.models ?? []).map(model => model.id) : [])
     // 新加的一行先用获取列表时用的协议（LISTING_API），它不能用或被别的条目占着时用第一个能用的；一种都没有时不给加。
     const addableApis = Object.keys(catalogProtocols ?? {}).filter(api => occupied[api] === undefined).sort()
     const newCompanionApi = addableApis.includes(LISTING_API) ? LISTING_API : addableApis[0]
-    // 这一家自己的模型目录里有安装包目录没有的模型 ID（例如改了某一行的 ID）：DSH 会拒绝保存，先在页面上写明怎么改，不让保存。
-    const strayIds = mixedCatalog && Array.isArray(draft.models)
+    const strayIds = needsCompanion && Array.isArray(draft.models)
       ? modelDrafts(draft.models).map(model => model.id).filter(id => typeof id === 'string' && id.length > 0 && !catalogModelIds.has(id)) : []
     const strayFailure = strayIds.length === 0 ? undefined : app.t('modelOutsideCatalog', { ids: strayIds.join(punctuation(app).list), provider: meta.name })
     // 目录外的模型里填了安装包目录本来就有的 ID：能保存，只是重复了，提示改用「获取可用模型」加进这一家的目录。
@@ -14721,7 +14346,9 @@ window.__ModuleLoader__.load({
     }
 
     // ---- 设为默认模型 ----
-    const savedIds = useMemo(() => new Set(modelDrafts(fallback.models ?? (inherited ?? [])).map(model => model.id)), [fallback.models, inherited])
+    // 目录线路的 models 为空时仍提供整个安装目录。可设默认的 ID 只从已保存的配置和目录取。
+    const savedModels = family === 'pi-ai' && !declared && !hasFixedModels(fallback) ? inherited : fallback.models
+    const savedIds = useMemo(() => new Set(modelDrafts(savedModels).map(model => model.id)), [savedModels])
     const setDefault = async (model, route = provider) => {
       setNotice(undefined)
       const result = await app.ops.setDefaultModel(route, model)
@@ -14738,10 +14365,12 @@ window.__ModuleLoader__.load({
     const [saveState, setSaveState] = useState({ busy: false })
     const modelFailure = validateModels(rowsNow) ?? (catalogIds !== undefined ? validateReasoningByRow(rowsNow, ownReasoning)
       : allLevels.length > 0 ? validateReasoningEfforts(rowsNow, reasoning.levelsOnly ? reasoning.levels : undefined) : undefined)
-    /** 保存失败的原因：DSH 说某个模型缺协议时换成中文说明，其余照 DSH 的原话。 */
+    /** 区分混合目录无法推断协议与自定义线路未指定协议，其他错误保留原文。 */
     const saveFailedText = (message) => {
-      const missingApi = /model "([^"]+)" needs an api/.exec(String(message ?? ''))
-      return missingApi === null ? app.t('saveFailed', { message }) : app.t('saveNeedsApi', { model: missingApi[1], provider: meta.name })
+      const mixed = /cannot serve model "([^"]+)"; .*?models use more than one API protocol/.exec(message)
+      if (mixed) return app.t('saveNeedsApi', { model: mixed[1], provider: meta.name })
+      const missingApi = /model "([^"]+)" needs an api/.exec(message)
+      return missingApi ? app.t('saveRouteNeedsApi', { model: missingApi[1], provider: meta.name }) : app.t('saveFailed', { message })
     }
     const canClearKey = (ref, revision) => {
       const latest = app.store.getSnapshot()
@@ -14767,7 +14396,7 @@ window.__ModuleLoader__.load({
       // 清除目录里的提供商存的派生凭据时，一并去掉配置里点名它的 apiKeyEnv，让它回到原生认证（照官方 rc.2 ProviderEditor.tsx:248-249）。
       const clearsDerivedRef = removing && family === 'pi-ai' && !declared && row.entry.nativeAuth !== undefined && draft.apiKeyEnv === deriveKeyRef(provider)
       let next = clearsDerivedRef ? Object.fromEntries(Object.entries(draft).filter(([key]) => key !== 'apiKeyEnv')) : draft
-      // 只换这一家：配置改点名另起的凭据名，新密钥存到它下面；写配置以后快照可能重读或尚未重读，成功后再记住它（feat#174）。
+      // 只换这一家：配置改点名另起的凭据名，新密钥存到它下面；写配置以后快照可能重读或尚未重读，成功后再记住它。
       const keyTarget = separate.replacement ?? (replaceChoice !== undefined && replaceMode === 'only' ? onlyRef : effectiveKeyRef)
       if (keyTarget !== effectiveKeyRef) next = { ...next, apiKeyEnv: keyTarget }
       const modelProblem = family === 'pi-ai' ? modelProfileProblem(next, inheritedProfile) : undefined
@@ -14834,7 +14463,7 @@ window.__ModuleLoader__.load({
         companionRef = refs.find(ref => answer?.value?.[ref]?.configured === true) ?? catalogInfo?.keyRef ?? companionRef
       }
       const companionOps = !companionsInvolved ? [] : companionPlan({
-        origin: provider, current: companionBase, wanted: companionWanted(),
+        origin: provider, current: companionBase, wanted: companionWanted,
         keyRef: companionRef, entries: companionEntriesFor(next), nameFor: companionNameFor,
         taken: Object.keys(occupied).map(api => companionRoute(provider, api)),
       })
@@ -14961,16 +14590,16 @@ window.__ModuleLoader__.load({
     }
 
     // ---- 删除 ----
-    // 只有凭据名由本提供商派生、已配置且可写、且没有其他提供商共用时，删配置后才顺手清凭据（TS-001）。
+    // 只有凭据名由本提供商派生、已配置且可写、且没有其他提供商共用时，删配置后才顺手清凭据。
     const removableCredentialRefOf = (rows, targetRow) => {
       if (targetRow?.apiKeyEnv !== deriveKeyRef(provider)) return undefined
       if (targetRow.credential?.configured !== true || targetRow.credential.writable !== true) return undefined
       const sharers = credentialUsers(rows.filter(candidate => candidate.configured === true), targetRow.apiKeyEnv, provider).filter(notOwnCompanion)
       return sharers.length === 0 ? targetRow.apiKeyEnv : undefined
     }
-    const credentialRef = removableCredentialRefOf(snapshot.rows, row)
+    const credentialRef = snapshot.providerReadError ? undefined : removableCredentialRefOf(snapshot.rows, row)
     const deleteTarget = (view, candidate) => JSON.stringify([
-      candidate.entry.settingsNs, candidate.entry.settingsPath, candidate.apiKeyEnv,
+      candidate.entry.settingsNs, candidate.entry.settingsPath, candidate.apiKeyEnv, candidate.disabled, candidate.savedGroup?.stamp,
       userOf(view), schema.getPath(view.value, path), companionsOf(view),
     ])
     const [deletePlan, setDeletePlan] = useState()
@@ -14990,18 +14619,25 @@ window.__ModuleLoader__.load({
         const freshRow = freshRows.find(candidate => candidate.entry.provider === provider)
         // 重新读配置后按最新快照复核共享者；确认框打开期间可能已有新提供商共用了同一把凭据。
         if (!freshRow?.removable || confirmed.target !== deleteTarget(fresh, freshRow)) { setDeleteError(app.t('conflict')); return }
-        const companions = Object.keys(companionsOf(fresh))
+        const companions = freshRow.disabled ? [...ownRoutes] : Object.keys(companionsOf(fresh))
         const sameCompanions = companions.length === confirmed.ownRoutes.size && companions.every(route => confirmed.ownRoutes.has(route))
-        const freshCredentialRef = sameCompanions && !latest.credentialError &&
+        const freshCredentialRef = sameCompanions && !latest.credentialError && !latest.providerReadError &&
           confirmed.credentialRef === removableCredentialRefOf(freshRows, freshRow) ? confirmed.credentialRef : undefined
         // 先写配置，成功后才删凭据：写配置冲突或失败时，凭据原样留着。
-        const written = await app.ops.writeSettings(namespace.ns, [{ op: 'unset', path: [...path] }, ...companions.map(route => ({ op: 'unset', path: ['providers', route] }))], fresh.revision)
+        // 两边同时有值时先清理副本，否则删除生效配置后提供商会重新出现在停用列表。
+        if (freshRow.savedGroup) {
+          const result = await app.ops.changeProvider({ provider, action: freshRow.disabled ? 'delete' : 'enable',
+            revision: fresh.revision, stamp: freshRow.savedGroup.stamp })
+          if (!result.ok) { setDeleteError(app.t(result.reason === 'conflict' ? 'providerChanged' : 'providerWriteFailed')); return }
+        }
+        const written = freshRow.disabled ? { kind: 'written', view: fresh }
+          : await app.ops.writeSettings(namespace.ns, [{ op: 'unset', path: [...path] }, ...companions.map(route => ({ op: 'unset', path: ['providers', route] }))], fresh.revision)
         if (written.kind === 'conflict') { setDeleteError(app.t('conflict')); return }
         if (written.kind !== 'written') { setDeleteError(written.message); return }
         if (freshCredentialRef !== undefined) {
           await app.store.load()
           const after = app.store.getSnapshot()
-          const unused = after.status === 'ready' && after.writable && !after.credentialError
+          const unused = after.status === 'ready' && after.writable && !after.credentialError && !after.providerReadError
             && after.namespaces.get(namespace.ns)?.revision === written.view.revision
             && credentialUsers(after.rows.filter(r => r.configured), freshCredentialRef).length === 0
           const removed = unused ? await app.ops.removeCredential(freshCredentialRef) : app.t('conflict')
@@ -15021,7 +14657,8 @@ window.__ModuleLoader__.load({
       }
     }
 
-    const busy = saveState.busy === true || deleting
+    const [switching, setSwitching] = useState(false)
+    const busy = saveState.busy === true || deleting || switching
     const blockedSave = busy || readOnly || protocolBlocked || saveState.conflict === true || urlInvalid || keyFailure !== undefined || keyTaken !== undefined || replacePending
       || retryFailure !== undefined || modelFailure !== undefined || strayFailure !== undefined || companionFailure !== undefined || companionBlock !== undefined
     // 输入新密钥时，选项已经说了谁也在用这个凭据名，不再挂「不能在这里清除」。
@@ -15029,12 +14666,14 @@ window.__ModuleLoader__.load({
     const shownHint = keyError !== undefined ? { text: keyError, tone: keyFailure !== undefined || keyTaken !== undefined ? 'err' : 'hint' }
       : geminiKeyMissing ? { text: app.t('protocolNeedsKey'), tone: 'hint' } : replaceChoice !== undefined ? undefined : keyHint
     // ---- 更新能力数据（入口 B）：只列这一家要改的行；确认后只改本页草稿，由底栏「保存」写入 ----
-    // 目录外的模型（伴随条目）也是这一家的模型，单独一组；推理档位按各行自己的协议收窄。
+    // 伴随模型按各自的协议和地址收窄能力。目录未返回时，已有条目仍按保存的地址比较。
+    const companionEndpoint = api => addressFor(api, draft) ?? storedUrlOf(api)
+    const companionEndpoints = companionDraft.map(model => companionEndpoint(model.__api))
     const capabilityTargets = () => ({
       list: [
         { provider, revision: base.revision, name: meta.name, meta, tags: [meta.tag, declared ? app.t('customTag') : undefined].filter(Boolean), rows: rowsNow, endpoint: urlNow, family, levelsFor: ownReasoning, own: true },
         ...companionDraft.length === 0 ? [] : [{
-          provider: `${provider}--outside`, revision: base.revision, name: app.t('companionModels'), meta, tags: [], rows: companionDraft, endpoint: urlNow, family: 'pi-ai', levelsFor: companionReasoning,
+          provider: `${provider}--outside`, revision: base.revision, name: app.t('companionModels'), meta, tags: [], rows: companionDraft, endpoints: companionEndpoints, family: 'pi-ai', levelsFor: companionReasoning,
         }],
       ],
       unreadable: [],
@@ -15042,7 +14681,8 @@ window.__ModuleLoader__.load({
     const applyCapabilityPlan = (plan) => {
       for (const { target, changes } of plan.groups) {
         const current = target.own ? rowsNow : companionDraft
-        if (changes.length && (target.revision !== namespace.revision || target.endpoint !== urlNow
+        const endpointChanged = target.own ? target.endpoint !== urlNow : JSON.stringify(target.endpoints) !== JSON.stringify(companionEndpoints)
+        if (changes.length && (target.revision !== namespace.revision || endpointChanged
           || JSON.stringify(target.rows) !== JSON.stringify(current))) return { conflict: true }
       }
       for (const group of plan.groups) {
@@ -15161,12 +14801,26 @@ window.__ModuleLoader__.load({
     // 还在读安装包目录时（这一家的模型行还没到）入口先不亮，免得列出空的清单。
     const capabilityAction = readOnly ? null : h(CapabilitiesUpdate, {
       app, targets: capabilityTargets, onApply: applyCapabilityPlan,
-      capabilities: snapshot.capabilities, comparisonKey: JSON.stringify([provider, namespace.revision, protocol, schemaLevels, urlNow, rowsNow, companionDraft]),
+      capabilities: snapshot.capabilities, comparisonKey: JSON.stringify([provider, namespace.revision, protocol, schemaLevels, urlNow, rowsNow, companionDraft, companionEndpoints]),
       onDone: result => setNotice(result.conflict ? { ok: false, text: app.t('conflict') } : { ok: true, text: app.t('capDoneDraft', result) }),
       disabled: busy || (family === 'pi-ai' && !declared && inherited === undefined && !catalogFailed),
     })
+    const selection = snapshot.catalog?.default
+    const toggle = row.removable && !readOnly ? h(ProviderToggle, {
+      app, row, namespace, meta, busy, setSwitching, readError: snapshot.providerReadError,
+      dirty: !row.disabled && (dirty || !!pendingModelEdit || !!saveState.conflict),
+      selection: selection?.provider === provider || ownRoutes.has(selection?.provider) ? selection : undefined,
+    }) : null
+    const deleteButton = row.removable && !readOnly ? h('button', { type: 'button', className: 'dms-danger', style: { marginTop: '8px' }, disabled: busy, onClick: () => { setDeleteError(undefined); setDeletePlan(confirmed) } },
+      app.t('deleteProvider', { provider: meta.name })) : null
+    const deleteModal = h(ProviderDetailDeleteModal, {
+      app, open: deletePlan !== undefined, deleting, onClose: () => setDeletePlan(undefined), meta, ...confirmed, companionNameFor, confirmDelete, deleteError,
+    })
+    if (row.disabled) return h(Fragment, null,
+      h(DetailHeader, { app, snapshot, row, go }), toggle, deleteButton, deleteModal)
     return h(Fragment, null,
       h(DetailHeader, { app, snapshot, row, go, saved: savedHere && !dirty, notice, action: capabilityAction }),
+      toggle,
       row.entry.error === undefined || row.entry.active === false ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, row.entry.error),
       catalogFailed ? h('p', { className: 'dms-note' }, app.t('followCatalogUnavailable')) : null,
       catalogEmpty ? h('p', { className: 'dms-note' }, app.t('followCatalogEmpty')) : null,
@@ -15185,7 +14839,7 @@ window.__ModuleLoader__.load({
         meta.keyUrl === undefined ? null : h('p', { className: 'dms-hint' }, h(ExternalLink, { href: meta.keyUrl }, app.t('keyGet'))))
         : h('p', { className: 'dms-hint' }, app.t('keyNotNeeded')),
       h('div', { className: 'dms-row' },
-        h(ui.Button, { variant: 'outline', size: 'sm', disabled: checking || checkBlocked !== undefined, onClick: () => { void runCheck() } }, checking ? app.t('checking') : app.t('check')),
+        h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy || checking || checkBlocked !== undefined, onClick: () => { void runCheck() } }, checking ? app.t('checking') : app.t('check')),
         checkBlocked !== undefined ? h('span', { className: 'dms-hint' }, checkBlocked)
           : check === undefined || !check.ok ? null
             : h(State, { status: { tone: 'ok', text: app.t('checkOk', { model: check.model, seconds: (check.ms / 1000).toFixed(1), time: formatClock(app, check.at) }) } })),
@@ -15217,20 +14871,19 @@ window.__ModuleLoader__.load({
         resetAvailable,
         onSetDefault: readOnly ? undefined : (model) => { void setDefault(model) },
         discover, discoverBlocked, discoveryInput,
-        // 协议混合的提供商：手动添加的模型放到下面的「目录外的模型」里，这里只留「获取可用模型」。
-        hideAdd: mixedCatalog,
+        hideAdd: needsCompanion,
         extraRows: companionDraft,
         onAddCompanion: entries => setCompanionDraft(current => [...current, ...entries
           .filter(entry => !current.some(model => model.id === entry.id))
-          .map(entry => ({ ...adoptCandidate(entry.candidate, 'pi-ai', urlNow, snapshot.capabilities), __api: entry.candidate.companionApi }))]),
+          .map(({ candidate }) => ({ ...adoptCandidate(candidate, 'pi-ai', companionEndpoint(candidate.companionApi), snapshot.capabilities), __api: candidate.companionApi }))]),
         onRemoveExtra: id => setCompanionDraft(current => current.filter(model => model.id !== id)),
       }),
       followCatalogPlan === undefined ? null : h(FollowCatalogDialog, { app, plan: followCatalogPlan, onCancel: () => setFollowCatalogPlan(undefined), onConfirm: confirmFollowCatalog }),
       strayFailure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, strayFailure),
-      // 协议混合的提供商：没有目录外的模型时也列出这一块，「添加模型」在这里。
-      companionDraft.length === 0 && !mixedCatalog ? null : h(ModelsEditor, {
+      // 为整条线路指定协议后，仍可编辑之前保存的伴随条目。
+      companionDraft.length === 0 && !needsCompanion ? null : h(ModelsEditor, {
         app, family: 'pi-ai', rows: companionDraft, inherited: false, showSource: false, disabled: readOnly || busy, endpoint: urlNow, capabilities: snapshot.capabilities,
-        hideAdd: !mixedCatalog || newCompanionApi === undefined,
+        hideAdd: !needsCompanion || newCompanionApi === undefined,
         newRow: newCompanionApi === undefined ? undefined : () => ({ id: '', __api: newCompanionApi }),
         heading: app.t('companionModels'),
         headingMeta: companionDraft.length === 0 ? app.t('companionModelsEmpty')
@@ -15242,7 +14895,7 @@ window.__ModuleLoader__.load({
         onChange: setCompanionDraft,
         onSetDefault: readOnly ? undefined : (id, model) => { if (model?.__from !== undefined) void setDefault(id, model.__from) },
       }),
-      mixedCatalog && newCompanionApi === undefined ? h('p', { className: 'dms-hint' }, app.t('companionAddBlocked')) : null,
+      needsCompanion && newCompanionApi === undefined ? h('p', { className: 'dms-hint' }, app.t('companionAddBlocked')) : null,
       catalogDuplicate === undefined ? null : h('p', { className: 'dms-hint' }, app.t('modelInCatalog', { id: catalogDuplicate.id })),
       danglingDefault === undefined || readOnly ? null : h('div', { className: 'dms-row' },
         h('p', { className: 'dms-note dms-warn' }, app.t('defaultDangling', { model: danglingDefault.id, name: companionNameFor(danglingDefault.__api) })),
@@ -15263,14 +14916,11 @@ window.__ModuleLoader__.load({
         retryDefaults, retryFailure, showKey, effectiveKeyRef,
       }) : null,
       retryFailure === undefined || customizedOpen ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, retryFailure.message),
-      row.removable && !readOnly ? h('button', { type: 'button', className: 'dms-danger', style: { marginTop: '8px' }, disabled: busy, onClick: () => { setDeleteError(undefined); setDeletePlan(confirmed) } },
-        app.t('deleteProvider', { provider: meta.name })) : null,
+      deleteButton,
       dirty || saveState.conflict ? h(ProviderDetailFooter, {
         app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, cancel, save,
       }) : null,
-      h(ProviderDetailDeleteModal, {
-        app, open: deletePlan !== undefined, deleting, onClose: () => setDeletePlan(undefined), meta, ...confirmed, companionNameFor, confirmDelete, deleteError,
-      }))
+      deleteModal)
   }
 
   /** 提供商详情页的高级配置折叠区（显示名、API 地址、协议、重试策略、只读标识）。 */
@@ -15383,7 +15033,7 @@ window.__ModuleLoader__.load({
   }
 
   /** 这一页的路由：模型页（list）、填写页（fill）、自定义模型 API（custom）、某一条线路的详情（detail）。每次打开设置都从模型页开始。 */
-  function ModelsPage({ app, renderSlot }) {
+  function ModelsPage({ app }) {
     useLocaleRevision(app)
     const snapshot = useSnapshot(app)
     const [route, setRoute] = useState({ page: 'list' })
@@ -15412,7 +15062,7 @@ window.__ModuleLoader__.load({
     const page = shown === 'detail' ? h(DetailPage, { app, snapshot, provider: route.provider, go, saved })
       : shown === 'fill' ? h(FillRoute, { app, snapshot, family: route.family, route: route.route, go })
         : shown === 'custom' ? h(CustomStep, { key: route.preset ?? route.name ?? '', app, snapshot, initialName: route.name, preset: PRESETS.find(preset => preset.route === route.preset), go })
-          : h(ListPage, { app, snapshot, go, saved, notice: route.notice, renderSlot })
+          : h(ListPage, { app, snapshot, go, saved, notice: route.notice })
     // 模型页占满设置的内容区，只有右边的提供商列表滚动；别的页面照常整页滚动。
     return h('div', { ref: rootRef, className: shown === 'list' ? 'dms dms-fill' : 'dms' }, page)
   }
@@ -15444,6 +15094,7 @@ window.__ModuleLoader__.load({
         ctx.remote.$on('credentials/record-updated', refreshCredentials),
         ctx.remote.$on('credentials/reference-updated', refreshCredentials),
         ctx.remote.$on('llm/adapters-updated', refresh),
+        ctx.remote.$on('llm/models-updated', refresh),
         ctx.on('connection/reset', refresh),
       ]
       return () => { for (const dispose of disposers) dispose() }
@@ -15464,13 +15115,10 @@ window.__ModuleLoader__.load({
       inner.effect(() => () => { account.unbind() }, 'dsh-model-settings: account sign-in')
     })
     hideDuplicateNav(ctx, () => t('nav'))
-    const Section = props => h(ModelsPage, { app, ...props })
+    const Section = () => h(ModelsPage, { app })
     ctx.slots.inject('settings.section', () => ctx.slots.register({
       name: 'settings.section', id: 'models', order: 10, priority: -1, label: () => t('nav'),
-      // This lower-priority entry shadows the official Models entry. The Renderer grants
-      // renderSlot only from this entry's own children declaration; the official child keys
-      // do not transfer to a shadow. Current upstream and inspected third-party sources do
-      // not register these two keys, and Slots exposes no supported child-declaration inherit API.
+      // 覆盖同名页面时不会继承官方的子插槽，重复声明会冲突。
     }, Section))
   }
 
@@ -15484,6 +15132,8 @@ window.__ModuleLoader__.load({
     const fiber = app.ctx.inject(MODEL_SETTINGS_INJECT, inner => applyModelSettingsClient(inner, app))
     return () => { fiber.dispose() }
   }
+
+  defineFeature('model-settings', { mount: applyModelSettings })
 
   // ---- src/client/model-switch-model.js ----
   /**
@@ -15928,7 +15578,7 @@ window.__ModuleLoader__.load({
 
   // ---- src/client/model-switch.js ----
   /**
-   * 切换模型提示（dsh-workbench/model-switch 的网页部分，feat#325；feat#345 改成 DSH 原生排队抽屉的样子）：会话中途
+   * 切换模型提示（dsh-workbench/model-switch 的网页部分）：会话中途
    * 换模型时，输入框上方滑出一张抽屉，说明新模型没有这段对话的缓存、要重新读取前面的内容，可以先压缩或换回原模型。
    *
    * 抽屉是 conversation.input.dock 的一个条目。这是 list 插槽，注册必须用 id；写成 key 整个客户端入口会激活失败。
@@ -16063,11 +15713,9 @@ window.__ModuleLoader__.load({
   /** 订阅门槛变化的回调。 */
   const modelSwitchConfigListeners = new Set()
 
-  /** 门槛读到了没有、是多少。读不到配置时 ready 也是 true、门槛是 undefined：不知道门槛，抽屉照旧出现。 */
+  /** 首次读取结束后即可判断是否提示。后续刷新失败时保留上次的门槛。 */
   let modelSwitchConfigSnapshot = { ready: false, minReloadTokens: undefined }
 
-  /** 正在读配置。 */
-  let modelSwitchConfigLoading = false
   let modelSwitchConfigGeneration = 0
 
   /** 通知订阅者：门槛读到了。 */
@@ -16076,8 +15724,7 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 行配置（宿主是真身，这里只是缓存）：读一次 GET api/dsh-workbench.model-switch.config。
-   * 客户端不写死门槛：读不到就当不知道门槛。
+   * 挂载、重连和插件配置变化时读取门槛，旧请求的结果不能覆盖新配置。
    */
   const modelSwitchConfig = {
     getSnapshot: () => modelSwitchConfigSnapshot,
@@ -16086,9 +15733,7 @@ window.__ModuleLoader__.load({
       return () => { modelSwitchConfigListeners.delete(listener) }
     },
     load: () => {
-      if (modelSwitchConfigLoading || modelSwitchConfigSnapshot.ready) return
       const generation = ++modelSwitchConfigGeneration
-      modelSwitchConfigLoading = true
       void (async () => {
         let minReloadTokens
         try {
@@ -16099,11 +15744,10 @@ window.__ModuleLoader__.load({
             if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) minReloadTokens = value
           }
         } catch {
-          // 读不到配置：不知道门槛，抽屉照旧出现。
+          // 首次读取失败时保留原来的无门槛行为。
         }
         if (generation !== modelSwitchConfigGeneration) return
-        modelSwitchConfigLoading = false
-        modelSwitchConfigSnapshot = { ready: true, minReloadTokens }
+        modelSwitchConfigSnapshot = { ready: true, minReloadTokens: minReloadTokens ?? modelSwitchConfigSnapshot.minReloadTokens }
         modelSwitchConfigNotify()
       })()
     },
@@ -16145,21 +15789,6 @@ window.__ModuleLoader__.load({
       return app.ctx.sessions.binding(sessionId)?.eventSource
     } catch {
       return undefined
-    }
-  }
-
-  /**
-   * 会话的一个投影面；读不到就是 null。
-   * @param {{ctx: object}} app 入口上下文。
-   * @param {string} sessionId 会话 id。
-   * @param {string} key 投影名。
-   * @returns {unknown} faceOf(key) 的结果。
-   */
-  function modelSwitchFace(app, sessionId, key) {
-    try {
-      return app.ctx.sessions.binding(sessionId)?.session?.projections?.faceOf(key) ?? null
-    } catch {
-      return null
     }
   }
 
@@ -16472,41 +16101,6 @@ window.__ModuleLoader__.load({
     return h(ModelSwitchDrawer, { app, sessionId, view, reloadTokens })
   }
 
-  /**
-   * 条目没给 useProjection 时，照 dsh-muse 用过的办法从会话的 projections 读。
-   * @param {{app: object, sessionId: string}} props 入口上下文和会话 id。
-   * @returns {unknown} React 节点。
-   */
-  function ModelSwitchBound({ app, sessionId }) {
-    const face = useMemo(() => modelSwitchFace(app, sessionId, 'modelSelection'), [app, sessionId])
-    const subscribe = useCallback((listener) => face?.subscribe?.(listener) ?? (() => {}), [face])
-    const getSnapshot = useCallback(() => modelSwitchCachedView(face?.getSnapshot?.()), [face])
-    const view = useSyncExternalStore(subscribe, getSnapshot)
-    // 同一条路读 contextPressure（给下一条请求算的占用）和 contextBreakdown（它现在的估算构成）。
-    const pressureFace = useMemo(() => modelSwitchFace(app, sessionId, 'contextPressure'), [app, sessionId])
-    const subscribePressure = useCallback((listener) => pressureFace?.subscribe?.(listener) ?? (() => {}), [pressureFace])
-    const getPressure = useCallback(() => pressureFace?.getSnapshot?.(), [pressureFace])
-    const pressure = useSyncExternalStore(subscribePressure, getPressure)
-    const breakdownFace = useMemo(() => modelSwitchFace(app, sessionId, 'contextBreakdown'), [app, sessionId])
-    const subscribeBreakdown = useCallback((listener) => breakdownFace?.subscribe?.(listener) ?? (() => {}), [breakdownFace])
-    const getBreakdown = useCallback(() => breakdownFace?.getSnapshot?.(), [breakdownFace])
-    const breakdown = useSyncExternalStore(subscribeBreakdown, getBreakdown)
-    const reloadTokens = useModelSwitchReload(app, sessionId, pressure, breakdown)
-    return h(ModelSwitchDrawer, { app, sessionId, view, reloadTokens })
-  }
-
-  /**
-   * dock 条目：优先用 useProjection，没有就退回从会话读。两条路各是一个组件，钩子不在组件里条件调用。
-   * @param {object} props 插槽给的属性。
-   * @returns {unknown} React 节点。
-   */
-  function ModelSwitchDock(props) {
-    const { app, sessionId, useProjection } = props
-    return typeof useProjection === 'function'
-      ? h(ModelSwitchProjected, { app, sessionId, useProjection })
-      : h(ModelSwitchBound, { app, sessionId })
-  }
-
   // ---------- 模型页的开关 ----------
 
   /**
@@ -16545,12 +16139,13 @@ window.__ModuleLoader__.load({
     const disposers = [
       () => {
         modelSwitchConfigGeneration++
-        modelSwitchConfigLoading = false
         modelSwitchConfigSnapshot = { ready: false, minReloadTokens: undefined }
       },
+      ctx.on('connection/reset', modelSwitchConfig.load),
+      ctx.remote.$on('plugin-manager/changed', modelSwitchConfig.load),
       ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
-        { name: 'conversation.input.dock', id: 'dsh-workbench-model-switch', order: MODEL_SWITCH_ORDER, locale: 'dsh-usage-desk' },
-        (props) => h(ModelSwitchDock, { ...props, app: dockApp }))),
+        { name: 'conversation.input.dock', id: 'dsh-workbench-model-switch', order: MODEL_SWITCH_ORDER, locale: PACKAGE_NAME },
+        (props) => h(ModelSwitchProjected, { ...props, app: dockApp }))),
       mountModuleStyle('dsh-workbench-model-switch', MODEL_SWITCH_CSS),
     ]
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -16560,6 +16155,8 @@ window.__ModuleLoader__.load({
     return () => { for (const dispose of disposers.reverse()) dispose() }
   }
 
+  defineFeature('model-switch', { inject: MODEL_SWITCH_INJECT, zh: MODEL_SWITCH_ZH, en: MODEL_SWITCH_EN, mount: applyModelSwitch })
+
   // ---- src/client/main.js ----
   /**
    * 客户端入口：读功能清单，按开着的行挂各功能的界面。插件页的行开关经 HMR 即时生效
@@ -16568,30 +16165,20 @@ window.__ModuleLoader__.load({
    * 焦点（focus、visibilitychange）、插件管理的变更事件（plugin-manager/changed）。
    */
 
-  /** 客户端要用的 DSH 服务：共用的这几个，加上各功能自己要的服务，去重。 */
+  /** 客户端要用的 DSH 服务：共用的这几个，加上各功能登记的（defineFeature），去重。 */
   const INJECT = [...new Set([
     'slots', 'locale', 'remote', 'sessions', 'uiSession',
     'remote.agentPresets', 'remote.models', 'remote.desktopFiles', 'uiSession.sessionStatus', 'sidebarRightTabs',
-    ...USAGE_INJECT, ...CONTEXT_INJECT, ...MODEL_SWITCH_INJECT,
+    ...FEATURE_INJECT,
   ])]
-
-  /** 各功能行的界面挂载（都返回撤销函数）。app 在 applyClient 里建好后再被调用。 */
-  const FEATURE_UI = {
-    context: app => applyContext(app),
-    compaction: app => applyCompactionSettings(app),
-    usage: (app) => applyUsage(app),
-    'model-settings': (app) => applyModelSettings(app),
-    'model-switch': (app) => applyModelSwitch(app),
-  }
 
   /**
    * 客户端入口。
    * @param {object} ctx 客户端上下文。
    */
   function applyClient(ctx) {
-    const t = registerClientCopy(ctx, 'dsh-usage-desk', {
-      zh: { ...zh, ...USAGE_ZH, ...CONTEXT_ZH, ...MODEL_SWITCH_ZH,  },
-      en: { ...en, ...USAGE_EN, ...CONTEXT_EN, ...MODEL_SWITCH_EN,  },
+    const t = registerClientCopy(ctx, PACKAGE_NAME, {
+      zh: { ...SHARED_ZH, ...FEATURE_COPY.zh }, en: { ...SHARED_EN, ...FEATURE_COPY.en },
     }, 'dsh-workbench: dictionaries')
     mountStyle(ctx)
     const store = createFeatureStore()

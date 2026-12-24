@@ -31,7 +31,7 @@ async function host(t) {
     agents: { list: () => [agent], get: id => id === agent.id ? agent : undefined },
     agentPresets: { presetForSession: () => null, serviceFor: () => undefined },
     workingDirectory: { get: () => dir },
-    approval: { effectivePolicy: () => 'ask' },
+    approval: { overrideOf: () => undefined, config: { policy: 'ask' } },
     sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: dir }) },
     shell: new LocalBashExecutor(),
     subprocess: { resolveExecutable: async cmd => cmd === 'bash' ? '/bin/bash' : cmd },
@@ -259,6 +259,8 @@ test('官方 auto 的 review-denied 始终进人工，已有会话许可和重�
   agent.session.header.origin = 'subagent'
   assert.equal((await ask('sub', () => 'rejected', { ...review, command })).outcome, 'rejected')
   delete agent.session.header.origin
-  ctx.approval.effectivePolicy = () => 'never'
-  assert.equal((await ask('never', () => 'rejected', { ...review, command })).outcome, 'rejected')
+  ctx.approval.config.policy = 'never'
+  assert.equal((await ask('never', () => 'rejected', { command })).outcome, 'rejected')
+  ctx.approval.overrideOf = () => 'ask'
+  assert.equal((await ask('override', () => 'rejected', { command })).outcome, 'allowed-once')
 })

@@ -67,7 +67,7 @@ test('视口菜单分段控件：轨道不再裁掉选中滑块的阴影，轨�
 })
 
 for (const [selector, property, value] of [['.dwb-og-seg', 'overflow-x', 'hidden'], ['.dwb-bv-seg', 'overflow-y', 'clip']]) {
-  test('审-24 再补 注释不能遮住单轴裁切 ' + selector, () => {
+  test('注释不能遮住单轴裁切 ' + selector, () => {
     const css = selector + '{color:inherit; /* narrow */\n /* menu */ ' + property + '/* axis */:' + value + ';}'
     assert.equal(declMap(css, selector).get(property), value)
     const clean = selector + '{/* ' + property + ':' + value + '; */color:inherit;}'

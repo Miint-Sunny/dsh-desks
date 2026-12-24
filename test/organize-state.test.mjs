@@ -214,7 +214,7 @@ test('organize file: first write backs up a corrupt file, then writes fresh; wri
   }
 })
 
-test('FW1-19 整理状态暂不可读时拒绝覆盖原标签', { skip: process.getuid?.() === 0 }, async t => {
+test('整理状态暂不可读时拒绝覆盖原标签', { skip: process.getuid?.() === 0 }, async t => {
   const { chmodSync } = await import('node:fs')
   const dir = mkdtempSync(join(tmpdir(), 'organize-denied-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -227,8 +227,34 @@ test('FW1-19 整理状态暂不可读时拒绝覆盖原标签', { skip: process.
   assert.equal(file.read().state.assignments.a, 'red')
 })
 
-test('FW4-3 标签改名拒绝基于旧名字的覆盖', () => {
+test('标签改名拒绝基于旧名字的覆盖', () => {
   const state = defaultOrganizeState()
   const result = organizeApply(state, { op: 'renameLabel', labelId: 'red', name: 'Mine', expectedName: 'Old' })
   assert.equal(result.code, 'name.changed')
+})
+
+test('旧未读只有确认导入落盘后才释放名额，写出的整理文件仍符合旧版上限', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'organize-imported-'))
+  t.after(async () => (await import('node:child_process')).execFileSync('/usr/bin/trash', [dir]))
+  const ids = Array.from({ length: MAX_SESSIONS }, (_, i) => 's' + i)
+  const state = { ...defaultOrganizeState(), assignments: { s0: 'red' }, unread: ids }
+  writeOrganizeState(dir, state)
+  const file = createOrganizeFile(dir)
+  const op = { op: 'setLabel', sessionIds: ['new'], labelId: 'green' }
+  for (const content of ['{', JSON.stringify({ version: 2, sessions: [] })]) {
+    writeFileSync(join(dir, 'session-unread.json'), content)
+    assert.equal((await file.apply(op)).code, 'sessions.tooMany')
+    assert.deepEqual(file.read().state, state)
+  }
+  const imported = JSON.stringify({ version: 2, sessions: ids, legacyImported: true })
+  writeFileSync(join(dir, 'session-unread.json'), imported)
+  assert.equal((await file.apply(op)).ok, true)
+  const disk = JSON.parse(readFileSync(join(dir, 'organize.json'), 'utf8'))
+  assert.ok(new Set([...Object.keys(disk.assignments), ...disk.unread]).size <= MAX_SESSIONS)
+  assert.deepEqual(file.read().state.assignments, { s0: 'red', new: 'green' })
+  assert.equal(file.read().corrupt, false)
+  assert.equal(readFileSync(join(dir, 'session-unread.json'), 'utf8'), imported)
+  writeOrganizeState(dir, { ...state, assignments: { ...state.assignments, new: 'green' } })
+  assert.equal(file.read().corrupt, false)
+  assert.equal(file.read().state.assignments.s0, 'red')
 })

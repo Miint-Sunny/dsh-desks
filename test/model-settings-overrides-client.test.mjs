@@ -164,7 +164,7 @@ test('恢复跟随App把目录外模型保留到伴随条目，最大输出保�
   assert.deepEqual(page.providers()['openai--openai'].models, [{ id: 'outside', contextWindow: 64000, maxTokens: 2048 }])
 })
 
-test('返工2 审查1 设置推送使恢复预览失效，旧确认不得覆盖新地址别名和最大输出', async t => {
+test('设置推送使恢复预览失效，旧确认不得覆盖新地址别名和最大输出', async t => {
   const page = await openProvider(t, { models: [{ id: 'alpha', name: 'First', maxTokens: 4096 }] })
   page.react.fire(page.button('followCatalog'), 'onClick')
   await page.react.settle()
@@ -178,7 +178,7 @@ test('返工2 审查1 设置推送使恢复预览失效，旧确认不得覆盖�
   assert.deepEqual(page.profile(), latest)
 })
 
-test('返工2 审查2 目录读取失败只改URL时不写模型路径', async t => {
+test('目录读取失败只改URL时不写模型路径', async t => {
   const modelOverrides = { alpha: { name: 'Keep', compat: { custom: true }, maxTokens: 4096 } }
   const page = await openProvider(t, { modelOverrides }, { discover: { kind: 'refused', message: 'offline' } })
   await page.editUrl('https://new.invalid/v1')
@@ -187,7 +187,7 @@ test('返工2 审查2 目录读取失败只改URL时不写模型路径', async t
   assert.ok(page.calls[0].ops.every(op => !op.path.some(part => ['models', 'modelOverrides'].includes(part))))
 })
 
-test('返工2 目录消失ID的覆盖在编辑另一模型后原样保留', async t => {
+test('目录消失ID的覆盖在编辑另一模型后原样保留', async t => {
   const before = { name: 'Keep old', compat: { custom: true }, maxTokens: 4096 }
   const page = await openProvider(t, { modelOverrides: { before } })
   await page.editContext(0, '200K')
@@ -196,7 +196,7 @@ test('返工2 目录消失ID的覆盖在编辑另一模型后原样保留', asyn
   assert.ok(page.calls[0].ops.every(op => !op.path.includes('before')))
 })
 
-test('返工2 上级覆盖不能通过用户层清空，删除模型形成有效冲突时不写入', async t => {
+test('上级覆盖不能通过用户层清空，删除模型形成有效冲突时不写入', async t => {
   const page = await openProvider(t, {}, { inherited: { modelOverrides: { alpha: { maxTokens: 4096 } } } })
   page.react.fire(page.react.one(node => node.type === 'button' && node.props['aria-label'] === 'removeModel beta'), 'onClick')
   await page.react.settle()
@@ -204,7 +204,7 @@ test('返工2 上级覆盖不能通过用户层清空，删除模型形成有效
   assert.ok(page.react.all(node => node.props.role === 'alert').length > 0)
 })
 
-test('返工2 禁止删除最后一个模型形成官方恢复整目录的空数组', async t => {
+test('禁止删除最后一个模型形成官方恢复整目录的空数组', async t => {
   const page = await openProvider(t, { models: [{ id: 'alpha' }] })
   page.react.fire(page.react.one(node => node.type === 'button' && node.props['aria-label'] === 'removeModel alpha'), 'onClick')
   await page.react.settle()
@@ -212,7 +212,7 @@ test('返工2 禁止删除最后一个模型形成官方恢复整目录的空数
   assert.equal(page.calls.length, 0)
 })
 
-test('返工2 同ID目录外行与伴随行冲突时预览明确阻止确认', async t => {
+test('同ID目录外行与伴随行冲突时预览明确阻止确认', async t => {
   const outside = { id: 'outside', name: 'First', maxTokens: 4096 }
   const page = await openProvider(t, { models: [{ id: 'alpha' }, outside] }, { companions: {
     'openai--openai': { displayName: 'OpenAI（OpenAI Chat Completions）', api: 'openai-completions', baseURL: 'https://api.openai.com/v1', models: [{ id: 'outside', name: 'Second', maxTokens: 512 }] },
@@ -224,7 +224,7 @@ test('返工2 同ID目录外行与伴随行冲突时预览明确阻止确认', a
   assert.match(textOf(modal), /outside/)
 })
 
-test('返工3 失效覆盖的调序、加行、删行和改ID都不应静默清理', async t => {
+test('失效覆盖的调序、加行、删行和改ID都不应静默清理', async t => {
   const original = { modelOverrides: { ghost: { contextWindow: 64000 } } }
   const cases = [
     ['reorder', async page => {
@@ -254,7 +254,7 @@ test('返工3 失效覆盖的调序、加行、删行和改ID都不应静默清�
   }
 })
 
-test('返工4 把模型 ID 改为 App 已移除的 ID 时合并原覆盖，冲突字段逐项选择', async t => {
+test('把模型 ID 改为 App 已移除的 ID 时合并原覆盖，冲突字段逐项选择', async t => {
   const original = { models: [{ ...CATALOG[0] }, { ...CATALOG[1], maxTokens: 2048 }], modelOverrides: { old: { name: 'Legacy name', maxTokens: 4096, compat: { supportsStore: false } } } }
   const catalog = CATALOG
   const page = await openProvider(t, original, { catalog })
@@ -286,7 +286,7 @@ test('返工4 把模型 ID 改为 App 已移除的 ID 时合并原覆盖，冲�
   assert.equal(Object.hasOwn(page.profile(), 'modelOverrides'), false, JSON.stringify(page.profile()))
 })
 
-test('返工3 恢复预览列出失效覆盖，取消保留，同意后才删除', async t => {
+test('恢复预览列出失效覆盖，取消保留，同意后才删除', async t => {
   const page = await openProvider(t, { models: [{ id: 'alpha' }], modelOverrides: { ghost: { contextWindow: 64000 }, alpha: { name: 'Custom alpha' } } })
   page.react.fire(page.button('followCatalog'), 'onClick')
   await page.react.settle()
@@ -308,7 +308,7 @@ test('返工3 恢复预览列出失效覆盖，取消保留，同意后才删除
   assert.deepEqual(page.profile().modelOverrides.alpha, { name: 'Custom alpha' })
 })
 
-test('返工3 恢复预览的恢复数量与新增模型名单一致', async t => {
+test('恢复预览的恢复数量与新增模型名单一致', async t => {
   const page = await openProvider(t, { models: [{ id: 'alpha' }], modelOverrides: { alpha: { contextWindow: 64000 } } }, {
     translate: (key, params) => key === 'followCatalogSummary'
       ? `将恢复 ${params.models} 个模型，保留 ${params.changes} 处修改。${params.order}`
@@ -322,7 +322,7 @@ test('返工3 恢复预览的恢复数量与新增模型名单一致', async t =
   assert.match(textOf(modal), /查看将恢复的 1 个模型/u)
 })
 
-test('返工3 恢复预览字段值使用模型行文案', async t => {
+test('恢复预览字段值使用模型行文案', async t => {
   const page = await openProvider(t, { models: [{ id: 'beta' }, { id: 'alpha' }] })
   page.react.fire(page.button('followCatalog'), 'onClick')
   await page.react.settle()
@@ -336,7 +336,7 @@ test('返工3 恢复预览字段值使用模型行文案', async t => {
   assert.equal(page.profile().baseURL, 'https://new.invalid/v1')
 })
 
-test('返工3 gpt窗口覆盖按模型行写法显示，不显示JSON', async t => {
+test('gpt窗口覆盖按模型行写法显示，不显示JSON', async t => {
   const page = await openProvider(t, { models: [{ id: 'gpt-6.2-astra', name: 'Astra', contextWindow: 64000, compat: { supportsDeveloperRole: true } }] }, {
     catalog: [{ id: 'gpt-6.2-astra', name: 'Astra', contextWindow: 128000 }],
     translate: (key, params) => key === 'followField' ? `${params.model}：${params.field} ${params.value}`

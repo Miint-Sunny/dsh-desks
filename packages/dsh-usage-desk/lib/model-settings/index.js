@@ -1,11 +1,10 @@
 /**
- * dsh-workbench/model-settings 行的宿主端：向根行的功能登记处报到，注册「检查连接」「获取可用模型」（目录里的提供商）、
+ * dsh-workbench/model-settings 行的宿主端：注册「检查连接」「获取可用模型」（目录里的提供商）、
  * 「目录协议」「设为默认模型」以及能力数据读取与按需现抓接口（routes.js）。页面在网页端（src/client/model-settings/），
- * 读写设置和凭据都走 DSH 自己的接口。OpenCode 目录外模型要的会话 ID 请求头在另一行 @miint-sunny/dsh-workbench/opencode-session
+ * 停用的线路按 profile 存到工作台数据目录，生效设置和凭据走 DSH 自己的接口。OpenCode 目录外模型要的会话 ID 请求头在另一行 @miint-sunny/dsh-workbench/opencode-session
  * （opencode-session.js），和页面分开开关。
  */
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { registerFeature } from '../features.js'
 import { assertNoLegacyPlugin } from '../legacy-plugins.js'
 import { DEFAULT_MODEL_SETTINGS_CONFIG, parseModelSettingsConfig } from './capabilities-store.js'
 import { registerRoutes } from './routes.js'
@@ -36,6 +35,5 @@ export const Config = {
 export function apply(ctx, config) {
   const parsed = parseModelSettingsConfig(config)
   assertNoLegacyPlugin('model-settings')
-  ctx.effect(() => registerFeature('model-settings'), '@miint-sunny/dsh-workbench/model-settings: feature registration')
   registerRoutes(ctx, { createUserMessage, BlockAssembler }, { config: parsed })
 }

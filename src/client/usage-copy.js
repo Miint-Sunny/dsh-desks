@@ -43,7 +43,6 @@ export const USAGE_ZH = {
   "usage.details.today": "今日 {value} Token · 截至同一小时结束的累计基线中位数 {median} Token · {days} 天基线",
   'usage.heat.keyboard': '方向键移动；Home、End 跳到第一格、最后一格；Enter 或空格选中，再按一次或按 Esc 取消选中。',
 
-  'usage.panel': '用量主页',
   'usage.card.today': '今日用量',
   'usage.card.open': '打开用量主页',
   'usage.card.expand': '固定用量卡片',
@@ -85,7 +84,7 @@ export const USAGE_ZH = {
   'usage.hero.singleUnit': 'Token',
   'usage.hero.total': '{day} 起累计 · 估算费用 {cost}',
   'usage.hero.range': '{title} · 估算费用 {cost}',
-  // feat#338 补充：按概览返回的汇率换算，无汇率时分币种展示。
+  // 按概览返回的汇率换算，无汇率时分币种展示。
   'usage.cur.USD': '美元',
   'usage.cur.CNY': '人民币',
   'usage.flow.read': '缓存读取',
@@ -328,7 +327,6 @@ export const USAGE_EN = {
   "usage.details.today": "Today {value} tokens · Median through the end of the same hour {median} tokens · {days} baseline days",
   'usage.heat.keyboard': 'Use arrow keys to move, Home and End for the first and last cell, Enter or Space to select, and Enter or Esc again to clear.',
 
-  'usage.panel': 'Usage',
   'usage.card.today': 'Today',
   'usage.card.open': 'Open usage',
   'usage.card.expand': 'Pin the usage card',

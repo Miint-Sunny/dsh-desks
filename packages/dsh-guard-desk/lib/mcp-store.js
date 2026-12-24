@@ -1,8 +1,9 @@
 /** MCP 可见性只保存到工作台 JSON，修订检查与写入共用一次短文件锁。 */
-import{mkdir,open,writeFile,rename,unlink,rmdir}from'node:fs/promises'
+import{mkdir,open}from'node:fs/promises'
 import{constants}from'node:fs'
 import{dirname}from'node:path'
-import{randomUUID}from'node:crypto'
+import{writeFileAtomic}from'./atomic-file.js'
+import{withLock}from'./file-lock.js'
 import{policyHash}from'./policy-scope.js'
 import{isMcpName,mcpFail}from'./mcp-state.js'
 export function createMcpVisibilityStore(file,config){
@@ -21,26 +22,17 @@ export function createMcpVisibilityStore(file,config){
  async function transaction(fn, checkTarget) {
   const task = queue.then(async () => {
    await mkdir(dirname(file), { recursive: true, mode: 0o700 })
-   const lock = file + '.lock'
-   try { await mkdir(lock, { mode: 0o700 }) }
-   catch (error) { if (error.code === 'EEXIST') mcpFail('busy'); throw error }
-   const temp = file + '.' + randomUUID() + '.tmp'
-   try {
+   return withLock(file + '.lock', async () => {
     const previous = await read(), next = fn(previous)
     if (next === previous) return previous
     if (next.rules.length > config.maxRules) mcpFail('state-limit')
     const value = { version: 1, revision: previous.revision + 1, rules: next.rules.map(normalize) }
     const text = JSON.stringify(value) + '\n'
     if (Buffer.byteLength(text) > config.maxStateBytes) mcpFail('state-limit')
-    await writeFile(temp, text, { flag: 'wx', mode: 0o600 })
     // 等待写队列、文件锁和临时文件期间，发起操作的会话可能已经切走。
-    if (checkTarget) await checkTarget()
-    await rename(temp, file)
+    await writeFileAtomic(file, text, { mode: 0o600, check: checkTarget })
     return value
-   } finally {
-    await unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error })
-    await rmdir(lock)
-   }
+   }, { busy: () => Object.assign(new Error('busy'), { code: 'busy' }) })
   })
   queue = task.catch(() => {})
   return task
@@ -49,6 +41,9 @@ export function createMcpVisibilityStore(file,config){
   read,
   change: (revision, rule, checkTarget) => transaction(state => {
    if (state.revision !== revision) mcpFail('state-changed')
+   for (const names of [rule?.hidden, rule?.shown]) {
+    if (Array.isArray(names) && names.length > config.maxTools) mcpFail('state-limit')
+   }
    const next = normalize({ ...rule, retired: false })
    const rules = state.rules.filter(r => r.id !== next.id)
    if (next.all || next.hidden.length) rules.push(next)
@@ -57,6 +52,10 @@ export function createMcpVisibilityStore(file,config){
   remove: (revision, id, checkTarget) => transaction(state => {
    if (state.revision !== revision) mcpFail('state-changed')
    return { rules: state.rules.filter(r => r.id !== id) }
+  }, checkTarget),
+  removeSessions: (ids, checkTarget) => transaction(state => {
+    const rules = state.rules.filter(r => r.scope !== 'session' || !ids.has(r.scopeKey))
+    return rules.length === state.rules.length ? state : { rules }
   }, checkTarget),
   retire: keys => transaction(state => state.rules.some(r => keys.includes(r.serverKey) && !r.retired)
    ? { rules: state.rules.map(r => keys.includes(r.serverKey) ? { ...r, retired: true } : r) } : state),

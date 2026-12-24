@@ -104,11 +104,11 @@ test('预填不带走能力表的最大输出：模型行里写了 maxTokens，D
     assert.equal('maxTokens' in withKnownCapabilities({ id }, 'pi-ai', 'input'), false, id)
   }
   assert.equal('maxTokens' in withKnownCapabilities({ id: 'deepseek-v4-pro' }, 'deepseek', 'inputModalities'), false)
-  // 提供商的列表公布了输出上限也不采纳（fix#332）：那是模型的最大输出，不是用户选的每次请求上限。
+  // 提供商的列表公布了输出上限也不采纳：那是模型的最大输出，不是用户选的每次请求上限。
   assert.equal('maxTokens' in adoptCandidate({ id: 'kimi-k3', origin: 'endpoint', maxTokens: 32768 }, 'pi-ai'), false)
 })
 
-test('fix#332 提供商候选带最大输出时，添加后的行没有 maxTokens，上下文、输入和推理档位照旧保留；批量添加同样不带，用户自己填的不动', () => {
+test('提供商候选带最大输出时，添加后的行没有 maxTokens，上下文、输入和推理档位照旧保留；批量添加同样不带，用户自己填的不动', () => {
   // 12-10 Windows 实测的三个例子（OpenCode Go「获取可用模型」添加目录外模型）：候选的最大输出分别是 65536、262144 和等于窗口的 1048576。
   for (const [id, maxTokens, contextWindow] of [['gemini-4-argon', 65536, 1048576], ['minimax-m4', 262144, 1000000], ['kimi-k3.1-pro', 1048576, 1000000]]) {
     for (const origin of ['provider', 'endpoint']) {
@@ -218,7 +218,7 @@ test('每周比对：任何一个来源没有取到模型时不算成功，已�
   // 脚本按自己的位置找数据文件，所以在临时目录里照仓库的相对位置摆一份，跑真正的入口。
   const dir = mkdtempSync(join(tmpdir(), 'dwb-capabilities-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const files = ['scripts/model-capabilities.mjs', 'lib/data-dir.js', 'lib/model-key.js', 'lib/model-settings/capabilities.js', 'lib/model-settings/capabilities-generated.js', 'lib/model-settings/capabilities-source.js']
+  const files = ['scripts/model-capabilities.mjs', 'lib/atomic-file.js', 'lib/data-dir.js', 'lib/model-key.js', 'lib/model-settings/capabilities.js', 'lib/model-settings/capabilities-generated.js', 'lib/model-settings/capabilities-source.js']
   for (const path of files) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     copyFileSync(new URL(`../${path}`, import.meta.url), join(dir, path))
@@ -264,7 +264,7 @@ test('kimi-k3.1-pro-prime 的同系列暂定值在生成表收录时让位', () 
   assert.equal(knownCapabilities('kimi-k3.1-pro-prime').contextWindow, generated.contextWindow)
 })
 
-test('feat#298 中转站的变体按原模型查：去掉厂商前缀、冒号后的路由标记和 -abliterated、-free 这类标记，-flash、-highspeed 这类型号不去掉', () => {
+test('中转站的变体按原模型查：去掉厂商前缀、冒号后的路由标记和 -abliterated、-free 这类标记，-flash、-highspeed 这类型号不去掉', () => {
   assert.deepEqual(capabilityKeys('z-ai/glm-5.3-flash-abliterated:nitro'), ['glm-5.3-flash-abliterated:nitro', 'glm-5.3-flash-abliterated', 'glm-5.3-flash'])
   assert.deepEqual(capabilityKeys('muse-spark-1.3-contributor-free'), ['muse-spark-1.3-contributor-free', 'muse-spark-1.3-contributor', 'muse-spark-1.3'])
   assert.deepEqual(capabilityKeys('gemini-3.5-flash-search'), ['gemini-3.5-flash-search', 'gemini-3.5-flash'])
@@ -285,7 +285,7 @@ test('feat#298 中转站的变体按原模型查：去掉厂商前缀、冒号�
   assert.deepEqual([row.contextWindow, row.input], [flash.contextWindow, flash.input])
 })
 
-test('feat#301 版本号的点和连字符当成一样，末尾的日期快照去掉再查；提供商自己列了变体的按变体自己的条目', () => {
+test('版本号的点和连字符当成一样，末尾的日期快照去掉再查；提供商自己列了变体的按变体自己的条目', () => {
   assert.equal(capabilityKey('anthropic/claude-sonnet-5-5'), capabilityKey('claude-sonnet-5.5'))
   assert.equal(capabilityKey('glm-5-2-260617'), 'glm-5.2-260617')
   for (const id of ['gpt-4-1106-preview', 'kimi-k2-0905', 'qwen3-235b-a22b-2507']) assert.equal(capabilityKey(id), id, '两段不都是一两位数字的连字符不动')
@@ -301,7 +301,7 @@ test('feat#301 版本号的点和连字符当成一样，末尾的日期快照�
   assert.ok(free.contextWindow < knownCapabilities('deepseek-v4.1-flash').contextWindow)
 })
 
-test('feat#301 提供商地址的比较键：主机名小写，去掉版本段、协议段和结尾的斜杠', () => {
+test('提供商地址的比较键：主机名小写，去掉版本段、协议段和结尾的斜杠', () => {
   assert.equal(endpointKey('https://opencode.ai/inference/go/v1'), 'opencode.ai/inference/go')
   assert.equal(endpointKey('https://opencode.ai/inference/go/openai/v1/'), 'opencode.ai/inference/go')
   assert.equal(endpointKey('HTTPS://API.MiniMax.CN/anthropic'), 'api.minimax.cn')
@@ -311,7 +311,7 @@ test('feat#301 提供商地址的比较键：主机名小写，去掉版本段�
   for (const url of ['ftp://relay.example/v1', 'not a url', '', undefined]) assert.equal(endpointKey(url), undefined, String(url))
 })
 
-test('feat#301 按地址记的收窄：原模型能识图、这家只收文本的去掉图片，窗口小一成以上的用这家的；只收窄，地址相同的几家取更窄的', () => {
+test('按地址记的收窄：原模型能识图、这家只收文本的去掉图片，窗口小一成以上的用这家的；只收窄，地址相同的几家取更窄的', () => {
   const general = id => ({ 'vision-x': { contextWindow: 1000000, input: ['text', 'image'] }, 'text-y': { contextWindow: 200000, input: ['text'] } })[capabilityKey(id)]
   const model = (id, context, input) => ({ id, limit: { context }, modalities: { input } })
   const api = {
@@ -326,7 +326,7 @@ test('feat#301 按地址记的收窄：原模型能识图、这家只收文本�
   })
 })
 
-test('feat#301 查表带上提供商地址时按这家收窄，提供商自己公布的输入类型仍然为准', () => {
+test('查表带上提供商地址时按这家收窄，提供商自己公布的输入类型仍然为准', () => {
   let input = 0, window = 0
   for (const [endpoint, byModel] of Object.entries(NARROWED)) {
     for (const [key, narrowed] of Object.entries(byModel)) {
@@ -354,7 +354,7 @@ test('feat#301 查表带上提供商地址时按这家收窄，提供商自己�
   assert.deepEqual(adoptCandidate({ id: key, origin: 'endpoint', inputModalities: ['text', 'image'] }, 'pi-ai', url).input, ['text', 'image'], '提供商的列表写了能识图的照提供商的')
 })
 
-test('feat#301 手写官方条目：Muse 全系（ember 1.1/1.0、wonder、spark、spark-open、glimmer）与各提供商变体均由官方文档层命中', () => {
+test('手写官方条目：Muse 全系（ember 1.1/1.0、wonder、spark、spark-open、glimmer）与各提供商变体均由官方文档层命中', () => {
   const emptyGenerated = {
     modelsDev: { source: 'https://models.dev/api.json', models: {} },
     openRouter: { source: 'https://openrouter.ai/api/v1/models', models: {} },
@@ -417,7 +417,7 @@ test('feat#301 手写官方条目：Muse 全系（ember 1.1/1.0、wonder、spark
   }
 })
 
-test('feat#356 gpt-6.3-astra 暂按 gpt-6.2-astra 的能力和官方价格记录', () => {
+test('gpt-6.3-astra 暂按 gpt-6.2-astra 的能力和官方价格记录', () => {
   const cap = knownCapabilities('gpt-6.3-astra')
   assert.ok(cap, 'gpt-6.3-astra 应命中手写能力条目')
   assert.deepEqual({
@@ -448,7 +448,7 @@ test('feat#356 gpt-6.3-astra 暂按 gpt-6.2-astra 的能力和官方价格记录
   assert.deepEqual(comparable(knownCapabilities('gpt-6.3-astra')), comparable(knownCapabilities('gpt-6.2-astra')))
 })
 
-test('feat#356 gpt-6.2-astra 的渠道收窄不串到 gpt-6.3-astra', () => {
+test('gpt-6.2-astra 的渠道收窄不串到 gpt-6.3-astra', () => {
   const legacyEndpoints = Object.entries(NARROWED).filter(([, models]) => Object.hasOwn(models, 'gpt-6.2-astra'))
   assert.deepEqual(legacyEndpoints.map(([endpoint, models]) => [endpoint, models['gpt-6.2-astra']]), [
     ['api.kunavo.com', { input: ['text'] }],
@@ -462,7 +462,7 @@ test('feat#356 gpt-6.2-astra 的渠道收窄不串到 gpt-6.3-astra', () => {
   }
 })
 
-test('feat#301 手写官方条目：OpenAI gpt-6-cyber / chat-latest 与 Venice 无审查变体可命中且不写 maxTokens', () => {
+test('手写官方条目：OpenAI gpt-6-cyber / chat-latest 与 Venice 无审查变体可命中且不写 maxTokens', () => {
   const cyber = knownCapabilities('gpt-6-cyber')
   assert.ok(cyber, 'gpt-6-cyber 应命中手写官方条目')
   assert.equal(cyber.contextWindow, 1050000)
@@ -500,7 +500,7 @@ test('feat#301 手写官方条目：OpenAI gpt-6-cyber / chat-latest 与 Venice 
   }
 })
 
-test('feat#301 第三步：查表与预填函数接受外部能力数据参数，手写条目始终优先，maxTokens 仍不写入', () => {
+test('查表与预填函数接受外部能力数据参数，手写条目始终优先，maxTokens 仍不写入', () => {
   const liveData = {
     generated: '2026-12-12T05:00:00.000Z',
     source: 'live',
@@ -582,7 +582,7 @@ test('feat#301 第三步：查表与预填函数接受外部能力数据参数�
   assert.deepEqual(picked, [{ id: 'or-fresh-9', contextWindow: 300000, input: ['text'] }])
 })
 
-test('feat#301 第三步：diffModelCapabilities 只含三种字段、按地址收窄、手写优先、未查到单独列出、maxTokens 永远不出现', () => {
+test('diffModelCapabilities 只含三种字段、按地址收窄、手写优先、未查到单独列出、maxTokens 永远不出现', () => {
   const liveData = {
     generated: '2026-12-12T06:00:00.000Z',
     source: 'live',
@@ -701,7 +701,7 @@ test('feat#301 第三步：diffModelCapabilities 只含三种字段、按地址�
   assert.deepEqual(rows[0].input, ['text', 'image'])
 })
 
-test('feat#301 审查修复：diffModelCapabilities 的 inputKey 限定为 input/inputModalities，传 maxTokens 等任意值也不得出现 maxTokens 字段', () => {
+test('审查修复：diffModelCapabilities 的 inputKey 限定为 input/inputModalities，传 maxTokens 等任意值也不得出现 maxTokens 字段', () => {
   const allowedFields = new Set(['contextWindow', 'input', 'inputModalities', 'reasoningEfforts'])
   for (const [family, expectedInputField, badKey] of [
     ['pi-ai', 'input', 'maxTokens'],
@@ -725,7 +725,7 @@ test('feat#301 审查修复：diffModelCapabilities 的 inputKey 限定为 input
   assert.deepEqual(filled.input, ['text', 'image'])
 })
 
-test('feat#338 第一步：原厂标价提取规则（MAKER_PLATFORMS、国内优先、非 deprecated 优先、长上下文档位递增、缓存写入第四位）', () => {
+test('原厂标价提取规则（MAKER_PLATFORMS、国内优先、非 deprecated 优先、长上下文档位递增、缓存写入第四位）', () => {
   const mk = (id, cost, extra = {}) => ({ id, cost, ...extra })
   assert.equal(MAKER_PLATFORMS['minimax-cn'], 'minimax')
   assert.equal(MAKER_PLATFORMS.deepseek, 'deepseek')
@@ -774,7 +774,7 @@ test('feat#338 第一步：原厂标价提取规则（MAKER_PLATFORMS、国内�
   assert.deepEqual(officialPrices({ anthropic: { models: { a: mk('a', undefined), 'b:x': mk('b:x', { input: 1, output: 1 }) } } }), {})
 })
 
-test('feat#338 第一步：buildCapabilityData 合入原厂价、查表支持变体回退原模型价，且预填/diff 永不把 price 写入模型行', () => {
+test('buildCapabilityData 合入原厂价、查表支持变体回退原模型价，且预填/diff 永不把 price 写入模型行', () => {
   const modelsDevApi = {
     'alibaba-cn': {
       api: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
@@ -847,7 +847,7 @@ test('feat#338 第一步：buildCapabilityData 合入原厂价、查表支持变
   assert.deepEqual(curatedConflicts(dataset.modelsDev.models, curatedSample).map(item => `${item.key} ${item.field}`), ['step-price-only price'])
 })
 
-test('feat#338 第二步：随包数据含原厂价且结构全部合格，手写官方价格覆盖两台在用缺失模型、免费期与人民币币种，无公开价模型明确留空', () => {
+test('随包数据含原厂价且结构全部合格，手写官方价格覆盖两台在用缺失模型、免费期与人民币币种，无公开价模型明确留空', () => {
   const pricedInGenerated = Object.entries(GENERATED_CAPABILITIES.modelsDev.models).filter(([, fields]) => fields.price !== undefined)
   assert.ok(pricedInGenerated.length >= 260, `modelsDev 随包原厂价只有 ${pricedInGenerated.length} 条`)
   const validTuple = value => Array.isArray(value) && (value.length === 3 || value.length === 4) && value.every(x => typeof x === 'number' && Number.isFinite(x) && x >= 0)
@@ -955,7 +955,7 @@ test('千问路由变体继承原模型的窗口和输入类型，保留无推�
   assert.equal(diffModelCapabilities([{ id }]).changes.length, diffModelCapabilities([{ id: 'qwen3.8-27b' }]).changes.length)
 })
 
-test('FW2-14 主机与路径中完整占位段匹配地址限制，不能跨段', () => {
+test('主机与路径中完整占位段匹配地址限制，不能跨段', () => {
   const id = 'claude-sonnet-4.5'
   assert.equal(knownCapabilities(id, 'https://sample.snowflakecomputing.com/api/cortex/v1').contextWindow, 200000)
   for (const host of ['extra.sample.snowflakecomputing.com', 'sample.snowflakecomputing.com.other']) {
@@ -964,14 +964,14 @@ test('FW2-14 主机与路径中完整占位段匹配地址限制，不能跨段'
   assert.equal(knownCapabilities('gemma-4-31b-it', 'https://api.infomaniak.com/2/ai/1234/v1').contextWindow, 100000)
 })
 
-test('FW2-18 只有来源或价格的模型仍列入能力未知项', () => {
+test('只有来源或价格的模型仍列入能力未知项', () => {
   for (const id of ['qwen-local-z', 'subq-savant-1.4']) {
     assert.deepEqual(diffModelCapabilities([{ id }]).unknown, [{ provider: '', model: id }])
   }
   assert.ok(officialPriceFor('subq-savant-1.4'))
 })
 
-test('FW2-19 保留原厂价同时补录另一来源的能力', () => {
+test('保留原厂价同时补录另一来源的能力', () => {
   const data = buildCapabilityData({ stepfun: { models: { x: { id: 'x', cost: { input: 1, output: 3 } } } } },
     { data: [{ id: 'x', context_length: 54321, architecture: { input_modalities: ['text', 'image'] } }] },
     { generated: '2026-12-10', minModels: 1 })

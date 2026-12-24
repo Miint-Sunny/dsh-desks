@@ -8,7 +8,7 @@ import { dirname, resolve } from 'node:path'
 import { canonicalPath } from '../checkpoints-git.js'
 import { linesToText, textToLines } from './lines.js'
 import { forwardHunk, reverseHunk, reverseHunks } from './revert.js'
-import { describeRevert, hunkRange } from './copy.js'
+import { describeRevert, hunkRange, reviewHunkDigest } from './copy.js'
 
 // All review services and sessions share a queue for the normalized file target.
 const fileQueues = new Map()
@@ -173,10 +173,10 @@ export function createReviewService({ changes, isRunning, store, io = defaultIo(
   return {
     /**
      * 回退一处改动或整个文件：核对改动记录和文件现状，反向应用，写回，留回退记录。
-     * @param {{ sessionId: string, seq: number, fileIndex: number, hunkIndex: number | null }} coord 坐标；hunkIndex 为 null 是整个文件。
+     * @param {{ sessionId: string, seq: number, fileIndex: number, hunkIndex: number | null, hunkDigest?: string }} coord 整文件的 hunkIndex 为 null。网页逐块回退传入所见摘要。
      * @param {AbortSignal} [signal] 取消信号，透传给改动记录服务。
      */
-    async revert({ sessionId, seq, fileIndex, hunkIndex }, signal) {
+    async revert({ sessionId, seq, fileIndex, hunkIndex, hunkDigest }, signal) {
       if (isRunning(sessionId)) return running('revert')
       const summary = changes.summary(sessionId, seq)
       if (summary === undefined) {
@@ -197,6 +197,12 @@ export function createReviewService({ changes, isRunning, store, io = defaultIo(
         return diff.kind === 'binary'
           ? fail(409, 'binary', 'binary')
           : fail(409, 'oversized', 'oversized')
+      }
+      if (hunkDigest !== undefined && hunkDigest !== reviewHunkDigest(diff, hunkIndex)) {
+        return fail(409, 'conflict', 'hunk-changed')
+      }
+      if (hunkIndex === null && diff.before === diff.after && !diff.hunks.length) {
+        return fail(409, 'conflict', 'no-text-change')
       }
       const hunk = hunkIndex === null ? null : diff.hunks[hunkIndex] ?? null
       if (hunkIndex !== null && hunk === null) return fail(404, 'hunk-index', 'hunk-index')

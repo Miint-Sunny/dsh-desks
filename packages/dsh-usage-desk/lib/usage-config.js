@@ -5,8 +5,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { GENERATED_CAPABILITIES } from './model-settings/capabilities-generated.js'
-import { capabilityPriceDay } from './model-settings/capabilities-prices.js'
-import { DEFAULT_USAGE_PEAK, DEFAULT_USAGE_PRICES, apiCostTierRates, createPeakChecker, resolveUsagePriceRecord, usageCalendar } from './usage-api-cost.js'
+import { DEFAULT_USAGE_PEAK, DEFAULT_USAGE_PRICES, createPeakChecker, createUsagePricer, usageCalendar } from './usage-api-cost.js'
 
 export { usageCalendar as calendar, resolveUsagePrice as priceFor } from './usage-api-cost.js'
 
@@ -20,7 +19,7 @@ function price(value) { return Array.isArray(value) && (value.length === 3 || va
 export function parseUsageConfig(value = {}) {
   object(value, 'object')
   const defaults = { baselineDays: 14, zThreshold: 3, anomalyMinShare: .05, minRequestsPerDay: 5, missHitBelow: .5, missPromptAbove: 2000, recentDays: 30, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, prices: DEFAULT_USAGE_PRICES, peak: DEFAULT_USAGE_PEAK, groups: [{ id: 'whale', preset: '^whale' }], wakeGroup: 'whale' }
-  // 已经不起作用的字段：老配置里还写着也不报错，值是什么都不看，也不留在配置里。usdCny（美元折人民币的写死汇率）feat#338 补充起去掉，金额一律是所用价格自己币种的数。
+  // 已经不起作用的字段：老配置里还写着也不报错，值是什么都不看，也不留在配置里。usdCny 是美元折人民币的固定汇率；现在金额一律是所用价格自己币种的数。
   const retired = new Set(['usdCny'])
   for (const key of Object.keys(value)) if (!Object.hasOwn(defaults, key) && !retired.has(key)) fail(key)
   const c = structuredClone({ ...defaults, ...Object.fromEntries(Object.entries(value).filter(([key]) => !retired.has(key))) })
@@ -114,21 +113,12 @@ export function peakPeriod(now, config) {
 
 /** 按配置顺序计价，不改摘要。每行带 `cur`（所用价格的币种，没计价时 null），金额（c、costIn、costRd、costOut、saved、missX、shift）都是所用价格自己币种的数，不折算。法定节假日（内置表加 extraHolidays）在 peak.timeZone 下全天闲时，调休上班的周六日不被表收进去、照常闲时。缓存写入有单独标价（第四位）时按它，否则按输入价；有长上下文档位的按 prompt（缺省是 input + rd + wr）选档。@param {object[]} rows 原始请求数值。@param {object} config 已校验配置。@param {object} [capabilities] 能力与价格数据集，默认 GENERATED_CAPABILITIES。@returns {object} 带费用的行和未计价的模型。 */
 export function priceRows(rows, config, capabilities = GENERATED_CAPABILITIES) {
-  const table = config.prices.map(p => ({ ...p, re: new RegExp(p.pattern) }))
-  const missing = new Set(), prices = new Map(), peakRules = new Map()
-  return { rows: rows.map(row => {
-    const priceKey = `${row.m || ''}\u0000${capabilityPriceDay(row.t) ?? ''}`
-    if (!prices.has(priceKey)) prices.set(priceKey, resolveUsagePriceRecord(row.m, table, capabilities, row.t, config.peak, hasExplicitUsagePrices(config)))
-    const record = prices.get(priceKey), pr = record?.price
-    const ruleKey = JSON.stringify(record?.peakRule ?? config.peak)
-    if (!peakRules.has(ruleKey)) peakRules.set(ruleKey, createPeakChecker(record?.peakRule ?? config.peak))
-    const peak = peakRules.get(ruleKey)(row.t)
-    const base = pr ? pr.peak && peak ? pr.on : pr.off : [0, 0, 0]
-    const tab = pr ? apiCostTierRates(pr.tiers, base, row.prompt ?? row.input + row.rd + row.wr) : base
-    if (!pr) missing.add(row.m || null)
-    const costIn = (row.input * tab[0] + row.wr * (tab[3] ?? tab[0])) / 1e6, costRd = row.rd * tab[1] / 1e6, costOut = row.out * tab[2] / 1e6
-    const off = pr?.off ?? [0, 0, 0]
-    const shift = pr?.peak && peak ? costIn + costRd + costOut - (row.input * off[0] + row.wr * (off[3] ?? off[0]) + row.rd * off[1] + row.out * off[2]) / 1e6 : 0
-    return { ...row, peak, cur: pr?.cur ?? null, costIn, costRd, costOut, c: costIn + costRd + costOut, saved: row.rd * (tab[0] - tab[1]) / 1e6, missX: (row.input * (tab[0] - tab[1]) + row.wr * ((tab[3] ?? tab[0]) - tab[1])) / 1e6, shift }
-  }), priceMissing: [...missing].sort() }
+  const price = createUsagePricer(config.prices, config.peak, capabilities, hasExplicitUsagePrices(config))
+  const missing = new Set()
+  const priced = rows.map(row => {
+    const result = price(row)
+    if (result.cur === null) missing.add(row.m || null)
+    return result
+  })
+  return { rows: priced, priceMissing: [...missing].sort() }
 }

@@ -15,7 +15,7 @@ const REQUEST_ID_RE = SESSION_ID_RE
 const UNDO_ID_RE = /^[0-9a-f-]{8,64}$/i
 
 const ERROR_STATUS = new Map([
-  ['bad-path', 400], ['stale', 409], ['too-large', 413], ['git-unavailable', 503],
+  ['bad-path', 400], ['stale', 409], ['too-large', 413], ['git-unavailable', 503], ['git-failed', 500],
 ])
 
 const ALLOWED_GET_DIFF_KEYS = new Set([
@@ -36,7 +36,7 @@ const ALLOWED_POST_KEYS = {
   commit: new Set(['action', 'sessionId', 'repo', 'message', 'push', 'expected']),
   push: new Set(['action', 'sessionId', 'repo', 'expected']),
   'create-branch': new Set(['action', 'sessionId', 'repo', 'name', 'expected']),
-  'generate-message': new Set(['action', 'sessionId', 'repo']),
+  'generate-message': new Set(['action', 'sessionId', 'repo', 'version']),
   'cancel-generate': new Set(['action', 'requestId', 'sessionId', 'repo']),
 }
 
@@ -225,8 +225,9 @@ export function createGitReviewEndpoint(scope) {
     }
 
     if (body.action === 'generate-message') {
+      if (typeof body.version !== 'string' || !body.version) return badRequest()
       return reply(await service.generateMessage({
-        sessionId: body.sessionId,
+        sessionId: body.sessionId, version: body.version,
         repo: body.repo,
       }, request.signal))
     }
@@ -253,7 +254,7 @@ export function createGitReviewEndpoint(scope) {
         const status = ERROR_STATUS.get(error?.code)
         if (status) return json({ ok: false, code: error.code }, status)
         scope.logger?.warn?.(`dsh-workbench git-review 失败：${String(error?.stack ?? error)}`)
-        return json({ ok: false, code: 'not-found' }, 500)
+        return json({ ok: false, code: 'git-failed' }, 500)
       } finally {
         pending.delete(task)
       }

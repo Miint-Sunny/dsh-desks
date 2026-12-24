@@ -1,5 +1,5 @@
 /**
- * 会话标题这一行的网页端（从 dsh-session-title-headtail 的 test/client.test.mjs 搬来，feat#217）：侧栏会话菜单的「重新生成标题」。
+ * 会话标题这一行的网页端：侧栏会话菜单的「重新生成标题」。
  * 在替身 React 里跑构建好的 lib/client.js，按功能清单挂上这一行（FEATURE_UI['session-title']）；
  * 假的客户端上下文照 cordis 的 inject 写：开一个子作用域，子作用域的 dispose 撤掉它登记的全部东西。
  */
@@ -57,7 +57,7 @@ function mount(answer) {
       disposeAll() { for (const dispose of disposers.splice(0).reverse()) dispose() },
     }
   }
-  const zh = client.get('zh')
+  const zh = client.get('SESSION_TITLE_ZH')
   const app = { ctx: scope(), t: key => zh[key] }
   const dispose = client.get('FEATURE_UI')['session-title'](app)
   return { client, record, locale, app, dispose }
@@ -99,8 +99,8 @@ test('菜单项的图标是 DSH 的刷新图标，按菜单项声明的键注册
 
 test('词条照旧：「重新生成标题」/ "Regenerate title"，在工作台的词典里', () => {
   const client = loadClient(CLIENT)
-  assert.equal(client.get('zh')['sessionTitle.retitle'], '重新生成标题')
-  assert.equal(client.get('en')['sessionTitle.retitle'], 'Regenerate title')
+  assert.equal(client.get('SESSION_TITLE_ZH')['sessionTitle.retitle'], '重新生成标题')
+  assert.equal(client.get('SESSION_TITLE_EN')['sessionTitle.retitle'], 'Regenerate title')
 })
 
 test('点菜单项：对打开菜单时的那个会话执行 /retitle', async () => {

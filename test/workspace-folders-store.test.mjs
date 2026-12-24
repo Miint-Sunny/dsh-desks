@@ -1,5 +1,5 @@
 /**
- * 工作区文件夹和权限（feat#159）的设置文件：`<数据目录>/workspace-folders.json`。registerWritableRoot 不进会话日志、
+ * 工作区文件夹和权限的设置文件：`<数据目录>/workspace-folders.json`。registerWritableRoot 不进会话日志、
  * 重启后要重新登记，所以工作台自己存一份；这里锁住读写、坏文件、去重和清理已删的工作区。
  */
 import { test } from 'node:test'
@@ -68,7 +68,7 @@ test('清理：只留还登记着的工作区，和指向它们的「可写」',
   assert.deepEqual(store.read(), { 'w-main': { externals: ['/ext/a'], writableSubfolders: ['w-sub'] } })
 })
 
-test('审-6 清理写盘失败后内存里的设置不变：权限还原后同一个 store 读到的仍和磁盘一致', { skip: process.getuid?.() === 0 }, (t) => {
+test('清理写盘失败后内存里的设置不变：权限还原后同一个 store 读到的仍和磁盘一致', { skip: process.getuid?.() === 0 }, (t) => {
   const path = dir(t)
   const store = createFoldersStore(path)
   store.addExternal('w-main', '/ext/a')
@@ -82,7 +82,7 @@ test('审-6 清理写盘失败后内存里的设置不变：权限还原后同�
   assert.deepEqual(store.read(), onDisk, '同一个 store 读到的和磁盘一致，不把没写成的清理当成已成')
 })
 
-test('FW1-42 原设置读错时不能编辑其他工作区或清理覆盖', t => {
+test('原设置读错时不能编辑其他工作区或清理覆盖', t => {
   const path = dir(t), store = createFoldersStore(path), file = join(path, FOLDERS_FILE)
   store.addExternal('a', '/saved')
   const saved = readFileSync(file, 'utf8')

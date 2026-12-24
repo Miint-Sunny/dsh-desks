@@ -237,6 +237,15 @@ export async function inlineHtml(html, readAsset, options = {}) {
   const warnings = []
   const locale = options.locale ?? 'zh'
   const warn = (key, params) => warnings.push(pagesCopyText(locale, key, params))
+  // 站点根与工作区根没有固定对应关系。带查询串的本地资源也保留原地址。
+  const skipUrl = (url, element) => {
+    if (isRemoteUrl(url)) return true
+    if (url.startsWith('/')) warn('warn-root', { url })
+    else if (!isCleanUrl(url)) {
+      if (element || url.includes('?')) warn('warn-query', { noun: pagesCopyText(locale, `noun-${element ?? 'image'}`), url })
+    } else return false
+    return true
+  }
   const assets = { scripts: [], styles: [], images: [] }
   /** 内联结果按路径缓存：同一资源被引用两次只读一次，也只计一个名额。 */
   const cache = new Map()
@@ -316,7 +325,7 @@ export async function inlineHtml(html, readAsset, options = {}) {
       const url = match[2]
       out += css.slice(at, match.index)
       at = match.index + match[0].length
-      if (isRemoteUrl(url) || !isCleanUrl(url)) {
+      if (skipUrl(url)) {
         out += match[0]
         continue
       }
@@ -353,12 +362,8 @@ export async function inlineHtml(html, readAsset, options = {}) {
    * @returns {RefKind & { path?: string }} 决定。
    */
   const classify = (url, element) => {
+    if (skipUrl(url, element)) return { kind: 'skip' }
     const noun = pagesCopyText(locale, `noun-${element}`)
-    if (isRemoteUrl(url)) return { kind: 'skip' }
-    if (!isCleanUrl(url)) {
-      warn('warn-query', { noun, url })
-      return { kind: 'skip' }
-    }
     if (hasSeparatorEscape(url)) {
       warn('warn-escape', { noun, url })
       return { kind: 'skip' }

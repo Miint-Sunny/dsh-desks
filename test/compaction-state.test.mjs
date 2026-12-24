@@ -151,7 +151,7 @@ test('写文件走临时文件改名，不留临时文件', () => withDir(dir =>
   assert.deepEqual(readdirSync(dir), ['compaction.json'])
 }))
 
-test('FW1-10 自定义空闲档位可重新载入，只迁移过期时长', () => withDir(dir => {
+test('自定义空闲档位可重新载入，只迁移过期时长', () => withDir(dir => {
   const old = createCompactionState({ dir })
   old.setSession('a', { idle: 100000, idleMinutes: 15 })
   old.setPrompt({ selection: 'custom', custom: 'keep' })
@@ -166,7 +166,7 @@ test('FW1-10 自定义空闲档位可重新载入，只迁移过期时长', () =
   assert.equal(create().effective('b').idle, 200000)
 }))
 
-test('FW1-11 落盘失败后原实例与重开配置保持一致', () => withDir(dir => {
+test('落盘失败后原实例与重开配置保持一致', () => withDir(dir => {
   const path = join(dir, 'blocked')
   writeFileSync(path, 'file')
   const state = createCompactionState({ dir: path })

@@ -1,8 +1,7 @@
 /**
- * dsh-workbench/organize 行的宿主端：向根行的功能登记处报到，并提供标签、标为未读
+ * dsh-workbench/organize 行的宿主端：提供标签、标为未读
  * 标签数据的读写路由（存取和校验在同目录 organize-state.js，纯函数，测试直接跑它）。
  */
-import { registerFeature } from './features.js'
 import { applyOrganizeRoutes, createOrganizeFile } from './organize-state.js'
 import { applySessionStatusRoute, createSessionStatusTracker } from './session-status-state.js'
 import { applySessionUnreadRoute, createSessionUnreadService } from './session-unread-state.js'
@@ -15,13 +14,18 @@ export const name = '@miint-sunny/dsh-workbench/organize'
  * @param {import('@deepseek-ai/cordis').Context} ctx 插件上下文。
  */
 export function apply(ctx) {
-  ctx.effect(() => registerFeature('organize'), '@miint-sunny/dsh-workbench/organize: feature registration')
-  ctx.inject(['connection', 'sessionStatus', 'sessionPersistence', 'workspaceRegistry'], (scope) => {
+  ctx.inject(['connection', 'sessionStatus', 'sessionPersistence', 'workspaceRegistry', 'sessionQuery', 'sessions'], (scope) => {
     const dir = workbenchDataDir(process.env)
     const organize = createOrganizeFile(dir)
     scope.effect(() => applyOrganizeRoutes(scope, { dir, file: organize }), '@miint-sunny/dsh-workbench/organize: state routes')
-    const tracker = createSessionStatusTracker({ dir })
-    void tracker.reconcile(async id => (await scope.sessionPersistence.stat(id)) !== undefined)
+    const tracker = createSessionStatusTracker({
+      dir,
+      resume: async id => {
+        const { events } = await scope.sessionQuery.readSession(id)
+        return { events, live: scope.sessions.get(id) !== undefined }
+      },
+    })
+    void tracker.reconcile(async id => scope.sessions.get(id) !== undefined || (await scope.sessionPersistence.stat(id)) !== undefined)
     scope.effect(() => applySessionStatusRoute(scope, tracker), '@miint-sunny/dsh-workbench/organize: session status route')
     const unread = createSessionUnreadService({
       dir,

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, writeFile, rm, stat } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fixture } from './fixtures/usage/events.mjs'
@@ -21,6 +22,98 @@ async function setup(t) {
   const options={dir:join(dir,'cache'),sessionQuery,sessionPersistence,sessions:{get:()=>undefined},digest:digestSession}
   return {dir,log,source,options,create:()=>mod.createUsageStore(options),reads:()=>reads,delete:()=>{exists=false},undelete:()=>{exists=true},gate:p=>{gate=p}}
 }
+test('大量冷会话只有固定两次持久层列表，未变化时不再读取日志', async t => {
+  const size = 360
+  const { options, source } = await setup(t)
+  const snapshots = Array.from({ length: size }, (_, i) => ({
+    header: { ...source.session, id: 'cold-' + i }, revision: 'first', formatStatus: 'current',
+  }))
+  let lists = 0, reads = 0, released = 0
+  const persistence = { async list() { lists++; return snapshots } }
+  const query = {
+    async listSessions() {
+      return (await persistence.list()).map(({ header, formatStatus }) => ({ header, formatStatus, live: false, persisted: true }))
+    },
+    async readSession(id) {
+      const { header } = (await persistence.list()).find(item => item.header.id === id)
+      reads++
+      return { ...source, session: header }
+    },
+    async observeSession(id, { projectionMode, signal }) {
+      assert.equal(projectionMode, 'none')
+      signal.throwIfAborted()
+      const { header, revision } = snapshots[Number(id.slice(5))]
+      const { events, inheritedEventCount } = source
+      return {
+        source: 'prepared', header, revision, cursor: events.length - 1, inheritedEventCount,
+        data: { async readEvents(from, end) {
+          assert.deepEqual([from, end], [0, events.length])
+          reads++
+          return events.slice(from, end)
+        } },
+        [Symbol.dispose]() { released++ },
+      }
+    },
+  }
+  const store = mod.createUsageStore({ ...options, sessionQuery: query, sessionPersistence: persistence })
+  const counts = async label => {
+    lists = reads = released = 0
+    const digests = await store.refresh()
+    t.diagnostic(`${size} 会话，${label}：持久层列表 ${lists}，读日志 ${reads}，释放观察 ${released}`)
+    assert.equal(digests.length, size)
+    assert.equal(digests.every(d => d.rows.length === 4), true)
+    return [lists, reads, released]
+  }
+  const cold = await counts('首次')
+  const warm = await counts('未变化')
+  snapshots[1].revision = 'changed'
+  const changed = await counts('一份变化')
+  assert.deepEqual(cold, [2, size, size])
+  assert.deepEqual(warm, [2, 0, 0])
+  assert.deepEqual(changed, [2, 1, 1])
+})
+
+test('定点观察只读截止位置，读取失败和取消都释放观察', async t => {
+  const s = await setup(t)
+  const controller = new AbortController()
+  let mode = 'ok', released = 0
+  const live = { seq: 15 }
+  s.options.sessions = { get: () => live }
+  s.options.logger = { warn() {} }
+  s.options.sessionQuery.observeSession = async () => {
+    const { events, inheritedEventCount, session: header } = s.source
+    return { header, inheritedEventCount, source: 'live', cursor: events.length - 1,
+      data: { async readEvents(from, to) {
+        if (mode === 'error') throw new Error('read failed')
+        if (mode === 'abort') controller.abort()
+        return [...events, events.find(e => e.type === 'assistant/message')].slice(from, to)
+      } },
+      [Symbol.dispose]() { released++ } }
+  }
+  const store = s.create()
+  assert.equal((await store.refresh())[0].rows.length, 4)
+  assert.equal(released, 1)
+  mode = 'error'
+  live.seq++
+  assert.equal((await store.refresh())[0].rows.length, 4)
+  assert.equal(store.unreadable(), 1)
+  assert.equal(released, 2)
+  mode = 'abort'
+  await assert.rejects(store.refresh(controller.signal), { name: 'AbortError' })
+  mode = 'ok'
+  await store.refresh()
+  assert.equal(released, 4)
+  assert.equal(store.unreadable(), 0)
+})
+
+test('只有持久层没有 sessionData 时仍可经会话查询服务读旧日志', async t => {
+  const s = await setup(t)
+  s.options.hasSessionData = () => false
+  s.options.sessionQuery.observeSession = async () => { throw new Error('no sessionData') }
+  assert.equal((await s.create().refresh())[0].rows.length, 4)
+  assert.equal(s.reads(), 1)
+})
+
 test('第二次和重新创建 store 不重读未变日志；文件变更才重读',async t=>{
   const s=await setup(t), store=s.create()
   const first=await store.refresh()
@@ -29,6 +122,26 @@ test('第二次和重新创建 store 不重读未变日志；文件变更才重�
   await s.create().refresh();assert.equal(s.reads(),1)
   await writeFile(s.log,'changed synthetic log')
   await store.refresh();assert.equal(s.reads(),2)
+})
+test('旧键只使仍有日志的摘要重算一次，已删除会话继续保留数字', async t => {
+  for (const deleted of [false, true]) {
+    const s = await setup(t)
+    await s.create().refresh()
+    const path = join(s.options.dir, (await readdir(s.options.dir))[0])
+    const entry = JSON.parse(await readFile(path, 'utf8'))
+    const info = await stat(s.log, { bigint: true })
+    const old = ['tool-result-once', s.log, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs]
+    entry.key = createHash('sha256').update(old.join(':')).digest('hex')
+    entry.digest.rows[1].comp.msg = 12345
+    await writeFile(path, JSON.stringify(entry))
+    if (deleted) s.delete()
+    for (let pass = 0; pass < 2; pass++) {
+      const [digest] = await s.create().refresh()
+      assert.equal(digest.deleted, deleted)
+      assert.equal(digest.rows[1].comp.msg === 12345, deleted)
+      assert.equal(s.reads(), deleted ? 1 : 2)
+    }
+  }
 })
 test('损坏、格式版本不同和结构无效的摘要会重算',async t=>{
   const s=await setup(t)
@@ -147,7 +260,7 @@ test('被删除的会话重新出现时重读，标题回来',async t=>{
   assert.equal(back[0].session.title,'测试 (2)')
   assert.equal(s.reads(),2)
 })
-test('feat#273 请求行的 added 只收正整数，写坏了重算；格式版本 1–3 的旧摘要也重算',async t=>{
+test('请求行的 added 只收正整数，写坏了重算；格式版本 1–3 的旧摘要也重算',async t=>{
   const s=await setup(t)
   await s.create().refresh()
   const path=join(s.options.dir,(await readdir(s.options.dir)).find(f=>f.endsWith('.json')))
@@ -168,23 +281,6 @@ test('feat#273 请求行的 added 只收正整数，写坏了重算；格式版�
   }
   assert.equal(s.reads(),10)
 })
-test('refreshOne：活会话定向刷新不枚举全库，删除的会话仍保存 deleted 并清标题',async t=>{
-  const s=await setup(t), id=s.source.session.id
-  let live={seq:1}, lists=0
-  const origList=s.options.sessionQuery.listSessions
-  s.options.sessionQuery.listSessions=async signal=>{lists++;return origList(signal)}
-  s.options.sessions={get:sid=>sid===id?live:undefined}
-  const store=s.create()
-  const first=await store.refreshOne(id)
-  assert.equal(first.rows.length,4); assert.equal(lists,0); assert.equal(s.reads(),1)
-  assert.equal((await store.refreshOne(id)).rows.length,4); assert.equal(s.reads(),1,'活会话序号未变不重读')
-  live.seq++
-  assert.equal((await store.refreshOne(id)).rows.length,4); assert.equal(s.reads(),2); assert.equal(lists,0)
-  live=undefined; s.delete()
-  const gone=await store.refreshOne(id)
-  assert.equal(gone.deleted,true); assert.equal(gone.session.title,null)
-})
-
 test('旧版已删除摘要按会话哈希验证后保留共有用量，不推断新增工具数', async t => {
   const s = await setup(t)
   const store = s.create()
@@ -209,78 +305,20 @@ test('旧版已删除摘要按会话哈希验证后保留共有用量，不推�
   assert.equal(s.reads(), 1)
 })
 
-/** 一定时间内落定才算返回；互相等待的 Promise 不会落定。 */
-const settles = (promise, ms = 1000) => Promise.race([promise.then(() => true, () => false), new Promise(r => setTimeout(() => r(false), ms))])
-
-test('审-1 全库刷新和单会话刷新同一轮发起时两个都返回，不互相等', async t => {
-  for (const order of ['全库先', '单会话先']) {
-    const s = await setup(t), id = s.source.session.id, store = s.create()
-    const calls = order === '全库先' ? [store.refresh(), store.refreshOne(id)] : [store.refreshOne(id), store.refresh()]
-    assert.equal(await settles(Promise.all(calls)), true, order)
-    const [full, one] = order === '全库先' ? calls : [calls[1], calls[0]]
-    assert.equal((await full)[0].rows.length, 4, order)
-    assert.equal((await one).rows.length, 4, order)
-    assert.equal(s.reads(), 1, order + '：后登记的一边取先登记的写好的摘要，不多读')
-  }
-})
-
-test('审-1 全库和单会话刷新共用取消信号被取消后，新的全库刷新照常返回', async t => {
-  const s = await setup(t), id = s.source.session.id, store = s.create()
-  const c = new AbortController(), hung = [store.refresh(c.signal), store.refreshOne(id, c.signal)]
-  c.abort()
-  await assert.rejects(hung[0], { name: 'AbortError' })
-  await assert.rejects(hung[1], { name: 'AbortError' })
-  assert.equal(await settles(store.refresh()), true)
-  assert.equal((await store.refresh())[0].rows.length, 4)
-})
-
-test('审-1 只等先登记的一边：全库等在途的单会话写完再枚举，单会话等在途的全库结束再取', async t => {
-  {
-    const s = await setup(t), id = s.source.session.id, live = { seq: 1 }, lists = []
-    const list = s.options.sessionQuery.listSessions
-    s.options.sessionQuery.listSessions = async signal => { lists.push(1); return list(signal) }
-    s.options.sessions = { get: sid => sid === id ? live : undefined }
-    let release; s.gate(new Promise(r => { release = r }))
-    const store = s.create(), one = store.refreshOne(id)
-    while (!s.reads()) await new Promise(r => setImmediate(r))
-    const full = store.refresh()
-    await new Promise(r => setTimeout(r, 20))
-    assert.deepEqual(lists, [], '全库不等单会话收尾就枚举，会并发写同一个摘要文件')
-    release(); s.gate(null)
-    assert.equal((await one).rows.length, 4)
-    assert.equal((await full)[0].rows.length, 4)
-  }
-  {
-    const s = await setup(t), id = s.source.session.id
-    let release; s.gate(new Promise(r => { release = r }))
-    const store = s.create(), full = store.refresh()
-    while (!s.reads()) await new Promise(r => setImmediate(r))
-    const one = store.refreshOne(id)
-    await new Promise(r => setTimeout(r, 20))
-    assert.equal(s.reads(), 1, '单会话不等全库结束')
-    release(); s.gate(null)
-    assert.equal((await full)[0].rows.length, 4)
-    assert.equal((await one).rows.length, 4)
-    assert.equal(s.reads(), 1)
-  }
-})
-
-test('FW1-37 旧摘要在升级前才删除，定向和全量刷新均保留用量并清标题', async t => {
-  for (const single of [true, false]) {
-    const s = await setup(t)
-    const [before] = await s.create().refresh()
-    const path = join(s.options.dir, (await readdir(s.options.dir))[0])
-    const entry = JSON.parse(await readFile(path, 'utf8'))
-    entry.version = 3
-    await writeFile(path, JSON.stringify(entry))
-    s.delete()
-    const after = single ? await s.create().refreshOne(s.source.session.id) : (await s.create().refresh())[0]
-    assert.equal(after?.deleted, true)
-    assert.equal(after.session.title, null)
-    assert.equal(after.addedUnknown, true)
-    assert.deepEqual(after.rows.map(r => r.input), before.rows.map(r => r.input))
-    assert.equal(JSON.parse(await readFile(path, 'utf8')).digest.session.title, null)
-  }
+test('升级前才删除的会话仍保留旧摘要的用量并清标题', async t => {
+  const s = await setup(t)
+  const [before] = await s.create().refresh()
+  const path = join(s.options.dir, (await readdir(s.options.dir))[0])
+  const entry = JSON.parse(await readFile(path, 'utf8'))
+  entry.version = 3
+  await writeFile(path, JSON.stringify(entry))
+  s.delete()
+  const [after] = await s.create().refresh()
+  assert.equal(after?.deleted, true)
+  assert.equal(after.session.title, null)
+  assert.equal(after.addedUnknown, true)
+  assert.deepEqual(after.rows.map(r => r.input), before.rows.map(r => r.input))
+  assert.equal(JSON.parse(await readFile(path, 'utf8')).digest.session.title, null)
 })
 
 test('A08 时间戳超出日期范围时保留该会话的有效记录，重启后仍报告损坏', async t => {

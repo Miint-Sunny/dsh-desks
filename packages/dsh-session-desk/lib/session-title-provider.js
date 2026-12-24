@@ -8,7 +8,7 @@
  * 写法照独立插件 dsh-session-title-headtail 的 lib/index.js（它照 DSH 0.2.0-rc.2 的 @deepseek-ai/dsh-session-title-llm）。
  */
 import { presetLocale } from './preset-locale.js'
-import { conversationOf, frameSample, humanSeqsOf, isHumanMessage, promptsSince, selectSample, systemPrompt, textOf, titleEffortOf } from './session-title-sample.js'
+import { conversationOf, frameSample, humanSeqsOf, isHumanMessage, promptsSince, selectSample, systemPrompt, titleEffortOf } from './session-title-sample.js'
 import { assertWritableSource } from './writable-source.js'
 
 /** 标题提供方的 id，会话日志 `session/title-llm-request` 的 `titleProvider` 记的就是它：沿用独立插件的，前后的日志一致。 */
@@ -81,23 +81,20 @@ function resolveRoute(config, request) {
 }
 
 /**
- * 按首条（和最近的对话）起一个标题。
+ * 按首条和最近的对话起一个标题。
  * @param {object} ctx 插件上下文（要有 llm）。
  * @param {object} config 校验过的配置。
  * @param {object} dsh DSH 的构造：BlockAssembler、createUserMessage、deadline、normalizeSessionTitle。
  * @param {string} providerId 打上标题服务品牌的提供方 id。
- * @param {object} request 标题服务给的一次请求。
- * @param {boolean} withContext 除了首条，是否也取最近的对话。
+ * @param {object} request 本次重算的会话、样本、取消信号和模型路由。
  * @returns {Promise<{title: string, messageSeqs: number[], model: {provider: string, model: string}}>} 标题、用到的用户消息序号和模型路由。
  */
-async function generate(ctx, config, dsh, providerId, request, withContext) {
+async function generate(ctx, config, dsh, providerId, request) {
   request.signal.throwIfAborted()
-  const first = request.messages[0]
-  if (first === undefined) throw new Error('session-title-headtail: no eligible human message')
-  const sample = selectSample(conversationOf(request.session.snapshotEvents()), first, config, withContext)
-  const messageSeqs = humanSeqsOf(sample, request.messages)
+  const { sample } = request
+  const messageSeqs = humanSeqsOf(sample)
   const route = resolveRoute(config, request)
-  const system = systemPrompt(config, withContext)
+  const system = systemPrompt(config)
   // 这些消息随 session/title-llm-request 写进会话日志，读日志时和 followup 交的消息一样查来源。
   const messages = [
     assertWritableSource(dsh.createUserMessage({
@@ -157,7 +154,7 @@ function isSubagent(session) {
 
 /**
  * 保留官方首条起名，只登记轮末重算和 `/retitle`。头尾取样的标题通过公开会话事件写入，
- * 不读取标题服务的注册表或配置。已有临时标题时先用公开 refresh 收尾首条起名，避免它稍后覆盖重算结果。
+ * 官方 refresh 会另发模型请求，因此直接生成，写回前核对标题版本和对话。
  * @param {object} ctx 插件上下文（要有 sessionTitle、sessions、llm；界面语言从它的 loader 读）。
  * @param {object} config 校验过的配置。
  * @param {{BlockAssembler: new () => object, createUserMessage: Function, deadline: Function, SessionTitleProviderId: (id: string) => string, normalizeSessionTitle: Function}} dsh DSH 的构造。
@@ -170,6 +167,8 @@ export function registerSessionTitle(ctx, config, dsh) {
   const active = new Set()
   const revisions = new WeakMap()
   const processed = new WeakMap()
+  const firstProvider = 'session-title-first-prompt-llm'
+  const pendingFirst = new WeakMap()
   const assertLive = session => {
     lifetime.signal.throwIfAborted()
     if (ctx.sessions.get(session.id) !== session) throw new Error('session-title-headtail: session is no longer live')
@@ -182,38 +181,41 @@ export function registerSessionTitle(ctx, config, dsh) {
     const operation = (async () => {
       signal.throwIfAborted()
       assertLive(session)
-      let messages = events.filter(isHumanMessage).map(event => ({ seq: event.seq, text: textOf(event.data.content) }))
-      if (messages.length === 0) return undefined
-      let current = ctx.sessionTitle.get(session)
-      if (current === undefined || current.source.kind === 'fallback') {
-        // refresh 通过官方的版本和取消机制收回初始 pending/active，再等待新版本完成。
-        await ctx.sessionTitle.refresh(session, signal)
-        signal.throwIfAborted()
-        assertLive(session)
-        current = ctx.sessionTitle.get(session)
-        if (current?.source.kind === 'user') throw new Error('session-title-headtail: title was changed by the user')
-        events = session.snapshotEvents()
-        messages = events.filter(isHumanMessage).map(event => ({ seq: event.seq, text: textOf(event.data.content) }))
-      }
-      const conversationEvents = events.filter(event => isHumanMessage(event) || event.type === 'assistant/message')
-      const lastConversationSeq = conversationEvents.at(-1)?.seq
+      const items = conversationOf(events)
+      const first = items.find(item => item.role === 'user')
+      if (!first) return undefined
+      const current = ctx.sessionTitle.get(session)
+      const sample = selectSample(items, first, config)
       const header = session.requestHeader()?.config
       const result = await generate(ctx, config, dsh, providerId, {
-        session, messages, signal,
+        session, sample, signal,
         ...(header === undefined ? {} : { route: { provider: header.provider, model: header.model } }),
-      }, true)
+      })
       signal.throwIfAborted()
       assertLive(session)
       const latest = ctx.sessionTitle.get(session)
       if (latest?.eventSeq !== current?.eventSeq) throw new Error('session-title-headtail: title changed during generation')
-      const currentConversationSeq = session.snapshotEvents().filter(event => isHumanMessage(event) || event.type === 'assistant/message').at(-1)?.seq
-      if (currentConversationSeq !== lastConversationSeq) throw new Error('session-title-headtail: conversation changed during generation')
-      session.append('session/title', {
+      const latestEvents = session.snapshotEvents()
+      if (latestEvents.slice(events.length).some(event => isHumanMessage(event) || event.type === 'assistant/message')) {
+        throw new Error('session-title-headtail: conversation changed during generation')
+      }
+      const accepted = {
         title: result.title,
         messageSeqs: result.messageSeqs,
         source: { kind: 'provider', provider: providerId, model: result.model },
-      })
-      processed.set(session, messages.at(-1).seq)
+      }
+      session.append('session/title', accepted)
+      // 官方模型准备完成才会记请求。首条消息在本次载入前就已存在时，不猜测有未发出的请求。
+      const pending = pendingFirst.get(session)
+      if (pending) pending.accepted = accepted
+      else if (!current || current.source.kind === 'fallback') {
+        const issued = latestEvents.some(event => event.type === 'session/title-llm-request'
+          && event.data.titleProvider === firstProvider && event.seq >= (session.firstLifecycleSeq ?? 0))
+        if (issued || (!session.header.isSeeded && first.seq >= session.firstLifecycleSeq)) {
+          pendingFirst.set(session, { accepted, issued, firstSeq: first.seq })
+        }
+      }
+      processed.set(session, items.findLast(item => item.role === 'user').seq)
       return ctx.sessionTitle.get(session)
     })()
     active.add(operation)
@@ -237,6 +239,22 @@ export function registerSessionTitle(ctx, config, dsh) {
   }
   ctx.on('session/disposed', session => revisions.get(session)?.abort(new Error('session-title-headtail: session disposed')))
   ctx.on('session/event', (session, event) => {
+    const pending = pendingFirst.get(session)
+    if (pending) {
+      if (event.type === 'session/title-llm-request' && event.data.titleProvider === firstProvider) {
+        if (pending.issued || event.data.messageSeqs?.[0] !== pending.firstSeq) pendingFirst.delete(session)
+        else pending.issued = true
+      }
+      if (event.type === 'session/title') {
+        const late = event.data.source.kind === 'provider' && event.data.source.provider === firstProvider
+        if (event.data.source.provider !== providerId) pendingFirst.delete(session)
+        // 事件发布期间 DSH 禁止重入追加，等发布完成后再复核标题版本。
+        if (late && pending.issued) return Promise.resolve().then(() => {
+          if (!lifetime.signal.aborted && ctx.sessions.get(session.id) === session
+            && ctx.sessionTitle.get(session)?.eventSeq === event.seq) session.append('session/title', pending.accepted)
+        })
+      }
+    }
     if (event.type !== 'turn/end' || isSubagent(session) || inFlight.has(session.id) || revisions.has(session)) return
     const current = ctx.sessionTitle.get(session)
     if (current === undefined || current.source.kind === 'user') return

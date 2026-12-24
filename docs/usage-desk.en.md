@@ -14,14 +14,15 @@ Replaces **Settings → Models**: categories on the left, providers on the right
 
 - Ready-made cards for Volcengine Ark (Agent Plan, Coding Plan, API); a custom provider with the same address counts as added.
 - A MiniMax M Plan subscription key goes on the China or International line of the MiniMax card. It is not interchangeable with a pay-as-you-go key, and each line takes one of them.
-- On a provider’s details page, you can replace or clear keys and edit the model list. **Check connection** sends a short test message to the model and uses tokens.
+- On a provider’s details page, you can replace or clear keys, edit the model list or disable the provider. Disabling it hides its models and stops balance and quota checks. DSH keeps the API key and settings. **Check connection** sends a short test message to the model and uses tokens.
 - **Fetch available models** detects the protocol automatically on custom routes. After certain request errors or an unexpected list format, the plugin tries other protocols. Each attempt sends the configured key. Select a protocol manually to avoid these retries.
-- For providers that mix protocols, such as OpenCode and OpenRouter, models outside the catalog can be added and are stored in an entry per protocol. The protocol is inferred from the model ID; correct it by hand if wrong.
-- Reasoning effort can be set for models outside the catalog.
+- If a custom provider shares a name with a built-in provider, the original routes stay in **Common**. You can open either provider from **All** or search results. You can also right-click a model in the bundled catalog to make it the default.
+- When you add a model outside the catalog for a provider such as OpenCode or OpenRouter, it uses the protocol set for the whole route, if any. On mixed routes, each protocol has its own group. You can reorder models within each group. Check the protocol inferred from the model ID and change it if needed.
+- You can set reasoning effort for models outside the catalog. The Gemini API supports `minimal`, `low`, `medium`, `high` and `xhigh`.
 
 ### Updating model capabilities
 
-Capability data comes from `models.dev` and `openrouter.ai`. Data older than 7 days is refreshed in the background when you open Model settings or Usage; you can also update manually. A refresh changes only the capability table; model settings change after you confirm the list, and your maximum output tokens are kept. Unusual price or context window changes are applied only after two consistent refreshes. See the [configuration guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/configuration.en.md).
+Capability data comes from `models.dev` and `openrouter.ai`. When you open Model settings or Usage, the plugin refreshes data older than 7 days in the background. You can also refresh it manually. The plugin uses each model’s API address to fill in and check its capabilities. It writes changes to model settings only after you confirm the list and keeps your maximum output token limits. Unusual price or context window changes are applied only after two consistent refreshes. See the [configuration guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/configuration.en.md).
 
 ### Limits of Model settings
 
@@ -34,7 +35,7 @@ Capability data comes from `models.dev` and `openrouter.ai`. Data older than 7 d
 
 ## Model switch prompt
 
-When you switch providers or models mid-session, a prompt above the input offers to compact the context or switch back if the model would need to reread at least 20,000 tokens. Changing reasoning effort alone does not trigger the prompt. If the estimate is unreliable, the prompt omits the count.
+When you switch providers or models mid-session, a prompt above the input offers to compact the context or switch back if the estimated number of tokens to reread reaches the threshold (20,000 by default). Changing reasoning effort alone does not trigger the prompt. If the estimate is unreliable, the prompt omits the count. The plugin reloads the threshold after reconnecting or when plugin settings change.
 
 **Don’t show again** turns off all model switch prompts. If local storage is available, the setting survives a reload. To turn prompts back on, enable **Prompt when switching models** next to the title in **Settings → Models**. This requires **Model settings**.
 
@@ -42,17 +43,17 @@ If you compacted the context or it was too short to compact, the window remember
 
 ## OpenCode session header
 
-For models you add outside the OpenCode or OpenCode Go catalog in **Model settings**, the plugin sends the session ID to the model’s configured API address. If you use a relay, the relay receives the ID.
+For models you add outside the OpenCode or OpenCode Go catalog in **Model settings**, the plugin sends the session ID to the model’s configured API address. If you use a relay, the relay receives the ID. Usage Desk stops adding the header if the DSH provider directory shows that a separate plugin row has taken over the route.
 
 To stop adding the ID, turn off **OpenCode session header** on the Plugins page. Turning off **Model settings** alone leaves the header enabled. Some models require the ID. Check your default model and current sessions and switch models if needed before turning off the header or uninstalling Usage Desk.
 
 ## Usage overview
 
-Calculates tokens, request status, cache hits and estimated cost from session logs, with time ranges, trends and breakdowns. Data is read when you open or refresh; there is no polling. The usage line under a reply gains output speed and estimated cost details.
+Usage overview shows token counts, request status, cache hits and estimated costs from session logs. You can select a time range, view trends and explore breakdowns. The plugin reads data when you open or refresh the page, without polling. If you switch presets, usage follows the active preset.
 
 ![The Usage overview with token usage, estimated cost and a trend chart](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-usage-desk/screenshots/usage-1.en.webp)
 
-Cost is estimated per model ID from your configured prices, default rules and vendor price lists, in that order. Vendor unit prices are kept per UTC date in `$DSH_HOME/dsh-workbench/usage-prices.json`, and capability updates do not rewrite them. Unpriced usage is left out of totals. Estimates can differ from subscription or relay billing.
+For each model ID, the plugin checks your configured prices, default rules, saved vendor prices for that day and the current vendor price list, in that order. Vendor unit prices are kept per UTC date in `$DSH_HOME/dsh-workbench/usage-prices.json`, and capability updates do not rewrite them. Unpriced usage is left out of totals. Estimates can differ from subscription or relay billing.
 
 Amounts are converted to CNY, marked “≈” with the rate and its date. When there is no rate for today, `api.frankfurter.dev` is asked once; after a failure the latest rate is used and no retry happens for 10 minutes; with no rate at all, currencies are listed separately.
 
@@ -60,17 +61,23 @@ Amounts are converted to CNY, marked “≈” with the rate and its date. When 
 
 Usage Desk uses your configured keys to check the DeepSeek balance and OpenCode Go, GLM Coding Plan and MiniMax M Plan quotas. Built-in routes must use the official domain for that site and HTTPS on the default port (443). Changing the API path does not affect checks. If you switch to a relay domain, HTTP or a different port, Usage Desk skips that route and hides cached results. MiniMax checks require a subscription key starting with `sk-cp-`. The plugin uses third-party notes to interpret quotas for text models only.
 
-Opening **Usage overview** or expanding the **Today** card in the sidebar loads balances and quotas. If you pin the card open, it can also reload them when you reopen the window or a session ends. Results stay cached for 5 minutes by default. Refresh manually to bypass the cache. To stop queries, turn off **Balances and quotas** on the Plugins page.
+If the route names a credential, the plugin uses only that credential and skips the check if it’s missing. Otherwise, DeepSeek uses its default key name. Other supported routes use their own API key records. A built-in route falls back to its default key name only if it has no record. The plugin skips sign-in credentials. If the DSH provider directory shows that a separate plugin row has taken over a route, Usage Desk skips quota checks for the original route.
+
+Opening **Usage overview** or expanding the **Today** card in the sidebar loads balances and quotas. If you pin the card open, it can also reload them when you reopen the window or a session ends. Results stay cached for 5 minutes by default. Refresh manually to bypass the cache. When you expand the sidebar again, the card checks for missed usage and changes between peak and off-peak hours. Turning off **Balances and quotas** on the Plugins page stops queries and removes the figures from the open page and card.
 
 ## Context breakdown
 
-`/context` opens the context page, which shows what the system prompt, tools, skills, memory and tool results take up, plus recent requests and compaction history. Viewing it does not call the model.
+`/context` opens the context page, which shows what the system prompt, tools, skills, memory and tool results take up, plus recent requests and compaction history. Viewing it does not call the model. After repeated compactions or tool result pruning, the breakdown counts only the content still in context. The page hides the DSH compaction line if automatic compaction is off, the model has its own policy or the threshold is unknown.
+
+Compaction history shows when compaction started. The cost uses the time the summary was generated and any saved price for that day. For scheduled idle compaction, the estimate uses the scheduled time and input length and accounts for cache hits and misses. Estimates leave daily price records unchanged.
 
 ![The context breakdown page showing tokens used by the system prompt, tools and messages](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-usage-desk/screenshots/usage-3.en.webp)
 
 ## Auto-compact when idle
 
-The idle timer is off by default. When enabled, it compacts context once the session exceeds the threshold and stays idle for the selected time. By default this applies to Standard, Code and Full modes. You can choose a compaction prompt or add instructions after `/compact`.
+The idle timer is off by default. When enabled, it compacts context once the session exceeds the threshold and stays idle for the selected time. By default this applies to Standard, Code and Full modes. Switching prompts saves only your selection. Click **Save** to store changes to the custom prompt text. For one-time instructions, add them after `/compact`.
+
+The compaction command follows the active session preset. If idle compaction hits a rate limit, it pauses across all sessions, including queued sessions, for 30 minutes by default.
 
 After you switch models, DSH may still use the previous model for manual or mid-turn compaction. If that model fails before returning content, the plugin sends the same messages to the current model for one retry. A different provider may receive the messages, and the retry can use extra tokens. The plugin skips this retry if you cancel, the previous model has already returned content, or the idle timer started compaction.
 
@@ -90,6 +97,6 @@ To prevent this retry, turn off the entire **Auto-compact when idle** row on the
 
 The addresses, timing, keys and how to turn each off are in the table on the [plugin page](https://github.com/Miint-Sunny/dsh-desks/blob/main/packages/dsh-usage-desk/README.en.md). Capability requests carry only public headers and refuse redirects.
 
-All session logs are read. Statistics, price records, capability data and settings are kept in `$DSH_HOME/dsh-workbench/`; providers and models are written to DSH settings, keys to DSH credentials.
+Usage Desk reads all session logs the first time it calculates usage. Later refreshes reuse valid summaries and reread only new or changed logs and those that need recalculation. When you delete a session, its recorded usage still counts and the plugin clears its title from the summary. Usage Desk stores statistics, price records, capability data and settings in `$DSH_HOME/dsh-workbench/`. Enabled providers and models use DSH settings. Usage Desk and the collection share a separate file for each profile’s disabled providers in that directory, `disabled-providers/<profile>.json` (mode 0600). Special characters in profile names are URL-encoded. API keys stay in DSH credentials.
 
 See [NOTICE](https://github.com/Miint-Sunny/dsh-desks/blob/main/packages/dsh-usage-desk/NOTICE) for third-party code and data.

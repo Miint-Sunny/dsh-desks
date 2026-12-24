@@ -79,18 +79,19 @@ export function inferApi(id, catalog) {
 }
 
 /**
- * 插件认为 DSH 允许写在条目上的兼容开关。这份清单是照 DSH 0.2.2-rc.2 抄的（dsh-llm-pi-ai catalog.ts 的
- * COMPLETIONS/RESPONSES/ANTHROPIC_COMPAT_GATE 里标 offer 的；标 withhold 的是 pi-ai 按厂商自己设的，写了 DSH 不认），
- * 不是运行时从 DSH 读的：DSH 改了允许的字段时要跟着改这里，package.json 里 engines.dsh 的上限（<0.3.0）就是为此兜底。Gemini API 没有兼容开关。
+ * 只复制 dsh-llm-pi-ai 的 catalog.ts 为相应协议标为 offer 的字段，withhold 由 pi-ai 管理。
+ * DSH 没有运行时查询接口，升级兼容范围时需逐协议核对 COMPAT_GATES。
  */
 const OFFERED_COMPAT = {
   'openai-completions': ['supportsStore', 'supportsDeveloperRole', 'supportsReasoningEffort', 'supportsUsageInStreaming', 'supportsFinishReason', 'maxTokensField',
-    'requiresToolResultName', 'requiresAssistantAfterToolResult', 'requiresThinkingAsText', 'requiresReasoningContentOnAssistantMessages', 'thinkingFormat',
+    'requiresToolResultName', 'requiresAssistantAfterToolResult', 'requiresNonNullAssistantContent', 'requiresToolsWithToolHistory',
+    'requiresThinkingAsText', 'requiresReasoningContentOnAssistantMessages', 'thinkingFormat',
     'chatTemplateKwargs', 'chatTemplateArgs', 'supportsThinkingTokenBudget', 'thinkingTokenBudgetField', 'vllmPriority', 'supportsStrictMode', 'cacheControlFormat',
-    'supportsLongCacheRetention'],
-  'openai-responses': ['supportsDeveloperRole', 'supportsMaxOutputTokens', 'supportsStrictMode', 'supportsLongCacheRetention'],
+    'promptCacheKeyMode', 'supportsLongCacheRetention'],
+  'openai-responses': ['supportsDeveloperRole', 'supportsMaxOutputTokens', 'supportsStrictMode', 'promptCacheKeyMode', 'supportsLongCacheRetention'],
   'anthropic-messages': ['supportsEagerToolInputStreaming', 'supportsLongCacheRetention', 'supportsCacheControlOnTools', 'supportsTemperature', 'forceAdaptiveThinking',
-    'allowEmptySignature', 'supportsStrictTools'],
+    'allowEmptySignature', 'supportsStrictTools', 'supportsMessageThreads', 'supportsMidConvoSystemMessages', 'supportsMidConvoToolChanges'],
+  'google-generative-ai': ['supportsStrictMode'],
 }
 
 /**

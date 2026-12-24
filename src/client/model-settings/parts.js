@@ -262,7 +262,7 @@ function shareNoteOf(app, info, ref, provider) {
 }
 
 /**
- * 顺次用 `credentials.describe` 跳过凭据库/环境里已经存在的名字（没人引用的旧凭据或环境变量，feat#174）。
+ * 顺次用 `credentials.describe` 跳过凭据库/环境里已经存在的名字（没人引用的旧凭据或环境变量）。
  * 每批最多查 16 个候选（远低于服务端 64 的单批上限），找到第一个 `configured === false` 的即停，查不到可用的名字时停下。
  * @param {(refs: string[]) => Promise<{ ok: boolean, value?: Record<string, { configured?: boolean }> }>} describeCredentials 查询接口。
  * @param {readonly object[]} rows 拼好的行。
@@ -285,7 +285,7 @@ async function probeSeparateKeyRef(describeCredentials, rows, ref) {
 }
 
 /**
- * 为「单独存一把 / 只替换这一家」算新凭据名；有冲突且注入了 `describeCredentials` 时顺便查凭据库躲开未引用的旧凭据（feat#174）。
+ * 为「单独存一把 / 只替换这一家」算新凭据名；有冲突且注入了 `describeCredentials` 时顺便查凭据库躲开未引用的旧凭据。
  * @param {object} app 插件的共享对象。
  * @param {readonly object[]} rows 拼好的行。
  * @param {string} ref 原凭据名。
@@ -339,7 +339,7 @@ function SeparateKeyRetry({ app, retry }) {
 }
 
 /**
- * 添加提供商时凭据名被别的提供商用着：两个选项、选了以后存到哪个凭据名、选项下面要不要出密钥框（feat#174）。
+ * 添加提供商时凭据名被别的提供商用着：两个选项、选了以后存到哪个凭据名、选项下面要不要出密钥框。
  * 说明只写在选中的那一项下面。
  * @param {object} app 插件的共享对象。
  * @param {object} snapshot 页面快照。

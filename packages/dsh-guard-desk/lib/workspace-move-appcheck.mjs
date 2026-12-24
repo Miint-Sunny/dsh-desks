@@ -1,13 +1,11 @@
 /**
- * 会话迁移（feat#187）的 App 代码核对。在 DSH App 自带的 Electron 里运行（ELECTRON_RUN_AS_NODE=1，
- * 用 App 的可执行文件跑本文件），用 app.asar 里官方的存储、会话存储和工作区登记表把环境变量
- * DWB_MOVE_HOME 指定的 DSH_HOME 启动一遍，报出 App 启动后看到的东西：
- * 各组的会话（登记表按会话头 cwd 筛过的）、归档和置顶、会话总数，以及每个会话按 App 的读法得到的
- * 事件数、事件内容的 SHA-256、继承事件数、回放后的工作目录，和能不能以写方式打开（拿一次写锁再放掉）。
- * 只读：不建会话、不改登记表。App 正在运行时不要用：两边会抢写锁。
+ * 用 DSH 的会话存储和工作区登记表核对 DWB_MOVE_HOME 下的分组、归档、置顶、事件和工作目录。
+ * writeOpen 记录每个会话的写锁检查结果，当前格式还会以写方式打开再关闭。
+ * 仅在 App 退出后核对。获取写锁可能留下空的 session.lock 文件。
  * 输出一行 JSON：{ ok, error?, workspaces, archived, pinned, listed, sessions, writeOpen }。
  */
 import { createHash } from 'node:crypto'
+import { readdir } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
 
@@ -19,6 +17,30 @@ const load = async (name) => {
 const message = error => (error instanceof Error ? error.message : String(error))
 const digest = events => createHash('sha256').update(JSON.stringify(events)).digest('hex')
 
+// 用第一份日志确定编码。官方后端列举会话时会核对整个根目录，拒绝混用两种编码。
+async function sessionCompression(root) {
+  let projects
+  try {
+    projects = await readdir(root, { withFileTypes: true })
+  } catch (error) {
+    if (error.code === 'ENOENT') return 'zstd'
+    throw error
+  }
+  const { parseLogFileName } = await import('./workspace-move-log.js')
+  for (const project of projects) {
+    if (!project.isDirectory()) continue
+    const dir = join(root, project.name)
+    for (const session of await readdir(dir, { withFileTypes: true })) {
+      if (!session.isDirectory()) continue
+      for (const name of await readdir(join(dir, session.name))) {
+        const log = parseLogFileName(name)
+        if (log) return log.compression
+      }
+    }
+  }
+  return 'zstd'
+}
+
 async function check(home) {
   const { Context } = await import(pathToFileURL(join(modules, 'cordis/lib/index.js')))
   const ctx = new Context()
@@ -26,7 +48,8 @@ async function check(home) {
     await ctx.plugin(await load('dsh-storage'), {})
     await ctx.plugin(await load('dsh-storage-json'), { root: join(home, 'storages') })
     await ctx.plugin(await load('dsh-storage-domain'), { backend: 'json' })
-    await ctx.plugin(await load('dsh-session-persistence-jsonl'), { root: join(home, 'sessions') })
+    const root = join(home, 'sessions')
+    await ctx.plugin(await load('dsh-session-persistence-jsonl'), { root, compression: await sessionCompression(root) })
     let listed
     try {
       listed = await ctx.sessionPersistence.list()
@@ -38,7 +61,7 @@ async function check(home) {
     if (registry === undefined) return { ok: false, error: 'workspace registry did not start' }
     const sessions = {}
     const writeOpen = {}
-    for (const { header } of listed) {
+    for (const { header, formatStatus } of listed) {
       const reader = await ctx.sessionPersistence.open(header.id, 'read')
       try {
         const { events } = await reader.read()
@@ -58,8 +81,14 @@ async function check(home) {
         await reader.close()
       }
       try {
-        const writer = await ctx.sessionPersistence.open(header.id, 'write')
-        await writer.close()
+        if (formatStatus === 'migration-required') {
+          // 写方式打开会发布新版日志，改变已确认的迁移范围。
+          const lease = await ctx.sessionPersistence.acquireWriteLease(header)
+          await lease.release()
+        } else {
+          const writer = await ctx.sessionPersistence.open(header.id, 'write')
+          await writer.close()
+        }
         writeOpen[header.id] = 'ok'
       } catch (error) {
         writeOpen[header.id] = message(error)

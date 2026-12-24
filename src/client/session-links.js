@@ -1,5 +1,5 @@
 /**
- * 关联会话（feat#367.3，dsh-workbench/session-cards 行的网页部分）：从新会话卡片开出的会话叫子会话，
+ * 关联会话（dsh-workbench/session-cards 行的网页部分）：从新会话卡片开出的会话叫子会话，
  * 开它的叫来源会话。官方 0.3.0 的会话面板、会话岛、会话菜单、归档和右侧栏都直接用，这里只补三处：
  * 1. 会话面板的活动分栏「关联会话」（官方 sessionPanelActivities）：列这个会话开出的会话和状态，单击行在主视图
  *    打开，行尾在右侧栏打开（官方 subagentchat 标签），右键是官方会话菜单。面板负责排序、折叠和会话岛。
@@ -17,10 +17,10 @@ import { mainViewSessionId } from './features.js'
 import { mountModuleStyle } from './style.js'
 
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。会话面板的服务另用 ctx.inject 等，不在这里。 */
-const SESSION_LINKS_INJECT = ['workspaces', 'contextMenus', 'uiWorkspace', 'sidebarRight']
+export const SESSION_LINKS_INJECT = ['workspaces', 'contextMenus', 'uiWorkspace', 'sidebarRight']
 
 /** 本功能的中文界面文字；键以 `links.` 开头。 */
-const SESSION_LINKS_ZH = {
+export const SESSION_LINKS_ZH = {
   'links.title': '关联会话',
   'links.from': '来自：{title}',
   'links.fromUnknown': '来自：找不到会话',
@@ -38,7 +38,7 @@ const SESSION_LINKS_ZH = {
 }
 
 /** 本功能的英文界面文字，键和 SESSION_LINKS_ZH 一一对应。 */
-const SESSION_LINKS_EN = {
+export const SESSION_LINKS_EN = {
   'links.title': 'Linked sessions',
   'links.from': 'From: {title}',
   'links.fromUnknown': 'From: session not found',

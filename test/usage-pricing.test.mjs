@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildOverview } from '../lib/usage-overview.js'
-import { equivalentApiCost } from '../lib/usage-api-cost.js'
+import { equivalentApiCost } from './helpers/api-cost.mjs'
 import { parseUsageConfig } from '../lib/usage-config.js'
 import { moneyToCny } from '../lib/usage-money.js'
 import { lockUsagePrices, USAGE_PRICES_FILE, readUsagePriceState } from '../lib/usage-prices-store.js'
@@ -25,6 +25,23 @@ const row = (m, fields = {}) => ({
 })
 const digest = (rows, s = 'a', preset = 'whale') => ({ session: { s, preset }, rows, retryLog: [], turnEnds: [], tools: [] })
 const overview = (rows, options = {}) => buildOverview([digest(rows)], config, { now, ...options })
+
+test('概览和按提供商分项共用已计价的请求，不二次查价', () => {
+  let reads = 0
+  const capabilities = { modelsDev: { models: { unique: { get price() {
+    reads++
+    return { from: 'maker', cur: 'CNY', rates: [2, 0, 0], freeUntil: '2027-01-01' }
+  } } } } }
+  const one = [row('unique'), row('unique')]
+  equivalentApiCost(one, { config, capabilities })
+  const once = reads
+  reads = 0
+  const data = overview(one, { capabilities })
+  assert.ok(once > 0)
+  assert.equal(reads, once)
+  assert.equal(data.apiCost.providers[0].models[0].freeUntil, '2027-01-01')
+  assert.deepEqual(data.apiCost.totals, data.life.money)
+})
 
 test('A01 换汇后的唤醒均价按全部已计价请求计算，无对照样本时无均价', () => {
   const rows = [row('usd'), row('yuan'), row('missing-id')]
@@ -191,7 +208,7 @@ test('F06 历史只有其他币种时无汇率不补本币零价，有汇率时�
   assert.deepEqual([converted.n, converted.m, converted.anomaly], [1, 7, false])
 })
 
-// 复审 Q1、Q2。单价为每百万 Token 一元，三笔总价固定为 0.30。
+// 单价为每百万 Token 一元，三笔总价固定为 0.30。
 const observedAt = Date.parse('2026-12-20T10:10:00Z')
 const samplePrices = parseUsageConfig({ timeZone: 'UTC', prices: [
   { pattern: '^a$', cur: 'CNY', off: [1, 0, 0] },

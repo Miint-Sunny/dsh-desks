@@ -1,5 +1,5 @@
 /**
- * feat#301「更新能力数据」的网页端：能力数据的两个接口调用（读当前数据、现抓一次）和页面打开时读一次。
+ * 「更新能力数据」的网页端：能力数据的两个接口调用（读当前数据、现抓一次）和页面打开时读一次。
  * 在替身 React 里跑构建好的 lib/client.js。
  */
 import { test } from 'node:test'
@@ -63,23 +63,23 @@ test('连不上时按失败报，不抛错', async () => {
 })
 
 test('页面打开时读一次能力数据放进快照；现抓成功后换成新数据', async () => {
-  const { calls, fetch } = fakeFetch([{ status: 200, body: BUNDLED }, { status: 200, body: LIVE }])
+  const { calls, fetch } = fakeFetch([{ status: 200, body: BUNDLED }, { status: 200, body: BUNDLED }, { status: 200, body: LIVE }])
   const client = loadClient(CLIENT, { fetch })
   const store = client.get('createModelsStore')(fakeCtx())
   assert.equal(store.getSnapshot().capabilities, undefined)
-  await store.loadCapabilities()
+  await store.openCapabilities()
   assert.deepEqual(store.getSnapshot().capabilities, BUNDLED)
   const fresh = await store.operations.refreshCapabilities()
   store.setCapabilities(fresh.data)
   assert.deepEqual(store.getSnapshot().capabilities, LIVE)
-  assert.equal(calls.length, 2)
+  assert.equal(calls.length, 3)
 })
 
 test('读不到能力数据时快照里仍然没有，不影响页面', async () => {
   const { fetch } = fakeFetch([{ status: 500 }])
   const client = loadClient(CLIENT, { fetch })
   const store = client.get('createModelsStore')(fakeCtx())
-  assert.deepEqual(await store.loadCapabilities(), { ok: false, message: 'HTTP 500' })
+  await store.openCapabilities()
   assert.equal(store.getSnapshot().capabilities, undefined)
 })
 
@@ -473,13 +473,13 @@ test('入口 A：设置文档只读时不放这个入口', async (t0) => {
  * 打开提供商详情页（DeepSeek，llm-pi-ai）。user、value 是设置里的用户层和生效值；discover 是读安装包目录的回答；
  * catalogProtocols 是目录协议的回答；refresh 是现抓的回答；write 是写入的回答。
  */
-function openDetail(t0, { user = {}, value = {}, discover, catalogProtocols, refresh, writable = true, write }) {
+function openDetail(t0, { user = {}, value = {}, discover, catalogProtocols, capabilities, refresh, writable = true, write }) {
   const client = loadClient(CLIENT)
   const react = client.react
   const calls = []
   const namespace = { ns: 'llm-pi-ai', revision: 7, schema: {}, user, value, base: {} }
   const row = { entry: { provider: 'deepseek', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'deepseek'], nativeAuth: { env: ['DEEPSEEK_API_KEY'] } }, configured: true, removable: true }
-  const snapshot = { status: 'ready', writable, checks: new Map(), rows: [row], catalog: { groups: [], default: undefined }, namespaces: new Map([['llm-pi-ai', namespace]]) }
+  const snapshot = { status: 'ready', writable, checks: new Map(), rows: [row], catalog: { groups: [], default: undefined }, namespaces: new Map([['llm-pi-ai', namespace]]), capabilities }
   const app = {
     t, schema, ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } },
     ops: {
@@ -670,7 +670,50 @@ test('入口 B：目录外的模型（伴随条目）也算这一家，单独一
   })
 })
 
-test('入口 B：Gemini API 的目录外模型只收四档且参数值同名，能力数据里的档位对不上就不列、不改', async (t0) => {
+test('详情与全局更新按各伴随协议的地址比较，切换地址后原清单失效', async t => {
+  const baseURL = 'https://relay.example/v1'
+  const apiKeyEnv = 'DEEPSEEK_API_KEY'
+  const user = { providers: {
+    deepseek: { baseURL, apiKeyEnv },
+    'deepseek--openai': { displayName: 'DeepSeek（OpenAI Chat Completions）', api: 'openai-completions', apiKeyEnv,
+      baseURL: 'https://catalog.example/openai/v1', models: [{ id: 'chat-a', contextWindow: 1000000 }] },
+    'deepseek--anthropic': { displayName: 'DeepSeek（Anthropic Messages）', api: 'anthropic-messages', apiKeyEnv,
+      baseURL, models: [{ id: 'chat-b', contextWindow: 128000 }] },
+  } }
+  const catalogProtocols = { ok: true, mixed: true, models: [], protocols: {
+    'openai-completions': { base: 'https://catalog.example/openai/v1', compat: {} },
+    'anthropic-messages': { base: 'https://catalog.example/anthropic', compat: {} },
+  } }
+  const data = { ...LIVE_DATA,
+    modelsDev: { models: { 'chat-a': { contextWindow: 1000000 }, 'chat-b': { contextWindow: 1000000 } } },
+    endpoints: { narrowed: { 'catalog.example': { 'chat-a': { contextWindow: 262144 }, 'chat-b': { contextWindow: 262144 } } } },
+  }
+  const rows = ['deepseek--openai', 'deepseek--anthropic'].map(id => providerRow(id, {
+    entry: { declared: true }, row: { companionOf: { origin: 'deepseek', api: user.providers[id].api } },
+  }))
+  const refresh = { ok: true, data }
+  const list = openList(t, { snapshot: listSnapshot({ rows, user, value: user }), refresh })
+  await list.open()
+  assert.deepEqual(list.rows(), ['chat-acontextWindow1,000,000262,144', 'chat-bcontextWindow128K1M'])
+  const page = openDetail(t, { user, value: user, catalogProtocols, discover: { kind: 'found', models: [] }, refresh, capabilities: data })
+  await page.react.settle()
+  const showChanges = async count => {
+    page.react.fire(page.button(`capUpdatecapChangeCount {"count":${count}}`), 'onClick')
+    await page.react.settle()
+  }
+  await showChanges(2)
+  assert.deepEqual(page.rows(), list.rows())
+  const address = page.react.one(node => node.type === 'select' && node.props.id === 'dms-companion-url-deepseek-openai-completions')
+  page.react.fire(address, 'onChange', { target: { value: baseURL } })
+  await page.react.settle()
+  await page.clickFooter('capApply {"count":2}')
+  assert.equal(page.notice(), 'conflict')
+  assert.deepEqual(page.editor('companionModels').props.rows.map(row => row.contextWindow), [1000000, 128000])
+  await showChanges(1)
+  assert.deepEqual(page.rows(), ['chat-bcontextWindow128K1M'])
+})
+
+test('Gemini API 的目录外模型只采用协议与设置都支持的同名推理档位', async (t0) => {
   const companion = { displayName: 'DeepSeek（Gemini API）', api: 'google-generative-ai', baseURL: 'https://api.deepseek.com/v1', apiKeyEnv: 'DEEPSEEK_API_KEY', models: [{ id: 'relay-chat', contextWindow: 128000 }] }
   const user = { providers: { deepseek: { apiKeyEnv: 'DEEPSEEK_API_KEY' }, 'deepseek--gemini': companion } }
   const protocols = { ok: true, mixed: true, protocols: { 'google-generative-ai': { base: 'https://api.deepseek.com/v1', compat: {} } }, models: [{ id: 'catalog-model', api: 'google-generative-ai' }] }
@@ -713,7 +756,7 @@ test('能力更新清单打开后收到新版本，不能覆盖后来增加的�
   assert.equal(page.saves(), 0)
 })
 
-test('FW3-24 本地草稿被取消后显示推送来的模型列表', async t => {
+test('本地草稿被取消后显示推送来的模型列表', async t => {
   const user = { providers: { deepseek: { models: [{ id: 'old' }] } } }
   const p = openDetail(t, { user, value: user })
   await p.react.settle()
@@ -724,7 +767,7 @@ test('FW3-24 本地草稿被取消后显示推送来的模型列表', async t =>
   assert.equal(p.editor().props.rows[0].id, 'remote')
 })
 
-test('FW3-27 模型菜单按原身份操作，目标消失时关闭菜单', async t => {
+test('模型菜单按原身份操作，目标消失时关闭菜单', async t => {
   for (const removed of [false, true]) {
     const profile = ids => ({ providers: { deepseek: { models: ids.map(id => ({ id })) } } })
     const user = profile(['one', 'two'])
@@ -743,13 +786,13 @@ test('FW3-27 模型菜单按原身份操作，目标消失时关闭菜单', asyn
   }
 })
 
-test('FW3-28 初始读取迟到或已取消的更新不能发布旧能力', async t => {
+test('初始读取迟到或已取消的更新不能发布旧能力', async t => {
   const gate = Promise.withResolvers()
-  const client = loadClient(CLIENT, { fetch: () => gate.promise })
+  const client = loadClient(CLIENT, { fetch: async () => { await gate.promise; return Response.json(BUNDLED) } })
   const store = client.get('createModelsStore')(fakeCtx())
-  const pending = store.loadCapabilities()
+  const pending = store.openCapabilities()
   store.setCapabilities(LIVE)
-  gate.resolve(Response.json(BUNDLED))
+  gate.resolve()
   await pending
   assert.deepEqual(store.getSnapshot().capabilities, LIVE)
   const delayed = Promise.withResolvers()
@@ -762,7 +805,7 @@ test('FW3-28 初始读取迟到或已取消的更新不能发布旧能力', asyn
   assert.ok(!page.calls.some(([op]) => op === 'set'))
 })
 
-test('FW3-29 同名推理档位参数变化可区分，空值与文本不同', () => {
+test('同名推理档位参数变化可区分，空值与文本不同', () => {
   const format = loadClient(CLIENT).get('capabilityValueText')
   const shown = low => format({ t }, 'reasoningEfforts', { low, high: 'high' })
   assert.match(shown('small'), /small/)

@@ -1,4 +1,4 @@
-/** fix#173：发布的页面在预览里运行不运行自己的脚本。查页面带不带脚本、记住点过的版本、预览框的 sandbox。 */
+/** 发布的页面在预览里运行不运行自己的脚本。查页面带不带脚本、记住点过的版本、预览框的 sandbox。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { applyPageHardening, cspReportScriptTag } from '../lib/pages-csp.js'

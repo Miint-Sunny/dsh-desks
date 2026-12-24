@@ -1,5 +1,5 @@
 /**
- * 第 40 件阶段三（说清楚）的回归测试：换行被 git 悄悄改写要有提示（e13，#11）——仓库的
+ * 换行被 git 悄悄改写要有提示：仓库的
  * `text`、`eol` 属性或 core.autocrlf 会让 CRLF 恢复成 LF，preview 的 notes 要带
  * `lfs-or-filters`（网页端已有这条说明）。
  */

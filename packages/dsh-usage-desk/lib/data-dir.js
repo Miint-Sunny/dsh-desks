@@ -1,11 +1,11 @@
 /**
- * dsh-workbench 的数据目录（`$DSH_HOME/dsh-workbench`，未设 `DSH_HOME` 时 `~/.dsh/dsh-workbench`）
- * 及各宿主行共用的 JSON 配置原子读写、JSON HTTP 响应、纯对象与会话 ID 校验辅助。
+ * 插件的数据目录（`$DSH_HOME/dsh-workbench`），和各宿主行共用的 JSON 配置读写、JSON 回答、
+ * 对象与会话 ID 的判断。
  */
-import { randomUUID } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { writeFileAtomicSync } from './atomic-file.js'
 
 /** 128 位常规会话 ID 格式（会拼入目录名，只允许字母、数字、短横线、下划线，首字符为字母数字）。 */
 export const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
@@ -16,28 +16,35 @@ export const SESSION_ID_200_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/
 /** 判断是否为非数组纯对象。 */
 export const isPlainObject = value => typeof value === 'object' && value !== null && !Array.isArray(value)
 
-/** 延用各路由原有的内容类型和缓存策略。 */
+/** JSON 回答，不带缓存策略。 */
 export const plainJsonResponse = (value, status = 200, extraHeaders) => new Response(JSON.stringify(value), {
   status,
   headers: { 'content-type': 'application/json; charset=utf-8', ...extraHeaders },
 })
 
-export const noStoreResponse = (value, status = 200) =>
-  Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
-
-/** 构造带 UTF-8 与 cache-control: no-store 的 JSON 响应。 */
+/** JSON 回答，不让浏览器缓存。 */
 export const jsonResponse = (value, status = 200, extraHeaders) =>
   plainJsonResponse(value, status, { 'cache-control': 'no-store', ...extraHeaders })
 
 /**
- * 解析数据目录。
+ * DSH 的数据目录，解析规则照 DSH：没设或只有空白时是 `~/.dsh`，开头的 `~` 展开成主目录。
+ * @param {{DSH_HOME?: string}} env 进程环境（默认 process.env）。
+ * @param {string} home 主目录。
+ * @returns {string} 绝对路径。
+ */
+export function dshHomeDir(env = process.env, home = homedir()) {
+  const configured = env.DSH_HOME
+  if (configured === undefined || configured.trim() === '') return resolve(home, '.dsh')
+  if (configured === '~') return resolve(home)
+  return resolve(/^~[\\/]/.test(configured) ? join(home, configured.slice(2)) : configured)
+}
+
+/**
+ * 插件自己的数据目录。
  * @param {{DSH_HOME?: string}} env 进程环境（默认 process.env）。
  * @returns {string} 绝对路径。
  */
-export function workbenchDataDir(env = process.env) {
-  const home = env.DSH_HOME ? env.DSH_HOME : join(homedir(), '.dsh')
-  return resolve(join(home, 'dsh-workbench'))
-}
+export const workbenchDataDir = (env = process.env) => join(dshHomeDir(env), 'dsh-workbench')
 
 /**
  * 读数据目录里的一份行配置；文件不存在或坏了时用默认值回答，不写回（保存时才覆盖）。
@@ -62,29 +69,15 @@ export function readJsonConfig(dir, file, parse, fallback) {
 }
 
 /**
- * 把行配置写进数据目录（原子写：先写临时文件再改名）。
+ * 把一份 JSON 写进数据目录，整份换上去（atomic-file.js）。
  * @param {string} dir 数据目录。
  * @param {string} file 文件名。
  * @param {object} config 已经校验过的配置。
- * @param {{ indent?: number }} [options] JSON 缩进空格数，默认 2；传 undefined 写紧凑 JSON。
+ * @param {{ indent?: number, mode?: number }} [options] JSON 缩进空格数，默认 2，0 写紧凑 JSON；文件权限，不给时按系统默认。
  * @returns {void}
  */
-export function writeJsonConfig(dir, file, config, { indent = 2 } = {}) {
-  mkdirSync(dir, { recursive: true })
-  const target = join(dir, file)
-  const temp = `${target}.${randomUUID()}.tmp`
-  const fd = openSync(temp, 'wx')
-  try {
-    try {
-      writeFileSync(fd, `${JSON.stringify(config, null, indent)}\n`)
-    } finally {
-      closeSync(fd)
-    }
-    renameSync(temp, target)
-  } catch (error) {
-    rmSync(temp, { force: true })
-    throw error
-  }
+export function writeJsonConfig(dir, file, config, { indent = 2, mode } = {}) {
+  writeFileAtomicSync(join(dir, file), `${JSON.stringify(config, null, indent)}\n`, { mode })
 }
 
 /**

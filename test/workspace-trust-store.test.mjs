@@ -1,4 +1,4 @@
-/** 工作区信任（feat#121）的信任记录和两条路由。 */
+/** 工作区信任的信任记录和两条路由。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os'
 import { join, win32, posix } from 'node:path'
 import { createTrustStore, TRUST_FILE } from '../lib/workspace-trust-store.js'
 import { applyWorkspaceTrustRoutes, createDocumentBudget, trustRefusal } from '../lib/workspace-trust.js'
-import { enabledFeatures } from '../lib/features.js'
 
 function temp(t) {
   const dir = mkdtempSync(join(tmpdir(), 'dwb-trust-store-'))
@@ -275,16 +274,6 @@ test('资源路由：没信任 403；信任后回字节和自己定的类型；�
   assert.equal((await response.json()).reason, 'other-session')
   response = await h.call('/api/dsh-workbench.workspace-trust.resource', { document: 'garbage', resource: `S1${ws}/style.css` })
   assert.equal(response.status, 400)
-})
-
-test('这一行报到功能登记处，卸载时除名', async () => {
-  const { apply } = await import('../lib/workspace-trust.js')
-  const effects = []
-  const ctx = { effect: (fn) => { effects.push(fn()) }, inject: () => {} }
-  apply(ctx)
-  assert.ok(enabledFeatures().some(feature => feature.id === 'workspace-trust'))
-  for (const dispose of effects) dispose?.()
-  assert.ok(!enabledFeatures().some(feature => feature.id === 'workspace-trust'))
 })
 
 test('会话 cwd 是符号链接时，状态里显示的是会记下的真实路径', async (t) => {

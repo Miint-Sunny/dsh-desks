@@ -1,8 +1,7 @@
 /** cordis.patch.yml 插入的行 id 和 profile 里所有行共用一个命名空间；通用 id 会顶掉官方同 id 的行，所以每个 id 都要带包名前缀。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { FEATURE_META } from '../lib/features.js'
+import { readFileSync, readdirSync } from 'node:fs'
 
 test('cordis.patch.yml 的行 id 都带 dsh-workbench 前缀', () => {
   const text = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
@@ -41,18 +40,12 @@ test('cordis.patch.yml 的行 id 都带 dsh-workbench 前缀', () => {
   for (const id of ids) assert.match(id, /^dsh-workbench(-|$)/)
 })
 
-test('plugins.row.config 的键「包名#行 id」指向 cordis.patch.yml 里真有的行，每个配置页单装和装合集两个键都登记', () => {
+test('登记配置页的行都是 cordis.patch.yml 里真有的行：写错行 id 时，插件页上不会出现「配置」', () => {
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   const ids = new Set([...patch.matchAll(/^    - id: (\S+)$/gm)].map(match => match[1]))
-  const collection = JSON.parse(readFileSync(new URL('../scripts/packs.json', import.meta.url), 'utf8')).collection.package
   const dir = new URL('../src/client/', import.meta.url)
-  const keys = readdirSync(dir).filter(name => name.endsWith('.js'))
-    .flatMap(name => [...readFileSync(new URL(name, dir), 'utf8').matchAll(/'([^'\n]*#dsh-workbench-[\w-]+)'/g)].map(match => match[1]))
-  const rowsOf = name => keys.filter(key => key.split('#')[0] === name).map(key => key.split('#')[1]).sort()
-  assert.ok(keys.length > 0)
-  assert.deepEqual(rowsOf('@miint-sunny/dsh-workbench'), rowsOf(collection))
-  assert.equal(rowsOf(collection).length * 2, keys.length)
-  for (const key of keys) assert.ok(ids.has(key.split('#')[1]), `${key} 指向的行 id 不在 cordis.patch.yml 里`)
+  const rows = readdirSync(dir).filter(name => name.endsWith('.js'))
+    .flatMap(name => [...readFileSync(new URL(name, dir), 'utf8').matchAll(/registerRowConfig\(ctx, '([\w-]+)'/g)].map(match => match[1]))
+  assert.ok(rows.length > 0)
+  assert.deepEqual(rows.filter(row => !ids.has('dsh-workbench-' + row)), [])
 })
-
-// Default activation and actual schema filtering are exercised in runtime-presets.test.mjs.

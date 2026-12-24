@@ -2,8 +2,7 @@
  * 工作区信任（dsh-workbench/workspace-trust）的边界检查和读取：HTML 预览要内联的一个本地资源，
  * 只有工作区已信任、文档和资源都在工作区根以内（词法和 realpath 之后都算）、路径上没有点文件或点目录、
  * 扩展名在白名单里（样式、脚本、图片、字体、音视频和 <track> 字幕）、是不超过上限的普通文件时，才读出来。检查和读取在同一个函数里，读的是检查过的那个
- * 真实路径，打开时不跟最后一段符号链接，读完核对 inode 和 realpath。规则逐条写在
- * docs/plans/2026-11-13-工作区信任.md 4.5 节。本模块不 import 任何 @deepseek-ai 包。
+ * 真实路径，打开时不跟最后一段符号链接，读完核对 inode 和 realpath。本模块不 import 任何 @deepseek-ai 包。
  */
 import { constants } from 'node:fs'
 import { open, realpath, stat } from 'node:fs/promises'

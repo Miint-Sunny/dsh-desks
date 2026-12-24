@@ -1,5 +1,5 @@
 /**
- * 工作区信任（feat#121）的网页端：说明条选哪一种、预览外框什么时候接手、读取函数什么时候发请求，
+ * 工作区信任的网页端：说明条选哪一种、预览外框什么时候接手、读取函数什么时候发请求，
  * 信任之后预览框按新 key 重新挂载。组件在替身 React 里跑构建好的 lib/client.js。
  */
 import { test } from 'node:test'
@@ -33,7 +33,7 @@ test('显示地址：预览路由写文件路径，其他同源地址写路径�
 })
 
 const ready = (trusted, documentInside = true) => ({ state: 'ready', trusted, documentInside, root: '/w/proj', display: '~/proj', revision: 0 })
-const record = (...items) => ({ loaded: 0, untrusted: items.filter(i => i.reason === 'untrusted').length, error: 0, items })
+const record = (...items) => ({ items })
 
 test('只有信任了、且文件在工作区里，预览才运行脚本', () => {
   assert.equal(previewInteractive(ready(true), record()), true)
@@ -50,7 +50,7 @@ test('只有信任了、且文件在工作区里，预览才运行脚本', () =>
 test('说明条：状态没回来、已信任且全部加载时不显示', () => {
   assert.equal(trustNoticeOf(undefined, record()), null)
   assert.equal(trustNoticeOf({ state: 'loading' }, record()), null)
-  assert.equal(trustNoticeOf(ready(true), { ...record(), loaded: 3 }), null)
+  assert.equal(trustNoticeOf(ready(true), record()), null)
 })
 
 test('说明条：没信任时一直显示（静态预览，脚本不运行），页面有没有引用本地资源都一样', () => {
@@ -234,6 +234,30 @@ test('已信任：被拦下的写进说明条，展开后逐条列出', async ()
   react.fire(react.one(node => node.props?.className === 'dwb-wt-toggle', '展开按钮'), 'onClick')
   await react.settle()
   assert.match(textOf(notice(react)[0]), /\.env/)
+  dispose()
+})
+
+test('成功内联不刷新说明条，无法识别的资源错误只显示通用原因', async () => {
+  const server = host({ trusted: true })
+  const plain = server.fetch
+  server.fetch = (url, init) => String(url).endsWith('.resource') && JSON.parse(init.body).resource.endsWith('/')
+    ? Response.json({ ok: false, reason: 'bad-request' }, { status: 400 }) : plain(url, init)
+  const { client, react, render, dispose } = setup(server)
+  render({ src: SRC, sandboxed: true, baseUrl: BASE })
+  await react.settle()
+  const reader = iframe(react).props.fetchInlineResource
+  await reader(at('images/'))
+  await react.settle()
+  assert.match(textOf(notice(react)[0]), /trust\.reason\.error 1/)
+  const record = createTrustRecord()
+  let notices = 0
+  record.subscribe(() => notices++)
+  const read = client.get('createTrustReader')({
+    client: client.get('workspaceTrustClient'), documentUrl: SRC,
+    documentRef: client.get('previewDocumentOf')(SRC), record,
+  })
+  assert.ok((await read(at('style.css'))).bytes)
+  assert.equal(notices, 0)
   dispose()
 })
 
@@ -561,7 +585,7 @@ for (const known of [false, true]) {
   })
 }
 
-test('第二轮：A → B → A，A 被换成外跳符号链接后只显示静态内容和不在工作区内', async t => {
+test('A → B → A，A 被换成外跳符号链接后只显示静态内容和不在工作区内', async t => {
   const server = filesystemHost(t)
   const { client, react, render, element, dispose } = setup(server)
   t.after(dispose)
@@ -583,7 +607,7 @@ test('第二轮：A → B → A，A 被换成外跳符号链接后只显示静�
 })
 
 for (const opening of ['切回', '关闭后重开']) {
-  test(`第二轮：${opening}已缓存文档时，本次预检返回前不挂交互预览`, async t => {
+  test(`${opening}已缓存文档时，本次预检返回前不挂交互预览`, async t => {
     const server = filesystemHost(t)
     const request = server.fetch
     let hold = false, release
@@ -614,7 +638,7 @@ for (const opening of ['切回', '关闭后重开']) {
   })
 }
 
-test('第二轮：资源报告 document-outside 时刷新文档状态，切走再切回仍保持静态', async t => {
+test('资源报告 document-outside 时刷新文档状态，切走再切回仍保持静态', async t => {
   const server = filesystemHost(t)
   const { client, react, render, element, dispose } = setup(server)
   t.after(dispose)
@@ -637,7 +661,7 @@ test('第二轮：资源报告 document-outside 时刷新文档状态，切走�
   assert.notEqual(iframe(react).props.dshInteractive, true)
 })
 
-test('第二轮：宿主响应慢（每个请求多等 4 毫秒）时，settle 要等在途的请求落定；被测试扣住的请求不算在途', async t => {
+test('宿主响应慢（每个请求多等 4 毫秒）时，settle 要等在途的请求落定；被测试扣住的请求不算在途', async t => {
   const server = filesystemHost(t, { latency: 4 })
   const request = server.fetch
   let hold = false, release
@@ -667,7 +691,7 @@ test('第二轮：宿主响应慢（每个请求多等 4 毫秒）时，settle �
   } finally { release(); dispose() }
 })
 
-test('FW4-40 只刷新仍有预览的文档，最后一个预览关闭后淘汰', async t => {
+test('只刷新仍有预览的文档，最后一个预览关闭后淘汰', async t => {
   const server = host({ documentInside: () => true })
   const { client, react, render, element, dispose } = setup(server)
   t.after(() => { react.unmount(); dispose() })

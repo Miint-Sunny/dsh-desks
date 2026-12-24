@@ -87,8 +87,8 @@ export function turnEntriesOf(turns) {
 /**
  * 范围菜单的项：四种 Git 范围带文件数（分支写对比的基准），隔一条线，再是有改动的轮次。
  * 不是 Git 仓库时 Git 范围不能选，原因是 not-git。
- * @param {{repo: object | undefined, base: string | null, turns: {turn: number, seq: number}[], turnFiles: Map<number, number | null | undefined>}} input
- *   repo 是宿主 status 里的仓库；base 是分支范围现在的基准；turnFiles 是各轮的文件数（null 是已不可用，undefined 是还没读到）。
+ * @param {{repo: object | undefined, base: string | null, turns: {turn: number, seq: number}[], turnFiles: Map<number, {count:number,total?:number} | null | 'error'>}} input
+ *   repo 是宿主 status 里的仓库；base 是分支范围现在的基准；turnFiles 是各轮的已列数和总数，null 表示已不存在，error 表示暂时读不到。
  * @returns {object[]} 菜单项。
  */
 export function scopeMenuEntries({ repo, base, turns, turnFiles }) {
@@ -100,8 +100,9 @@ export function scopeMenuEntries({ repo, base, turns, turnFiles }) {
   if (turns.length === 0) return entries
   entries.push({ id: 'sep', separator: true })
   for (const { turn, seq } of turns) {
-    const count = turnFiles.get(seq)
-    entries.push({ id: `turn:${seq}`, scope: { kind: 'turn', seq, turn }, turn, count: count ?? undefined, unavailable: count === null, disabled: count === null })
+    const files = turnFiles.get(seq)
+    const unavailable = files === null || files === 'error'
+    entries.push({ id: `turn:${seq}`, scope: { kind: 'turn', seq, turn }, turn, count: files?.count, total: files?.total, unavailable, disabled: unavailable })
   }
   return entries
 }
@@ -140,7 +141,7 @@ export function scopeActions({ scope, repo, diff, running }) {
 }
 
 /**
- * 一个文件头上的操作（设计说明第 3 节的表）：冲突中的文件只剩「更多操作」里的打开和复制路径。
+ * 一个文件头上的操作：冲突中的文件只剩「更多操作」里的打开和复制路径。
  * @param {{scope: object, file: object, running: boolean}} input 范围、文件、会话是否进行中。
  * @returns {{stage?: object, unstage?: object, revert?: object, reviewed?: boolean}} 操作和是否可用。
  */
@@ -150,7 +151,10 @@ export function fileActions({ scope, file, running }) {
   if (scope.kind === 'unstaged' || scope.kind === 'uncommitted') return { stage: RP_ENABLED, revert }
   if (scope.kind === 'staged') return { unstage: RP_ENABLED }
   if (scope.kind === 'branch') return { reviewed: true }
-  if (scope.kind === 'turn') return { revert, reviewed: true }
+  if (scope.kind === 'turn') {
+    if (file.binary || file.tooLarge || file.noTextChange || !Array.isArray(file.hunks)) return { reviewed: true }
+    return { revert, reviewed: true }
+  }
   return {}
 }
 
@@ -189,6 +193,9 @@ const RP_ERROR_KEYS = {
   'no-staged': 'rp.err.noStaged',
   detached: 'rp.err.detached',
   'hook-failed': 'rp.err.hookFailed',
+  'commit-failed': 'rp.err.commitFailed',
+  'branch-failed': 'rp.err.branchFailed',
+  'git-failed': 'rp.err.gitFailed',
   'push-rejected': 'rp.err.pushRejected',
   'push-failed': 'rp.err.pushFailed',
   'invalid-branch-name': 'rp.err.invalidBranch',
@@ -203,7 +210,7 @@ const RP_ERROR_KEYS = {
 }
 
 /**
- * 宿主回的错误码对哪句文案（设计说明第 8 节的码，加上宿主补的 bad-path、bad-request、git-unavailable、no-reviewable-files，
+ * 宿主回的错误码对哪句文案（加上宿主补的 bad-path、bad-request、git-unavailable、no-reviewable-files，
  * 和网页自己的 network）。
  * @param {string} code 错误码。
  * @param {string} [action] 出错的动作：commits（读选中提交的差异）、create-branch、generate-message、undo 等。

@@ -1,18 +1,18 @@
 /**
- * 对话末尾任务清单（feat#334，独立模块；以后可按 chore#344 直接拆成单独的包）。
+ * 对话末尾任务清单。
  *
  * 状态来源：对齐 DSH 原生 `todos` 投影，直接由已提交的 `todo/write` 事件驱动（顶层调用、
  * PTC `run_code` 子调用、分叉切在 `todo/write` 与错误 `tool/result` 之间都不会丢清单）；
  * 分页截断窗口若在 `todo/write` 之后才开始，运行中与最新已结束轮回退读 `useProjection('todos')`，
  * 向前补页 `prepend` 载入历史后自动切回事件快照。
  *
- * 运行中（样稿图 11）：通过 `ctx.uiConversation.events.register` 登记会话级节点
+ * 运行中：通过 `ctx.uiConversation.events.register` 登记会话级节点
  * （`dsh-workbench-todo:session`，`target: 'chat'`，`groupTree: 'turn'`，`anchorSeq = 1e15 + turn`），
  * 只列任务，不加标题和计数。圆形图标区分三态：做完是灰色实心圆加勾（`done`），
  * 正在做是转圈的圆（`now`），没做是空心圆（`todo`）。超过 8 项在容器内滚动（216px = 8×20 + 7×8），
  * 正在做的一项自动滚入视野。
  *
- * 轮次结束（样稿图 12、图 13）：把会话节点切为 `visibility: 'hidden'`（保留同一 key 避免撤回报错，
+ * 轮次结束：把会话节点切为 `visibility: 'hidden'`（保留同一 key 避免撤回报错，
  * 并释放 turn 末尾位置，不干扰官方 `TurnTailNodeView.lastContent` 的分支按钮和常驻操作排），
  * 同时把各轮已提交清单留在 `data.byTurn`；`conversation.chat.turnTail`（`id: 'dsh-workbench-todo-tail'`，
  * `order: -10`，紧跟在回答下面、排在官方文件卡和别的卡片之前）通过 `useChat` 读取对应轮次收成一行，点开展开完整清单。
@@ -20,6 +20,7 @@
  * 输入框上方（`conversation.input.dock`）：复用官方 `todo` 行的公开登记和会话作用域；仅当本会话有
  * 工作台任务清单时盖住同 ID 行。其他会话将原组件和注入原样呈现，不影响排队消息等抽屉项。
  */
+import { PACKAGE_NAME } from './package.js'
 import { mountModuleStyle } from './style.js'
 
 /** 本模块需要的 DSH 服务（并进 main.js 的 INJECT，去重）。 */
@@ -92,10 +93,7 @@ const TODO_TURN_EVENTS = new Set([
   'turn/end',
   'step/start',
   'tool/call',
-  'tool/ptc-dispatch',
   'assistant/message',
-  'user/message',
-  'user/steering',
 ])
 
 /**
@@ -383,10 +381,7 @@ export const todoListDefinition = {
     'step/start': matchTodoEvent,
     'tool/call': matchTodoEvent,
     'tool/result': matchTodoEvent,
-    'tool/ptc-dispatch': matchTodoEvent,
     'assistant/message': matchTodoEvent,
-    'user/message': matchTodoEvent,
-    'user/steering': matchTodoEvent,
   },
   start: (_context, match) => todoFoldMatch(todoInitialState(), match),
   update: (context, match) => todoFoldMatch(context.state, match),
@@ -584,7 +579,7 @@ function shadowTodoDock(ctx) {
   let disposeShadow
   const reconcile = () => {
     const next = ctx.slots.entries(name).find(entry =>
-      entry.options.id === 'todo' && entry.module !== '@miint-sunny/dsh-workbench')
+      entry.options.id === 'todo' && entry.module !== PACKAGE_NAME)
     if (next === original) return
     const releasePrevious = disposeShadow
     disposeShadow = undefined
@@ -673,7 +668,7 @@ export function applyTodoList(app) {
     disposers.push(mountModuleStyle('dsh-workbench-todo-list', TODO_LIST_CSS))
     disposers.push(ctx.uiConversation.events.register(todoListDefinition))
     disposers.push(ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
-      { name: 'conversation.chat.node', key: TODO_NODE_KIND, locale: '@miint-sunny/dsh-workbench' },
+      { name: 'conversation.chat.node', key: TODO_NODE_KIND, locale: PACKAGE_NAME },
       (props) => h(TodoLiveNodeView, { ...props, app }))))
     disposers.push(ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
       { name: 'conversation.chat.turnTail', id: TODO_TAIL_SLOT_ID, order: -10 },

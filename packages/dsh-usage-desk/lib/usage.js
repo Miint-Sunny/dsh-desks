@@ -1,10 +1,9 @@
 /** dsh-workbench/usage：按需统计的宿主入口，只通过 DSH 已鉴权的 connection 注册路由。 */
 import { join } from 'node:path'
 import { applyUsageRateRoute, ensureUsdCnyRate, readUsdCnyRate } from './usage-rate.js'
-import { registerFeature } from './features.js'
 import { jsonResponse as json, workbenchDataDir } from './data-dir.js'
 import { calendar, peakPeriod, readUsageConfig } from './usage-config.js'
-import { readActiveCapabilities } from './model-settings/capabilities-store.js'
+import { disabledProviderStore, readActiveCapabilities } from './model-settings/capabilities-store.js'
 import { digestSession } from './usage-digest.js'
 import { createUsageStore } from './usage-store.js'
 import { initializeUsagePrices, lockUsagePrices, usagePriceStateKey } from './usage-prices-store.js'
@@ -17,18 +16,23 @@ const error = (code, status) => json({ error: { code } }, status)
 export function apply(ctx, options = {}) {
   const dir = options.dir ?? workbenchDataDir()
   readUsageConfig(dir)
-  ctx.effect(() => registerFeature('usage'), '@miint-sunny/dsh-workbench/usage: feature registration')
   ctx.inject(['connection', 'sessionQuery', 'sessions', 'sessionPersistence'], scope => {
-    const store = createUsageStore({ dir: join(dir, 'usage'), sessionQuery: scope.sessionQuery, sessionPersistence: scope.sessionPersistence, sessions: scope.sessions, digest: digestSession })
+    const store = createUsageStore({ dir: join(dir, 'usage'), sessionQuery: scope.sessionQuery, sessionPersistence: scope.sessionPersistence, sessions: scope.sessions, hasSessionData: () => scope.get('sessionData') !== undefined, digest: digestSession })
     scope.effect(() => applyUsageRoutes(scope, { dir, store, getConfig: () => readUsageConfig(dir), getCapabilities: () => readActiveCapabilities(dir) }), '@miint-sunny/dsh-workbench/usage: routes')
   })
 }
 
 /** 问 DSH 的提供商服务要已注册的提供商和可配置的目录（模型设置页拼名字用的两份）；没有这个服务时是两份空表。 */
-async function usageProviderDirectory(scope) {
+async function usageProviderDirectory(scope, dir) {
   const llm = scope?.get?.('llm')
-  if (llm === undefined || typeof llm.listConfigurableProviders !== 'function') return { registered: [], directory: [] }
-  return { registered: await Promise.resolve(llm.listProviders?.() ?? []), directory: await llm.listConfigurableProviders() }
+  const registered = await llm?.listProviders?.() ?? []
+  const directory = await llm?.listConfigurableProviders?.() ?? []
+  // 停用的自定义线路会从官方目录消失。仅补缺失项，启用写回的名字优先。
+  const known = new Set([...directory.map(item => item.provider), ...registered.map(item => item.id)])
+  const saved = Object.values(disabledProviderStore(scope, dir)?.read() ?? {}).flatMap(group =>
+    Object.entries(group.routes).filter(([id]) => !known.has(id)).map(([provider, profile]) =>
+      ({ provider, displayName: profile.displayName, defaultBaseURL: profile.baseURL })))
+  return { registered, directory: [...directory, ...saved] }
 }
 
 /** 这些提供方的名字（概览里出现过的：监控的提供方、等价 API 费用表、明细四个维度；或者一个会话用过的）。问不到名字（没有提供商服务、它出错）就是空对象，概览照常返回。 */
@@ -59,7 +63,7 @@ function priceSnapshot(dir, digests, capabilities, now) {
 }
 
 /** 注册概览、余额对账和中间价查询路由。概览带 `rmb=1` 时用汇率另算按人民币的统计（当天没有记录就取一次，取不到用最近一次的，见 usage-rate.js）。@param {object} scope 已鉴权的 connection 作用域。@param {object} options store、dir、getConfig 和可选 getCapabilities / now 时钟 / fetchImpl / listProviders 替身；listProviders 返回 DSH 提供商服务的 registered 和 directory，默认问作用域里的 llm 服务。@returns {function():void} 注销函数。 */
-export function applyUsageRoutes(scope, { store, dir, getConfig, getCapabilities, now = Date.now, fetchImpl, listProviders = () => usageProviderDirectory(scope) }) {
+export function applyUsageRoutes(scope, { store, dir, getConfig, getCapabilities, now = Date.now, fetchImpl, listProviders = () => usageProviderDirectory(scope, dir) }) {
   // 同一摘要版本、同一分组、同一小时与同一配置/汇率下复用概览计算结果，仅更新时间戳与当前时段。
   const overviewCache = new Map()
   let rateFailedAt = -Infinity
@@ -114,7 +118,7 @@ export function applyUsageRoutes(scope, { store, dir, getConfig, getCapabilities
           const cacheKey = `${store.version()}|${options.group}|${usageHourStart(options.now, clock)}|${rmbKey}|${store.unreadable()}`
           const hit = overviewCache.get(cacheKey)
           const priceState = usagePriceStateKey(dir)
-          if (hit !== undefined && hit.data.generated <= options.now && options.now < hit.nextEvent
+          if (hit !== undefined && priceState !== null && hit.data.generated <= options.now && options.now < hit.nextEvent
             && hit.config === config && hit.capabilities === activeCapabilities && hit.priceState === priceState) {
             priceHistoryMissing = hit.priceHistoryMissing
             priceHistoryMissingDates = hit.priceHistoryMissingDates ?? []

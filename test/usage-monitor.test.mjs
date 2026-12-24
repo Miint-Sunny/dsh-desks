@@ -112,7 +112,7 @@ test('A47 同名卡片依靠工作区和标识区分，原生按钮打开对应�
   assert.deepEqual(opened, ['session-1'])
 })
 
-test('A41 返工补 1 零用量不画色段，模型构成条与前五项和合计行一致', async t => {
+test('零用量不画色段，模型构成条与前五项和合计行一致', async t => {
   const data = pageOverview()
   const models = Array.from({ length: 75 }, (_, i) => ({ n: 'model' + i, v: 1, p: 1 / 75 }))
   Object.assign(data.ranges['30'], { input: 0, rd: 0, wr: 0, out: 75, tokens: 75, models })
@@ -200,7 +200,7 @@ test('F03 整体时间与余额成功时间不同，余额沿用上次成功读�
   assert.doesNotMatch(content(react), /显示 12-19 12:00/)
 })
 
-test('返工补 1 模型与工作区只列前五，剩余按原始占比相加，工具保留八条', async t => {
+test('模型与工作区只列前五，剩余按原始占比相加，工具保留八条', async t => {
   const data = pageOverview()
   data.ranges['30'].models = Array.from({ length: 57 }, (_, i) => ({ n: 'm-' + i, v: 1, p: 1 / 57 }))
   data.ranges['30'].workspaces = [17, 16, 15, 14, 13, 13, 12].map((v, i) => ({ n: 'w-' + i, v, p: v / 100 }))
@@ -224,7 +224,7 @@ test('返工补 1 模型与工作区只列前五，剩余按原始占比相加�
   }
 })
 
-test('返工补 1 恰好五条时不增加其余行', async t => {
+test('恰好五条时不增加其余行', async t => {
   const data = pageOverview()
   for (const key of ['models', 'workspaces']) data[key] = Array.from({ length: 5 }, (_, i) => ({ n: key + i, v: 1, p: .2 }))
   const react = await page(t, data, { store: { 'dsh-workbench.usage.range': 'all' } })

@@ -39,7 +39,7 @@ jobs:
       - name: 检查
         run: |
           node scripts/build-client.mjs
-          node --test --test-concurrency=4 test/{build-packs,release-assets,scoped-packages,public-release,client-bundle,legacy-plugins,bundle-guard,official-rows,patch-ids,pack-client,feature-meta,features}.test.mjs
+          node --test --test-concurrency=4 test/{build-packs,release-assets,scoped-packages,public-release,client-bundle,legacy-plugins,bundle-guard,patch-ids,pack-client,features}.test.mjs
       - name: 仓库里的 packages/ 与源码生成的一致
         run: node scripts/public-release.mjs verify-packages
       - name: 生成五个包

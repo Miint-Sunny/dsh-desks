@@ -1,14 +1,14 @@
 /**
- * 新会话卡片的宿主端（feat#160 返工，审查第 2、5、6 条）：真跑 lib/session-cards.js 的 apply，
- * 宿主换成下面这个最小的替身。它照 rc.3 的几处行为写：同一层里同名提示词段重复登记会抛错，
- * tools.restrict 认不出的全局工具会抛错，提示词段、工具限制、监听都返回撤销函数；行关掉就是
+ * 新会话卡片的宿主端：真跑 lib/session-cards.js 的 apply，
+ * 宿主换成下面这个最小的替身。同一层里同名提示词段重复登记会抛错，
+ * 提示词段、工具限制、监听都返回撤销函数；行关掉就是
  * 撤掉这一行 ctx 上登记的全部东西，子会话 agent.ctx 上的东西不跟着撤。
  * lib/session-cards.js 依赖的两个 DSH 包（defineTool、appendPluginRecord）用 module.registerHooks 换成替身。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -20,6 +20,7 @@ const STUBS = {
   '@deepseek-ai/dsh-session-store': `
     import { isDeepStrictEqual } from 'node:util'
     export function appendPluginRecord(session, type, data) {
+      if (session.publishing) throw new Error('session append cannot reenter while another append is being published')
       const snapshot = JSON.parse(JSON.stringify(data))
       if (!isDeepStrictEqual(data, snapshot)) throw new Error('插件记录不能无损地往返 JSON')
       globalThis.__dwbSessionCardRecords.get(session).push({ sessionId: session.id, type, data: snapshot })
@@ -85,7 +86,13 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
   let resolveGate
   const workspace = { id: 'w1', title: 'repo', path: '/work/repo', sessionIds: [] }
   const other = { id: 'w2', title: 'other', path: '/work/other', sessionIds: [] }
+  const pending = new Map()
   const services = {
+    typertGateway: {
+      getPendingRemoteEvents: () => [...pending].flatMap(([agentId, kinds]) => kinds.map(kind => ({
+        agentId, event: kind === 'approval' ? 'approval/request' : kind === 'question' ? 'user-questions/request' : 'other',
+      }))),
+    },
     permissionPresets: {
       catalog: () => ({ options: ['read-only', 'workspace-write', 'danger-full-access', 'custom'].map(value => ({ value, name: value })) }),
       current: session => permissions.get(session.id),
@@ -162,8 +169,6 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
         }),
         restrict: (filter) => {
           if (this.layer === 'global') throw new Error('tools.restrict() requires a scoped context (agent.ctx)')
-          const unknown = (filter.deny ?? []).filter(name => !tools.has(name))
-          if (unknown.length > 0) throw new Error(`tools.restrict() names unknown global tool "${unknown.join('", "')}"`)
           return this.effect(() => {
             const entry = { layer: this.layer, deny: filter.deny }
             restrictions.push(entry)
@@ -185,7 +190,7 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
   /** 一个 Agent；同一个会话换一个 Agent（清空、压缩）时 layer 也换。 */
   function addAgent(id, { permission = 'workspace-write', preset = 'standard', model = { provider: 'p', model: 'pro', reasoningEffort: 'high' }, home: where = workspace } = {}) {
     const agent = {
-      id, status: 'idle', queued: [], pendingInput: [], ctx: new Scope(`agent:${id}:${++layers}`), followups: [], injected: [],
+      id, status: 'idle', ctx: new Scope(`agent:${id}:${++layers}`), followups: [], injected: [],
       inbox: { nextTurn: [], nextStep: [] },
       session: { id, header: { cwd: where.path }, snapshotEvents: () => events.get(id) ?? [] },
       followup(message) { this.followups.push(message) },
@@ -225,8 +230,8 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
       const agent = agents.get(sessionId)
       const state = agent === undefined ? { running: false, queue: null, pendingInput: [] } : {
         running: agent.status === 'running',
-        queue: agent.queued,
-        pendingInput: agent.pendingInput,
+        queue: [...agent.inbox.nextTurn, ...agent.inbox.nextStep],
+        pendingInput: pending.get(sessionId) ?? [],
       }
       if (asyncGate !== undefined) await asyncGate('state', sessionId)
       return state
@@ -269,6 +274,7 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
   return {
     home, prefsFile, services, sections, restrictions, tools, routes, events, archived, created, selectedModels, prompts, records, permissions,
     addAgent,
+    setPending: (agent, kinds) => pending.set(agent.id, kinds),
     emit,
     /** 会话被卸载（还在，没加载）。 */
     unload(agent) {
@@ -283,9 +289,10 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
       return row
     },
     /** 新会话问用户（等待回答、审批、计划审阅）：它 agent.ctx 上的 user-questions/request 监听依次处理。 */
-    ask(agent, kind) {
+    ask(agent, kind, respond = () => 'asked', callId) {
       const chain = listeners.filter(item => item.name === 'user-questions/request' && item.scope === agent.ctx)
-      const run = at => (at < chain.length ? chain[at].listener({ questions: [{ intent: { kind } }] }, () => run(at + 1)) : 'asked')
+      const request = { questions: [{ intent: { kind } }], ...(callId ? { wait: { callId } } : {}) }
+      const run = at => (at < chain.length ? chain[at].listener(request, () => run(at + 1)) : respond())
       return run(0)
     },
     approval(agent, respond = () => 'approved') {
@@ -395,7 +402,7 @@ test('a pending approval audit event reports once and an already-decided approva
   const approved = host.addAgent('child-approved')
   const row = await host.open()
 
-  waiting.pendingInput.push('approval')
+  host.setPending(waiting, ['approval'])
   host.emit('session/event', waiting.session, { type: 'approval/asked', data: { id: 'waiting-approval' } })
   await new Promise(resolve => setTimeout(resolve, 20))
   await host.settle()
@@ -419,7 +426,7 @@ test('a child reports both approvals in one turn after the first decision withou
   t.after(() => row.dispose())
   child.status = 'running'
   host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 1 } })
-  child.pendingInput = ['approval']
+  host.setPending(child, ['approval'])
   const first = Promise.withResolvers()
   host.emit('session/event', child.session, { type: 'approval/asked', data: { id: 'first' } })
   assert.equal(host.approval(child, () => first.promise), first.promise)
@@ -428,11 +435,11 @@ test('a child reports both approvals in one turn after the first decision withou
   assert.equal(parent.followups[0].source.state, 'approval')
   first.resolve('allowed-once')
   assert.equal(await first.promise, 'allowed-once')
-  child.pendingInput = []
+  host.setPending(child, [])
   host.emit('session/event', child.session, { type: 'approval/decided', data: { id: 'first', outcome: 'allowed-once' } })
   host.emit('session/event', child.session, { type: 'tool/result', data: { turn: 1, message: { toolCallId: 'first-call' } } })
 
-  child.pendingInput = ['approval']
+  host.setPending(child, ['approval'])
   const second = Promise.withResolvers()
   host.emit('session/event', child.session, { type: 'approval/asked', data: { id: 'second' } })
   assert.equal(host.approval(child, () => second.promise), second.promise)
@@ -442,8 +449,34 @@ test('a child reports both approvals in one turn after the first decision withou
   assert.notEqual(parent.followups[0].id, parent.followups[1].id)
   second.resolve('rejected')
   assert.equal(await second.promise, 'rejected')
-  child.pendingInput = []
+  host.setPending(child, [])
   host.emit('session/event', child.session, { type: 'approval/decided', data: { id: 'second', outcome: 'rejected' } })
+})
+
+test('子会话在同一轮连续提问，回答或取消后下一次同类请求仍会回报', async t => {
+  const host = createHost({ children: { child: { parentId: 'parent', cardId: 'c', title: '核对', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child')
+  const row = await host.open()
+  t.after(() => row.dispose())
+  child.status = 'running'
+  host.setPending(child, ['question'])
+  host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 1 } })
+  for (const callId of [undefined, 'second', 'root:ptc:1']) {
+    const answer = Promise.withResolvers()
+    const result = host.ask(child, 'question', () => answer.promise, callId)
+    await host.settle()
+    if (callId === 'second') {
+      answer.reject(new Error('cancelled'))
+      await assert.rejects(result, /cancelled/)
+    } else {
+      answer.resolve({ answers: [{ id: 'q', selected: ['x'] }] })
+      assert.deepEqual(await result, { answers: [{ id: 'q', selected: ['x'] }] })
+    }
+  }
+  assert.deepEqual(parent.followups.map(message => message.source.state), ['waiting', 'waiting', 'waiting'])
+  assert.equal(new Set(parent.followups.map(message => message.id)).size, 3)
 })
 
 test('a rule-approved child request skips the approval report and reaches only the later handlers', async t => {
@@ -527,7 +560,7 @@ test('children waiting for approval, an answer or plan review do not block the f
       const first = host.addAgent('child-1')
       const second = host.addAgent('child-2')
       second.status = 'running'
-      second.pendingInput = [pendingInput]
+      host.setPending(second, [pendingInput])
       const row = await host.open()
       await finishChild(host, first)
       assert.equal(parent.followups.length, 1)
@@ -569,7 +602,8 @@ test('wake does not run when the parent has queued user input or pending interac
       const host = createHost({ children: { 'child-9': { parentId: 'parent', cardId: 'c1', title: '更正发布页', startedAt: 1 } } })
       t.after(() => host.cleanup())
       const parent = host.addAgent('parent')
-      Object.assign(parent, blocked)
+      if (blocked.queued) parent.inbox.nextTurn.push(...blocked.queued)
+      else host.setPending(parent, blocked.pendingInput)
       const child = host.addAgent('child-9')
       const row = await host.open()
       await finishChild(host, child)
@@ -752,8 +786,12 @@ test('proposal expiry is recorded on session activity and an expired card cannot
   host.events.set('parent', [...pendingCard(1, 'old', '过期卡')])
   const cardEvents = host.events.get('parent')
   cardEvents[1].data.meta.card.createdAt = 0
+  parent.session.publishing = true
   host.emit('session/event', parent.session, { type: 'turn/start', data: { turn: 2 } })
-  assert.equal(host.records.some(record => record.data.cardId === 'old' && record.data.action === 'expire'), true)
+  host.emit('session/event', parent.session, { type: 'tool/result', data: { turn: 2 } })
+  parent.session.publishing = false
+  await host.settle()
+  assert.equal(host.records.filter(record => record.data.cardId === 'old' && record.data.action === 'expire').length, 1)
   const answer = await host.post('/api/dsh-workbench.session-cards.act', { sessionId: 'parent', cardId: 'old', verb: 'start', options: START_OPTIONS })
   assert.equal(answer.body.error?.code, 'card-decided')
   row.dispose()
@@ -833,7 +871,7 @@ test('an already queued notice ID is recognized after restart and is not deliver
   })
   t.after(() => host.cleanup())
   const parent = host.addAgent('parent')
-  parent.queued.push({ id: 'notice-once' })
+  parent.inbox.nextTurn.push({ id: 'notice-once' })
   const row = await host.open()
   await host.settle()
   assert.equal(parent.followups.length, 0)
@@ -994,7 +1032,7 @@ async function setupPendingStart(t, cardId, options = {}) {
 for (const field of ['reasoningEffort', 'permission']) test('普通卡片首次开始就能写入记录，缺少可选项 ' + field, async t => {
   const { host, row, start } = await setupPendingStart(t, 'first-start')
   if (field === 'reasoningEffort') {
-    row.modelController.catalog = async () => ({ groups: [{ id: 'p', models: [{ id: 'pro', name: 'Pro' }] }] })
+    row.modelController.catalog = async () => ({ routableProviders: ['p'], groups: [{ id: 'p', models: [{ id: 'pro', name: 'Pro' }] }] })
   } else {
     row.get('permissionPresets').catalog = () => ({ options: [] })
   }
@@ -1207,6 +1245,24 @@ test('a worktree made for a start that failed is cleaned up by the official serv
 function propose(host, agent, args, callId = 'call-1') {
   return host.tools.get(PROPOSE).execute(args, { agent, callId, signal: AbortSignal.timeout(10_000) })
 }
+
+test('直接新建不支持推理等级的会话，工具结果能无损写入并还原已开始卡片', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  host.events.set(parent.id, turnOf(1, '请另开一个会话核对说明'))
+  const row = await host.open()
+  t.after(() => row.dispose())
+  row.modelController.catalog = async () => ({ routableProviders: ['p'], groups: [{ id: 'p', models: [{ id: 'plain', name: 'Plain' }] }] })
+  const result = await propose(host, parent, { title: '核对说明', brief: '核对', userQuote: '另开一个会话', options: { model: 'plain' } })
+  assert.equal(host.prompts.length, 1)
+  assert.deepEqual(result, JSON.parse(JSON.stringify(result)))
+  const [call, reply] = pendingCard(1, 'call-1', '核对说明')
+  reply.data.meta = result
+  const [card] = [call, reply].reduce(cardsFold, cardsInit()).cards
+  assert.equal(card.state, 'started')
+  assert.equal(card.childId, host.prompts[0].sessionId)
+})
 
 test('direct starts use the effective permission bundle when the local catalog redefines a standard name', async t => {
   const { host, row } = await setupPendingStart(t, 'permission-catalog')
@@ -2334,7 +2390,7 @@ test('内部提交信息预设不出现在普通会话卡，也不能直接启�
   assert.deepEqual(host.created, [])
 })
 
-test('FW1-34 两个卡片存档实例按 ID 合并，坏文件不被设置覆盖', async t => {
+test('两个卡片存档实例按 ID 合并，坏文件不被设置覆盖', async t => {
   const { createCardsStore } = await import('../lib/session-cards-store.js')
   const dir = mkdtempSync(join(tmpdir(), 'cards-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -2352,12 +2408,13 @@ test('FW1-34 两个卡片存档实例按 ID 合并，坏文件不被设置覆盖
   assert.equal(readFileSync(file, 'utf8'), '{')
 })
 
-test('FW1-34 补 空目录遗留锁可恢复，两个实例分别新增和更新仍保留关联', async t => {
+test('空目录遗留锁可恢复，两个实例分别新增和更新仍保留关联', async t => {
   const { createCardsStore } = await import('../lib/session-cards-store.js')
   const dir = mkdtempSync(join(tmpdir(), 'cards-empty-lock-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const file = join(dir, 'cards.json')
   mkdirSync(file + '.lock')
+  utimesSync(file + '.lock', 1, 1)
   const a = createCardsStore(file), b = createCardsStore(file)
   const link = { parentId: 'p', cardId: 'c', title: 'demo', startedAt: 1 }
   a.addChild('one', link)
@@ -2366,7 +2423,7 @@ test('FW1-34 补 空目录遗留锁可恢复，两个实例分别新增和更新
   assert.equal(a.lastModel().model, 'm')
 })
 
-test('FW1-34 补 进程持锁时不能抢写，退出后允许接手，未知内容不能删除', async t => {
+test('进程持锁时不能抢写，退出后允许接手，未知内容不能删除', async t => {
   const { createCardsStore } = await import('../lib/session-cards-store.js')
   const { spawnSync } = await import('node:child_process')
   const dir = mkdtempSync(join(tmpdir(), 'cards-dead-lock-'))
@@ -2412,7 +2469,7 @@ test('ordinary rewind and historical fork sessions can propose session cards', a
   }
 })
 
-// ---------- feat#367.3：关联会话的只读接口 ----------
+// ---------- 关联会话的只读接口 ----------
 
 test('关联会话接口列出每个开出来的会话、来源会话和最近一次回报的状态', async t => {
   const host = createHost({
@@ -2461,4 +2518,174 @@ test('关联会话接口在这一行关掉后撤掉', async t => {
   const row = await host.open()
   row.dispose()
   await assert.rejects(() => host.get('/api/dsh-workbench.session-cards.links'))
+})
+
+test('PTC 提议最终被拒后释放本轮询问名额，重放成功结果不会再创建会话', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const events = turnOf(1, '核对说明')
+  host.events.set(parent.id, events)
+  const row = await host.open()
+  t.after(() => row.dispose())
+  const data = { name: PROPOSE, subCallId: 'run:ptc:1', rootCallId: 'run', parentCallId: 'run', arguments: askTask }
+  events.push({ type: 'tool/ptc-dispatch-start', data })
+  await propose(host, parent, askTask, data.subCallId)
+  const rejected = { type: 'tool/ptc-dispatch', data: { ...data, isError: true, content: [] } }
+  events.push(rejected)
+  host.emit('session/event', parent.session, rejected)
+  const retry = await propose(host, parent, askTask, 'run:ptc:2')
+  assert.equal(retry.card.kind, 'ask')
+  events.push({ type: 'tool/ptc-dispatch', data: { ...data, subCallId: 'run:ptc:2', isError: false, content: [],
+    meta: { ...retry, card: { ...retry.card, ask: { choice: 'new' }, started: { childId: 'original', options: {} } } } } })
+  await assert.rejects(() => propose(host, parent, askTask, 'run:ptc:3'), error => error.message === SESSION_CARDS_HOST.zh.rejectAskLimit)
+  assert.equal(events.reduce(cardsFold, cardsInit()).cards[0].childId, 'original')
+  assert.equal(host.created.length, 0)
+})
+
+test('按用户原话直接新建，在首条消息前发现权限已降低时退回提议', async t => {
+  const { host, row } = await setupPendingStart(t, 'direct')
+  const parent = row.agents.get('parent')
+  host.events.set(parent.id, turnOf(1, '请另开一个会话检查'))
+  afterModelSelection(row, () => host.permissions.set(parent.id, 'read-only'))
+  const result = await propose(host, parent, { title: '检查', brief: '检查文档', userQuote: '另开一个会话' })
+  assert.equal(result.notStarted, 'permission')
+  assert.deepEqual(host.prompts, [])
+  assert.deepEqual(host.archived, ['child-1'])
+  assert.deepEqual(host.storedChildren(), {})
+})
+
+for (const entry of ['普通提议', '改选的询问卡', '直接新建']) {
+  test(entry + '在选好模型后停用该行，未发出的任务停止并清理', async t => {
+    const { host, row, start } = await setupPendingStart(t, 'stop')
+    const parent = row.agents.get('parent')
+    if (entry === '改选的询问卡') host.events.set(parent.id, pendingAskCard(1, 'stop', '检查'))
+    if (entry === '直接新建') host.events.set(parent.id, turnOf(1, '请另开一个会话检查'))
+    const entered = Promise.withResolvers(), release = Promise.withResolvers()
+    row.sessionController.selectModel = () => { entered.resolve(); return release.promise }
+    const action = entry === '直接新建'
+      ? propose(host, parent, { title: '检查', brief: '检查文档', userQuote: '另开一个会话' }).catch(error => error)
+      : start()
+    await entered.promise
+    const disposal = row.dispose()
+    release.resolve()
+    await Promise.all([action, disposal])
+    assert.deepEqual(host.prompts, [])
+    assert.deepEqual(host.storedChildren(), {})
+    assert.deepEqual(host.archived, ['child-1'])
+  })
+}
+
+test('停用时已经派发的首条消息等待实际结果，不取消或归档', async t => {
+  const { host, row, act } = await setupAskParent(t)
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  row.sessionController.prompt = (_, signal) => { entered.resolve(signal); return release.promise }
+  const request = act('start')
+  const signal = await entered.promise
+  const disposal = row.dispose()
+  release.resolve({ accepted: true })
+  await disposal
+  assert.equal(signal.aborted, false)
+  assert.equal((await request).status, 200)
+  assert.deepEqual(host.archived, [])
+})
+
+test('重名模型的目录保留提供商名称，直接新建拒绝有歧义的短名', async t => {
+  const { host, row } = await setupPendingStart(t, 'providers')
+  const parent = row.agents.get('parent')
+  host.events.set(parent.id, turnOf(1, '另开一个会话处理'))
+  row.modelController.catalog = async () => ({
+    routableProviders: ['a', 'b'],
+    groups: ['a', 'b'].map(id => ({ id, name: id.toUpperCase(), models: [{ id: 'same', name: 'Model' }] })),
+  })
+  await assert.rejects(propose(host, parent, { title: '另一个', brief: '处理', userQuote: '另开一个会话', options: { model: 'same' } }), /a\/same.*b\/same/)
+  assert.deepEqual(host.created, [])
+  const { body } = await host.get('/api/dsh-workbench.session-cards.context?sessionId=parent')
+  assert.deepEqual(body.value.choices.models.map(m => m.providerName), ['A', 'B'])
+})
+
+test('直接新建等待目录时停用，不必等提供商返回', async t => {
+  const { host, row } = await setupPendingStart(t, 'slow')
+  const parent = row.agents.get('parent')
+  host.events.set(parent.id, turnOf(1, '请另开一个会话检查'))
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const catalog = row.modelController.catalog
+  row.modelController.catalog = () => { entered.resolve(); return release.promise }
+  let outcome
+  const action = propose(host, parent, { title: '检查', brief: '检查文档', userQuote: '另开一个会话' }).catch(error => { outcome = error })
+  await entered.promise
+  const disposal = row.dispose()
+  try {
+    await host.settle()
+    assert.equal(outcome?.name, 'AbortError')
+  } finally {
+    release.resolve(await catalog())
+    await Promise.all([action, disposal])
+  }
+  assert.deepEqual(host.created, [])
+})
+
+test('普通会话的事件不读写父子存档，其他进程更新后能看到新增的关联', async t => {
+  const { default: fs } = await import('node:fs')
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { execFileSync } = await import('node:child_process')
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const file = join(host.home, 'dsh-workbench', 'session-cards.json')
+  const row = await host.open()
+  t.after(() => row.dispose())
+  const read = fs.readFileSync, rename = fs.renameSync
+  let reads = 0, writes = 0
+  t.mock.method(fs, 'readFileSync', (path, ...args) => { if (path === file) reads++; return read(path, ...args) })
+  t.mock.method(fs, 'renameSync', (from, to) => { if (to === file) writes++; return rename(from, to) })
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  syncBuiltinESMExports()
+  const turn = () => {
+    for (const event of [...turnOf(1, '普通请求'), { type: 'step/start', data: { turn: 1, step: 1 } },
+      { type: 'tool/result', data: { turn: 1, message: { toolCallId: 'x' } } },
+      { type: 'assistant/message', data: { turn: 1, message: { content: [] } } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }]) host.emit('session/event', parent.session, event)
+    host.emit('agent/status', { agent: parent, status: 'idle' })
+  }
+  turn()
+  await host.settle()
+  assert.deepEqual({ reads, writes }, { reads: 0, writes: 0 })
+  const store = new URL('../lib/session-cards-store.js', import.meta.url)
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { createCardsStore } from ${JSON.stringify(store.href)}
+    createCardsStore(process.argv[1]).addChild('child', { parentId: 'parent', cardId: 'c', title: '文档', startedAt: 1 })
+  `, file], { timeout: 10000 })
+  const before = reads
+  const path = '/api/dsh-workbench.session-cards.links'
+  assert.equal((await host.get(path)).body.value.links[0].childId, 'child')
+  await host.get(path)
+  assert.equal(reads - before, 1)
+  turn()
+  await host.settle()
+  assert.equal(JSON.parse(read(file)).wakeups.parent.count, 0)
+})
+
+test('新通知不扫描父会话历史，子会话释放后仍发完已安排的最终回报', async t => {
+  const host = createHost({ children: { child: { parentId: 'parent', cardId: 'c', title: '检查', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child')
+  const row = await host.open()
+  t.after(() => row.dispose())
+  let scans = 0
+  parent.session.snapshotEvents = () => { scans++; return [] }
+  host.emit('session/event', child.session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '完成。' }] } } })
+  host.emit('session/event', child.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  host.emit('agent/status', { agent: child, status: 'idle' })
+  host.emit('agent/disposed', { agent: child })
+  await new Promise(resolve => setTimeout(resolve, 450))
+  await host.settle()
+  assert.deepEqual(parent.followups.map(m => m.source.last), ['完成。'])
+  assert.equal(scans, 0)
+  const again = host.addAgent('child')
+  host.emit('agent/created', { agent: again })
+  host.ask(again, 'question')
+  await host.settle()
+  assert.equal(parent.followups.at(-1).source.last, '')
 })

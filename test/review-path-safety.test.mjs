@@ -105,7 +105,7 @@ function patchFs(t, name, wrap) {
 }
 
 for (const action of ['revert', 'undo']) {
-  test('FW2-21 补 复核后原句柄写入可找回 ' + action, async t => {
+  test('复核后原句柄写入可找回 ' + action, async t => {
     const f = await fixture(t)
     if (action === 'undo') assert.ok((await f.service.revert(coord)).ok)
     const handle = await fs.promises.open(f.path, 'a')
@@ -132,7 +132,7 @@ for (const action of ['revert', 'undo']) {
   })
 }
 
-test('FW2-21 补 工作区不支持硬链接时原路径仍在', async t => {
+test('工作区不支持硬链接时原路径仍在', async t => {
   const f = await fixture(t)
   patchFs(t, 'link', link => async (from, to) => {
     if (dirname(from) === dirname(f.path)) throw Object.assign(new Error('unsupported'), { code: 'ENOTSUP' })
@@ -143,7 +143,7 @@ test('FW2-21 补 工作区不支持硬链接时原路径仍在', async t => {
   assert.equal(await f.store.load(coord), undefined)
 })
 
-test('FW2-21 补 写回成功后隐藏原件清理失败仍保留撤销记录', async t => {
+test('写回成功后隐藏原件清理失败仍保留撤销记录', async t => {
   const f = await fixture(t)
   patchFs(t, 'rm', rm => async (file, options) => {
     if (String(file).includes('.dwb-held-')) throw new Error('cleanup failed')
@@ -158,7 +158,7 @@ test('FW2-21 补 写回成功后隐藏原件清理失败仍保留撤销记录', 
   assert.equal(await readFile(f.path, 'utf8'), 'after\n')
 })
 
-test('FW2-25 补 正式记录已发布，临时名清理失败仍写回且可撤销', async t => {
+test('正式记录已发布，临时名清理失败仍写回且可撤销', async t => {
   const f = await fixture(t)
   let temp
   patchFs(t, 'rm', rm => async (path, options) => {

@@ -1,10 +1,12 @@
 /** 按预设逐 Agent 隐藏工具，发现入口与选择状态只属于当前 Agent。 */
-import { defineTool, projectToolSchema } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { scopeParentOf } from '@deepseek-ai/dsh-scope'
+import { hiddenMcpTools } from './mcp-state.js'
 import { subagentSession } from './session-scope.js'
 import {
   DISCOVERY_TOOL, discoveryConfig, discoveryDescription, discoveryResult, foldDiscovery, parseDiscoveryState,
-  registerDiscoveryPreview, visibleDefinitions,
+  visibleDefinitions,
 } from './tool-discovery-state.js'
 
 export const name = '@miint-sunny/dsh-workbench/tool-discovery'
@@ -54,7 +56,7 @@ function createDiscoveryTool(record, config, projection) {
   })
 }
 
-/** 只在目标原生预设锁定后挂接，且每次重算都先移除自己的限制。 */
+/** 只在目标原生预设锁定后挂接。工具变化会同步通知其他行，更新期间也要保留未选工具的限制。 */
 export async function apply(ctx, options) {
   const config = discoveryConfig(options)
   const projection = await ctx.sessionProjections.register({
@@ -75,32 +77,11 @@ export async function apply(ctx, options) {
     return (config.subagents || !child) && config.presets.has(ctx.agentPresets.presetForSession(session))
   }
 
-  function isTargetPreset(preset, session) {
-    const child = subagentSession(session.header)
-    return (config.subagents || !child) && config.presets.has(preset)
-  }
-
-  function preview(preset, session, schemas, previewCtx) {
-    if (!isTargetPreset(preset, session)) return schemas
-    if (!previewCtx) return null
-    try {
-      const [composition] = ctx.agentPresets.inspectCompositions(previewCtx)
-      if (!composition || hasPtcRegistry(composition)) return schemas
-      const state = projection.stateOf(session)
-      if (!state) return null
-      const tool = createDiscoveryTool({ agent: { session }, catalog: schemas }, config, projection)
-      const candidates = [...schemas, projectToolSchema(tool, false)]
-      return visibleDefinitions(candidates, config, state.selected)
-    } catch {
-      return null
-    }
-  }
-
   function removeAgentTools(record) {
     record.removeMask?.()
     record.removeMask = undefined
-    record.removeDiscovery?.()
-    record.removeDiscovery = undefined
+    record.hidden.clear()
+    removeDiscovery(record)
   }
 
   function removeDiscovery(record) {
@@ -119,28 +100,53 @@ export async function apply(ctx, options) {
   }
 
   function rebuild(record) {
-    record.removeMask?.()
-    record.removeMask = undefined
-    const definitions = definitionsFor(record.agent)
-    record.catalog = definitions
-    if (!definitions) {
+    // 作用域会在 agent/disposed 通知前释放，期间撤下工具也会发出 tools/change。
+    if (record.agent.ctx.fiber?.uid === null) return
+    const offered = definitionsFor(record.agent)
+    if (!offered) {
       removeDiscovery(record)
       return
     }
     const [composition] = ctx.agentPresets.inspectCompositions(record.agent.ctx)
     if (!composition || hasPtcRegistry(composition)) {
-      removeDiscovery(record)
+      removeAgentTools(record)
       return
     }
     const state = projection.stateOf(record.agent.session)
     if (!state) {
-      removeDiscovery(record)
+      removeAgentTools(record)
       return
     }
 
-    const visible = new Set(visibleDefinitions(definitions, config, state.selected).map(tool => tool.name))
-    const hidden = definitions.filter(tool => !visible.has(tool.name)).map(tool => tool.name)
-    if (hidden.length) record.removeMask = record.agent.ctx.tools.restrict({ deny: hidden })
+    // 从预设层只补回本行此前隐藏的定义，不能为了读目录而撤掉已有的限制。
+    const denied = hiddenMcpTools.get(record.agent)
+    const catalog = new Map(offered.map(tool => [tool.name, tool]))
+    if (record.hidden.size) {
+      const missing = ({ name }) => record.hidden.has(name) && !denied?.has(name) && !catalog.has(name)
+      for (const tool of definitionsFor(scopeParentOf(record.agent)) ?? []) {
+        if (missing(tool)) catalog.set(tool.name, tool)
+      }
+      // AgentToolRegistry 的条件工具不在预设层。仅保留本会话见过且仍登记的同一份定义。
+      const conditional = record.catalog.filter(missing)
+      if (conditional.length) {
+        const registered = new Set(definitionsFor() ?? [])
+        for (const tool of conditional) if (registered.has(tool)) catalog.set(tool.name, tool)
+      }
+    }
+    const definitions = [...catalog.values()]
+    record.catalog = definitions
+    record.known = new Set(catalog.keys())
+    const hidden = new Set(record.hidden)
+    const visible = new Set(visibleDefinitions(offered, config, state.selected).map(tool => tool.name))
+    for (const { name } of offered) if (!visible.has(name)) hidden.add(name)
+    for (const name of denied ?? []) if (!config.residentTools.has(name)) hidden.add(name)
+    for (const name of state.selected) hidden.delete(name)
+    if (hidden.size !== record.hidden.size || [...hidden].some(name => !record.hidden.has(name))) {
+      const previous = record.removeMask
+      record.removeMask = hidden.size ? record.agent.ctx.tools.restrict({ deny: [...hidden] }) : undefined
+      record.hidden = hidden
+      previous?.()
+    }
 
     if (!record.discoveryTool) {
       const registry = new AgentToolRegistry()
@@ -199,16 +205,17 @@ export async function apply(ctx, options) {
     if (closed || attached.has(agent) || !targets(agent)) return
     const [composition] = ctx.agentPresets.inspectCompositions(agent.ctx)
     if (!composition || hasPtcRegistry(composition)) return
-    const record = { agent, catalog: undefined, discoveryTool: undefined, removeMask: undefined, removeDiscovery: undefined, removePreStep: undefined }
+    const record = { agent, hidden: new Set() }
     attached.set(agent, record)
     record.removePreStep = agent.ctx.on('agent/pre-step', async (_input, next) => {
-      refresh(record)
+      // 按会话增补的工具可以没有 tools/change，稳定步骤只检查有没有新名称。
+      const current = definitionsFor(agent)
+      if (!record.discoveryTool || !current || current.some(tool => tool.name !== DISCOVERY_TOOL && !record.known.has(tool.name))) refresh(record)
       return next()
     }, { prepend: true })
     refresh(record)
   }
 
-  ctx.effect(() => registerDiscoveryPreview(ctx, preview, agent => attached.get(agent)?.catalog), 'workbench tool discovery preview')
   ctx.effect(() => async () => {
     closed = true
     for (const agent of [...attached.keys()]) detach(agent)
@@ -229,8 +236,10 @@ export async function apply(ctx, options) {
       attach(agent)
       return
     }
-    if (event.type === 'tool/result' && event.data.meta?.workbenchToolDiscovery !== undefined) {
-      refresh(attached.get(agent))
+    if (event.type === 'tool/result' && !event.data.message.isError) {
+      const record = attached.get(agent)
+      const selected = event.data.meta?.workbenchToolDiscovery
+      if (record && Array.isArray(selected) && selected.some(name => record.hidden.has(name))) refresh(record)
     }
   })
   ctx.on('tools/change', refreshAll)

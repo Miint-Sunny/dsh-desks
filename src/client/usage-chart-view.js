@@ -9,7 +9,7 @@ import { USAGE_RANGES, USAGE_DEFAULT_RANGE, usageIsSmallRange, usageHasHours, us
 const USAGE_RANGE_KEY = 'dsh-workbench.usage.range'
 const USAGE_DETAILS_KEY = 'dsh-workbench.usage.details'
 /**
- * 图的指标：token、估算费用、模型请求。金额各是各币种的数（feat#338 补充），所以估算费用没有汇率时每个有的币种一项（`c:USD`，名字写币种），
+ * 图的指标：token、估算费用、模型请求。金额各是各币种的数，所以估算费用没有汇率时每个有的币种一项（`c:USD`，名字写币种），
  * 有汇率时合成一项（`c`，页面按汇率折）。
  * @param {Record<string, number>} money 累计的金额（各币种）。
  * @param {number | null | undefined} [rate] 汇率。

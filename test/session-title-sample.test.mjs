@@ -1,4 +1,4 @@
-/** 会话标题的取样和提示词（从 dsh-session-title-headtail 的 test/sample.test.mjs 搬来，feat#217）。 */
+/** 会话标题的取样和提示词。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { clip, conversationOf, frameSample, humanSeqsOf, promptsSince, selectSample, systemPrompt, textOf, titleEffortOf } from '../lib/session-title-sample.js'
@@ -62,9 +62,9 @@ test('clip counts code points and marks the cut', () => {
   assert.equal(clip('一二三四五六', 4), '一二三…')
 })
 
-test('humanSeqsOf returns offered human seqs in ascending order', () => {
+test('标题来源只记录样本中的用户消息', () => {
   const sample = { head: { seq: 1 }, tail: [{ role: 'assistant', seq: 4 }, { role: 'user', seq: 5 }, { role: 'user', seq: 9 }] }
-  assert.deepEqual(humanSeqsOf(sample, [{ seq: 1 }, { seq: 5 }]), [1, 5])
+  assert.deepEqual(humanSeqsOf(sample), [1, 5, 9])
 })
 
 test('frameSample is valid JSON after the header line and mentions omissions', () => {
@@ -90,26 +90,18 @@ test('titleEffortOf picks the first preferred effort the model declares', () => 
   assert.equal(titleEffortOf({}, preferred), undefined)
 })
 
-test('selectSample without context keeps only the opening message', () => {
-  const items = conversationOf([human(1, 'first'), assistant(2, 'reply'), human(3, 'second')])
-  const sample = selectSample(items, { seq: 1, text: 'first' }, limits, false)
-  assert.deepEqual(sample, { head: { seq: 1, text: 'first' }, tail: [], omitted: 0 })
-  assert.deepEqual(humanSeqsOf(sample, [{ seq: 1 }, { seq: 3 }]), [1])
-})
-
-test('frameSample and systemPrompt without context mention only the opening message', () => {
+test('仅有首条消息时不生成空的最近对话字段', () => {
   const framed = frameSample({ head: { text: 'build a parser' }, tail: [], omitted: 0 })
   assert.deepEqual(JSON.parse(framed.split('\n').slice(1).join('\n')), { first_request: 'build a parser' })
   assert.doesNotMatch(framed, /recent_conversation/)
   const targets = { targetWords: 6, targetCjkCharacters: 12 }
-  assert.doesNotMatch(systemPrompt(targets, false), /what the conversation is about now/)
-  assert.match(systemPrompt(targets, true), /what the conversation is about now/)
+  assert.match(systemPrompt(targets), /what the conversation is about now/)
 })
 
 test('总字符数同时限制首条、尾部和省略号', () => {
   const small = { ...limits, maxInputChars: 1000 }
   const first = { seq: 1, text: '甲'.repeat(1500) }
-  assert.equal(selectSample([], first, small, false).head.text.length, 1000)
+  assert.equal(selectSample([], first, small).head.text.length, 1000)
   const sample = selectSample([{ role: 'assistant', seq: 2, text: '乙'.repeat(350) }], { ...first, text: '甲'.repeat(950) }, small)
   assert.equal(sample.head.text.length + sample.tail[0].text.length, 1000)
   assert.equal(clip('ab', 1), '…')

@@ -2,7 +2,7 @@
  * API 密钥框，照 DSH 0.2.2-rc.2 官方 ApiKeyInput（MIT，见 NOTICE）的行为：
  * 已保存的密钥只显示 DSH 给的打码预览，不能复制、剪切，看不到原文；输入就是替换，输入时可以点眼睛看刚输入的值；
  * 清除暂存到页面的「保存」时执行。官方只能在框里按 Backspace 或 Delete 清除，这里另放一个一直看得见的「清除」，按键也照样支持。
- * 点「清除」或按 Backspace、Delete 之后输入框照样能输入，焦点就在输入框里，可以直接粘贴新密钥（fix#392，照官方：清除后直接进编辑态）；
+ * 点「清除」或按 Backspace、Delete 之后输入框照样能输入，焦点就在输入框里，可以直接粘贴新密钥（照官方：清除后直接进编辑态）；
  * 只有清除已经执行过（draft.committed）才禁用。清除后输入又删空，回到「保存后清除」，只有「撤销」回到已保存。
  *
  * draft 的三种值：undefined 没动；字符串是新输入的；`{ remove: true }` 是要清除。
@@ -19,7 +19,7 @@
  * @param {string | undefined} props.hint 框下面的一行说明。
  * @param {'hint' | 'warn' | 'err'} [props.hintTone] 说明的颜色。
  * @param {boolean} [props.invalid] 格式不对时标红。
- * @param {boolean} [props.bare] 不出「API 密钥」标签那一行，输入框用它当无障碍名称；放在上面已经有标签的选项下面时用（feat#174）。
+ * @param {boolean} [props.bare] 不出「API 密钥」标签那一行，输入框用它当无障碍名称；放在上面已经有标签的选项下面时用。
  */
 function ApiKeyInput({ app, id, view, draft, onDraft, disabled, hint, hintTone = 'hint', invalid = false, bare = false }) {
   const [revealed, setRevealed] = useState(false)

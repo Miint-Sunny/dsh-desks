@@ -2,6 +2,7 @@
  * 模型设置页的注册：用 `settings.section` 的 id `models`、priority -1 盖住 DSH 内置的模型页。这一行关掉或页面出错时，内置页自动回来。
  * 工作台的功能清单里有 model-settings 时由 applyModelSettings 挂上，入口 applyModelSettingsClient 是原来独立插件的入口，跑在子 fiber 里。
  */
+import { defineFeature } from '../features.js'
 
 const NS = 'dshModelSettings'
 
@@ -27,7 +28,7 @@ function FillRoute({ app, snapshot, family, route, go }) {
 }
 
 /** 这一页的路由：模型页（list）、填写页（fill）、自定义模型 API（custom）、某一条线路的详情（detail）。每次打开设置都从模型页开始。 */
-function ModelsPage({ app, renderSlot }) {
+function ModelsPage({ app }) {
   useLocaleRevision(app)
   const snapshot = useSnapshot(app)
   const [route, setRoute] = useState({ page: 'list' })
@@ -56,7 +57,7 @@ function ModelsPage({ app, renderSlot }) {
   const page = shown === 'detail' ? h(DetailPage, { app, snapshot, provider: route.provider, go, saved })
     : shown === 'fill' ? h(FillRoute, { app, snapshot, family: route.family, route: route.route, go })
       : shown === 'custom' ? h(CustomStep, { key: route.preset ?? route.name ?? '', app, snapshot, initialName: route.name, preset: PRESETS.find(preset => preset.route === route.preset), go })
-        : h(ListPage, { app, snapshot, go, saved, notice: route.notice, renderSlot })
+        : h(ListPage, { app, snapshot, go, saved, notice: route.notice })
   // 模型页占满设置的内容区，只有右边的提供商列表滚动；别的页面照常整页滚动。
   return h('div', { ref: rootRef, className: shown === 'list' ? 'dms dms-fill' : 'dms' }, page)
 }
@@ -88,6 +89,7 @@ function applyModelSettingsClient(ctx, workbench) {
       ctx.remote.$on('credentials/record-updated', refreshCredentials),
       ctx.remote.$on('credentials/reference-updated', refreshCredentials),
       ctx.remote.$on('llm/adapters-updated', refresh),
+      ctx.remote.$on('llm/models-updated', refresh),
       ctx.on('connection/reset', refresh),
     ]
     return () => { for (const dispose of disposers) dispose() }
@@ -108,13 +110,10 @@ function applyModelSettingsClient(ctx, workbench) {
     inner.effect(() => () => { account.unbind() }, 'dsh-model-settings: account sign-in')
   })
   hideDuplicateNav(ctx, () => t('nav'))
-  const Section = props => h(ModelsPage, { app, ...props })
+  const Section = () => h(ModelsPage, { app })
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'models', order: 10, priority: -1, label: () => t('nav'),
-    // This lower-priority entry shadows the official Models entry. The Renderer grants
-    // renderSlot only from this entry's own children declaration; the official child keys
-    // do not transfer to a shadow. Current upstream and inspected third-party sources do
-    // not register these two keys, and Slots exposes no supported child-declaration inherit API.
+    // 覆盖同名页面时不会继承官方的子插槽，重复声明会冲突。
   }, Section))
 }
 
@@ -128,3 +127,5 @@ function applyModelSettings(app) {
   const fiber = app.ctx.inject(MODEL_SETTINGS_INJECT, inner => applyModelSettingsClient(inner, app))
   return () => { fiber.dispose() }
 }
+
+defineFeature('model-settings', { mount: applyModelSettings })

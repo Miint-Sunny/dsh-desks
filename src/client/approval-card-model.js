@@ -1,6 +1,6 @@
 /**
- * 审批卡（feat#364）的纯函数：认读宿主 approval-rules.card 的返回、算范围文字和说明行、判断按键、拼登记意图的请求体，
- * 以及“审批规则”页里会话内允许的排序和不能转存的原因。字段认不出就返回 null，由调用方退回官方卡片。
+ * 审批卡的纯函数：认读宿主 approval-rules.card 的返回、算范围文字和说明行、判断按键、拼登记意图的请求体，
+ * 以及“审批规则”页里会话内允许的排序和不能转存的原因。字段认不出就返回 null，调用方保留逐次应答。
  * 顶层名字都带 approval 前缀：客户端各模块拼进同一个作用域。
  */
 
@@ -64,7 +64,7 @@ export function approvalCardOf(data, ids) {
   if (!(data.title === null || approvalIsText(data.title) || approvalIsLocalized(data.title))) return null
   if (!approvalIsTextOrNull(data.command) || !Array.isArray(data.files) || !data.files.every(approvalFileKnown)) return null
   if (!(data.guard === null || (approvalIsObject(data.guard) && APPROVAL_GUARD_KINDS.has(data.guard.kind)))) return null
-  if (typeof data.destructive !== 'boolean' || !APPROVAL_LEVELS.has(data.level)) return null
+  if (!APPROVAL_LEVELS.has(data.level)) return null
   if (typeof data.intentRegistered !== 'boolean' || !approvalIsCount(data.intentSeq)) return null
   if (!approvalExplanationKnown(data.explanation)) return null
   const allow = data.sessionAllow
@@ -116,22 +116,26 @@ export function approvalScopeLine(card) {
 /**
  * 卡片正文里说明的部分。关闭时什么都不加；简短加原因一行；详细再加三行事实，缺了的不占位。
  * @param {object} card approvalCardOf 认过的卡片。
- * @returns {{ titleFromModel: boolean, reason: string | null, facts: Array<[string, string]>, byModel: boolean }}
+ * @returns {{ titleFromModel: boolean, description?: string, reason: string | null, facts: Array<[string, string]>, byModel: boolean }}
  *   titleFromModel 表示标题取的是模型写的 description；byModel 表示卡片上出现了模型写的文字。
  */
 export function approvalExplainLines(card) {
   const explanation = card.level === 'off' ? null : card.explanation
   if (explanation === null) return { titleFromModel: false, reason: null, facts: [], byModel: false }
   const filled = value => approvalIsText(value) && value.trim() !== ''
-  const titleFromModel = card.guard === null && filled(explanation.description) && card.title === explanation.description
+  const denied = card.sessionAllow?.reason === 'review-denied'
+  const titleFromModel = !denied && card.guard === null && filled(explanation.description) && card.title === explanation.description
   const reason = filled(explanation.reason) ? explanation.reason : null
   // 标题退回官方取值时，里面已经带着模型写的全部理由，不再重复。
   const titles = approvalIsObject(card.title) ? Object.values(card.title) : [card.title]
-  if (!titleFromModel && card.guard === null && reason !== null && titles.some(text => approvalIsText(text) && text.includes(reason)))
+  if (!denied && !titleFromModel && card.guard === null && reason !== null && titles.some(text => approvalIsText(text) && text.includes(reason)))
     return { titleFromModel, reason: null, facts: [], byModel: true }
   const facts = card.level === 'detailed'
     ? ['changes', 'undo', 'ifRejected'].filter(key => filled(explanation[key])).map(key => [key, explanation[key]])
     : []
+  if (denied && filled(explanation.description)) {
+    return { titleFromModel, description: explanation.description, reason, facts, byModel: true }
+  }
   return { titleFromModel, reason, facts, byModel: titleFromModel || reason !== null || facts.length > 0 }
 }
 

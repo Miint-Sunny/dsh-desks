@@ -107,7 +107,7 @@ test('A60 清除搜索的建议只用于有内容却筛选为空的列表', asyn
   }
 })
 
-test('返工可选 2 三页明细切组时回首页，保留搜索词，切组失败时保留原页', async t => {
+test('三页明细切组时回首页，保留搜索词，切组失败时保留原页', async t => {
   const data = pageOverview()
   data.groupsAvailable = ['all', 'whale', 'other'].map(id => ({ id, sessions: 120 }))
   const overview = async url => {

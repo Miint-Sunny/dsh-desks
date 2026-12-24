@@ -1,6 +1,6 @@
 import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 /**
- * 第 42 件的回归测试：撤销入口的「过期」在 App 重启后也成立。list 的 undo 不能只靠内存
+ * 撤销入口的「过期」在 App 重启后也成立。list 的 undo 不能只靠内存
  * 标记（重启就丢）：restore.json 的 time 之后有任何一条检查点（轮次开始的时间）就当过期，
  * 只用盘上的数据判断。用同一个数据目录重建服务模拟重启。
  */
@@ -11,7 +11,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, fileToolChange, runGit } from './checkpoints-spawn.mjs'
 
 const write = (path, text) => writeFile(path, text, 'utf8')
 
@@ -100,15 +100,13 @@ test('重启后过期（files）：恢复之后又存过检查点，重建服务
   try {
     const service = scene.makeService()
     const exec = await startTurn(service, 's1', 1, scene.cwd)
-    await service.onFsIntent({ path: join(scene.cwd, 'a.txt') }, exec, async () => 1)
-    await write(join(scene.cwd, 'a.txt'), '第一次\n')
+    await fileToolChange(service, exec, join(scene.cwd, 'a.txt'), '第一次\n')
     await startTurn(service, 's1', 2, scene.cwd)
     const restored = await (await service.restore('s1', 1)).json()
     assert.equal(restored.ok, true)
     // 恢复之后又开一轮、又碰了文件（存了新检查点），再「重启」。
     const exec3 = await startTurn(service, 's1', 3, scene.cwd)
-    await service.onFsIntent({ path: join(scene.cwd, 'a.txt') }, exec3, async () => 1)
-    await write(join(scene.cwd, 'a.txt'), '第三次\n')
+    await fileToolChange(service, exec3, join(scene.cwd, 'a.txt'), '第三次\n')
     const restarted = scene.makeService()
     const listed = await (await restarted.list('s1')).json()
     assert.equal(listed.undo, null, '重启后过期的撤销不再出现')
@@ -125,8 +123,7 @@ test('重启后不过期（files）：恢复之后没有新检查点，重建服
   try {
     const service = scene.makeService()
     const exec = await startTurn(service, 's1', 1, scene.cwd)
-    await service.onFsIntent({ path: join(scene.cwd, 'a.txt') }, exec, async () => 1)
-    await write(join(scene.cwd, 'a.txt'), '第一次\n')
+    await fileToolChange(service, exec, join(scene.cwd, 'a.txt'), '第一次\n')
     await startTurn(service, 's1', 2, scene.cwd)
     const restored = await (await service.restore('s1', 1)).json()
     assert.equal(restored.ok, true)
@@ -147,8 +144,7 @@ for (const kind of ['files', 'git']) {
       const file = join(scene.cwd, 'a.txt')
       await write(file, 'v0\n')
       const exec = await startTurn(service, 's1', 1, scene.cwd)
-      await service.onFsIntent({ path: file }, exec, async () => 1)
-      await write(file, 'v1\n')
+      await fileToolChange(service, exec, file, 'v1\n')
       await startTurn(service, 's1', 2, scene.cwd)
       const first = await (await service.restore('s1', 1)).json()
       assert.equal(first.ok, true)
@@ -175,8 +171,7 @@ test('恢复后新增未写文件的检查点，迟到的撤销请求也应过�
   const file = join(scene.cwd, 'a.txt')
   await write(file, 'old')
   const exec = await startTurn(service, 's1', 1, scene.cwd)
-  await service.onFsIntent({ path: file }, exec, async () => 1)
-  await write(file, 'new')
+  await fileToolChange(service, exec, file, 'new')
   const restored = await (await service.restore('s1', 1)).json()
   await startTurn(service, 's1', 2, scene.cwd)
   assert.equal((await (await service.list('s1')).json()).undo, null)
@@ -190,7 +185,7 @@ test('恢复后新增未写文件的检查点，迟到的撤销请求也应过�
 })
 
 for (const fault of ['missing', 'unreadable', 'empty', 'corrupt']) {
-  test('FW1-4 补 老撤销点日志不可核实时保持过期 ' + fault, { skip: fault === 'unreadable' && process.getuid?.() === 0 }, async t => {
+  test('老撤销点日志不可核实时保持过期 ' + fault, { skip: fault === 'unreadable' && process.getuid?.() === 0 }, async t => {
     const { chmod } = await import('node:fs/promises')
     const s = await restartScenario({ initGit: false }), service = s.makeService()
     const dir = join(s.dataRoot, 's1'), log = join(dir, 'checkpoints-v2.jsonl'), point = join(dir, 'restore-v2.jsonl')
@@ -198,8 +193,7 @@ for (const fault of ['missing', 'unreadable', 'empty', 'corrupt']) {
     const file = join(s.cwd, 'a')
     await write(file, 'before')
     const exec = await startTurn(service, 's1', 1, s.cwd)
-    await service.onFsIntent({ path: file }, exec, async () => 1)
-    await write(file, 'after')
+    await fileToolChange(service, exec, file, 'after')
     assert.equal((await service.restore('s1', 1)).status, 200)
     const legacy = await createCheckpointsStore(s.dataRoot).readRestore('s1')
     delete legacy.latestSeq

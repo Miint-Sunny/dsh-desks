@@ -2,17 +2,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { keepDaysOf, reviewDataDir } from '../lib/review/index.js'
+import { reviewHunkDigest } from '../lib/review/copy.js'
+import { reviewDataDir } from '../lib/review/index.js'
 import { parseGitReviewConfig, rowLocale } from '../lib/git-review/config.js'
-
-test('keepDays：缺省 30，给了就必须是正整数，否则报错（行加载失败）', () => {
-  assert.equal(keepDaysOf(undefined), 30)
-  assert.equal(keepDaysOf(1), 1)
-  assert.equal(keepDaysOf(365), 365)
-  for (const bad of [0, -1, 1.5, '30', null]) {
-    assert.throws(() => keepDaysOf(bad), /keepDays 要是正整数/, JSON.stringify(bad))
-  }
-})
 
 test('记录目录：配置的 dataDir 优先；否则跟着注入的 DSH_HOME；没设或空串时在 ~/.dsh 下（和 lib/data-dir.js 一套）', () => {
   assert.equal(reviewDataDir({ dataDir: '/tmp/rr' }, { DSH_HOME: '/tmp/h' }), '/tmp/rr')
@@ -23,11 +15,10 @@ test('记录目录：配置的 dataDir 优先；否则跟着注入的 DSH_HOME�
   }
 })
 
-// ---- 行接线（applyReview）：功能登记之外，路由和按天清理一起装上，撤销时全收走 ----
+// 轮次路由与定期清理随依赖一起挂载和卸载。
 
 import { readFile, writeFile } from 'node:fs/promises'
 import { apply, applyReview } from '../lib/review/index.js'
-import { enabledFeatures, registerFeature } from '../lib/features.js'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 /** 假的 cordis 上下文：inject 直接用同一个对象，effect 收下清理函数；改动记录服务可换。 */
@@ -76,17 +67,7 @@ test('applyReview：注册三个路由，state 能答；撤销时路由收走、
   assert.equal(routes.size, 0)
 })
 
-test('功能登记：review 报到后 features 回答里有它', () => {
-  const dispose = registerFeature('review')
-  try {
-    assert.ok(enabledFeatures().some(feature => feature.id === 'review' && feature.title === '代码评审'))
-  } finally {
-    dispose()
-  }
-})
-
-
-test('apply(ctx, config)：行配置传进去——keepDays 不是正整数就报错（登记过的功能跟着收走）', async () => {
+test('apply(ctx, config)：行配置传进去——keepDays 不是正整数就报错', async () => {
   const { ctx, disposers } = fakeContext()
   try {
     assert.throws(() => apply(ctx, { keepDays: 0 }), /keepDays 要是正整数/)
@@ -96,7 +77,6 @@ test('apply(ctx, config)：行配置传进去——keepDays 不是正整数就�
       else await dispose
     }
   }
-  assert.equal(enabledFeatures().some(feature => feature.id === 'review'), false)
 })
 
 test('apply(ctx, config)：给了 dataDir，回退记录就写到那里', async () => {
@@ -116,7 +96,7 @@ test('apply(ctx, config)：给了 dataDir，回退记录就写到那里', async 
   try {
     apply(ctx, { dataDir })
     const response = await routes.get('/api/dsh-workbench.review.revert').fetch(new Request('http://127.0.0.1:1/api/dsh-workbench.review.revert', {
-      method: 'POST', body: JSON.stringify({ sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 0 }),
+      method: 'POST', body: JSON.stringify({ sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 0, hunkDigest: reviewHunkDigest(await changes.diff(), 0) }),
     }))
     assert.equal(response.status, 200)
     assert.equal(await readFile(file, 'utf8'), 'l1\nl2\nl3\n')
@@ -143,5 +123,4 @@ test('review 行配置报错按界面语言', () => {
     assert.throws(() => parseGitReviewConfig(config, 'en'), error => !HAN.test(error.message), JSON.stringify(config))
     assert.throws(() => parseGitReviewConfig(config), error => HAN.test(error.message), JSON.stringify(config))
   }
-  assert.throws(() => keepDaysOf(0, 'en'), error => !HAN.test(error.message))
 })

@@ -1,9 +1,9 @@
 /**
- * 工作区文件夹和权限（feat#159）的宿主端：可写目录的登记同步和对话框用的路由。
+ * 工作区文件夹和权限的宿主端：可写目录的登记同步和对话框用的路由。
  * - 存下来的设置在会话加载时（agent/created，含重启后恢复的会话）重新登记；
  * - 设置改了以后，开着的会话马上跟着变，每次请求前（agent/pre-step）再对一遍，文件夹不见了就撤掉；
  * - 路由：GET 带令牌回答列表；POST 只认 JSON 加令牌；添加前在宿主端重新分类。
- * - 返工（审查第 3、4、9 条）：外部文件夹拒绝范围太大的目录（添加时和登记时）；组装系统提示词时排在官方沙箱说明前面先对一遍；
+ * - 外部文件夹拒绝范围太大的目录（添加时和登记时）；组装系统提示词时排在官方沙箱说明前面先对一遍；
  *   挂载时对已加载的会话各对一遍；对话框和登记用同一个判据（符号链接显示失效）。
  * 官方的 registerWritableRoot、工作区登记表、路由注册、系统提示词登记都用替身；文件夹用真的临时目录（分类和登记要解析真实路径）。
  */
@@ -102,10 +102,8 @@ test('登记同步：按要的目录登记，少了的撤掉，多了的补上�
   want = ['/b', '/c', '/bad']
   sync.sync(agent)
   assert.deepEqual(calls, ['+/a', '+/b', '-/a', '+/c'])
-  assert.deepEqual(sync.registered(agent), ['/b', '/c'])
   sync.drop(agent)
   assert.deepEqual(calls.slice(-2).sort(), ['-/b', '-/c'])
-  assert.deepEqual(sync.registered(agent), [])
 })
 
 test('存下来的设置在会话加载时重新登记（重启后恢复的会话一样）', (t) => {
@@ -369,7 +367,7 @@ function sandboxPolicyContext(scope) {
   })
 }
 
-test('审-4 请求前同步过、next() 期间外部文件夹没了：紧跟的组装照样撤掉登记，说明里不再列它', async (t) => {
+test('请求前同步后外部文件夹消失，刷新说明时撤销登记', async (t) => {
   const paths = fixture(t)
   createFoldersStore(paths.data).addExternal('w-main', paths.ext)
   const scope = fakeScope(paths)
@@ -379,13 +377,13 @@ test('审-4 请求前同步过、next() 期间外部文件夹没了：紧跟的�
   scope.emit('agent/created', { agent, source: 'fresh' })
   await scope.emit('agent/pre-step', { agent }, async () => {
     rmSync(paths.ext, { recursive: true })
-    assert.deepEqual(scope.assemble(agent), ['writable []'], '组装前仍核验目录在不在')
     return { kind: 'continue' }
   })
+  assert.deepEqual(scope.assemble(agent), ['writable []'], '组装前仍核验目录在不在')
   assert.deepEqual(scope.live('main-1'), [])
 })
 
-test('审-4 请求前那次同步没全部登记上：组装时再对一遍，把没登记上的目录补上', async (t) => {
+test('请求前登记失败，刷新说明时补上缺少的目录', async (t) => {
   const paths = fixture(t)
   const store = createFoldersStore(paths.data)
   store.addExternal('w-main', paths.ext)
@@ -404,13 +402,13 @@ test('审-4 请求前那次同步没全部登记上：组装时再对一遍，�
   store.addExternal('w-main', paths.other)
   await scope.emit('agent/pre-step', { agent }, async () => {
     refuse = false
-    assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext, paths.other])}`], '登记失败过就不算同步过')
     return { kind: 'continue' }
   })
+  assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext, paths.other])}`], '登记失败过就不算同步过')
   assert.deepEqual(scope.live('main-1'), [paths.ext, paths.other])
 })
 
-test('审-5 工作区登记表临时读不出来：只记警告，请求照常往下走，组装也不带出异常', async (t) => {
+test('工作区登记表临时不可读时保留登记、记警告并继续请求', async (t) => {
   const paths = fixture(t)
   createFoldersStore(paths.data).addExternal('w-main', paths.ext)
   const scope = fakeScope(paths)
@@ -427,16 +425,16 @@ test('审-5 工作区登记表临时读不出来：只记警告，请求照常�
   let stepped = 0
   const decision = await scope.emit('agent/pre-step', { agent }, async () => {
     stepped++
-    assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext])}`], '登记表读不出来时登记不动，组装不抛')
     return { kind: 'continue' }
   })
+  assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext])}`], '登记表读不出来时登记不动，组装不抛')
   assert.equal(stepped, 1, '登记表读不出来也要往下走')
   assert.deepEqual(decision, { kind: 'continue' })
   assert.ok(warnings.some(message => message.includes('registry offline')), '记一条警告')
   broken = false
 })
 
-test('审-4 登记期间另一处移除外部文件夹，组装不能把旧候选配上新设置版本', async t => {
+test('登记期间另一处移除外部文件夹，刷新说明时按新设置撤销', async t => {
   const paths = fixture(t)
   const store = createFoldersStore(paths.data)
   const scope = fakeScope(paths)
@@ -451,12 +449,11 @@ test('审-4 登记期间另一处移除外部文件夹，组装不能把旧候�
   const agent = agentAt('main-1', paths.main)
   scope.emit('agent/created', { agent, source: 'fresh' })
   store.addExternal('w-main', paths.ext)
-  await scope.emit('agent/pre-step', { agent }, async () => {
-    assert.deepEqual(scope.assemble(agent), ['writable []'])
-  })
+  await scope.emit('agent/pre-step', { agent }, async () => ({ kind: 'enter', messages: [] }))
+  assert.deepEqual(scope.assemble(agent), ['writable []'])
 })
 
-test('审-5 登记表只失败一次也应记录警告，留到组装时再同步', async t => {
+test('登记表只失败一次也应记录警告，刷新时再同步', async t => {
   const paths = fixture(t)
   const scope = fakeScope(paths)
   const warnings = []
@@ -474,6 +471,22 @@ test('审-5 登记表只失败一次也应记录警告，留到组装时再同�
   await scope.emit('agent/pre-step', { agent }, async () => {
     assert.ok(warnings.some(message => message.includes('registry offline')))
     assert.deepEqual(scope.live('main-1'), [])
-    assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext])}`])
   })
+  assert.deepEqual(scope.assemble(agent), [`writable ${JSON.stringify([paths.ext])}`])
+})
+
+test('删除子工作区后立即撤销该会话的父目录和外部目录授权', async t => {
+  const paths = fixture(t)
+  const store = createFoldersStore(paths.data)
+  store.setWritable('w-main', 'w-sub', true)
+  store.addExternal('w-sub', paths.ext)
+  const scope = fakeScope(paths)
+  t.after(applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh }))
+  scope.emit('agent/created', { agent: agentAt('sub', paths.sub), source: 'fresh' })
+  assert.deepEqual(scope.live('sub'), [paths.ext, paths.main])
+  const { get } = await client(scope, 'w-main')
+  scope.workspaces.pop()
+  scope.emit('domain/changed', { domain: 'workspace', table: 'workspaces', operation: 'deleted', key: 'w-sub' })
+  assert.deepEqual((await get()).body.subfolders, [])
+  assert.deepEqual(scope.live('sub'), [])
 })

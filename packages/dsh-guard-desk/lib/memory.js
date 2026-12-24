@@ -3,7 +3,6 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { join } from 'node:path'
 import { workbenchDataDir } from './data-dir.js'
-import { registerFeature } from './features.js'
 import { hideUnavailablePtcBindingPrompts } from './preset-prompt-tools.js'
 import { createMemoryStore, memoryEligible, parseMemoryConfig, registerMemoryLimit } from './memory-store.js'
 
@@ -16,7 +15,6 @@ export function apply(ctx, options) {
   const config = parseMemoryConfig(options)
   ctx.effect(() => registerMemoryLimit(config), 'workbench memory limit')
   const store = createMemoryStore({ root: join(workbenchDataDir(), 'memory'), maxBytes: config.maxBytes })
-  ctx.effect(() => registerFeature('memory'), 'workbench memory feature')
   const current = agent => {
     if (agent === undefined) return {}
     const presets = ctx.get('agentPresets')

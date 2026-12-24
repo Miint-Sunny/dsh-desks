@@ -1,4 +1,7 @@
-/** 项目记忆工具行：原生 DisclosureRow，展开查看日志里的正文和版本。 */
+/** 项目记忆工具行使用原生 DisclosureRow，展开查看项目路径和记忆正文或失败原因。 */
+import { defineFeature } from './features.js'
+import { PACKAGE_NAME } from './package.js'
+
 const MEMORY_ZH = {
   'memory.read': '读取项目记忆', 'memory.write': '写入项目记忆',
   'memory.empty': '还没有项目记忆', 'memory.size': '{bytes} 字节', 'memory.failed': '无法完成项目记忆操作',
@@ -36,7 +39,9 @@ function MemoryToolRow({ phase, block, writing, t }) {
 /** 注册两个工具名的呈现；关闭功能行撤销两个槽位。 */
 function applyMemory({ ctx, t }) {
   const disposers = [false, true].map(writing => ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
-    name: 'tool.call.toolview', key: writing ? 'memory_write' : 'memory_view', locale: '@miint-sunny/dsh-workbench',
+    name: 'tool.call.toolview', key: writing ? 'memory_write' : 'memory_view', locale: PACKAGE_NAME,
   }, props => h(MemoryToolRow, { ...props, writing, t }))), 'workbench memory tool row'))
   return () => { for (const dispose of disposers.reverse()) dispose() }
 }
+
+defineFeature('memory', { zh: MEMORY_ZH, en: MEMORY_EN, mount: app => applyMemory(app) })

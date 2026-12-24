@@ -24,6 +24,13 @@ test('重开桌面 App 用的环境：调用方没有的项不补，空值不带
   assert.deepEqual(appLaunchEnv({ HOME: '/Users/a', SSH_AUTH_SOCK: '' }), { HOME: '/Users/a', PATH: LAUNCHD_PATH })
 })
 
+test('重开桌面 App 用请求里确认的数据目录，忽略宿主继承的其他值', () => {
+  const env = { HOME: '/Users/a', DSH_HOME: '../relative', ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: '--inspect' }
+  const home = '/Users/a/实验 数据'
+  assert.deepEqual(appLaunchEnv(env, home), { HOME: env.HOME, DSH_HOME: home, PATH: LAUNCHD_PATH })
+  assert.deepEqual(appLaunchEnv(env), { HOME: env.HOME, PATH: LAUNCHD_PATH })
+})
+
 test('open -a 重开时，新开的 App 拿不到宿主的 ELECTRON_RUN_AS_NODE 和其他变量', { skip: process.platform !== 'darwin' && 'open -a 只在 macOS 上有' }, async () => {
   const dir = await tempDir('dwb-move-relaunch-env-')
   const app = join(dir, 'EnvProbe.app')

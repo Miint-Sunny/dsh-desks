@@ -1,7 +1,7 @@
-/** 评论消息的测试：中文的用户消息和样稿 E 一字不差，英文界面下不带汉字；回退记录里的说法的格式。 */
+/** 评论消息的测试：中文的用户消息一字不差，英文界面下不带汉字；回退记录里的说法的格式。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { composeReviewMessage, describeRevert, hunkRange, rangeText } from '../lib/review/copy.js'
+import { composeReviewMessage, describeRevert, hunkRange, rangeText, reviewHunkDigest } from '../lib/review/copy.js'
 import { REVIEW_PANEL_EN, REVIEW_PANEL_ZH } from '../src/client/review-panel-copy.js'
 import { composeScopeMessage, revertWhat, scopeMessageText, turnFailureText } from '../src/client/review-panel-model.js'
 
@@ -11,7 +11,7 @@ const placeholders = text => [...text.matchAll(/\{(\w+)\}/g)].map(match => match
 const panelText = dict => (key, params) => fill(dict[key], params)
 const en = panelText(REVIEW_PANEL_EN)
 
-test('评论消息的格式：照样稿 E，评论按文件和行号排好，带上那几行原文，最后列回退过的地方', () => {
+test('评论消息的格式：评论按文件和行号排好，带上那几行原文，最后列回退过的地方', () => {
   const message = composeReviewMessage({
     turn: 3,
     comments: [
@@ -161,4 +161,17 @@ test('发进对话的消息跟着界面语言；评论认行用的范围标记�
   for (const input of [{ comments, reverts, undoneReverts: reverts }, { comments: [], reverts: [reverts[0]], undoneReverts: [reverts[1]] }]) {
     assert.doesNotMatch(composeReviewMessage({ locale: 'en', turn: 2, ...input }), HAN)
   }
+})
+
+test('改动块的摘要在没有 Web Crypto 的页面上也算得出，比较方式、行号、正文任一不同就不同', t => {
+  const real = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: {} })
+  t.after(() => Object.defineProperty(globalThis, 'crypto', real))
+  const hunk = { oldStart: 3, oldLines: 1, newStart: 3, newLines: 1, lines: ['-旧', '+新'] }
+  const digest = reviewHunkDigest({ coarse: false, hunks: [hunk] }, 0)
+  assert.match(digest, /^[0-9a-f]{16}$/)
+  assert.equal(reviewHunkDigest({ hunks: [{ ...hunk }] }, 0), digest)
+  const others = [{ coarse: true, hunks: [hunk] }, ...[{ newStart: 4 }, { oldLines: 2 }, { lines: ['-旧', '+新 '] }].map(change => ({ hunks: [{ ...hunk, ...change }] }))]
+  assert.equal(new Set([digest, ...others.map(diff => reviewHunkDigest(diff, 0))]).size, 5)
+  assert.equal(reviewHunkDigest({ hunks: [] }, 0), undefined)
 })

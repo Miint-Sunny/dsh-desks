@@ -1,5 +1,4 @@
 import { recordLegacyPlugins } from './legacy-plugins.js'
-import { offerOfficialRows, withdrawOfficialRows } from './official-rows.js'
 import { presetLocale } from './preset-locale.js'
 
 const full = 'dsh-workbench'
@@ -83,8 +82,6 @@ export function apply(ctx, options = {}) {
     // 已并入工作台的旧插件：只记下，对应的行在自己的 apply 里决定加不加载（legacy-plugins.js）。
     const locale = presetLocale(ctx)
     recordLegacyPlugins(ctx.fiber.entry.parent.data, locale)
-    // 工作台顶替的 DSH 自带行等本包的许可：没有行认领时由守卫提供（official-rows.js）。
-    offerOfficialRows(ctx, bundle, ctx.fiber.entry.parent.data)
     const conflict = workbenchBundleConflict(ctx.fiber.entry.parent.data, bundle, locale)
     // 混装解除后等新进程统一加载，避免热恢复留下只挂载了一部分的工作台。
     if (release.length && (conflict === current || !conflict)) return
@@ -94,7 +91,6 @@ export function apply(ctx, options = {}) {
     if (conflict) ctx.logger.warn('%s', conflict)
     else release.push(ctx.provide(bundle + '.bundle-allowed', true))
   }
-  ctx.effect(() => () => withdrawOfficialRows(ctx), `${bundle}: official row grants`)
   // Loader 强制更新 group 行，即使守卫自己的 config 没变，同级配置也可能已重组。
   ctx.on('internal/update', check)
   return check()

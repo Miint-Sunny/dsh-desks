@@ -1,5 +1,5 @@
 /**
- * 浏览器视口尺寸（feat#161）的界面：工具栏里的按钮、点开的面板、自定义的输入和错误、关闭面板的几种方式、
+ * 浏览器视口尺寸的界面：工具栏里的按钮、点开的面板、自定义的输入和错误、关闭面板的几种方式、
  * 工具栏下面的状态行。组件在替身 React 里跑构建好的 lib/client.js；看起来对不对（深浅色、宽窄）要在浏览器里看。
  */
 import { test } from 'node:test'
@@ -140,7 +140,7 @@ test('自定义：点「自定义…」展开宽、高两个输入框和「应�
   assert.deepEqual(inputs.map(node => node.props['aria-label']), ['browserViewport.widthName', 'browserViewport.heightName'])
   assert.deepEqual(inputs.map(node => node.props.value), ['1280', '800'], '没有当前尺寸时从桌面的 1280 × 800 起')
   assert.ok(inputs.every(node => node.props.inputMode === 'numeric' && node.props.type === 'text'))
-  assert.deepEqual(view.items().filter(node => node.props['aria-checked']).map(node => node.props['data-dwb-bv-item']), ['custom'], '样稿 5：编辑自定义时那一项打勾')
+  assert.deepEqual(view.items().filter(node => node.props['aria-checked']).map(node => node.props['data-dwb-bv-item']), ['custom'], '编辑自定义时那一项打勾')
   assert.ok(view.react.all(node => node.type === 'ui.Button' && textOf(node) === 'browserViewport.apply').length === 1)
 })
 
@@ -317,4 +317,34 @@ test('宿主：跟着控制器的快照给每张卡片画按钮，选了尺寸�
   controller.dispose()
   await react.settle()
   assert.equal(react.all(node => node.props?.['aria-haspopup'] === 'dialog').length, 0)
+})
+
+for (const preset of ['custom', 'phone', 'auto']) test('自定义草稿从 ' + preset + ' 切换方向只交换输入，应用后生效', async () => {
+  const view = setup(preset === 'auto' ? { preset } : { preset, width: 600, height: 900 })
+  await view.mount()
+  await view.click(view.toggle())
+  if (preset !== 'custom') await view.click(view.item('custom'))
+  const inputs = () => view.react.all(n => n.type === 'input')
+  const rotate = () => view.react.one(n => n.type === 'button' && textOf(n) === 'browserViewport.landscape')
+  for (const [i, value] of ['700', '1200'].entries()) view.react.fire(inputs()[i], 'onChange', { target: { value } })
+  await view.react.settle()
+  await view.click(rotate())
+  assert.deepEqual(view.calls, [])
+  assert.deepEqual(inputs().map(n => n.props.value), ['1200', '700'])
+  await view.click(rotate())
+  assert.equal(rotate().props['aria-checked'], true)
+  await view.click(view.react.one(n => n.type === 'ui.Button' && textOf(n) === 'browserViewport.apply'))
+  assert.deepEqual(view.calls, [['occurrence:a', { preset: 'custom', width: 1200, height: 700 }]])
+})
+
+test('无效的自定义尺寸不提交，关闭菜单后保留原视口', async () => {
+  const view = setup({ preset: 'custom', width: 600, height: 900 })
+  await view.mount()
+  await view.click(view.toggle())
+  view.react.fire(view.react.all(n => n.type === 'input')[0], 'onChange', { target: { value: '' } })
+  await view.react.settle()
+  assert.equal(view.react.one(n => n.type === 'button' && textOf(n) === 'browserViewport.landscape').props.disabled, true)
+  view.document.emit('keydown', { key: 'Escape' })
+  await view.react.settle()
+  assert.deepEqual(view.calls, [])
 })

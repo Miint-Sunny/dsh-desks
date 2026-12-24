@@ -51,7 +51,7 @@ function FillStep({ app, snapshot, entry, route: opened, go }) {
   const [revision, setRevision] = useState(namespace?.revision)
   const occupied = !committed && (variant.added || row?.configured || namespace?.revision !== revision)
   const keyed = row === undefined || needsKey(row)
-  // 别的提供商在配置里点名了这个派生凭据名：直接存会盖掉它的密钥，先让人选共用还是单独存一把（TS-001、feat#174）。
+  // 别的提供商在配置里点名了这个派生凭据名：直接存会盖掉它的密钥，先让人选共用还是单独存一把。
   const ref = committedRef ?? deriveKeyRef(route)
   const sharers = keyed ? credentialNamedBy(snapshot.rows, ref, route) : []
   const [share, setShare] = useKeySharing(ref, sharers)
@@ -124,7 +124,7 @@ function FillStep({ app, snapshot, entry, route: opened, go }) {
     h(Crumb, { label: app.t('back'), onClick: () => go({ page: 'list' }) }),
     h(HeadRow, { meta: entry.family, name: meta.name, tags: meta.tag === undefined ? [] : [meta.tag], domain: variant.domain }),
     entry.variants.length > 1 ? h('div', { className: 'dms-field' },
-      // 线路用下拉不用分段控件（fix#354）：DSH 的 SegmentedControl 把选中的底块按轨道等分摆，
+      // 线路用下拉不用分段控件：DSH 的 SegmentedControl 把选中的底块按轨道等分摆，
       // 线路名长、条数多时（如小米的四条）排不进轨道，各项改按文字宽度排，底块就和选中的那一项对不上。
       h('label', { className: 'dms-label', htmlFor: 'dms-variant' }, entry.family.variantLabel ?? entry.family.name),
       h('select', {
@@ -188,7 +188,7 @@ function CustomStep({ app, snapshot, initialName, preset, go }) {
   // 配置写好以后这个 ID 是这里刚建的：设置推送让页面重读，它出现在已有提供商里，不再算重名，存密钥失败后还能重试。
   const routeFailure = committed ? undefined : routeIdFailure(routeId, taken)
   const routeError = routeFailure === undefined ? undefined : app.t(routeFailure)
-  // 这个 ID 派生出的凭据名已经有别的提供商在读：直接存会盖掉它的密钥，先让人选共用还是单独存一把，也可以换个 ID（TS-001、feat#174）。
+  // 这个 ID 派生出的凭据名已经有别的提供商在读：直接存会盖掉它的密钥，先让人选共用还是单独存一把，也可以换个 ID。
   const ref = committedRef ?? deriveKeyRef(routeId)
   const sharers = routeId.length === 0 || routeFailure !== undefined ? [] : credentialUsers(snapshot.rows, ref, routeId)
   const [share, setShare] = useKeySharing(ref, sharers)
@@ -295,7 +295,7 @@ function CustomStep({ app, snapshot, initialName, preset, go }) {
           : `${app.t('protocol')}${punctuation(app).colon}${app.t('protocolDetected', { name: protocolLabel(app, protocol) })}`),
         h('button', { type: 'button', className: 'dms-link', disabled: locked, onClick: () => { setChosen(protocol); setProtocolMode('manual') } }, app.t('changeProtocol')))
       : h('div', { className: 'dms-field' },
-        // 协议用下拉不用分段控件（fix#354，照 DSH 官方模型页的协议选择）：四种协议名排成一行放不进分段控件的轨道，
+        // 协议用下拉不用分段控件（照 DSH 官方模型页的协议选择）：四种协议名排成一行放不进分段控件的轨道，
         // 底块按等分摆，就和选中的那一项对不上，最后一项还被裁掉。
         h('label', { className: 'dms-label', htmlFor: 'dms-custom-protocol' }, app.t('protocol')),
         h('select', {

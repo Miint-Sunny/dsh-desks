@@ -1,5 +1,5 @@
 /** 上下文页和压缩设置的 locale；数据响应只含代码与数值。 */
-const CONTEXT_ZH = {
+export const CONTEXT_ZH = {
   'context.title': '上下文',
   'context.guide': '查看当前会话的上下文构成、最近请求和压缩记录',
   'context.refresh': '刷新',
@@ -73,6 +73,7 @@ const CONTEXT_ZH = {
   'context.capDivergent': '同一请求的估算偏差较大，分类和节省量未校准。',
   'context.capMedia': '{n} 项内容无法可靠估算，未按字符数计价。',
   'context.capBaseline': '本次输入显著高于前 {days} 天的中位数 {median}（z = {z}）。',
+  'context.capBaselineBelow': '本次输入显著低于前 {days} 天的中位数 {median}（z = {z}）。',
   'context.compacting': '正在压缩…',
   'context.cancel': '取消',
   'context.resNote': '占已用 {p}，最大 3 条共 {t}',
@@ -110,7 +111,7 @@ const CONTEXT_ZH = {
   'compaction.defaults': '新会话的默认',
   'compaction.defaultsNote': '在上下文页修改的空闲自动压缩设置仅对该会话生效。',
 }
-const CONTEXT_EN = {
+export const CONTEXT_EN = {
   'context.title': 'Context',
   'context.guide': "Inspect the current session's context composition, recent requests and compaction history",
   'context.refresh': 'Refresh',
@@ -184,6 +185,7 @@ const CONTEXT_EN = {
   'context.capDivergent': 'The estimate differs widely from the same request; categories and savings are not calibrated.',
   'context.capMedia': '{n} items cannot be reliably estimated and were not priced by character count.',
   'context.capBaseline': 'This input is far above the {days}-day median of {median} (z = {z}).',
+  'context.capBaselineBelow': 'This input is far below the {days}-day median of {median} (z = {z}).',
   'context.compacting': 'Compacting context…',
   'context.cancel': 'Cancel',
   'context.resNote': '{p} of used, largest 3 total {t}',

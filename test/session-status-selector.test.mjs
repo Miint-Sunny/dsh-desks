@@ -48,7 +48,6 @@ test('官方运行时模块仍匹配工作台行首状态选择器', t => {
   assert.match(client, /sidebar\.workspaces\.session\.row\.action/)
   assert.match(client, /\.dwb-og-row-dot-warning\{color:var\(--dsw-alias-state-warn-primary\)\}/)
   assert.match(client, /\.dwb-og-row-dot-error\{color:var\(--dsw-alias-state-error-primary\)\}/)
-  assert.match(client, /\.dwb-og-dot-unread\{background:var\(--dsw-alias-state-success-primary\)\}/)
   assert.doesNotMatch(client, /data-state=['\"]done['\"].*state-business-primary!important/s)
 })
 

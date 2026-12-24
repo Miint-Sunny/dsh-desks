@@ -1,6 +1,5 @@
 /**
- * 重新生成和编辑重发（dsh-workbench/rerun 的网页部分，计划第 6 项，样稿「重新生成和
- * 编辑重发」A–F）。往 conversation.chat.assistant-actions 注册一个条目（order 20，官方
+ * 重新生成和编辑重发（dsh-workbench/rerun 的网页部分）。往 conversation.chat.assistant-actions 注册一个条目（order 20，官方
  * 点赞点踩是 10，「在新对话中分支」是内置按钮在插槽条目后面）：回答下方的图标排多
  * 「重新生成」「编辑消息」两个按钮，都是从这一轮提问之前分叉出新会话再发，主对话区
  * 切过去，原会话保持原样。
@@ -8,19 +7,21 @@
  * 分叉点取 turn.start.seq - 1：始终是一个真实事件（第一轮开始之前也有权限、沙箱等
  * 事件，所以第一轮也能重新生成；已装的第三方「编辑并重发」取提问事件的 seq - 1，
  * 子会话末尾会多一个空轮次头，不照搬）。日志里提问先以 agent/inbox/spliced 入队，紧接着
- * 才是 turn/start，所以这个分叉点正好是那条入队事件，子会话带着这条还没被领走的原提问
- * （2026-11-06 在真实模型上测出：同一问跑了两遍）。重发前先把继承来的排队消息删掉
+ * 才是 turn/start，所以这个分叉点正好是那条入队事件，子会话带着这条还没被领走的原提问，
+ * 不处理会把同一问跑两遍。重发前先把继承来的排队消息删掉
  * （clearInheritedQueue）。
  *
  * 中途插过话的轮次（聊天节点里 kind 是 'steering'，见 ui-chat 的 conversation-nodes/
  * message.ts：提问是 'user'，插话是 'steering'，注入的上下文是 'context'）重发会悄悄
  * 丢掉插话，置灰并写原因。提问带图片、文件、@ 引用或技能的，重发文字带不上它们：「重新生成」改为分叉后
- * 由宿主端把分叉出的会话继承的那条排队消息原样再投递一次（forkAndReplay，宿主路由在 lib/rerun-state.js，
- * feat#299），图片、文件、引用和技能都在那条消息里；「编辑消息」仍置灰（改了文字就不是原样）。
+ * 由宿主端把分叉出的会话继承的那条排队消息原样再投递一次（forkAndReplay，宿主路由在 lib/rerun-state.js），
+ * 图片、文件、引用和技能都在那条消息里；「编辑消息」仍置灰（改了文字就不是原样）。
  *
  * prompt 一被接受就返回 ok；模型那边出错不会让 prompt 返回不 ok，而是子会话里出现一
- * 个失败的轮次，那不算发送失败（调研 02 第 4 节）。
+ * 个失败的轮次，那不算发送失败。
  */
+import { defineFeature } from './features.js'
+import { PACKAGE_NAME, registerRowConfig } from './package.js'
 import { composerIsEmpty } from './next-step.js'
 import { mountModuleStyle } from './style.js'
 import { settingsFormLabels } from './copy.js'
@@ -29,7 +30,7 @@ import { defaultRerunConfig } from '../../lib/rerun-defaults.js'
 /** 本功能要的 DSH 服务（并进 main.js 的 INJECT，去重）。 */
 const RERUN_INJECT = ['uiWorkspace']
 
-/** 本功能的中文界面文字；键以 `rerun.` 开头，原话照第二批样稿。 */
+/** 本功能的中文界面文字；键以 `rerun.` 开头。 */
 const RERUN_ZH = {
   'rerun.action.regenerate': '重新生成',
   'rerun.action.edit': '编辑消息',
@@ -52,6 +53,8 @@ const RERUN_ZH = {
   'rerun.replay.notLoaded': '分叉出的会话没有载入',
   'rerun.replay.notIdle': '分叉出的会话正在运行',
   'rerun.replay.notQueued': '排队消息里没有原消息',
+  'rerun.replay.queueChanged': '无法确认原消息，请检查新会话中的排队消息',
+  'rerun.childCreated': '已创建新会话，未发送消息。重试时将使用该会话。',
   'rerun.notice.forked': '已从「{title}」第 {turn} 轮之前分叉，原会话保留。',
   'rerun.notice.forkedNoTitle': '已从第 {turn} 轮之前分叉，原会话保留。',
   'rerun.disconnected': '和 DSH 的连接已断开',
@@ -89,6 +92,8 @@ const RERUN_EN = {
   'rerun.replay.notLoaded': 'the forked session is not loaded',
   'rerun.replay.notIdle': 'the forked session is running',
   'rerun.replay.notQueued': 'the original message is not among the queued messages',
+  'rerun.replay.queueChanged': 'Check the queue in the new session. The original message could not be verified.',
+  'rerun.childCreated': 'The new session was created. The message was not sent. Retrying will use that session.',
   'rerun.notice.forked': 'Forked from before turn {turn} of "{title}". The original session is kept.',
   'rerun.notice.forkedNoTitle': 'Forked from before turn {turn}. The original session is kept.',
   'rerun.disconnected': 'the connection to DSH is down',
@@ -183,7 +188,7 @@ export function rerunTarget(snapshot, messageId) {
   const question = questions[0].data
   const text = rerunTextOf(question.content)
   if (text === undefined || (question.referenceLabels?.length ?? 0) > 0 || (question.skillNames?.length ?? 0) > 0) {
-    return { ok: true, turn, forkAtSeq, text: undefined, replay: true }
+    return { ok: true, turn, forkAtSeq, text: undefined, replay: true, messageId: question.messageId }
   }
   if (text.trim() === '') return miss('notFound')
   return { ok: true, turn, forkAtSeq, text, replay: false }
@@ -199,7 +204,7 @@ function rerunSameTarget(a, b) {
   if (a === b) return true
   if (a?.ok !== b?.ok) return false
   if (a.ok === false) return a.reason === b.reason
-  return (a.forkAtSeq === b.forkAtSeq && a.text === b.text && a.replay === b.replay)
+  return (a.forkAtSeq === b.forkAtSeq && a.text === b.text && a.replay === b.replay && a.messageId === b.messageId)
     && (a.turn === b.turn
       || (a.turn?.turn === b.turn?.turn && a.turn?.start?.seq === b.turn?.start?.seq))
 }
@@ -282,6 +287,14 @@ export async function clearInheritedQueue(session, waitMs, t) {
   }
 }
 
+// 即使工作区关联或改名失败，DSH 也能报告已创建的副本。重试时沿用这个 ID。
+function rerunChild(deps, request) {
+  return request.childId ?? deps.fork({
+    sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true,
+    ...(request.onCreated ? { onCreated: request.onCreated } : {}),
+  })
+}
+
 /**
  * 分叉出新会话、切过去、把提问发出去。依赖全部注入，测试用假的。分叉失败抛出（调用方
  * 写在图标排下面）；发送失败不抛：子会话已经建好并切过去了，不回头删，原文放回子会话
@@ -294,7 +307,7 @@ export async function clearInheritedQueue(session, waitMs, t) {
 export async function forkAndResend(deps, request) {
   const text = String(request.text ?? '')
   if (text.trim() === '') throw new Error('rerun text must not be empty')
-  const childId = await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
+  const childId = await rerunChild(deps, request)
   return deps.using(childId, { source: 'workbenchRerun' }, async reference => {
     await reference.ready
     deps.openSession(childId)
@@ -357,10 +370,10 @@ async function announceFork(deps, request, input) {
 }
 
 /** 宿主重放能报的原因（lib/rerun-state.js 的 replayQueuedMessage），各有界面文字 rerun.replay.*。 */
-const REPLAY_REASONS = new Set(['notLoaded', 'notIdle', 'notQueued'])
+const REPLAY_REASONS = new Set(['notLoaded', 'notIdle', 'notQueued', 'queueChanged'])
 
 /**
- * 分叉出新会话、切过去，请宿主把它继承的那条排队消息原样再投递一次（提问带图片、文件、@ 引用或技能的轮次用，feat#299）。
+ * 分叉出新会话、切过去，请宿主把它继承的那条排队消息原样再投递一次（提问带图片、文件、@ 引用或技能的轮次用）。
  * 分叉点和 forkAndResend 一样，子会话带着还没被领走的原提问；这里不删它也不重发文字，图片、文件、引用和技能都在那条消息里。
  * 依赖全部注入，测试用假的。分叉失败抛出；重放失败不抛：子会话已经建好并切过去了，在它的输入框上写原因。
  * @param {object} deps forkAndResend 的依赖，另加 replay（POST /api/dsh-workbench.rerun.replay，回答 {ok} 或 {ok: false, reason}）。
@@ -369,7 +382,7 @@ const REPLAY_REASONS = new Set(['notLoaded', 'notIdle', 'notQueued'])
  * @throws {Error} 分叉失败（fork 或持有子会话失败）时。
  */
 export async function forkAndReplay(deps, request) {
-  const childId = request.retry?.sessionId ?? await deps.fork({ sessionId: request.sessionId, atSeq: request.atSeq, increaseTitle: true })
+  const childId = request.retry?.sessionId ?? await rerunChild(deps, request)
   return deps.using(childId, { source: 'workbenchRerun' }, async reference => {
     await reference.ready
     deps.openSession(childId)
@@ -377,7 +390,8 @@ export async function forkAndReplay(deps, request) {
     try {
       if (!replay) {
         const rows = await readNextTurnQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS, deps.t)
-        const original = rows.find(row => row.source?.kind === 'user')
+        const users = rows.filter(row => row.source?.kind === 'user')
+        const original = users.find(row => request.messageId === undefined ? users.length === 1 : row.id === request.messageId)
         if (original) replay = { sessionId: childId, messageId: original.id }
       }
       result = replay ? await deps.replay(replay) : { ok: false, reason: 'notQueued' }
@@ -434,15 +448,14 @@ export function rerunDepsOf(app) {
 /** 行配置的读取器：宿主是真身，这里只是缓存；每次重发前 load 一次。 */
 function createRerunConfig() {
   let config = defaultRerunConfig(), revision = 0, confirmed = 0
-  const load = async () => {
+  const read = async () => {
     const mine = ++revision
-    const off = { archiveOriginal: false }
     try {
       const response = await fetch('api/dsh-workbench.rerun.config', { credentials: 'same-origin' })
       if (response.ok) {
         const body = await response.json()
         // 只有后来的保存或有效读取才确认了新值。后读仍在途或已失败时不能沿用旧的开启缓存。
-        if (mine !== revision) return confirmed === revision ? config : off
+        if (mine !== revision) return confirmed === revision ? config : undefined
         if (typeof body?.archiveOriginal === 'boolean') {
           config = { archiveOriginal: body.archiveOriginal }
           confirmed = mine
@@ -452,10 +465,11 @@ function createRerunConfig() {
     } catch {
       // 读不到就按默认值重发（开关只管归档，不该拦着重发）。
     }
-    if (mine === revision) config = off
-    return off
+    if (mine === revision) config = defaultRerunConfig()
+    return undefined
   }
-  return { load, get: () => config, set: next => { confirmed = ++revision; config = next } }
+  const load = async () => await read() ?? defaultRerunConfig()
+  return { load, read, get: () => config, set: next => { confirmed = ++revision; config = next } }
 }
 
 // ---------- 界面 ----------
@@ -513,6 +527,7 @@ function RerunActions(props) {
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState(undefined)
   const [lastText, setLastText] = useState(undefined)
+  const child = useRef()
   const [place, setPlace] = useState(undefined)
   const anchorRef = useRef(null)
   const popRef = useRef(null)
@@ -565,10 +580,14 @@ function RerunActions(props) {
     setLastText(text)
     try {
       const config = await app.rerunConfig.load()
-      const request = { sessionId, atSeq: view.forkAtSeq, turn: view.turn.turn, archiveOriginal: config.archiveOriginal === true }
+      const request = {
+        sessionId, atSeq: view.forkAtSeq, turn: view.turn.turn, archiveOriginal: config.archiveOriginal === true,
+        messageId: view.messageId, childId: child.current, onCreated: id => { child.current = id },
+      }
       // 提问带附件的轮次没有可重发的文字（view.text 是 undefined），原样重放继承的排队消息。
       if (text === undefined) await forkAndReplay(rerunDepsOf(app), request)
       else await forkAndResend(rerunDepsOf(app), { ...request, text })
+      child.current = undefined
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error))
     } finally {
@@ -635,7 +654,7 @@ function RerunActions(props) {
           }, busy ? t('rerun.working') : t('rerun.editor.send')))) : null,
       failure !== undefined ? h('div', { className: 'dwb-rr-error', role: 'alert' },
         h(ui.IconWarningOutlineRegular, { size: 14 }),
-        h('span', null, t('rerun.forkFailed', { reason: failure })),
+        h('span', null, child.current ? t('rerun.childCreated') : t('rerun.forkFailed', { reason: failure })),
         h(ui.Button, {
           variant: 'outline', size: 'sm', disabled: busy,
           onClick: () => { void run(editing ? draft : lastText) },
@@ -644,21 +663,27 @@ function RerunActions(props) {
 
 // ---------- 行配置页（插件页 → 工作台 → 重新生成和编辑重发 → 配置） ----------
 
-/** 行配置页：一个「分叉后归档原会话」开关（样稿 F）。 */
+/** 行配置页：一个「分叉后归档原会话」开关。 */
 function RerunConfigPage(props) {
   const { app } = props
   const [loaded, setLoaded] = useState(undefined)
   const [draft, setDraft] = useState(undefined)
   const [saving, setSaving] = useState(false)
   const [failed, setFailed] = useState(undefined)
+  const [attempt, retry] = useState(0)
   useEffect(() => {
-    void app.rerunConfig.load().then(config => {
-      setLoaded(config)
+    let live = true
+    void app.rerunConfig.read().then(config => {
+      if (!live) return
+      setLoaded(config ?? null)
       setDraft(config)
     })
-  }, [])
-  if (draft === undefined) return null
+    return () => { live = false }
+  }, [attempt])
   const t = app.t
+  if (loaded === null) return h('div', { role: 'alert' }, t('rerun.form.unavailable'),
+    h(ui.Button, { size: 'sm', onClick: () => { setLoaded(undefined); retry(n => n + 1) } }, t('rerun.retry')))
+  if (draft === undefined) return null
   const dirty = JSON.stringify(draft) !== JSON.stringify(loaded)
   const toggle = () => { setDraft(current => ({ archiveOriginal: !current.archiveOriginal })); setFailed(undefined) }
   const save = async () => {
@@ -785,12 +810,9 @@ export function applyRerun(app) {
     ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
       { name: 'conversation.input.dock', id: 'dsh-workbench-rerun-unsent', order: 102 }, Recovery)),
     ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register(
-      { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-rerun', order: 20, locale: '@miint-sunny/dsh-workbench' },
+      { name: 'conversation.chat.assistant-actions', id: 'dsh-workbench-rerun', order: 20, locale: PACKAGE_NAME },
       (props) => h(RerunActions, { app, ...props }))),
-    // 插件页按装上的包名找配置页：单独装时是本包名，装合集时是 dsh-desks。
-    ...['@miint-sunny/dsh-workbench#dsh-workbench-rerun', 'dsh-desks#dsh-workbench-rerun'].map(key => ctx.slots.inject('plugins.row.config', () => ctx.slots.register(
-      { name: 'plugins.row.config', key, locale: '@miint-sunny/dsh-workbench' },
-      (props) => h(RerunConfigEntry, { app, ...props })))),
+    ...registerRowConfig(ctx, 'rerun', (props) => h(RerunConfigEntry, { app, ...props })),
   ]
   return () => {
     for (const dispose of disposers) dispose()
@@ -801,3 +823,5 @@ export function applyRerun(app) {
     disposeStyle()
   }
 }
+
+defineFeature('rerun', { inject: RERUN_INJECT, zh: RERUN_ZH, en: RERUN_EN, mount: applyRerun })
