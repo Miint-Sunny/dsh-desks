@@ -4,7 +4,7 @@
  * 占用上限的判断。配置存 `$DSH_HOME/dsh-workbench/checkpoints.json`（目录见 lib/data-dir.js）。
  * 本模块不 import 任何 @deepseek-ai 包，`node --test` 直接可跑。
  */
-import { readJsonConfig, writeJsonConfig } from './data-dir.js'
+import { readJsonConfigResult, writeJsonConfig } from './data-dir.js'
 import { DEFAULT_EXCLUDED_PRESETS } from './notify-state.js'
 import { delegatedSession } from './session-scope.js'
 
@@ -52,8 +52,15 @@ export function parseCheckpointsConfig(value) {
   return { keepDays, maxStoreMB, skipPresets: presets, waitSeconds, maxFileMB }
 }
 
-/** 读检查点配置（checkpoints.json）；文件不存在或坏了时用默认值，不写回。 */
-export const readCheckpointsConfig = dir => readJsonConfig(dir, 'checkpoints.json', parseCheckpointsConfig, defaultCheckpointsConfig)
+export function checkpointsConfigResult(dir) {
+  const result = readJsonConfigResult(dir, 'checkpoints.json', parseCheckpointsConfig)
+  if (result.status === 'missing') return { config: defaultCheckpointsConfig() }
+  if (result.status === 'ok') return { config: result.config }
+  return { reason: 'config-' + result.status }
+}
+
+// 保存检查点时沿用原有的默认值，清理和设置页另行处理读取错误。
+export const readCheckpointsConfig = dir => checkpointsConfigResult(dir).config ?? defaultCheckpointsConfig()
 
 /** 原子写检查点配置；config 要先经过 parseCheckpointsConfig。 */
 export const writeCheckpointsConfig = (dir, config) => writeJsonConfig(dir, 'checkpoints.json', config)
@@ -92,10 +99,13 @@ export function legacyDirectories(session) {
         cwd = event.data?.host == null ? event.data?.cwd : undefined
         if (cwd !== original) unchanged = false
         start = undefined
-        if (fork) fork.changed = true
+        if (fork) {
+          fork.changed = true
+          fork.directories.add(cwd)
+        }
       } else if (event.type === 'turn/start') {
         start = cwd === original ? event : undefined
-        fork = { cwd, turn: event.data?.turn, changed: false }
+        fork = { cwd, turn: event.data?.turn, changed: false, directories: new Set([cwd]) }
         forks.set(seq, fork)
       } else if (event.type === 'turn/end') {
         if (fork && fork.turn === event.data?.turn) fork.complete = true

@@ -10,7 +10,7 @@ export const MCP_ZH = {
   'mcp.noSession': '打开一个会话后刷新',
   'mcp.loading': '正在读取 MCP 工具…',
   'mcp.empty': '当前没有 MCP 插件或工具',
-  'mcp.excluded': '小鲸鱼预设不应用本页的可见性规则，也不计入本页统计。',
+  'mcp.excluded': '当前预设已排除，不应用本页的可见性规则，也不计入本页统计',
   'mcp.since': '统计开始：{time}',
   'mcp.measure':
     '仅统计此后观测到的普通 MCP 工具调用，不含 PTC 内部派发。统计覆盖非排除预设的会话。',
@@ -77,7 +77,7 @@ export const MCP_EN = {
   'mcp.noSession': 'Open a session, then refresh',
   'mcp.loading': 'Reading MCP tools…',
   'mcp.empty': 'No MCP plugins or tools are available',
-  'mcp.excluded': 'Whale presets are excluded from these visibility rules and statistics.',
+  'mcp.excluded': 'The current preset is excluded from these visibility rules and statistics.',
   'mcp.since': 'Observed since: {time}',
   'mcp.measure':
     'Ordinary MCP tool calls observed after this time, excluding PTC internal dispatches. Counts span sessions outside excluded presets.',

@@ -102,7 +102,7 @@ test('和宿主路由说话：先 GET 拿令牌，POST 带上；宿主重启换�
 })
 
 /** 装上对话框：真的路由，替身 ctx（工作区、选文件夹）。 */
-function setup(server, { picks = [] } = {}) {
+function setup(server, { picks = [], lang = 'zh' } = {}) {
   const globals = { document: { baseURI: 'http://127.0.0.1:1/', head: { appendChild() {} }, createElement: () => ({ dataset: {}, remove() {} }) } }
   const client = loadClient(CLIENT, globals)
   const { React } = client.react
@@ -116,8 +116,8 @@ function setup(server, { picks = [] } = {}) {
       async rename(id, title) { calls.push(`rename ${id} ${title}`); server.workspaces.find(w => w.id === id).title = title; return { workspaceId: id, title } },
     },
   }
-  const zh = client.get('WORKSPACE_FOLDERS_ZH')
-  const t = (key, params = {}) => (zh[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => params[name] ?? '')
+  const copy = client.get('WORKSPACE_FOLDERS_' + lang.toUpperCase())
+  const t = (key, params = {}) => (copy[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => params[name] ?? '')
   const app = { ctx, t }
   const closed = []
   const Dialog = client.get('WorkspaceFoldersDialog')
@@ -146,6 +146,38 @@ test('对话框：主文件夹、子文件夹（默认只读）、外部文件�
   // 主文件夹没有移除按钮；子文件夹、外部文件夹各有一个，名字写在无障碍标签里。
   const removes = react.all(node => node.type === 'button' && /^移除 /.test(node.props['aria-label'] ?? ''))
   assert.deepEqual(removes.map(node => node.props['aria-label']), ['移除 sub', '移除 ext', '移除 gone'])
+})
+
+test('上层授权时显示可写和来源路径，开关只调整本层授权，撤销上层授权后恢复只读', async t => {
+  const server = host(t)
+  server.workspaces.push({ id: 'outer', path: server.paths.root, title: 'outer' })
+  const store = createFoldersStore(server.paths.data)
+  store.setWritable('outer', 'w-sub', true)
+  for (const [lang, note, labels] of [
+    ['zh', '由上层授权可写', ['沿用上层', '单独授权']],
+    ['en', 'The main folder is writable via', ['Inherit', 'Grant here']],
+  ]) {
+    const { react, text } = setup(server, { lang })
+    const control = () => react.one(node => node.type === 'ui.SegmentedControl')
+    await react.settle()
+    assert.ok(text().includes(note), text())
+    assert.match(textOf(react.one(node => node.props.className === 'dwb-wf-note' && textOf(node).includes(note))), /~\//)
+    assert.deepEqual(control().props.options.map(item => item.label), labels)
+    assert.equal(control().props.value, 'read-only')
+    for (const value of ['writable', 'read-only']) {
+      control().props.onChange(value)
+      await react.settle()
+      assert.equal(control().props.value, value)
+      assert.ok(text().includes(note))
+      assert.deepEqual(store.read().outer.writableSubfolders, ['w-sub'])
+    }
+    react.unmount()
+  }
+  store.setWritable('outer', 'w-sub', false)
+  const { react, text } = setup(server)
+  await react.settle()
+  assert.doesNotMatch(text(), /由上层授权可写/)
+  assert.equal(react.one(node => node.type === 'ui.SegmentedControl').props.options[0].label, '只读')
 })
 
 test('「只读 / 可写」切换：存到宿主，开着的子文件夹会话马上能写主文件夹', async (t) => {

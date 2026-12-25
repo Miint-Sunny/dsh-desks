@@ -136,6 +136,6 @@ async function main(argv) {
   console.log(`按地址收窄：${Object.keys(sections.endpoints).length} 家提供商 ${narrowed.length} 条（不识图 ${narrowed.filter(item => item.input).length}，窗口更小 ${narrowed.filter(item => item.contextWindow).length}；上一版 ${previous} 条）`)
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (import.meta.main) {
   main(process.argv.slice(2)).catch((error) => { console.error(error.message); process.exitCode = 1 })
 }

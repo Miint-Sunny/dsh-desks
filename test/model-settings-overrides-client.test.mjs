@@ -353,3 +353,51 @@ test('gpt窗口覆盖按模型行写法显示，不显示JSON', async t => {
   assert.equal(textOf(modal).includes('{"contextWindow"'), false)
   assert.equal(textOf(modal).includes('{"supportsDeveloperRole"'), false)
 })
+
+for (const failed of [false, true]) test('跟随 App 时等目录读取成功再增删模型 ' + (failed ? '失败后重试' : '延迟返回'), async t => {
+  const ready = Promise.withResolvers()
+  const options = { discover: failed ? { kind: 'refused', message: 'offline' } : ready.promise }
+  const page = await openProvider(t, failed ? { models: [] } : {}, options)
+  const { react, client, button } = page
+  const editor = () => react.instancesOf(client.get('ModelsEditor'))[0].props
+  assert.equal(button('addModel').props.disabled, true)
+  assert.equal(react.all(n => n.props.className === 'dms-sec' && textOf(n).includes('modelsCount')).length, 0)
+  assert.equal(button('fetchModels').props.disabled, true)
+  assert.equal(react.one(n => n.type === 'ui.Button' && textOf(n).startsWith('capUpdate')).props.disabled, true)
+  editor().onChange([{ id: 'early' }])
+  await react.settle()
+  assert.deepEqual(editor().rows, [])
+  await page.editUrl('https://new.invalid/v1')
+  if (failed) {
+    options.discover = ready.promise
+    react.fire(button('retry'), 'onClick')
+    await react.settle()
+    assert.equal(button('addModel').props.disabled, true)
+  }
+  ready.resolve({ kind: 'found', models: CATALOG })
+  await react.settle()
+  assert.equal(button('addModel').props.disabled, false)
+  react.fire(button('addModel'), 'onClick')
+  await react.settle()
+  react.fire(react.one(n => n.props.id === 'dms-model-2-id'), 'onChange', { target: { value: 'new' } })
+  await react.settle()
+  await page.save()
+  assert.deepEqual(page.profile().models.map(row => row.id), ['alpha', 'beta', 'new'])
+  assert.equal(page.profile().baseURL, 'https://new.invalid/v1')
+})
+
+test('未读到目录时不把已有覆盖标为失效，重试前不允许重置', async t => {
+  const page = await openProvider(t, { modelOverrides: { alpha: { name: 'Keep' } } }, { discover: { kind: 'refused', message: 'offline' } })
+  assert.equal(page.button('resetLocalOverrides').props.disabled, true)
+  assert.equal(page.react.all(n => textOf(n).includes('modelOverridesMissing')).length, 0)
+  assert.ok(page.button('retry'))
+})
+
+for (const inherited of [true, false]) test('无法读取 App 目录时固定列表仍可编辑 ' + (inherited ? '上级' : '本地'), async t => {
+  const profile = { models: [{ id: 'fixed' }] }
+  const page = await openProvider(t, inherited ? {} : profile, { inherited: inherited ? profile : {}, discover: { kind: 'refused', message: 'offline' } })
+  assert.equal(page.button('addModel').props.disabled, false)
+  await page.editContext(0, '120K')
+  await page.save()
+  assert.deepEqual(page.profile().models, [{ id: 'fixed', contextWindow: 120000 }])
+})

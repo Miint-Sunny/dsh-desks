@@ -519,3 +519,25 @@ test('选项目录按会话复用，读入新会话时释放过期目录', async
   await load(app, 'two')
   assert.deepEqual([...cache.keys()], ['two'])
 })
+
+for (const [field, key, label, replacement] of [
+  ['workspace', 'workspaceId', 'scard.workspace', 'w1'],
+  ['preset', 'agentPreset', 'scard.preset', 'standard'],
+]) test('重新打开提议时保留已移除的指定选项，重新选择后才能启动 ' + field, async t => {
+  const card = await mountCard(t, { proposed: { [key]: 'removed' }, translate: withParams })
+  assert.match(textOf(findIn(card.root(), 'dwb-scard-summary')), /removed/)
+  assert.match(card.alerts().join(''), new RegExp('scard.field.' + field))
+  card.nextStep()
+  await card.react.settle()
+  assert.deepEqual(card.sent, [])
+  const select = card.react.instancesOf(card.client.get('WorkbenchSelect')).find(item => item.props.label === label)
+  assert.equal(select.props.value, 'removed')
+  select.props.onChange(replacement)
+  await card.react.settle()
+  assert.deepEqual(card.alerts(), [])
+  card.react.fire(card.row(0), 'onClick')
+  await card.react.settle()
+  assert.equal(card.sent.length, 1)
+  assert.equal(card.sent[0].options[key], replacement)
+  assert.deepEqual(card.alerts(), [])
+})

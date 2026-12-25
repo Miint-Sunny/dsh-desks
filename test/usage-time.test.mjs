@@ -191,7 +191,7 @@ test('A18、A19 延迟样本数只含有效观测，重试归因同时支持 why
 })
 
 test('C7 今日无样本和今日有零值分开，历史按同小时结束比较并保留 MAD 标准分', () => {
-  const rows = [1, 2, 3].map(back => record(now - back * DAY, [0, 10, 20, 30][back]))
+  const rows = [0, 10, 20, 30, 40].map((input, i) => record(now - (i + 1) * DAY, input))
   const noToday = view(rows, { tools: [{ ...base.tools[0], t: now - DAY, s: 'a', tok: 7 }] })
   for (const group of Object.values(noToday.breakdown)) {
     assert.equal(group.length, 1)
@@ -200,7 +200,8 @@ test('C7 今日无样本和今日有零值分开，历史按同小时结束比�
   const measured = view([...rows, record(now, 0)]).breakdown.models[0]
   assert.equal(measured.todayTokens, 0)
   assert.ok(Math.abs(measured.z + 20 / (10 * 1.4826)) < 1e-8)
-  assert.equal(view([record(now, 0), record(now - DAY, 0)]).breakdown.models[0].z, 0)
+  assert.equal(view([record(now, 0), record(now - DAY, 0)]).breakdown.models[0].z, null)
+  assert.equal(view(Array.from({ length: 6 }, (_, day) => record(now - day * DAY, 0))).breakdown.models[0].z, 0)
 })
 
 test('C11 全部历史的最忙时段明细包含 Token、请求和原始币种费用', () => {
@@ -239,17 +240,16 @@ test('A16 仅工具、重试或结束事件时，累计范围从最早记录开�
   }
 })
 
-test('F09 豪勋爵岛半小时回拨后，昨日 24 小时基线仍包含前天 06:45 的用量', () => {
+test('F09 豪勋爵岛半小时回拨后，前天 06:45 的用量在昨日滚动窗口内，昨日无请求则不计入基线', () => {
   const zone = parseUsageConfig({ timeZone: 'Australia/Lord_Howe', baselineDays: 1 })
   const rows = [record(Date.parse('2026-04-04T06:45:00+11:00'), 1e6)]
   const end = Date.parse('2026-04-06T05:30:00+10:30')
   const prior = buildOverview([digest(rows)], zone, { now: end - DAY })
   const today = buildOverview([digest(rows)], zone, { now: end })
   assert.equal(prior.ranges['24h'].tokens, 1e6)
-  const base = usageBarView(today, '24h', today.today, 'tokens').base
-  assert.deepEqual([base[0].m, base.at(-1).n, base.at(-1).m], [1e6, 1, 1e6])
-  assert.equal(usageBarView(today, '24h', today.today, 'n').base.at(-1).m, 1)
-  assert.equal(usageBarSlots(today, '24h', prior.today)[0].start, Date.parse('2026-04-04T06:30:00+11:00'))
+  const slots = usageBarSlots(today, '24h', prior.today)
+  assert.deepEqual([slots[0].start, slots[0].use.tokens, slots[0].use.n], [Date.parse('2026-04-04T06:30:00+11:00'), 1e6, 1])
+  for (const metric of ['tokens', 'n']) assert.equal(usageBarView(today, '24h', today.today, metric).base, null)
 })
 
 test('F09 前后半小时调钟的历史窗口按实际 24 小时分桶，首尾都不越界', () => {
@@ -259,8 +259,10 @@ test('F09 前后半小时调钟的历史窗口按实际 24 小时分桶，首尾
     const rows = [record(begin - 1, 1), record(begin, 2), record(begin + HOUR - 1, 4), record(begin + HOUR, 8),
       record(begin + DAY - 1, 16), record(begin + DAY, 32)]
     const today = buildOverview([digest(rows)], zone, { now: end + DAY })
+    const prior = usageBarView(today, '24h', today.last30.at(-2), 'tokens')
+    assert.deepEqual([prior.cum[0], prior.cum[1], prior.cum.at(-1)], [6, 14, 30], time)
     const base = usageBarView(today, '24h', today.today, 'tokens').base
-    assert.deepEqual([base[0].m, base[1].m, base.at(-1).m], [6, 14, 30], time)
+    assert.equal(base.at(-1).m, today.vitals.find(v => v.key === 'token').m, time)
   }
 })
 

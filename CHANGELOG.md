@@ -1,5 +1,44 @@
 # 更新说明 / Changelog
 
+## 0.4.2
+
+建议所有用户更新。0.4.1 恢复检查点或按轮次回退时，可能误删或改错文件，界面仍显示成功；在来源不明的仓库中打开代码评审或自动保存检查点时，可能在沙箱外运行仓库配置的程序。
+
+- **检查点**：修复恢复时误删文件或写回中间版本的问题。无法确认原件，或无法确认是由这一轮新建的文件，现在保留不动，并在预览和结果中写明原因。恢复前可以翻页查看全部文件，并单独核对将删除的文件数。检查点设置损坏或旧会话目录无法读取时，自动清理会暂停，不再提前删除检查点和撤销备份。日志写入中断后，后面记录完整的轮次仍可恢复。
+- **按轮次回退**：先核对整个文件再回退，不再改到内容相同的另一段，也不会写成乱码。文件在这一轮之后又有改动时，不再自动回退，会提示对照差异手动修改。同一文件中的几处改动，可以按任意顺序逐处回退和撤销。工作目录被换成另一个项目后，不会写入。`~/.dsh` 是符号链接时，不再每次提示原件保留的位置。
+- **代码评审**：查看改动和提交记录时，不再运行子仓库中的内容过滤器和仓库指定的签名验证程序。使用内容过滤器的文件，暂存、取消暂存和回退改为只能按整个文件操作。一个关联仓库无法读取时，其他仓库仍可查看和暂存。
+- **新会话提议**：只有这一轮仅有一条消息，并且明确要求另开会话时，才直接新建。其余情况显示卡片，由你决定；要求先征得同意或先查看的，也显示卡片。提议撤回、过期，或准备期间收到新消息时，不再发送任务。为新会话选择模型，不再改变 DSH 的默认模型。
+- **审批规则**：永久规则现在核对工作目录、程序的实际路径和调用名，无法核对时仍会询问。旧版本保存的永久规则中，涉及删除或强制覆盖的命令不再自动允许，每次都会询问，列表会写明原因。审批卡显示命令的工作目录。审计文件写满后自动轮换，永久规则可以继续使用。
+- **代码模式和全开模式**：停用作为默认模式的预设后，新会话暂时使用标准模式并显示提示，不再无法新建；重新启用后恢复原来的选择。
+- **模型设置**：读取失败时保留 API 密钥和草稿，并提供重试。其他窗口已修改同一个 API 密钥时显示冲突，不再覆盖。重新添加曾经删除的自定义线路时，如果旧密钥仍然保留，由你选择使用已有的密钥，或另存新密钥。
+- **共享 MCP**：查看或复制代码模式、全开模式的定义时，不再显示 `env` 和 `headers` 的值、启动参数和完整网址，避免显示其中的密钥。连接仍使用完整配置。
+- **更换主文件夹**：原文件夹又被添加为工作区后撤销迁移，原来的提示要求移走占用该位置的数据。现在写明原因，并提示从工作区列表中移除，不需要移动文件。
+- **系统通知**：会话出错时通知“出错”，不再写成“已完成”。手动停止时不发通知，无法确认结果时通知“已结束”。
+- **用量主页**：修复不常用 DSH 时，当天一有用量就显示“N 项异常”的问题。Token、模型请求和估算费用只与前 14 天里用过 DSH 的日子比较，不足 5 天时不判断。
+- **工作区文件夹**：三层工作区的中间一层由上层授权可写时，会写明授权的文件夹，不再显示“只读”。
+- **排除的预设**：审批规则、MCP 工具管理和项目记忆默认不处理名为 `whale` 或以 `whale-` 开头的预设。现在可以在“插件”页“审批规则”一行的“配置”中修改或清空这份名单。
+- **图标间距**：只安装评审台、用量台或权限台时，不再改变消息下方官方图标的间距。
+- **更新后**：桌面端直接使用新版本。用浏览器打开 DSH 的，请刷新页面。
+
+---
+
+- **Updating is recommended for everyone.** In 0.4.1, restoring a checkpoint or rolling back a turn could delete or change the wrong files and still report success. Opening code review or saving a checkpoint in a repository you don't trust could run programs set by that repository outside the sandbox.
+- **Checkpoints**: fixed restores that could delete files or write back an intermediate version. Files whose original can't be confirmed, or that can't be confirmed as created in that turn, are now left alone, and the preview and result say why. Before restoring, you can page through every file and check how many will be deleted. If checkpoint settings are damaged or the folder of older sessions can't be read, automatic cleanup pauses instead of removing checkpoints and undo backups early. After an interrupted log write, later complete turns can still be restored.
+- **Per-turn rollback**: checks the whole file before changing anything, so it no longer edits another identical block or writes garbled text. If the file changed after that turn, it is left alone and you are asked to edit it by hand using the diff. You can roll back and undo several changes in the same file in any order. If the working folder now points to a different project, nothing is written. If `~/.dsh` is a symbolic link, you no longer see a notice about the kept original after every rollback.
+- **Code review**: viewing changes and commit history no longer runs content filters inside nested repositories or a signature program set by the repository. Files with content filters can now be staged, unstaged and rolled back only as whole files. If one linked repository can't be read, you can still review and stage changes in the others.
+- **New session proposals**: a session starts automatically only when your turn has a single message that clearly asks for one. In every other case, including when you ask to approve or look at it first, the card waits for you. Nothing is sent if the proposal is withdrawn or expires, or if you send another message while the session is being prepared. Choosing a model for the new session no longer changes the DSH default model.
+- **Approval rules**: permanent rules now check the working folder, the program's real path and the name it was called by, and DSH asks again if any of them can't be checked. Permanent rules saved by earlier versions no longer allow commands that delete or force-overwrite data; DSH asks each time and the list shows why. Approval cards show the command's working folder. When the audit log fills up, it rotates, so permanent rules keep working.
+- **Code mode and Full mode**: if you turn off the preset that is your default, new sessions use Standard mode for now and show a notice instead of failing to start. Your choice comes back when you turn the preset on again.
+- **Model settings**: if something fails to load, your API key and draft are kept and you can retry. If another window changed the same API key, you see a conflict instead of overwriting it. When you add back a custom route you deleted and its old key was kept, you choose whether to use that key or save a new one.
+- **Shared MCP**: viewing or copying the definition of Code mode or Full mode no longer shows `env` and `headers` values, arguments or full URLs, which can contain keys. Connections still use the full configuration.
+- **Changing a workspace's folder**: if the original folder was added back as a workspace, undoing the move used to tell you to move the data there. It now explains the reason and asks you to remove that workspace from the list. You don't need to move any files.
+- **Notifications**: a session that fails now says **Turn failed** instead of **Completed**. Stopping a turn yourself sends no notification, and **Ended** appears when the result cannot be confirmed.
+- **Usage**: fixed the “N anomalies” warning that appeared on any day with usage if you do not use DSH every day. Tokens, requests and estimated cost are now compared only with days you used DSH in the previous 14, and are not judged with fewer than 5 such days.
+- **Workspace folders**: with three nested workspaces, the middle one now shows which folder makes it writable instead of **Read-only**.
+- **Excluded presets**: by default, Approval rules, MCP tool management and Project memory leave out presets named `whale` or starting with `whale-`. You can now edit or clear that list: on the Plugins page, select **Configure** on the **Approval rules** row.
+- **Icon spacing**: installing only Review Desk, Usage Desk or Guard Desk no longer changes the spacing of DSH's own icons below messages.
+- **After updating**: the desktop app uses the new version right away. If you open DSH in a browser, refresh the page.
+
 ## 0.4.1
 
 - **停用提供商**：在「设置」→「模型」的提供商详情页中，可以停用和重新启用提供商。停用后，模型菜单不显示该提供商的模型，也不再查询余额和额度。API 密钥和设置保留。

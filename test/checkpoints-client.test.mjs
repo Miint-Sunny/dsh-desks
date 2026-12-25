@@ -184,8 +184,10 @@ test('restoreOptions 和 restoreButtonLabel：三种做法和主按钮的字', (
 })
 
 test('fileRowView：删除、行数、二进制、各种不恢复的原因', () => {
+  assert.deepEqual(fileRowView({ path: 'Title', from: 'title', action: 'restore' }).tag,
+    { key: 'checkpoints.tag.rename', params: { from: 'title' } })
   assert.deepEqual(fileRowView({ path: 'src/a.ts', action: 'restore', added: 42, deleted: 12, binary: false }),
-    { path: 'src/a.ts', counts: { added: 42, deleted: 12 } })
+    { path: 'src/a.ts', tag: { key: 'checkpoints.tag.restore' }, counts: { added: 42, deleted: 12 } })
   assert.deepEqual(fileRowView({ path: 'src/new.ts', action: 'delete', added: 0, deleted: 30, binary: false }),
     { path: 'src/new.ts', tag: { key: 'checkpoints.tag.delete' } })
   assert.deepEqual(fileRowView({ path: 'logo.png', action: 'restore', added: 0, deleted: 0, binary: true }),
@@ -213,14 +215,14 @@ const previewBody = (overrides = {}) => ({
     { path: 'src/pages/login/LoginForm.test.tsx', action: 'restore', added: 28, deleted: 9, binary: false },
     { path: 'src/styles/form.css', action: 'restore', added: 10, deleted: 6, binary: false },
   ],
-  total: 7,
-  truncated: true,
+  total: 4,
+  truncated: false,
   notes: [],
   ...overrides,
 })
 
-test('summaryOf：总数、行数合计、没列出来的条数；只列了一部分时不写合计', () => {
-  assert.deepEqual(summaryOf(previewBody()), { total: 7, added: 80, deleted: 27, showTotals: false, more: 3 })
+test('summaryOf：分别统计清单总数、删除文件数和增删行数', () => {
+  assert.deepEqual(summaryOf(previewBody()), { total: 4, added: 80, deleted: 27, deletions: 1 })
   const all = previewBody({
     total: 3,
     truncated: false,
@@ -230,9 +232,9 @@ test('summaryOf：总数、行数合计、没列出来的条数；只列了一�
       { path: 'assets/logo.png', action: 'skip', added: 0, deleted: 0, binary: true, reason: 'oversized' },
     ],
   })
-  // 「会变的 3 个文件 +14 −25」，不能恢复的那一条算进总数、不算行数
-  assert.deepEqual(summaryOf(all), { total: 3, added: 14, deleted: 25, showTotals: true, more: 0 })
-  assert.deepEqual(summaryOf(previewBody({ files: [], total: 0, truncated: false })), { total: 0, added: 0, deleted: 0, showTotals: true, more: 0 })
+  // 不能恢复的文件计入总数，不计入增删行数。
+  assert.deepEqual(summaryOf(all), { total: 3, added: 14, deleted: 25, deletions: 0 })
+  assert.deepEqual(summaryOf(previewBody({ files: [], total: 0, truncated: false })), { total: 0, added: 0, deleted: 0, deletions: 0 })
 })
 
 test('noteLines：范围、不在 git 里、.gitignore 改过、过滤器；不认识的 notes 忽略', () => {
@@ -293,7 +295,7 @@ test('reduceDialog：打开先算文件列表，默认两样都做；不能分�
   assert.deepEqual(loading, { phase: 'loading', token: 1, target: TARGET, forkAllowed: true, choice: 'both' })
   const ready = reduceDialog(loading, { type: 'previewed', token: 1, preview: previewBody() })
   assert.equal(ready.phase, 'ready')
-  assert.equal(ready.preview.total, 7)
+  assert.equal(ready.preview.total, 4)
   const noFork = reduceDialog({ phase: 'closed' }, { type: 'open', token: 1, target: TARGET, forkAllowed: false })
   assert.equal(noFork.choice, 'files')
   assert.equal(reduceDialog(noFork, { type: 'choose', choice: 'both' }), noFork)
@@ -427,7 +429,7 @@ test('checkpointsDialogView：默认状态——文件列表、范围说明、�
   assert.equal(view.options.find(option => option.selected).id, 'both')
   const [files, note] = view.body
   assert.equal(files.kind, 'files')
-  assert.deepEqual(files.summary, { total: 7, added: 80, deleted: 27, showTotals: false, more: 3 })
+  assert.deepEqual(files.summary, { total: 4, added: 80, deleted: 27, deletions: 1 })
   assert.deepEqual(files.rows[1], { path: 'src/pages/login/useValidation.ts', tag: { key: 'checkpoints.tag.delete' } })
   assert.deepEqual(note, { kind: 'note', tone: 'info', text: { key: 'checkpoints.note.scope', params: { repo: 'deepseek-harness', dir: 'packages/web' } } })
   assert.equal(view.footerNote, 'checkpoints.footer')
@@ -469,14 +471,25 @@ test('checkpointsDialogView：不在 git 里的目录——不能恢复的文件
     ],
   })
   const view = checkpointsDialogView(readyState(preview), CONTEXT)
-  assert.deepEqual(view.body[0].summary, { total: 3, added: 14, deleted: 25, showTotals: true, more: 0 })
+  assert.deepEqual(view.body[0].summary, { total: 3, added: 14, deleted: 25, deletions: 0 })
   assert.deepEqual(view.body[0].rows[2].tag, { key: 'checkpoints.tag.oversized', params: { mb: '2' } })
   assert.deepEqual(view.body[1], { kind: 'note', tone: 'warning', text: { key: 'checkpoints.note.nongit', params: undefined } })
 })
 
-test('checkpointsDialogView：工作区和这一轮开始前一样时写一句话，不画空表', () => {
+test('checkpointsDialogView：空清单只说明本次恢复的影响，不判断整个工作区', () => {
   const view = checkpointsDialogView(readyState(previewBody({ files: [], total: 0, truncated: false, cwdInside: true })), CONTEXT)
   assert.deepEqual(view.body[0], { kind: 'note', tone: 'info', text: { key: 'checkpoints.files.none' } })
+  const local = checkpointsDialogView(readyState(previewBody({
+    kind: 'files', files: [], total: 0, notes: ['nongit'], cwdInside: true,
+  }), false), CONTEXT)
+  assert.deepEqual(local.body.map(item => item.text.key), ['checkpoints.files.noneRecorded', 'checkpoints.note.nongit'])
+  assert.equal(local.buttons.at(-1).disabled, true)
+  for (const dict of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const text = local.body.map(item => checkpointsSay(translatorOf(dict), item.text)).join(' ')
+    assert.match(text, /已记录|recorded/iu)
+    assert.match(text, /命令行|command-line/iu)
+    assert.doesNotMatch(text + dict['checkpoints.files.none'], /一致|workspace files match/iu)
+  }
 })
 
 test('checkpointsDialogView：文件列表算失败——能重试的给「重试」，已失效的不给', () => {
@@ -1219,6 +1232,25 @@ test('中英文界面：恢复后的状态没记全、撤销进度没存上时�
   ])
 })
 
+test('编码和忽略规则影响恢复时，预览和结果均显示跳过原因', () => {
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const t = translatorOf(dictionary)
+    for (const [reason, expected] of [['unverified-bytes', /编码.*换行|encoding.*line endings/i],
+      ['sparse-before', /保存.*未读取|didn’t read.*checkpoint/i],
+      ['pending-write', /无法核实.*写入|verify.*wrote/i],
+      ['missing-turn', /此目录缺少.*轮次|directory.*missing.*turn/i],
+      ['name-unverified', /无法核实.*文件名|verify.*filename/i],
+      ['predates-checkpoint', /保存检查点前|before the checkpoint/i],
+      ['ignore-unverified', /无法核实.*忽略规则|verify.*ignore rules/i],
+      ['ignored-before', /保存.*忽略|ignored.*checkpoint/i]]) {
+      for (const action of ['skip', undefined]) {
+        const row = fileRowView({ path: 'file', reason, action })
+        assert.match(checkpointsSay(t, row.tag), expected)
+      }
+    }
+  }
+})
+
 test('已被 Git 忽略的文件，恢复标明不覆盖，撤销时说明如何重试', () => {
   const row = { path: 'cfg.local', action: 'skip', reason: 'ignored-now' }
   for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
@@ -1659,10 +1691,25 @@ test('轮中切回原目录或分叉目录不符时，旧选择和迟到的组�
   }
 })
 
+test('预览显示全部操作和删除总数，清单截断或与操作不符时不能确认', async () => {
+  const files = Array.from({ length: 101 }, (_, i) => ({ path: 'out/' + i, action: i === 0 ? 'restore' : 'delete' }))
+  const manifest = files.map(({ path, action }) => ({ path, after: { kind: action === 'delete' ? 'absent' : 'file' } }))
+  const body = previewBody({ files, manifest, total: files.length, truncated: false })
+  const read = patch => createCheckpointsApi(fakeFetch({ preview: { body: { ...body, ...patch } } }).fetchImpl).preview('s1', 1)
+  const view = checkpointsDialogView(readyState(await read({})), CONTEXT)
+  assert.equal(view.body[0].summary.deletions, 100)
+  assert.equal(view.body[0].rows[0].tag.key, 'checkpoints.tag.restore')
+  assert.equal(view.body[0].rows[100].tag.key, 'checkpoints.tag.delete')
+  for (const patch of [{ files: files.slice(0, 50), truncated: true }, { total: 102 }, { manifest: manifest.slice(1) },
+    { files: files.map(file => ({ ...file, action: 'restore' })) }]) {
+    assert.equal((await read(patch)).ok, false)
+  }
+})
+
 test('确认请求携带未截断的逐项计划，组合请求被宿主拒绝后只允许重新预览', async () => {
-  const manifest = Array.from({ length: 51 }, (_, i) => ({ path: 'a/' + i, current: { mode: 0o644, hash: String(i) }, target: null }))
+  const manifest = Array.from({ length: 51 }, (_, i) => ({ path: 'a/' + i, before: { mode: 0o644, sha1: String(i) }, after: { kind: 'absent' } }))
   const { fetchImpl, calls } = fakeFetch({
-    preview: { body: previewBody({ cwd: '/a', forkCwd: '/a', separateFork: false, manifest, total: manifest.length }) },
+    preview: { body: previewBody({ cwd: '/a', forkCwd: '/a', separateFork: false, manifest, files: manifest.map(({ path }) => ({ path, action: 'delete' })), total: manifest.length }) },
     restore: { status: 409, body: { ok: false, reason: 'fork-directory' } },
   })
   const api = createCheckpointsApi(fetchImpl)
@@ -1861,4 +1908,68 @@ test('内容过滤器阻止恢复时保留分叉和已有撤销入口', () => {
       assert.match(checkpointsSay(translatorOf(dictionary), view.body[0].text), /过滤器|filter/i)
     }
   }
+})
+
+test('恢复并分叉后，仍显示缺少原件的文件名、跳过原因和撤销限制', async () => {
+  for (const dictionary of [CHECKPOINTS_ZH, CHECKPOINTS_EN]) {
+    const { deps, calls } = forkDeps()
+    deps.t = translatorOf(dictionary)
+    const skipped = [{ path: 'notes/draft.md', reason: 'missing-original' }, { path: 'other', reason: 'oversized' },
+      { path: 'pending.md', reason: 'pending-write' }, { path: 'gap.md', reason: 'missing-turn' }]
+    await checkpointsForkSession(deps, {
+      sessionId: 's1', atSeq: 29, turn: 3, restored: { restored: 1, skipped, afterIncomplete: true },
+    })
+    const text = calls.notices[0][2]
+    assert.match(text, /notes\/draft\.md/u)
+    assert.match(text, /pending\.md/u)
+    assert.match(text, /gap\.md/u)
+    assert.match(text, /此目录缺少.*轮次|directory.*missing.*turn/i)
+    assert.match(text, /备份|backed up|backup/iu)
+    assert.match(text, /撤销|undone/iu)
+    assert.doesNotMatch(text, /other/u)
+  }
+})
+
+test('翻页查看第 51 项的完整路径和操作，前后页的删除总数一致', async t => {
+  const { loadClient, textOf } = await import('./react-harness.mjs')
+  const { get, react } = loadClient(new URL('../lib/client.js', import.meta.url))
+  t.after(() => react.unmount())
+  const files = Array.from({ length: 51 }, (_, i) => ({ path: 'docs/draft-' + i, action: 'delete' }))
+  const block = checkpointsDialogView(readyState(previewBody({ files, total: files.length }))).body[0]
+  react.mount(react.React.createElement(get('CheckpointsBlock'), { block, t: translatorOf(CHECKPOINTS_ZH) }))
+  const rows = () => react.all(node => node.type === 'li')
+  const total = () => textOf(react.one(node => node.props.className === 'dwb-cp-delete-total'))
+  const flip = async label => {
+    react.fire(react.one(node => node.type === 'ui.Button' && textOf(node) === label), 'onClick')
+    await react.settle()
+  }
+  assert.equal(rows().length, 50)
+  assert.match(total(), /51/)
+  await flip('下一页')
+  assert.deepEqual(rows().map(textOf), ['docs/draft-50删除'])
+  assert.match(total(), /51/)
+  await flip('上一页')
+  assert.equal(rows().length, 50)
+})
+
+test('检查点设置读取失败时显示原因，重试读取后才允许编辑', async t => {
+  const { get, react } = (await import('./react-harness.mjs')).loadClient(new URL('../lib/client.js', import.meta.url))
+  t.after(() => react.unmount())
+  const app = { ctx: { remote: {} }, t: translatorOf({ ...get('SHARED_ZH'), ...CHECKPOINTS_ZH }) }
+  let error = 'config-malformed'
+  const api = createCheckpointsApi(fakeFetch({ config: () => error
+    ? { status: 503, body: { ok: false, reason: error } }
+    : { body: { ok: true, config: { keepDays: 90, maxStoreMB: 2048, waitSeconds: 5, maxFileMB: 2, skipPresets: [] } } }
+  }).fetchImpl)
+  react.mount(react.React.createElement(get('CheckpointsConfigPage'), { app, api }))
+  await react.settle()
+  const field = node => node.props.id === 'dwb-cp-keepDays'
+  for (const [reason, next] of [[/设置无效/u, 'config-unreadable'], [/无法读取/u, undefined]]) {
+    assert.equal(react.all(field).length, 0)
+    assert.match(react.one(node => node.props.role === 'alert').children[0], reason)
+    error = next
+    react.fire(react.one(node => node.type === 'ui.Button' && node.children[0] === '重试'), 'onClick')
+    await react.settle()
+  }
+  assert.equal(react.one(field).props.text, '90')
 })

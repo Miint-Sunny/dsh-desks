@@ -194,12 +194,23 @@ test('optional exported MCP registers all four servers in both modes and none in
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const mcpConfigFile = join(dir, 'export.json')
     const names = ['example-a', 'example-b', 'example-c', 'example-d']
-    writeFileSync(mcpConfigFile, JSON.stringify({ version: 1, target: 'dsh-desktop', servers: names.map(serverName => ({
+    const servers = names.map(serverName => ({
       id: 'fixture-mcp-' + serverName, name: '@deepseek-ai/dsh-mcp-client', config: { serverName, transport: 'stdio',
-        command: process.execPath, args: [fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url))], failOnStartupError: true },
-    })) }))
-    const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile } }] })
+        command: process.execPath, args: [fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url))],
+        env: { EXAMPLE: 'fixture-private-env' }, failOnStartupError: true },
+    }))
+    servers.push({ name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: {
+      serverName: 'off', transport: 'streamable-http', url: 'https://fixture-private@192.0.2.1/mcp?fixture-private',
+      headers: { Example: 'fixture-private-header' },
+    } })
+    writeFileSync(mcpConfigFile, JSON.stringify({ version: 1, target: 'dsh-desktop', servers }))
+    const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile } }],
+      inspect: `return Object.fromEntries(await Promise.all(${JSON.stringify(modeIds)}.map(async id =>
+        [id, (await registry.readDocument(id)).content])))` })
     for (const id of modeIds) {
+      assert.doesNotMatch(result.extra[id], /fixture-private|mcp-preset-server\.mjs/)
+      assert.match(result.extra[id], /https:\/\/192\.0\.2\.1['"\s]/)
+      assert.match(result.extra[id], /\*\*\*/)
       const preset = result.roster.find(row => row.id === id)
       assert(preset, result.log)
       assert.equal(preset.broken, undefined, result.log)
@@ -215,7 +226,7 @@ test('注册未返回就卸载只注销一次', async () => {
     const official = () => ({}), officialPresetPair = () => ({ plugins: [], orders: {} })
     const readPresetConfiguration = () => ({ mcpRows: [] }), probeLspStatus = async () => ({})
     const watchPresetLocale = () => {}, declaredPresetIds = () => new Set(), randomUUID = () => 't'
-    const presetMcpStates = () => new Map(), forgetPresetMcp = () => {}
+    const registerPresetMcp = () => new Map(), forgetPresetMcp = () => {}
     ${body}
   `)
   const started = Promise.withResolvers(), registration = Promise.withResolvers()

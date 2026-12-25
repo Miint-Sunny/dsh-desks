@@ -533,9 +533,10 @@ test('放行规则即使有完全匹配的规则，也不能代答工作台保�
     workingDirectory: { get: () => docs },
     sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
     shell: new LocalBashExecutor(),
-    subprocess: { resolveExecutable: async (cmd) => (cmd === 'bash' ? '/bin/bash' : '/bin/rm') },
+    subprocess: { resolveExecutable: async (cmd) => (cmd === 'bash' ? '/bin/bash' : '/bin/mv') },
   }
-  const args = { description: 'remove', command: `/bin/rm -rf ${dshWork}` }
+  // 永久规则不再放行删除命令，所以用移动工作区文件夹作对照：规则能放行它，工作区保护也会拦它。
+  const args = { description: 'move', command: `/bin/mv ${dshWork} ${dshWork}-moved` }
   const candidate = await createExecutableInspector(config).inspect(hostCtx, { agent }, args, new AbortController().signal)
   const saved = await store.create(0, candidate, [], () => true)
 

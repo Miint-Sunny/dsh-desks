@@ -1,9 +1,10 @@
 /** 人工规则与可信审计：原子修订、提交前检查、受限追加，无模型写入接口。 */
-import { open, mkdir, writeFile, rename, unlink, link } from 'node:fs/promises'
+import { open, mkdir, writeFile, rename, unlink, link, lstat } from 'node:fs/promises'
 import { constants } from 'node:fs'
-import { dirname, join, isAbsolute } from 'node:path'
+import { basename, dirname, join, isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { GIT_STATUS_OPTIONS, rulesFail, approvalPattern, choosePattern, simpleArgv } from './approval-rules-state.js'
+import { withLock } from './file-lock.js'
+import { GIT_STATUS_OPTIONS, rulesFail, approvalPattern, choosePattern, simpleArgv, sameRuleTarget } from './approval-rules-state.js'
 // 两种许可分别持锁、排队、缓存；调用方只提供集合字段和条目校验。
 export function createApprovalStateFile(file, config, collection, validate) {
   const latest = Symbol()
@@ -208,6 +209,7 @@ export function createApprovalStateFile(file, config, collection, validate) {
 
 export function createApprovalRuleStore(file, config) {
   let auditQueue = Promise.resolve()
+  const auditFile = join(dirname(file), 'approval-rules-audit.jsonl')
   const { read, transaction, dispose } = createApprovalStateFile(file, config, 'rules', validate)
   function validate(value) {
     if (value.rules.length > config.maxRules) rulesFail('invalid-state')
@@ -224,6 +226,8 @@ export function createApprovalRuleStore(file, config) {
         !isAbsolute(r.projectPath ?? '') ||
         !isAbsolute(r.cwd ?? '') ||
         !isAbsolute(r.executable ?? '') ||
+        (r.invocation !== undefined &&
+          (typeof r.invocation !== 'string' || !r.invocation || /[\s/\0]/.test(r.invocation))) ||
         typeof r.identity !== 'string' ||
         !r.identity ||
         !['read-only', 'workspace-write', 'danger-full-access'].includes(r.sandboxMode) ||
@@ -249,25 +253,45 @@ export function createApprovalRuleStore(file, config) {
         rulesFail('invalid-state')
     }
   }
+  async function auditInfo(path) {
+    try {
+      const info = await lstat(path)
+      if (!info.isFile() || info.nlink !== 1) rulesFail('audit-unavailable')
+      return info
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+  async function appendAudit(text, bytes) {
+    const current = await auditInfo(auditFile)
+    const rotate = current && current.size + bytes > config.maxAuditBytes
+    if (rotate) {
+      const archive = auditFile + '.1'
+      await auditInfo(archive)
+      await rename(auditFile, archive)
+    }
+    const create = !current || rotate
+    const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    const h = await open(auditFile, create ? flags | constants.O_CREAT | constants.O_EXCL : flags, 0o600)
+    try {
+      const info = await h.stat()
+      if (!info.isFile() || info.nlink !== 1 || info.size + bytes > config.maxAuditBytes ||
+          (!create && (info.dev !== current.dev || info.ino !== current.ino)))
+        rulesFail('audit-unavailable')
+      await h.writeFile(text)
+      await h.sync()
+    } finally {
+      await h.close()
+    }
+  }
   function audit(record) {
     const task = auditQueue.then(async () => {
-      await mkdir(dirname(file), { recursive: true, mode: 0o700 })
       const text = JSON.stringify({ version: 1, time: Date.now(), ...record }) + '\n'
-      if (Buffer.byteLength(text) > config.maxStateBytes) rulesFail('audit-unavailable')
-      const h = await open(
-        join(dirname(file), 'approval-rules-audit.jsonl'),
-        constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
-        0o600,
-      )
-      try {
-        const stat = await h.stat()
-        if (!stat.isFile() || stat.size + Buffer.byteLength(text) > config.maxAuditBytes)
-          rulesFail('audit-unavailable')
-        await h.writeFile(text)
-        await h.sync()
-      } finally {
-        await h.close()
-      }
+      const bytes = Buffer.byteLength(text)
+      if (bytes > config.maxStateBytes || bytes > config.maxAuditBytes) rulesFail('audit-unavailable')
+      await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+      // 进程内排队，跨进程将检查大小、轮换和追加放在同一把锁内。
+      await withLock(auditFile + '.lock', () => appendAudit(text, bytes), { waitMs: 3000 })
     })
     auditQueue = task.catch(() => {})
     return task
@@ -281,11 +305,7 @@ export function createApprovalRuleStore(file, config) {
         (rules) => {
           const pattern = choosePattern(approvalPattern(candidate.argv), options),
             same = rules.find(
-              (r) =>
-                r.projectKey === candidate.project.key &&
-                r.cwd === candidate.cwd &&
-                r.identity === candidate.identity &&
-                JSON.stringify(r.pattern) === JSON.stringify(pattern),
+              r => sameRuleTarget(r, candidate) && JSON.stringify(r.pattern) === JSON.stringify(pattern),
             )
           if (!same && rules.length >= config.maxRules) rulesFail('state-limit')
           if (pattern.fixed.length + pattern.optional.length > config.maxArgs) rulesFail('state-limit')
@@ -295,6 +315,7 @@ export function createApprovalRuleStore(file, config) {
             projectPath: candidate.project.path,
             cwd: candidate.cwd,
             executable: candidate.executable,
+            invocation: basename(candidate.argv[0]),
             identity: candidate.identity,
             sandboxMode: candidate.sandboxMode,
             pattern,

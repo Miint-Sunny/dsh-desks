@@ -891,6 +891,7 @@ for (const custom of [false, true]) test('W263-30 再补 后台重读失败不�
     t, schema, memory: {}, ctx: { locale: { getSnapshot: () => ({ active: 'zh', revision: 1 }), subscribe: () => () => {} } },
     ops: {
       async discoverModels() { return { kind: 'refused', message: 'offline' } },
+      async describeCredentials(refs) { return { ok: true, value: Object.fromEntries(refs.map(ref => [ref, { configured: false }])) } },
       async writeSettings() { calls.push('write'); return { kind: 'written', view: { revision: 4 } } },
       async storeCredential() { calls.push('store'); return 'locked' },
     },

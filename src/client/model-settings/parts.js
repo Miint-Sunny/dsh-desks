@@ -18,6 +18,26 @@ function useLocaleRevision(app) {
   useSyncExternalStore(useCallback(listener => locale.subscribe(listener), [locale]), () => locale.getSnapshot().revision)
 }
 
+function useCredentialDraft(snapshot, ref, empty) {
+  const [edit, setEdit] = useState(undefined)
+  const update = draft => setEdit(previous => draft === empty ? undefined : {
+    draft, version: previous?.version ?? credentialVersionOf(snapshot, ref),
+  })
+  return [edit?.draft ?? empty, update, edit?.version]
+}
+
+function ModelReadFailure({ app, snapshot, catalog = true, providers = true }) {
+  const messages = snapshot.status === 'error' ? [snapshot.settingsError ? app.t('loadFailedSettings') : app.t('loadFailed', { message: snapshot.error ?? '' })] : [
+    providers && snapshot.providerReadError && app.t('providerReadFailed'),
+    snapshot.credentialError && app.t('loadFailedCredentials'),
+    catalog && snapshot.catalogError && app.t('loadFailedCatalog'),
+  ].filter(Boolean)
+  if (!messages.length) return null
+  return h('div', { className: 'dms-row' },
+    messages.map(text => h('p', { key: text, className: 'dms-note dms-err', role: 'alert' }, text)),
+    h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void app.store.load() } }, app.t('retry')))
+}
+
 /** 列表行右侧的箭头，用 DSH 自己的图标。 */
 function Chevron() {
   return h(ui.IconChevronRightOutlineRegular, { size: 16, className: 'dms-chev' })
@@ -85,7 +105,7 @@ function reasonText(app, check, meta, short) {
 function statusOf(app, snapshot, row) {
   const check = snapshot.checks.get(row.entry.provider)
   const facts = catalogFactsOf(row.entry.provider, snapshot.catalog)
-  const status = rowStatus(row, { check, catalogFailure: facts.failure })
+  const status = rowStatus(row, { check, catalogFailure: facts.failure, credentialError: snapshot.credentialError })
   const text = status.key === 'statusCheckFailed'
     ? app.t('statusCheckFailed', { reason: reasonText(app, check, metaOf(app, row), true) })
     : app.t(status.key, status.vars)

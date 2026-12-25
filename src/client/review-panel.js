@@ -75,7 +75,7 @@ async function rpPost(token, body) {
  * 调改动审阅的回退或撤销路由（照 lib/review/routes.js 的坐标）。
  * @param {string} path 路由（api/dsh-workbench.review.revert 或 .undo）。
  * @param {{sessionId: string, seq: number, fileIndex: number, hunkIndex: number | null}} coordinate 回退的坐标。
- * @returns {Promise<object>} 成功时 `{ ok: true, cleanupFailed?, recoveryPath? }`；失败时 `{ ok: false, code, params? }`，连不上是 network。
+ * @returns {Promise<object>} 成功时 `{ ok: true, cleanupFailed?, recoveryPath?, checkRestoredFile? }`；失败时 `{ ok: false, code, params? }`，连不上是 network。
  */
 async function rpTurnPost(path, coordinate) {
   try {
@@ -259,9 +259,25 @@ function rpReadBatch() {
 }
 
 function rpSelectedRepo(repos, choice) {
-  return repos.find(item => item.id === choice || (choice?.root !== undefined && item.root === choice.root))
-    ?? repos.find(item => item.kind === 'git') ?? repos[0]
+  if (!choice) return repos.find(item => item.kind === 'git') ?? repos[0]
+  return repos.find(item => item.id === choice.id)
+    ?? { id: choice.id, name: choice.name, root: choice.root, kind: 'unavailable', error: 'bad-path' }
 }
+
+/** 只有 404 表示记录不存在。连接中断、其他错误和不完整的响应都可以刷新重读。 */
+async function rpTurnRead(path, signal, valid) {
+  const result = await fetchJson(path, signal).catch(() => undefined)
+  if (result?.status === 404) return 'missing'
+  return result?.ok && valid(result.body) ? result.body : 'error'
+}
+
+const rpTurnSummaryValid = body => Array.isArray(body?.files)
+  && body.files.every(file => typeof file?.path === 'string' && typeof file.display === 'string')
+
+const rpTurnDiffValid = body => body?.kind === 'binary' || body?.kind === 'oversized'
+  || (body?.kind === 'text' && typeof body.before === 'boolean' && typeof body.after === 'boolean'
+    && Array.isArray(body.hunks) && body.hunks.every(hunk => Number.isSafeInteger(hunk?.oldStart)
+      && Number.isSafeInteger(hunk.newStart) && Array.isArray(hunk.lines) && hunk.lines.every(line => typeof line === 'string')))
 
 /** 管理当前查看的仓库、范围、差异和操作状态。 */
 function ReviewPanel(props) {
@@ -328,7 +344,7 @@ function ReviewPanel(props) {
   }
 
   const repos = host.phase === 'ready' ? host.repos : []
-  const repo = rpSelectedRepo(repos, repoChoice)
+  const repo = host.phase === 'ready' ? rpSelectedRepo(repos, repoChoice) : undefined
   const git = repo?.kind === 'git'
   const running = sessionRunning || host.running === true
   const branches = loadedBranches?.repo === repo?.id ? loadedBranches : undefined
@@ -375,11 +391,10 @@ function ReviewPanel(props) {
   const readSummary = useCallback(async (seq, signal) => {
     if (turnFiles.get(seq) === null) return 'missing'
     const params = new URLSearchParams({ sessionId, seq: String(seq) })
-    const result = await fetchJson(`api/changes.summary?${params}`, signal).catch(() => undefined)
-    if (signal.aborted) return 'missing'
-    const summary = result?.ok && Array.isArray(result.body?.files) ? result.body : undefined
-    turnFiles.set(seq, summary ? { count: summary.files.length, total: summary.total } : result?.status === 404 ? null : 'error')
-    return summary ?? 'missing'
+    const summary = await rpTurnRead(`api/changes.summary?${params}`, signal, rpTurnSummaryValid)
+    if (signal.aborted) return
+    turnFiles.set(seq, summary === 'missing' ? null : summary === 'error' ? 'error' : { count: summary.files.length, total: summary.total })
+    return summary
   }, [sessionId, turnFiles])
 
   const loadTurn = useCallback(async ({ seq }, signal) => {
@@ -393,7 +408,7 @@ function ReviewPanel(props) {
     const reverts = state?.ok && state.body?.ok && Array.isArray(state.body.reverts) ? state.body.reverts : undefined
     setTurnData(current => ({
       seq, summary,
-      diffs: current?.seq === seq ? new Map([...current.diffs].filter(([, value]) => value !== 'missing')) : new Map(),
+      diffs: current?.seq === seq ? new Map([...current.diffs].filter(([, value]) => typeof value === 'object')) : new Map(),
       reverts: reverts ?? [], revertsLoaded: reverts !== undefined,
       errors: current?.seq === seq ? current.errors : new Map(),
     }))
@@ -409,14 +424,20 @@ function ReviewPanel(props) {
     const turn = nextScope.kind === 'turn' ? loadTurn(nextScope, signal) : undefined
     const status = await rpGet({ sessionId }, signal)
     if (signal.aborted) return
+    const target = status.ok ? rpSelectedRepo(status.repos, nextRepo) : undefined
     if (status.ok) {
       tokenRef.current = status.token
-      setHost({ phase: 'ready', repos: status.repos, running: status.running })
+      // 首次显示的仓库也是用户正在审阅的仓库。后续刷新不能把操作转到另一份同名文件上。
+      if (!turn && !nextRepo && target?.kind === 'git') {
+        activeView.current = { scope: nextScope, repoChoice: target }
+        setView(activeView.current)
+      }
+      const repos = target && !status.repos.includes(target) ? [target, ...status.repos] : status.repos
+      setHost({ phase: 'ready', repos, running: status.running })
     } else {
       setHost({ phase: 'error', code: status.code })
     }
     if (turn) return turn
-    const target = rpSelectedRepo(status.ok ? status.repos : [], nextRepo)
     if (target?.kind !== 'git') {
       setDiff({ phase: 'idle' })
       return
@@ -505,10 +526,11 @@ function ReviewPanel(props) {
   }
 
   function changeRepo(id) {
-    if (repo?.id === id) return
+    const choice = repos.find(item => item.id === id)
+    if (!choice || repo?.id === id) return
     changeScope(scope.kind === 'branch'
       ? { kind: 'branch', base: null, includeUncommitted: scope.includeUncommitted === true }
-      : scope, id)
+      : scope, choice)
   }
 
   /** 写操作的公共部分：清掉旧通知，发请求，失败时写原因（钩子失败带输出），成功或失败之后都重读。 */
@@ -592,9 +614,8 @@ function ReviewPanel(props) {
       if (seq === undefined || activeView.current.scope.seq !== seq) return
       reads.current?.enqueue('diff:' + seq + ':' + index, async signal => {
         const params = new URLSearchParams({ sessionId, seq: String(seq), index: String(index) })
-        const response = await fetchJson(`api/changes.diff?${params}`, signal).catch(() => undefined)
+        const value = await rpTurnRead(`api/changes.diff?${params}`, signal, rpTurnDiffValid)
         if (signal.aborted) return
-        const value = response?.ok && response.body ? response.body : 'missing'
         setTurnData(current => current?.seq === seq ? { ...current, diffs: new Map(current.diffs).set(index, value) } : current)
       })
     },
@@ -619,6 +640,7 @@ function ReviewPanel(props) {
         await refresh()
         if (result.recoveryPath) setNotice({ tone: 'warning', text: t('rp.retainedOriginal', { path: result.recoveryPath }) })
         else if (result.cleanupFailed) setNotice({ tone: 'warning', text: t(path.endsWith('.undo') ? 'rp.undoCleanupFailed' : 'rp.revertCleanupFailed') })
+        else if (result.checkRestoredFile) setNotice({ tone: 'warning', text: t('rp.checkRestoredFile') })
       }
     },
   }
@@ -627,7 +649,7 @@ function ReviewPanel(props) {
     ? (turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? { files: turnData.summary.total ?? turnData.summary.files.length, added: turnData.summary.added ?? 0, deleted: turnData.summary.deleted ?? 0 } : undefined)
     : diff.phase === 'ready' && git ? diff.totals : undefined
   return h('div', { className: 'dwb-rp', 'data-testid': 'dwb-review-panel', onKeyDown: leaveMenu },
-    h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, diff, turnData }),
+    h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, diff, turnData, turnFiles }),
     host.phase === 'error' ? h(RpHostError, { t, code: host.code, retry: () => controller.refresh() }) : null,
     running ? h('div', { className: 'dwb-rp-banner', role: 'status' }, h(ui.IconWarningOutlineRegular, { size: 16 }), h('span', null, t('review.running'))) : null,
     git && (repo.conflicts ?? 0) > 0 && scope.kind !== 'turn' && scope.kind !== 'branch'
@@ -637,9 +659,18 @@ function ReviewPanel(props) {
     dialog && (dialog.kind === 'commit' || repo !== undefined) ? h(RpDialog, { controller, dialog, diff }) : null)
 }
 
-/** 审阅面板主体区域：根据范围渲染轮次视图、非 Git 提示或 Git 差异视图。 */
+function rpRepoFailure(t, repo) {
+  if (repo.error === 'bad-path') return t('rp.repo.unverified')
+  if (repo.error === 'too-large') return t('rp.repo.tooLarge')
+  return t('rp.repo.failed')
+}
+
+/** 审阅面板主体区域：根据范围渲染轮次视图、仓库提示或 Git 差异视图。 */
 function RpPanelBody({ t, scope, repo, git, host, controller, turnData, diff, branches, commits, branchBase, inputActions, undos }) {
   if (scope.kind === 'turn') return h(RpTurnView, { key: `turn:${scope.seq}`, controller, turnData, inputActions })
+  if (repo?.kind === 'unavailable') return h('div', { className: 'dwb-rp-empty' },
+    h('span', { role: 'status' }, t('rp.repo.unavailable', { reason: rpRepoFailure(t, repo) })),
+    h(ui.Button, { variant: 'outline', size: 'sm', onClick: controller.refresh }, t('rp.retry')))
   if (repo !== undefined && !git) return h('div', { className: 'dwb-rp-info' }, t('rp.notGit'))
   if (host.phase === 'ready' && repo !== undefined) {
     return h(RpGitView, {
@@ -667,11 +698,12 @@ function RpNotice({ notice }) {
 }
 
 /** 工具栏：范围、仓库、文件数和行数、左右对比、自动换行、刷新（窄时后三个收进「更多视图选项」）。 */
-function RpToolbar({ controller, entries, repos, files, diff, turnData }) {
+function RpToolbar({ controller, entries, repos, files, diff, turnData, turnFiles }) {
   const { t, scope, repo, split, wrap, openMenu, setOpenMenu } = controller
   const scopeId = scope.kind === 'turn' ? `turn:${scope.seq}` : scope.kind
   const sub = entry => (entry.reason === 'not-git' ? t('rp.menu.notGit')
-    : entry.unavailable ? t('rp.menu.unavailable')
+    : entry.reason === 'unavailable' ? t('rp.menu.readFailed')
+    : entry.unavailable ? t(turnFiles.get(entry.scope.seq) === 'error' ? 'rp.menu.readFailed' : 'rp.menu.unavailable')
       : entry.id === 'branch' ? (entry.base ? t('rp.menu.compare', { base: entry.base }) : '')
         : entry.total > entry.count ? t('rp.filesTruncated', { n: entry.count, total: entry.total })
           : entry.count === undefined ? '' : t('rp.menu.files', { n: entry.count }))
@@ -715,7 +747,9 @@ function RpToolbar({ controller, entries, repos, files, diff, turnData }) {
       items: repos.map(item => ({
         id: item.id, disabled: scope.kind !== 'turn' && item.kind !== 'git',
         label: h('span', { className: 'dwb-rp-mi' }, h('span', { className: 'dwb-rp-mi-name' }, item.name),
-          h('span', { className: 'dwb-rp-mi-sub' }, item.kind !== 'git' ? t('rp.menu.notGit') : item.counts.uncommitted === 0 ? t('rp.repo.noChanges') : t('rp.menu.files', { n: item.counts.uncommitted }))),
+          h('span', { className: 'dwb-rp-mi-sub' }, item.kind === 'unavailable' ? rpRepoFailure(t, item)
+            : item.kind !== 'git' ? t('rp.menu.notGit')
+              : item.counts.uncommitted === 0 ? t('rp.repo.noChanges') : t('rp.menu.files', { n: item.counts.uncommitted }))),
       })),
       selectedId: repo?.id,
       onSelect: (id) => { close(); controller.changeRepo(id) },
@@ -1136,7 +1170,7 @@ function RpCommitsMenu({ controller, commits }) {
 /**
  * 一个文件：文件头（收起展开、路径、标签、行数、已审阅、这个范围的按钮、更多操作），再是每一处改动。
  * file 是统一后的样子：path、display、status、binary、tooLarge、added、deleted、oldPath，hunks 里每一处带 rows；
- * 轮次的文件还带 index，hunks 没读到时是 'loading'，读不到是 'missing'。turn 是轮次给的回退、撤销和状态条。
+ * 轮次文件的 hunks 在读取中、记录缺失或读取失败时分别为 'loading'、'missing'、'error'。
  */
 function RpFile({ controller, comment, file, collapsed, toggle, reviewed, setReviewed, absolute, turn }) {
   const { t, scope, running, busy, sessionId, panelId } = controller
@@ -1189,6 +1223,8 @@ function RpFile({ controller, comment, file, collapsed, toggle, reviewed, setRev
         ref: menuButton, type: 'button', className: 'dwb-rp-ib', 'aria-label': t('rp.moreActions', { name: file.display }), 'aria-haspopup': 'menu',
         onClick: event => openMenu(event),
       }, h(ui.IconEllipsisOutlineRegular, { size: 16 }))),
+    file.contentFilter && !file.readOnlyReason && !file.unavailable && file.status !== 'conflict'
+      ? h('p', { className: 'dwb-rp-note' }, t('rp.err.wholeFileOnly')) : null,
     file.readOnlyReason === 'path-conflict' ? h('p', { className: 'dwb-rp-note' }, t('rp.pathConflict')) : null,
     file.readOnlyReason === 'parent-file' ? h('p', { className: 'dwb-rp-note' }, t('rp.parentFile')) : null,
     file.readOnlyReason === 'hidden-copy' ? h('p', { className: 'dwb-rp-note' }, t('rp.hiddenCopy')) : null,
@@ -1198,11 +1234,11 @@ function RpFile({ controller, comment, file, collapsed, toggle, reviewed, setRev
     collapsed ? null : h(Fragment, null,
       file.unavailable ? h('p', { className: 'dwb-rp-note' }, t('rp.err.badPath'))
         : file.binary || file.tooLarge ? h('div', { className: 'dwb-rp-body1' }, wholeHint === undefined ? t(file.binary ? 'rp.binaryBody' : 'rp.tooLargeBody') : `${t(file.binary ? 'rp.binaryBody' : 'rp.tooLargeBody')}${t(wholeHint)}`)
-        : file.hunks === 'loading' ? h('p', { className: 'dwb-rp-note' }, t('rp.loading'))
-          : file.hunks === 'missing' ? h('p', { className: 'dwb-rp-note' }, t('review.missingTitle'))
-            : hunks.map((hunk, at) => h(RpHunk, {
-              key: hunk.id, controller, comment, file, hunk, hunkIndex: at, absolute, turn,
-            }))))
+        : typeof file.hunks === 'string' ? h('p', { className: 'dwb-rp-note', role: 'status' },
+          t(file.hunks === 'loading' ? 'rp.loading' : file.hunks === 'missing' ? 'review.missingTitle' : 'review.diffFailed'))
+          : hunks.map((hunk, at) => h(RpHunk, {
+            key: hunk.id, controller, comment, file, hunk, hunkIndex: at, absolute, turn,
+          }))))
 }
 
 /** 一处改动：行区间和这一处的操作，再是代码；评论和写评论的框插在对应的行下面。 */
@@ -1404,9 +1440,8 @@ function RpTurnView({ controller, turnData, inputActions }) {
       noTextChange: raw?.kind === 'text' && raw.before === raw.after && raw.hunks.length === 0,
       status: raw?.before === false ? 'added' : raw?.after === false ? 'deleted' : 'modified',
       binary: file.binary === true || raw?.kind === 'binary', tooLarge: file.oversized === true || raw?.kind === 'oversized', added: file.added, deleted: file.deleted,
-      hunks: raw === undefined || raw === 'loading' ? 'loading'
-        : raw === 'missing' || (raw.kind !== 'text' && raw.kind !== 'binary' && raw.kind !== 'oversized') ? 'missing'
-          : raw.kind === 'text' ? raw.hunks.map((hunk, at) => ({ ...hunk, id: `t${at}`, rows: hunkRows(hunk) })) : [],
+      hunks: typeof raw !== 'object' ? raw ?? 'loading'
+        : raw.kind === 'text' ? raw.hunks.map((hunk, at) => ({ ...hunk, id: `t${at}`, rows: hunkRows(hunk) })) : [],
     }
   })
   const isCollapsed = index => (seen.has(index) ? !collapsed.has(`open:${index}`) : collapsed.has(index))
@@ -1449,6 +1484,8 @@ function RpTurnView({ controller, turnData, inputActions }) {
   })
   useEffect(() => { controller.touchReviewed() }, [seen])
   if (summary === 'loading') return h('p', { className: 'dwb-rp-note' }, t('review.loading'))
+  if (summary === 'error') return h('div', { className: 'dwb-rp-empty', role: 'alert' },
+    h('b', null, t('review.summaryFailed')), h('span', null, t('review.refreshHint')))
   if (summary === 'missing') return h('div', { className: 'dwb-rp-empty' }, h('b', null, t('review.missingTitle')), h('span', null, t('review.missingBody')))
   return h(Fragment, null,
     summary.total > files.length ? h('div', { className: 'dwb-rp-info', role: 'status' },

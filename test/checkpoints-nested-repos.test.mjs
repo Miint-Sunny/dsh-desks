@@ -10,14 +10,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  createGitRunner, ignoredByTree, locateWorkspace, resolveGitExecutable, snapshotTree, treeComplete,
+  createGitRunner, ignoredByTree, indexFlags, locateWorkspace, resolveGitExecutable, snapshotTree, treeComplete,
 } from '../lib/checkpoints-git.js'
 import { writeCheckpointsConfig } from '../lib/checkpoints-state.js'
-import { createLocalCheckpointsService, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
+import { createLocalCheckpointsService, createLocalSubprocess, restoreTree, runGit } from './checkpoints-spawn.mjs'
 
 const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid']
 
@@ -69,6 +69,96 @@ test('treeComplete：树里有 gitlink（嵌套仓库）时，对象都在就答
   }
 })
 
+test('快照和预览保留索引中的 gitlink，不读取子仓库的工作区改动', async t => {
+  const s = await scene()
+  t.after(() => rm(s.work, { recursive: true, force: true }))
+  await addNestedRepo(s.repo)
+  const child = join(s.repo, 'vendor-lib')
+  const git = async (cwd, ...args) => {
+    const result = await runGit(cwd, [...identity, ...args])
+    assert.equal(result.exitCode, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  await git(s.repo, 'add', 'vendor-lib')
+  const recorded = await git(child, 'rev-parse', 'HEAD')
+  await git(child, 'commit', '--allow-empty', '-m', 'next')
+  const marker = join(s.work, 'filtered')
+  await git(child, 'config', 'filter.record.clean', `touch "${marker}" && cat`)
+  await writeFile(join(child, '.gitattributes'), '*.js filter=record\n')
+  await writeFile(join(child, 'lib.js'), 'modified\n')
+  await writeFile(join(s.repo, 'parent'), 'parent\n')
+  const workspace = await s.openWorkspace()
+  for (const preview of [false, true]) {
+    const tree = await snapshotTree(s.runner, workspace, undefined, preview)
+    const listing = await s.runner.run(['ls-tree', tree], { cwd: s.repo, env: workspace.env })
+    assert.equal(existsSync(marker), false)
+    assert.ok(listing.stdout.includes(`160000 commit ${recorded}\tvendor-lib\n`))
+    assert.match(listing.stdout, /\tparent\n/)
+  }
+})
+
+for (const indexed of [false, true]) test(`子仓库尚无提交时，父仓库可恢复且保留子目录内容（已有索引：${indexed}）`, async t => {
+  const s = await scene()
+  t.after(() => rm(s.work, { recursive: true, force: true }))
+  const file = join(s.repo, 'main')
+  await writeFile(file, 'base')
+  if (indexed) assert.equal((await runGit(s.repo, ['add', 'main'])).exitCode, 0)
+  const child = join(s.repo, 'child [1]')
+  assert.equal((await runGit(s.repo, ['init', child])).exitCode, 0)
+  if (indexed) {
+    // 父仓库可隐藏子模块的差异，恢复仍需识别保存时的边界。
+    await writeFile(join(s.repo, '.gitmodules'), '[submodule "child"]\n\tpath = child [1]\n\tignore = all\n')
+    assert.equal((await runGit(s.repo, ['config', 'submodule.child.ignore', 'all'])).exitCode, 0)
+  }
+  const draft = join(child, 'draft')
+  await writeFile(draft, 'draft')
+  const workspace = await s.openWorkspace()
+  const tree = await snapshotTree(s.runner, workspace)
+  assert.equal(await treeComplete(s.runner, workspace, tree), true)
+  await writeFile(file, 'later')
+  await writeFile(draft, 'updated')
+  await restoreTree(s.runner, workspace, tree)
+  assert.equal(await readFile(file, 'utf8'), 'base')
+  assert.equal(await readFile(draft, 'utf8'), 'updated')
+  // 打开旧检查点时，原来的子目录即使已变成普通目录，也不能把其中的文件当作新增项删除。
+  await rename(join(child, '.git'), join(s.work, 'child-meta'))
+  const reopened = await s.openWorkspace()
+  const result = await restoreTree(s.runner, reopened, tree)
+  assert.ok(result.skipped.some(entry => entry.path === 'child [1]/draft'))
+  assert.equal(await readFile(draft, 'utf8'), 'updated')
+  assert.equal(existsSync(join(s.repo, '.git', 'index')), indexed)
+})
+
+test('子仓库尚无提交时，父仓库其他文件读取失败仍拒绝快照', async t => {
+  const s = await scene()
+  t.after(() => rm(s.work, { recursive: true, force: true }))
+  assert.equal((await runGit(s.repo, ['init', 'child'])).exitCode, 0)
+  const workspace = await s.openWorkspace()
+  const runner = { async run(args, options) {
+    const result = await s.runner.run(args, options)
+    if (args[0] === 'add' && result.exitCode === 0) result.stderr += 'warning: unable to read main\n'
+    return result
+  } }
+  await assert.rejects(snapshotTree(runner, workspace), { errorCode: 'snapshot-incomplete' })
+})
+
+test('索引模式和对象号不占用路径清单的额度，路径清单不完整时仍拒绝快照', async t => {
+  const s = await scene(512)
+  t.after(() => rm(s.work, { recursive: true, force: true }))
+  const workspace = await s.openWorkspace()
+  await addNestedRepo(s.repo)
+  for (let i = 0; i < 16; i++) await writeFile(join(s.repo, 'file-' + i), 'text')
+  assert.equal((await runGit(s.repo, ['add', '-A'])).exitCode, 0)
+  const options = { cwd: s.repo, env: workspace.env }
+  assert.equal((await s.runner.run(['ls-files', '-v', '-z'], options)).truncated, false)
+  assert.equal((await s.runner.run(['ls-files', '-v', '-s', '-z'], options)).truncated, true)
+  assert.deepEqual([...(await indexFlags(s.runner, workspace)).gitlinks], ['vendor-lib'])
+  await snapshotTree(s.runner, workspace)
+  for (let i = 0; i < 12; i++) await writeFile(join(s.repo, 'long-name-'.repeat(5) + i), 'text')
+  assert.equal((await runGit(s.repo, ['add', '-A'])).exitCode, 0)
+  await assert.rejects(snapshotTree(s.runner, workspace), { errorCode: 'git-index-unverified' })
+})
+
 test('treeComplete：输出上限很小、树很大时，排在尾部的 blob 丢了也答不完整', async () => {
   const s = await scene(512)
   try {
@@ -94,6 +184,11 @@ test('treeComplete：输出上限很小、树很大时，排在尾部的 blob �
 test('ignoredByTree：整棵树的列表超过输出上限时，尾部目录里的 .gitignore 仍然生效', async () => {
   const s = await scene(512)
   try {
+    // 单列规则路径不超过 512 字节，附带对象号和模式后会超过。
+    for (let index = 0; index < 10; index++) {
+      await mkdir(join(s.repo, `d${index}`))
+      await writeFile(join(s.repo, `d${index}`, '.gitignore'), '*.tmp\n')
+    }
     for (let index = 0; index < 60; index++) await writeFile(join(s.repo, `file-with-a-long-name-${String(index).padStart(3, '0')}.txt`), 'x\n')
     await mkdir(join(s.repo, 'zzzz'), { recursive: true })
     await writeFile(join(s.repo, 'zzzz', '.gitignore'), '*.log\n')

@@ -31,7 +31,10 @@ const CAPABILITY_ROUTES = ['/api/dsh-workbench.model-capabilities', '/api/dsh-wo
 function fakeContext(services = {}) {
   const disposers = []
   const routes = new Map()
+  const listeners = new Map()
   const ctx = {
+    on(name, listener) { listeners.set(name, listener) },
+    emit(name, ...args) { listeners.get(name)?.(...args) },
     connection: {
       fetch: {
         register(route) {
@@ -133,7 +136,7 @@ function providerHost(t, providers, { catalog = [], base = {}, defaults, dir = s
     const prior = (await list()).find(item => item.provider === provider)
     return send({ action, revision, provider, stamp: prior?.stamp, ...extra })
   }
-  return { pi, own, live, saved, writes, editor, act, list, send, file }
+  return { pi, own, live, saved, writes, editor, act, list, send, file, emit: ctx.emit }
 }
 
 const companion = { displayName: 'Go (Anthropic Messages)', api: 'anthropic-messages', apiKeyEnv: 'GO_API_KEY',
@@ -251,7 +254,9 @@ test('停用文件损坏或不能读取时不覆盖，仍保留正在使用的�
   mkdirSync(dirname(host.file))
   for (const bad of ['{', 'null', '{}', '{"version":2,"providers":{}}', '{"version":1,"providers":{"foo":{"routes":{}}}}']) {
     writeFileSync(host.file, bad)
-    assert.equal((await host.send({ action: 'list' })).ok, false)
+    const list = await host.send({ action: 'list' })
+    assert.equal(list.ok, false)
+    assert.equal(list.credentialClock?.sequence, 0)
     assert.equal((await host.send({ action: 'disable', provider: 'mine', revision: 1 })).ok, false)
     assert.equal(readFileSync(host.file, 'utf8'), bad)
   }
@@ -302,4 +307,19 @@ test('换装期间不同模块实例也共用文件锁，排队后读到前一�
   await Promise.all([add(single, 'one'), add(bundle, 'two')])
   assert.deepEqual(observed, [[], ['one']])
   assert.deepEqual(Object.keys(single.read()), ['one', 'two'])
+})
+
+test('凭据版本只反映指定名称的变更，不返回其他凭据名', async t => {
+  const host = providerHost(t, {})
+  const read = async credentialRef => (await host.send({ action: 'list', credentialRef })).credentialClock
+  const before = await read()
+  host.emit('credentials/reference-updated', 'FIRST_API_KEY')
+  host.emit('credentials/reference-updated', 'SECOND_API_KEY')
+  const after = await read('FIRST_API_KEY')
+  assert.equal(after.session, before.session)
+  assert.equal(after.sequence, before.sequence + 2)
+  assert.equal(after.lastChange, before.sequence + 1)
+  assert.equal((await read('THIRD_API_KEY')).lastChange, 0)
+  assert.doesNotMatch(JSON.stringify(await host.send({ action: 'list' })), /FIRST_API_KEY|SECOND_API_KEY/)
+  assert.notEqual((await providerHost(t, {}).send({ action: 'list' })).credentialClock.session, before.session)
 })

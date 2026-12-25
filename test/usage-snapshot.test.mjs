@@ -269,6 +269,20 @@ const dailyRows = rows => [{ session: { s: 'a' }, rows, tools: [], retryLog: [],
 const officialConfig = timeZone => parseUsageConfig({ timeZone, prices: [{ pattern: '^known$', cur: 'CNY', off: [1, 0, 0] }] })
 const glanceCosts = react => react.all(n => n.props.className === 'dwb-us-glance-row' && textOf(n).includes('估算费用')).map(n => textOf(n.children[1]))
 
+test('今日用量卡片仅在监控判定异常时显示橙点和偏离提示', async t => {
+  const now = Date.parse('2026-12-24T10:30Z')
+  t.mock.method(Date, 'now', () => now)
+  for (const [counts, warning] of [[[11, 10], false], [[200, 15, 17, 19, 21, 23, 25], true]]) {
+    const rows = counts.flatMap((count, i) => Array.from({ length: count }, (_, j) => officialUsage(now - i * day - j, 1)))
+    const data = buildOverview(dailyRows(rows), officialConfig('UTC'), { now })
+    const { react } = await mountGlance(t, { fetch: async url => Response.json(url.includes('quota') ? { providers: [] } : data) })
+    const head = react.one(n => n.props.className === 'dwb-us-glance-head')
+    assert.equal(react.all(n => head.contains(n) && n.props.className === 'dwb-us-dot').length, Number(warning))
+    const label = react.one(n => n.props.className === 'dwb-us-glance-main').props['aria-label']
+    assert.equal(label.includes('3 项指标偏离'), warning)
+  }
+})
+
 test('F02 先读总额再发生新请求，悬停时官方分项仍同源，下一快照同时更新', async t => {
   let clock = Date.parse('2026-12-20T10:10Z')
   t.mock.method(Date, 'now', () => clock)

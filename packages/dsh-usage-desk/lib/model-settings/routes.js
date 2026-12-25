@@ -1,5 +1,5 @@
 /** 模型设置的宿主端接口，从 index.js 拆出来：这里不 import DSH 的包，DSH 的服务和消息构造都由调用方给，测试可以直接注册假的上下文。 */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { ownCompanion } from './companion.js'
 import { plainJsonResponse as json, jsonResponse as noStoreJson, workbenchDataDir } from '../data-dir.js'
@@ -13,7 +13,7 @@ const providerReadError = Symbol('provider storage unavailable')
 const PI_ROW = 'llm-pi-ai'
 
 function providerRequest(body) {
-  if (body?.action === 'list') return { action: 'list' }
+  if (body?.action === 'list') return { action: 'list', credentialRef: body.credentialRef }
   const { provider, action, revision, stamp, confirmedModel } = body ?? {}
   if (!['enable', 'disable', 'delete'].includes(action) || !Number.isSafeInteger(revision)) return
   if (typeof provider !== 'string' || !provider || ['deepseek-official', 'deepseek-account', '__proto__'].includes(provider)) return
@@ -205,16 +205,24 @@ export function registerRoutes(ctx, protocol, options = {}) {
         }
       },
     }), `@miint-sunny/dsh-workbench/model-settings: ${name} route`)
+    // DSH 的打码预览无法区分所有修改。只在内存中记录变更顺序，宿主重启后旧版本失效。
+    const session = randomUUID()
+    let sequence = 0
+    const changes = new Map()
+    scope.on?.('credentials/reference-updated', ref => { changes.set(ref, ++sequence) })
     route('providers', async request => {
       const parsed = await bodyOf(request, providerRequest)
       if ('response' in parsed) return parsed.response
+      const credentialClock = parsed.value.action === 'list'
+        ? { session, sequence, lastChange: changes.get(parsed.value.credentialRef) ?? 0 } : undefined
       try {
         const store = disabledProviderStore(ctx, capabilityDataDir)
         if (!store) throw providerReadError
         const run = () => changeProvider(ctx, parsed.value, store)
-        return noStoreJson(await (parsed.value.action === 'list' ? run() : store.run(run)))
+        if (parsed.value.action !== 'list') return noStoreJson(await store.run(run))
+        return noStoreJson({ ...await run(), credentialClock })
       } catch (error) {
-        return noStoreJson({ ok: false, reason: error === providerConflict ? 'conflict' : error === providerReadError ? 'read' : 'write' })
+        return noStoreJson({ ok: false, credentialClock, reason: error === providerConflict ? 'conflict' : error === providerReadError ? 'read' : 'write' })
       }
     })
     route('check', async (request) => {

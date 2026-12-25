@@ -1,5 +1,5 @@
 /** 用官方 subprocess 解析器定位程序，再核验实际文件；不执行待审批命令。 */
-import { lstat, open, readlink, realpath, stat } from 'node:fs/promises'
+import { access, lstat, open, readlink, realpath, stat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { relative, isAbsolute, basename, join, sep, delimiter } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { policyHash, policyProject } from './policy-scope.js'
 import { simpleArgv, approvalPattern, rulesFail } from './approval-rules-state.js'
+import { commandWorkdir } from './approval-session-scope.js'
 const execMetadata = promisify(execFile)
 const stamp = (s) => JSON.stringify([s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs])
 const inside = (root, path) => {
@@ -19,6 +20,22 @@ function localBash(shell) {
   return ['LocalBashExecutor', 'SandboxBashExecutor'].includes(
     Object.getPrototypeOf(shell)?.constructor?.name,
   )
+}
+// rc.5 的 PATH 查找会提前折叠 ..。用未经折叠的路径核对 bash 实际找到的第一个程序。
+async function commandPath(command, directories, signal) {
+  if (isAbsolute(command)) return command
+  if (command.includes(sep)) rulesFail('unverified-executable')
+  for (const dir of directories) {
+    signal?.throwIfAborted()
+    const candidate = dir + sep + command
+    try {
+      await access(candidate, constants.X_OK)
+      if ((await stat(candidate)).isFile()) return candidate
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error
+    }
+  }
+  rulesFail('unverified-executable')
 }
 export function createExecutableInspector(config) {
   const files = new Map(),
@@ -149,12 +166,8 @@ export function createExecutableInspector(config) {
       if (interpreter.test(basename(argv[0]))) rulesFail('unverified-executable')
       const base = ctx.workingDirectory.get(req.agent.session),
         policy = ctx.sandboxPolicy.resolve({ session: req.agent.session })
-      const workdir =
-        args.workdir === undefined
-          ? base
-          : isAbsolute(args.workdir)
-            ? args.workdir
-            : join(base, args.workdir)
+      const workdir = commandWorkdir(base, args.workdir)
+      if (!isAbsolute(workdir)) rulesFail('unverified-path')
       const spec = shellService.resolve({
         command: args.command,
         workdir,
@@ -174,7 +187,7 @@ export function createExecutableInspector(config) {
         spawn.argv[0] !== 'bash' ||
         spawn.argv[1] !== '-c' ||
         spawn.argv[2] !== args.command ||
-        spawn.cwd !== spec.workdir
+        spawn.cwd !== spec.workdir || spec.workdir !== workdir
       )
         rulesFail('unsupported-provider')
       const overlay = spawn.env ?? {},
@@ -192,10 +205,18 @@ export function createExecutableInspector(config) {
           if (key.startsWith('GIT_') && !(key === 'GIT_PAGER' && overlay[key] === 'cat'))
             rulesFail('unverified-environment')
       const pathValue = overlay.PATH ?? ambient.PATH ?? ''
-      if (!pathValue || pathValue.split(delimiter).some((p) => !p || !isAbsolute(p)))
+      const directories = pathValue.split(delimiter)
+      if (directories.some(p => !isAbsolute(p)))
         rulesFail('unverified-environment')
       const roots = await resolveRoots(signal)
-      const shell = await file(await subprocess.resolveExecutable('bash', overlay, signal), signal, roots)
+      const program = async command => {
+        const resolved = await subprocess.resolveExecutable(command, overlay, signal)
+        const actual = await commandPath(command, directories, signal)
+        const verified = await file(resolved, signal, roots)
+        if (actual !== resolved && await realpath(actual) !== verified.path) rulesFail('unverified-executable')
+        return verified
+      }
+      const shell = await program('bash')
       let reserved = builtins.get(shell.hash)
       if (!reserved) {
         const { stdout } = await execMetadata(
@@ -215,24 +236,16 @@ export function createExecutableInspector(config) {
           builtins.delete(builtins.keys().next().value)
       }
       if (!isAbsolute(argv[0]) && reserved.has(argv[0])) rulesFail('unverified-executable')
-      const executable = await file(
-          await subprocess.resolveExecutable(argv[0], overlay, signal),
-          signal,
-          roots,
-        ),
+      const executable = await program(argv[0]),
         programs = [executable]
       if (process.platform === 'darwin' && executable.path === '/usr/bin/git') {
         const developerDir = await xcodeDeveloperDir(signal)
         const actual = await file(join(developerDir, 'usr/bin/git'), signal, roots)
         if (actual.path !== executable.path) programs.push(actual)
       }
-      const cwd = await realpath(spec.workdir),
-        project = await policyProject(
-          cwd,
-          req.agent.session.header.cwd,
-          config.lookupTimeoutMs,
-          signal,
-        )
+      const cwd = await realpath(spec.workdir)
+      if (!(await stat(cwd)).isDirectory()) rulesFail('unverified-path')
+      const project = await policyProject(cwd, req.agent.session.header.cwd, config.lookupTimeoutMs, signal)
       // 允许的目录在定位、取指纹期间可能被撤掉或换掉：同一次检查里复用前面解析的根只是为了少做重复的解析，
       // 接受这个候选之前仍按现在的允许根把每个程序的位置再核一遍，对不上就要求重新确认。
       const currentRoots = await resolveRoots(signal)
@@ -241,6 +254,8 @@ export function createExecutableInspector(config) {
       const identity = policyHash(
           JSON.stringify({
             programs,
+            // 程序可能按调用名选择功能。原名已在路径中，保留这类旧规则的身份。
+            ...(basename(argv[0]) === basename(executable.path) ? {} : { invocation: basename(argv[0]) }),
             shell,
             path: pathValue,
             mode: policy.mode,

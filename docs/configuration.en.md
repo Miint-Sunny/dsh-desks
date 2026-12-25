@@ -76,6 +76,18 @@ Each entry's `name` must be `@deepseek-ai/dsh-mcp-client`. `serverName` must be 
 
 For both presets the plugin loads only the enabled servers you list, in order. An invalid file structure, server name or transport prevents the entire file from loading. If one server fails to start, the others can still connect. Both cases show “Shared MCP not loaded” and leave the base presets available. See [shared MCP configuration](guard-desk.en.md#mcp-file) to stop all servers. The file may contain credentials. Keep it out of commits and issue reports.
 
+The preset viewer and copied YAML show a summary for enabled and disabled servers. It lists the keys in `env` and `headers`, the number of arguments, and the command filename or the address up to host and port. Servers still start with the full configuration.
+
+## Excluded Agent presets
+
+Open Guard Desk or the collection on the **Plugins** page and select **Configure** on the **Approval rules** row. Approval rules, MCP tool management and Project memory share this list. Changes take effect when you save. The other two features keep using the saved list when Approval rules is off.
+
+Enter one case-sensitive preset ID per line. The default `whale` matches only that ID. The other default, `whale-*`, matches all IDs starting with `whale-`. Enter up to 128 items of up to 128 characters each. Spaces aren’t allowed. Use `*` only after a nonempty prefix. Clear the list and save to remove all shared exclusions.
+
+Until you first save this list, MCP tool management excludes the exact IDs in its `skipPresets` in addition to the defaults. For Project memory, an explicit `skipPresets` replaces the default exact IDs and keeps the `whale-*` prefix. For example, `skipPresets: []` allows memory for `whale` and still excludes `whale-dream`.
+
+After you save, all three features use the new list. MCP tool management and Project memory also exclude the exact IDs you explicitly listed in their respective `skipPresets`. The shared list is stored in `$DSH_HOME/dsh-workbench/guard-presets.json`. Saving it leaves the original row settings intact.
+
 ## On-demand tool loading
 
 The on-demand tool loading row in Guard Desk is on by default, with `presets` containing only `dsh-workbench-coding` (Code mode). It does not change Full mode or official presets.
@@ -198,17 +210,44 @@ Suggested capability values and effective model settings are shown separately. O
 
 Usage pricing checks `prices` in `usage.json`, then default rules, then vendor prices in the merged capability table. After an upgrade, estimates can still use prices found only in an older cache. The separate `usage-prices.json` stores only the catalog lookup result (including currency and long-context tiers), or an “unpriced” marker, by UTC date and original model ID. User prices and default rules are applied from the current configuration whenever usage is displayed, so changing or removing a rule uses the new configuration. Existing usage with no recorded price is recorded from the active capability table and then stays fixed. Unpriced dates can be filled when a price becomes available, then stay fixed. If the price file is missing or damaged, readable records and the damaged file are preserved. The plugin estimates missing dates at current prices without listing each date on the Usage page. If a write fails, previously saved prices remain in effect and the plugin retries on the next read.
 
+If a refresh fails, the provider page identifies the missing data and keeps your draft. Click **Retry** to refresh in place. API key changes are unavailable while the key status is unknown. If the current model catalog fails to load, the page keeps the last known default and pauses model list saves.
+
+If settings change in another window, click **Reload** to fetch the latest settings. The page replaces your draft only after the refresh succeeds.
+
+Before replacing or clearing an API key, the plugin checks its credential name, which providers share it and whether it has changed. If another window changed the key, the current window keeps the new value and reports the conflict. The host tracks change numbers in memory and starts a new sequence after a restart.
+
+If the list of disabled providers fails to load, Model settings keeps your API key draft. Click **Retry** to check which providers share the key. You can still edit and save the API endpoint separately.
+
 Built-in models save only the IDs and fields the user edited in `modelOverrides`. Saving other settings leaves model overrides intact, including when a catalog cannot be loaded or an ID disappears. Nonempty fixed `models` and nonempty `modelOverrides` are mutually exclusive. Effective inherited settings are checked before writing. An empty `models: []` follows the catalog. Deleting, reordering or renaming models, or adding outside-catalog models, continues to use a fixed list. Conflicts with inherited overrides show a reason and block saving.
+
+For providers that follow the App catalog, wait for it to load before editing the model list. If it fails to load, click **Retry** to keep your draft and try again. You can still edit a fixed list.
+
+In the model picker, **Add all** and **Remove all** apply to the filtered results. If the change fails, the picker explains why and keeps both the catalog and the models outside it unchanged.
 
 For a fixed list, the provider’s details page counts models that appear in the current App catalog but are missing from your list. **Restore App catalog** previews the models it will add back (names collapsed by default), the edits it will keep and the order in the App catalog.
 
 The plugin tries to move models outside the App catalog to separate entries for their protocols. If it cannot move a model or the destination already has the same ID, the preview explains why and blocks confirmation. Reopen the preview if settings change. Confirming updates the model draft. Click **Save** at the bottom to apply it.
+
+On the DeepSeek API page, **Restore defaults** shows the inherited model list immediately. Further edits start from that list. Saving without further edits removes only the custom model list.
 
 DSH's own Models page cannot display the `modelOverrides` saved by Model settings. Before turning Model settings off and editing the same provider there, click Restore defaults above that provider's model list and save.
 
 Usage and the Today sidebar card automatically convert estimates to CNY. Overview requests carry `rmb=1`, and the host computes the RMB statistics (the monitor's estimated cost, per-turn cost, session concentration and the week comparison) with the USD/CNY mid-rate (China Foreign Exchange Trade System data relayed by Frankfurter, fixed endpoint `https://api.frankfurter.dev/v2/providers/cfets/rate/usd/cny`, no API key; redirects rejected, 4 second timeout, 4 KB response limit). A record from today is used as is; otherwise the host fetches once and stores it in `$DSH_HOME/dsh-workbench/usage-rate.json` (written atomically with mode 0600, no local information in it), and the same day does not go out again. When the fetch fails, the most recent stored rate is used, whatever day it is from, and no retry happens for 10 minutes after a failure; amounts fall back to per-currency when no valid record is available. `GET /api/dsh-workbench.usage.rate` can still be read on its own and answers 502 on failure with `error.reason` (`network`, `timeout`, `http`, `disallowed` or `invalid`) and the upstream status in `error.status`. A missing, corrupt or non-USD/CNY cache file counts as absent. Usage shows the rate and its publication date. The record lives in the page's localStorage (`dsh-workbench.usage.rmb`) and is shared by the sidebar card. The `usdCny` field in `usage.json` takes no part in the conversion.
 
 Provider names on the usage page come from the same source as the model settings page (`lib/provider-catalog.js` plus the display name in DSH's provider directory): catalog products show their product name, families split by site or billing plan carry the route label (MiniMax · 国内), custom providers show their own display name, and anything unknown shows the raw Provider ID. Reading the overview asks DSH's LLM service once for the registered and configurable providers (read-only, no network); without that service only names found in the table are shown.
+
+## Usage statistics
+
+Usage overview reads these optional fields from `$DSH_HOME/dsh-workbench/usage.json`. Refresh the page after editing the file. The Context page has separate settings.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `baselineDays` | 14 | Number of preceding calendar days to consider. Use a positive integer. Only days with a main model request in the selected scope qualify. The window never extends further back to fill gaps. |
+| `baselineMinDays` | 5 | Minimum number of comparable days for token counts, model requests, estimated costs and breakdowns. Use a positive integer no greater than `baselineDays`. If omitted for a window shorter than 5 days, the minimum defaults to the window length. |
+| `zThreshold` | 3 | Minimum absolute z-score for an anomaly. Must be positive. A retry today still triggers a warning when there are normally none. |
+| `anomalyMinShare` | 0.05 | Minimum share of today's total within a breakdown, from 0 to 1. Set to 0 to disable the share threshold. |
+
+With too few comparable days, the z-score is unavailable. Cost samples include explicit zero prices and exclude unpriced days. When viewing a single currency, only days with a recorded price in that currency count.
 
 ## Model switch prompt
 

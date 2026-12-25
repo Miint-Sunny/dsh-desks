@@ -2,7 +2,7 @@
  * 插件的数据目录（`$DSH_HOME/dsh-workbench`），和各宿主行共用的 JSON 配置读写、JSON 回答、
  * 对象与会话 ID 的判断。
  */
-import { readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { writeFileAtomicSync } from './atomic-file.js'
@@ -46,6 +46,28 @@ export function dshHomeDir(env = process.env, home = homedir()) {
  */
 export const workbenchDataDir = (env = process.env) => join(dshHomeDir(env), 'dsh-workbench')
 
+// 需要依据配置清理或覆盖数据时，只有文件确实不存在才可以采用默认值。
+export function readJsonConfigResult(dir, file, parse) {
+  let path, text
+  try {
+    path = join(dir, file)
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      // 链接目标不存在时，配置文件本身仍在。
+      try { lstatSync(path) } catch (statError) {
+        if (statError.code === 'ENOENT') return { status: 'missing' }
+      }
+    }
+    return { status: 'unreadable' }
+  }
+  try {
+    return { status: 'ok', config: parse(JSON.parse(text)) }
+  } catch {
+    return { status: 'malformed' }
+  }
+}
+
 /**
  * 读数据目录里的一份行配置；文件不存在或坏了时用默认值回答，不写回（保存时才覆盖）。
  * @param {string} dir 数据目录。
@@ -55,17 +77,8 @@ export const workbenchDataDir = (env = process.env) => join(dshHomeDir(env), 'ds
  * @returns {object} 当前配置。
  */
 export function readJsonConfig(dir, file, parse, fallback) {
-  let raw
-  try {
-    raw = JSON.parse(readFileSync(join(dir, file), 'utf8'))
-  } catch {
-    return fallback()
-  }
-  try {
-    return parse(raw)
-  } catch {
-    return fallback()
-  }
+  const result = readJsonConfigResult(dir, file, parse)
+  return result.status === 'ok' ? result.config : fallback()
 }
 
 /**

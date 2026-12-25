@@ -88,7 +88,7 @@ test('checkProposal: allows at most one ask per turn, counts ask toward the thre
 })
 
 test('quoteFromUser: only the user\'s own words from this turn that ask for a separate session', () => {
-  const turnText = '先把改名做完。发布页那件事另开一个会话做吧，别在这里弄。'
+  const turnText = '先把改名做完。发布页那件事另开一个会话做吧。'
   assert.equal(quoteFromUser('发布页那件事另开一个会话做', turnText), true)
   assert.equal(quoteFromUser('另开一个  会话做', '另开一个 会话做'), true, 'whitespace differences do not matter')
   assert.equal(quoteFromUser('发布页那件事另开', turnText), false, 'must ask for a session')
@@ -123,8 +123,7 @@ test('quoteFromUser: only mentioning a session, refusing one or asking whether t
   assert.equal(quoteFromUser('另开一个会话', '要另开一个会话吗？'), false)
   assert.equal(quoteFromUser('要不要另开一个会话', '要不要另开一个会话'), false)
   assert.equal(quoteFromUser('open a new session for this', 'should we open a new session for this?'), false)
-  // 同一句话前面拒绝过、后面又要求：后面那处算
-  assert.equal(quoteFromUser('另开一个会话做', '刚才说不要另开一个会话，现在改主意了：另开一个会话做。'), true)
+  assert.equal(quoteFromUser('另开一个会话做', '刚才说不要另开一个会话，现在改主意了：另开一个会话做。'), false)
 })
 
 // ---------- 直接开：不越过当前会话 ----------
@@ -280,14 +279,14 @@ test('cards projection: reports from the started session attach to their card; t
   let state = cardsFold(cardsInit(), { type: 'turn/start', data: { turn: 1 } })
   state = cardsFold(state, userText('发布页那件事另开一个会话做'))
   state = cardsFold(state, userText('这是插件注入的上下文', 'context'))
-  assert.equal(state.turnText.includes('另开一个会话做'), true)
-  assert.equal(state.turnText.includes('插件注入'), false)
+  assert.equal(state.turnText.at(-1).includes('另开一个会话做'), true)
+  assert.equal(state.turnText.at(-1).includes('插件注入'), false)
   state = cardsFold(state, call(1, 'c1', {}))
   state = cardsFold(state, result(1, 'c1', accepted('甲', { started: { childId: 'session-x', options: {} } })))
   state = cardsFold(state, userText('【新会话回报】……', REPORT_SOURCE, { form: 'notice', summary: '新会话「甲」：等待回答', cardId: 'c1', senderSessionId: 'session-x', state: 'waiting', last: '全文写好了，等你确认。' }))
   assert.deepEqual(cardsViewOf(state).cards[0].report, { state: 'waiting', last: '全文写好了，等你确认。' })
   state = cardsFold(state, { type: 'turn/start', data: { turn: 2 } })
-  assert.equal(state.turnText, '')
+  assert.deepEqual(state.turnText, [])
 })
 
 test('原话核对只认收尾回答和选中文字回复中的正文', () => {
@@ -295,7 +294,7 @@ test('原话核对只认收尾回答和选中文字回复中的正文', () => {
   for (const [body, expected] of [['不用', false], ['继续', false], ['请另开一个会话做。', true]]) {
     const state = cardsFold(cardsInit(), userText(replyMessageText(request, body)))
     assert.equal(quoteFromUser(request, state.turnText), expected, body)
-    assert.equal(state.turnText.trim(), body)
+    assert.equal(state.turnText.at(-1).trim(), body)
   }
 })
 
@@ -303,7 +302,7 @@ test('原话核对先去掉所有引用行再截长，保留前后正文和行�
   const request = '另开一个会话做'
   const text = `数量 > 3。\r\n>${'长'.repeat(MAX_TURN_TEXT)}${request}\r\n>> ${request}\r> ${request}\n先等等。`
   const state = cardsFold(cardsInit(), userText(text))
-  assert.equal(state.turnText.trim(), '数量 > 3。\n先等等。')
+  assert.equal(state.turnText.at(-1).trim(), '数量 > 3。\n先等等。')
   assert.equal(quoteFromUser(request, state.turnText), false)
 })
 
@@ -321,7 +320,7 @@ for (const [kind, prefix, expected] of [
     const request = '另开一个会话做'
     const state = cardsFold(cardsInit(), userText(prefix + request))
     assert.equal(quoteFromUser(request, state.turnText), expected)
-    assert.equal(state.turnText.includes(request), expected)
+    assert.equal(state.turnText.at(-1).includes(request), expected)
   })
 }
 
@@ -864,5 +863,69 @@ test('后置否定和未确认的询问不能作为另开会话的依据', () =>
   }
   assert.equal(quoteFromUser('另开一个会话', '能否另开一个会话'), false)
   assert.equal(quoteFromUser('open a new session', 'Open a new session is not necessary.'), false)
-  assert.equal(quoteFromUser('另开一个会话', '请另开一个会话核对文档，不要改文件。'), true)
+  assert.equal(quoteFromUser('另开一个会话', '请另开一个会话核对文档，不要改文件。'), false)
+})
+
+test('原话核对区分选择、咨询、更正和明确请求', () => {
+  for (const message of [
+    '另开一个会话，还是继续做', '另开一个会话，你觉得怎么样', '另开一个会话。算了，留在这里做。',
+    '你觉得另开一个会话合适不合适', '请另开一个会话，不要另开一个会话了。',
+    'Open a new session for this, or stay here?', 'Open a new session. Actually, never mind.',
+    'Open a new session, what do you think?', 'I wonder whether we should open a new session',
+    'Open a new session for the docs. I changed my mind, keep it in this session.',
+    'Open a new session for the docs, what would you suggest',
+    '另开一个会话整理文档，你看呢', '另开一个会话整理文档，合适不合适',
+    '你怎么看，另开一个会话整理文档', '请另开一个会话整理文档。改主意了，不开了。',
+    '请另开一个会话整理文档\n算了', '请另开一个会话整理文档。我改主意了，就留在当前会话。',
+    '先等我确认，再另开一个会话。', '请另开一个会话核对说明。等我确认后再开。',
+    '请问怎么另开一个会话', '如何另开一个会话', '我不确定要不要另开一个会话。',
+    '请另开一个会话，先让我确认。', 'How do I open a new session', 'Open a new session after confirmation.',
+    '请另开一个会话核对说明。先跟我确认一下。', '请另开一个会话。先征得我的同意。',
+    'Open a new session for the docs, but confirm with me first.', 'Open a new session if I approve.',
+    '请另开一个会话核对说明。先别开。', '另开一个会话，暂缓执行。', '另开一个会话，先问我。',
+    'Open a new session. Wait for my confirmation.', 'Hold off on this. Open a new session.',
+    'Open a new session when I confirm.', 'Open a new session, but only after I confirm.', 'Please open a new session for the docs. Do not edit any files.',
+    '请另开一个会话核对说明。先征求我的同意。', '先取得我的同意，再另开一个会话核对说明。', '请另开一个会话核对说明。先给我确认。',
+    '请另开一个会话核对说明，得到许可以后开始。', '另开一个会话核对说明，开之前让我看一眼。', '另开一个会话核对说明，准备好了告诉我。',
+    '另开一个会话核对说明，我点头才能开始。', '请另开一个会话核对说明，写好任务给我看。',
+    'Please ask for permission before you open a new session.', 'Open a new session for the docs. Get approval before you start.',
+    'Open a new session for the docs, but get my permission first.', 'Open a new session for the docs once I okay it.',
+    'Open a new session for the docs and run it by me.', 'Open a new session for the docs, let me look before it starts.',
+    '请另开一个会话检查文档，不要新建文件。', '发布页那件事另开一个会话做吧，别在这里弄。',
+  ]) {
+    assert.equal(quoteFromUser(message.includes('会话') ? '另开一个会话' : 'open a new session', message), false, message)
+  }
+  assert.equal(quoteFromUser('open a new session', 'Please open a new session for the docs.'), true)
+  assert.equal(quoteFromUser('open a new session', 'Open a new session to check if the guide needs examples.'), true)
+  assert.equal(quoteFromUser('另开一个会话', '请另开一个会话检查文档，特别注意格式。'), true)
+  assert.equal(quoteFromUser('另开一个会话', '帮我另开一个会话，把 README 翻译成英文。'), true)
+  assert.equal(quoteFromUser('新开个会话', '给我新开个会话整理文档'), true)
+  assert.equal(quoteFromUser('另开一个会话', '另开一个会话修复权限提示，之前说过的那个。'), true)
+  assert.equal(quoteFromUser('open a new session', 'After the rename, open a new session to fix the permission prompt.'), true)
+  assert.equal(quoteFromUser('Start a separate session', 'Start a separate session and translate the README into English.'), true)
+})
+
+test('同轮多条用户消息在存档和恢复后仍需确认，下一轮的明确请求可以直接新建', () => {
+  const request = '另开一个会话'
+  const first = userText('文'.repeat(MAX_TURN_TEXT))
+  const state = [first, userText(request)].reduce(cardsFold, cardsInit())
+  for (const turnText of [state.turnText, ['请修改文案', request], request]) {
+    const saved = parseCardsState(JSON.parse(JSON.stringify({ ...state, turnText })))
+    assert.equal(quoteFromUser(request, saved.turnText), false)
+    assert.equal(quoteFromUser(request, cardsFold(saved, userText(request)).turnText), false)
+  }
+  const next = cardsFold(state, { type: 'turn/start', data: { turn: 2 } })
+  assert.equal(quoteFromUser(request, cardsFold(next, userText(request)).turnText), true)
+})
+
+test('回报延迟提示只属于关联的子会话，收到回报后消失', () => {
+  const started = { childId: 'child', options: {} }
+  let state = [call(1, 'job', {}), result(1, 'job', accepted('核对说明', { started }))].reduce(cardsFold, cardsInit())
+  const delayed = childId => record({ cardId: 'job', childId, action: 'report-delayed' })
+  assert.equal(cardsFold(state, delayed('other')), state)
+  state = cardsFold(state, delayed('child'))
+  assert.equal(cardsViewOf(state).cards[0].reportDelayed, true)
+  state = cardsFold(state, userText('核对完成', REPORT_SOURCE, { cardId: 'job', senderSessionId: 'child', state: 'done', last: '核对完成' }))
+  assert.equal(state.cards[0].reportDelayed, undefined)
+  assert.equal(state.cards[0].report.last, '核对完成')
 })

@@ -2,7 +2,8 @@
 import { RULES_EN, RULES_ZH } from './approval-rules-copy.js'
 import { APCARD_EN, APCARD_ZH } from './approval-card-copy.js'
 import { defineFeature } from './features.js'
-import { PACKAGE_NAME } from './package.js'
+import { PACKAGE_NAME, registerRowConfig } from './package.js'
+import { settingsFormLabels } from './copy.js'
 import { mountModuleStyle } from './style.js'
 import { approvalCommandScope, approvalPromoteIssue, approvalSessionRows } from './approval-card-model.js'
 import { apScopeText } from './approval-card.js'
@@ -10,6 +11,12 @@ const RULES_INJECT = ['uiSession', 'contextMenus', 'sidebarRight'],
   RULES_PAGE = 'dsh-workbench-approval-rules',
   RULES_KIND = 'wbrules'
 const RULES_STYLE = `
+.dwb-rules-presets{display:grid;gap:8px;min-width:0;grid-template-columns:minmax(0,1fr);color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.dwb-rules-presets label{font-weight:500}
+.dwb-rules-presets p{margin:0;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.dwb-rules-presets textarea{box-sizing:border-box;width:100%;min-width:0;resize:vertical;padding:8px;font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm)}
+.dwb-rules-presets textarea:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
+@media(max-width:500px){.dwb-rules-presets textarea{font-size:16px}}
 .dwb-rules,.dwb-rules-dialog{color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5}.dwb-rules{height:100%;overflow:auto;padding:16px;box-sizing:border-box;container:rules/inline-size}.dwb-rules *,.dwb-rules-dialog *{box-sizing:border-box;min-width:0}.dwb-rules h2,.dwb-rules h3,.dwb-rules-dialog h3,.dwb-rules p,.dwb-rules-dialog p{margin:0}.dwb-rules h2,.dwb-rules h3,.dwb-rules-dialog h3{font-size:14px;font-weight:500}:where(.dwb-rules) button,:where(.dwb-rules) input:not([type=checkbox]),:where(.dwb-rules-dialog) button{font:inherit;color:inherit;background:var(--dsw-alias-settings-card-fill);border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);padding:4px 8px;min-height:28px}:where(.dwb-rules) button,:where(.dwb-rules-dialog) button{cursor:pointer}:where(.dwb-rules) button:disabled,:where(.dwb-rules-dialog) button:disabled{opacity:.5;cursor:default}.dwb-rules :focus-visible,.dwb-rules-dialog :focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}.dwb-rules-head{display:flex;align-items:center;gap:8px;margin-bottom:12px}.dwb-rules-head h2{flex:1}.dwb-rules-note{font-size:12px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;margin-block:10px!important}.dwb-rules-search{width:100%;margin:14px 0}.dwb-rules-row{padding:12px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);overflow-wrap:anywhere;cursor:context-menu}.dwb-rules-row[data-enabled=false]{color:var(--dsw-alias-label-secondary)}.dwb-rules-row header{display:flex;align-items:start;gap:12px;justify-content:space-between}.dwb-rules-row code,.dwb-rules-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;font-family:var(--ds-font-family-code)}
 .dwb-rules-section{display:grid;gap:4px;padding-bottom:16px;margin-bottom:16px;border-bottom:.5px solid var(--dsw-alias-border-l2)}.dwb-rules-explain{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:16px}.dwb-rules-explain .dwb-rules-note{margin-block:2px 0!important}.dwb-rules-explain>[role=status]{grid-column:1/-1}.dwb-rules-allow{cursor:default}.dwb-rules-allow:last-of-type{border-bottom:0;padding-bottom:0}.dwb-rules-allow .dwb-rules-note{margin-block:4px 0!important}.dwb-rules-allow-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;flex:none}.dwb-rules-saved{margin-bottom:2px!important}
 @container rules (max-width:420px){.dwb-rules-explain{grid-template-columns:1fr}.dwb-rules-row header{flex-wrap:wrap}}
@@ -35,6 +42,59 @@ async function rulesRequest(action, body = {}, signal, method) {
 }
 function rulesError(t, code) {
   return t(Object.hasOwn(RULES_ZH, 'rules.' + code) ? 'rules.' + code : 'rules.fail')
+}
+
+function GuardPresetSettings({ app }) {
+  const { t } = app
+  const id = React.useId()
+  const field = useRef(null)
+  const [loaded, setLoaded] = useState(null)
+  const [draft, setDraft] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [attempt, retry] = useState(0)
+  const adopt = value => {
+    const text = value.excludedPresets.join('\n')
+    setLoaded(text)
+    setDraft(text)
+  }
+  useEffect(() => {
+    const abort = new AbortController()
+    void rulesRequest('presets', {}, abort.signal, 'GET')
+      .then(value => { if (!abort.signal.aborted) adopt(value) })
+      .catch(() => { if (!abort.signal.aborted) setError('unavailable') })
+    return () => abort.abort()
+  }, [attempt])
+  if (loaded === null) return error
+    ? h('div', { role: 'alert' }, t('rules.presets.unavailable'), ' ',
+      h(ui.Button, { size: 'sm', onClick: () => { setError(''); retry(n => n + 1) } }, t('rules.presets.retry')))
+    : h('p', { role: 'status' }, t('rules.presets.loading'))
+  const save = async () => {
+    const excludedPresets = draft.split('\n').map(line => line.trim()).filter(Boolean)
+    setSaving(true)
+    setError('')
+    try {
+      adopt(await rulesRequest('presets', { excludedPresets }))
+    } catch (e) {
+      setError(e.message === 'invalid-input' ? 'invalid' : 'writeFailed')
+      field.current?.focus()
+    } finally { setSaving(false) }
+  }
+  return h(ui.SettingsForm, {
+    labels: settingsFormLabels(t, error === 'writeFailed' ? t('rules.presets.writeFailed') : undefined, 'rules.presets.unavailable'),
+    state: { available: true, writable: true, dirty: draft !== loaded, invalid: false, saving, failed: error === 'writeFailed' },
+    onSave: () => { void save() },
+    onDiscard: () => { setDraft(loaded); setError('') },
+  }, h('div', { className: 'dwb-rules-presets' },
+    h('label', { htmlFor: id }, t('rules.presets.label')),
+    h('p', { id: id + '-scope' }, t('rules.presets.scope')),
+    h('textarea', {
+      id, ref: field, rows: 4, dir: 'ltr', spellCheck: false, value: draft, readOnly: saving,
+      'aria-invalid': error === 'invalid',
+      'aria-describedby': id + '-scope ' + id + '-hint',
+      onChange: e => { setDraft(e.target.value); setError('') },
+    }),
+    h('p', { id: id + '-hint', role: 'status' }, t(error === 'invalid' ? 'rules.presets.invalid' : 'rules.presets.hint'))))
 }
 /** “审批说明”三档。保存时带上当前界面语言，宿主按它规定详细说明的行首。 */
 function ApprovalExplainSetting({ app }) {
@@ -100,13 +160,19 @@ function RulesPromoteDialog({ app, entry, revision, ruleRevision, onClose, onSav
   const proposal = entry.proposal
   const [options, setOptions] = useState(proposal.pattern.required)
   const [busy, setBusy] = useState(false)
+  const saving = useRef(false)
   const [error, setError] = useState('')
   const dialog = useRef(null)
   useEffect(() => {
     dialog.current?.showModal?.()
     return () => { if (dialog.current?.open) dialog.current.close() }
   }, [])
+  const cancel = () => { if (!saving.current) onClose() }
   const save = async () => {
+    if (saving.current) return
+    saving.current = true
+    // 两个按钮都会停用，让确认框继续接收 Esc。
+    dialog.current?.focus?.()
     setBusy(true)
     setError('')
     try {
@@ -114,13 +180,18 @@ function RulesPromoteDialog({ app, entry, revision, ruleRevision, onClose, onSav
       onSaved()
     } catch (e) {
       setError(rulesError(t, e.message))
+      saving.current = false
       setBusy(false)
     }
   }
   return h('dialog', {
     ref: dialog, className: 'dwb-rules-dialog', 'aria-label': t('rules.promote.title'),
-    onKeyDown: e => e.stopPropagation(),
-    onCancel: e => { e.preventDefault(); onClose() },
+    closedby: busy ? 'none' : 'closerequest',
+    onKeyDown: e => {
+      e.stopPropagation()
+      if (e.key === 'Escape' && saving.current) e.preventDefault()
+    },
+    onCancel: e => { e.preventDefault(); cancel() },
   },
   h('h3', null, t('rules.promote.title')),
   h('pre', null, proposal.command),
@@ -140,8 +211,9 @@ function RulesPromoteDialog({ app, entry, revision, ruleRevision, onClose, onSav
   h('p', { className: 'dwb-rules-note' }, t('rules.scope')),
   error ? h('p', { role: 'status' }, error) : null,
   h('div', { className: 'dwb-rules-actions' },
-    h('button', { type: 'button', onClick: onClose }, t('rules.cancel')),
-    h('button', { type: 'button', disabled: busy, onClick: () => { void save() } }, t('rules.promote.confirm'))))
+    h('button', { type: 'button', disabled: busy, onClick: cancel }, t('rules.cancel')),
+    h('button', { type: 'button', disabled: busy, 'aria-live': 'polite', onClick: () => { void save() } },
+      t(busy ? 'form.saving' : 'rules.promote.confirm'))))
 }
 /** 会话内允许的列表：当前会话排最前；能删除，能存为审批规则的给按钮，不能的写原因。 */
 function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
@@ -175,6 +247,7 @@ function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
   }
   const rows = data ? approvalSessionRows(data.entries, currentId) : []
   const issueNote = rulesPromoteIssueNote(t, rows)
+  const closePromotion = () => setPromoting(current => current === promoting ? null : current)
   return h('section', { className: 'dwb-rules-section' },
     h('h3', null, t('rules.session.title')),
     issueNote === null ? null : h('p', { className: 'dwb-rules-note dwb-rules-issues' }, issueNote),
@@ -191,7 +264,7 @@ function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
               h('span', { className: 'dwb-rules-allow-actions' },
                 issue === null ? h('button', { type: 'button', disabled: busy || data.outer !== outer, onClick: () => {
                   // 只确认打开对话框时看见的许可和规则版本，刷新后也不替换。
-                  setPromoting({ entry, revision: data.revision, ruleRevision: data.ruleRevision })
+                  setPromoting(current => current ?? { entry, revision: data.revision, ruleRevision: data.ruleRevision })
                 } }, t('rules.promote.open')) : null,
                 h('button', { type: 'button', disabled: busy, onClick: () => { void forget(entry) } }, t('rules.session.forget')))),
             entry.scope.cwd ? h('p', { className: 'dwb-rules-note' },
@@ -200,8 +273,8 @@ function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
         }),
     promoting ? h(RulesPromoteDialog, {
       app, ...promoting,
-      onClose: () => setPromoting(null),
-      onSaved: () => { setPromoting(null); onPromoted() },
+      onClose: closePromotion,
+      onSaved: () => { closePromotion(); onPromoted() },
     }) : null)
 }
 function ApprovalRulesPanel({ app, close }) {
@@ -251,24 +324,23 @@ function ApprovalRulesPanel({ app, close }) {
           if (target.owner !== owner) return []
           const { id } = target
           const rule = data?.rules.find((r) => r.id === id)
-          return rule
-            ? [
-                {
-                  id: 'toggle',
-                  label: t(rule.enabled ? 'rules.disable' : 'rules.enable'),
-                  icon: { key: rule.enabled ? 'dwb-rules-disable' : 'dwb-rules-enable' },
-                  disabled: busy,
-                  run: () => change(id, rule.enabled ? 'disable' : 'enable'),
-                },
-                {
-                  id: 'remove',
-                  label: t('rules.remove'),
-                  icon: { key: 'dwb-rules-remove' },
-                  disabled: busy,
-                  run: () => change(id, 'remove'),
-                },
-              ]
-            : []
+          if (!rule) return []
+          const items = []
+          if (rule.enabled || !rule.blockedReason) items.push({
+            id: 'toggle',
+            label: t(rule.enabled ? 'rules.disable' : 'rules.enable'),
+            icon: { key: rule.enabled ? 'dwb-rules-disable' : 'dwb-rules-enable' },
+            disabled: busy,
+            run: () => change(id, rule.enabled ? 'disable' : 'enable'),
+          })
+          items.push({
+            id: 'remove',
+            label: t('rules.remove'),
+            icon: { key: 'dwb-rules-remove' },
+            disabled: busy,
+            run: () => change(id, 'remove'),
+          })
+          return items
         },
       }),
     [data, busy, owner],
@@ -292,13 +364,12 @@ function ApprovalRulesPanel({ app, close }) {
       },
     )
   }
-  const rows =
-    data?.rules.filter((r) =>
-      [r.projectPath, r.cwd, r.executable, ...r.pattern.fixed, ...r.pattern.optional]
-        .join(' ')
-        .toLowerCase()
-        .includes(query.trim().toLowerCase()),
-    ) ?? []
+  const search = query.trim().toLowerCase()
+  const rows = data?.rules.filter(r => {
+    const args = [...r.pattern.fixed, ...r.pattern.optional]
+    return [r.projectPath, r.cwd, r.executable, ...args].join(' ').toLowerCase().includes(search) ||
+      (r.invocation && [r.invocation, ...args].join(' ').toLowerCase().includes(search))
+  }) ?? []
   return h(
     'div',
     { className: 'dwb-rules' },
@@ -337,16 +408,18 @@ function ApprovalRulesPanel({ app, close }) {
                     key: r.id,
                     className: 'dwb-rules-row',
                     tabIndex: 0,
-                    'data-enabled': r.enabled,
+                    'data-enabled': r.enabled && !r.blockedReason,
                     onContextMenu: (e) => menu(e, r.id),
                     onKeyDown: (e) => menu(e, r.id),
                   },
                   h(
                     'header',
                     null,
-                    h('code', null, [r.executable, ...r.pattern.fixed].join(' ')),
-                    h('span', null, t(r.enabled ? 'rules.enabled' : 'rules.disabled')),
+                    h('code', null, [r.invocation ?? r.executable, ...r.pattern.fixed].join(' ')),
+                    h('span', null, t(!r.enabled ? 'rules.disabled' : r.blockedReason ? 'rules.manual' : 'rules.enabled')),
                   ),
+                  r.blockedReason === 'destructive' ? h('p', { className: 'dwb-rules-note' }, t('rules.destructive')) : null,
+                  r.invocation ? h('p', { className: 'dwb-rules-note' }, t('rules.executable') + ' · ' + r.executable) : null,
                   h('p', { className: 'dwb-rules-note' }, r.projectPath),
                   h(
                     'p',
@@ -367,11 +440,48 @@ function ApprovalRulesPanel({ app, close }) {
         ),
   )
 }
+/** 预设行停用后，仍可能有旧配置提供同名预设。以宿主当前的预设列表为准。 */
+function PresetFallbackNotice({ app, sessionId }) {
+  const { ctx, store, t } = app
+  const enabled = useSyncExternalStore(store.subscribe, () => store.has('presets'))
+  const list = ctx.sessions.list
+  const standard = useSyncExternalStore(fn => list.subscribe(fn), () => {
+    const row = list.getSnapshot().byId[sessionId]
+    return row?.blank === true && row.projectionValues?.agentPreset === 'standard'
+  })
+  const form = ctx.configForms.get('agent-preset-registry')
+  const id = useSyncExternalStore(fn => form.subscribe(fn), () => {
+    const { status, value } = form.getSnapshot()
+    if (status === 'ready') return value?.selectedDefault ?? value?.default
+  })
+  const [missing, setMissing] = useState(null)
+  const check = !enabled && standard && ['dsh-workbench-coding', 'dsh-workbench-full'].includes(id)
+  useEffect(() => {
+    if (!check) { setMissing(null); return }
+    let active = true
+    void ctx.remote.agentPresets.list().then(result => {
+      if (active && result.ok && !result.value.presets.some(row => row.id === id)) setMissing(id)
+    }).catch(() => {})
+    return () => { active = false }
+  }, [check, id])
+  return check && missing === id
+    ? h('p', { className: 'dwb-rules-note', role: 'status' }, t('rules.presetFallback'))
+    : null
+}
 function applyApprovalRules(app) {
   const { ctx, t } = app,
     disposers = [],
     keep = (d) => disposers.push(d)
   keep(mountModuleStyle(RULES_PAGE, RULES_STYLE))
+  // 读取默认预设要用 configForms。DSH 没有这个服务时只是不显示提示，其余照常。
+  const notice = ctx.inject(['slots', 'sessions', 'remote', 'remote.agentPresets', 'configForms'], inner => {
+    inner.slots.inject('conversation.input.dock', () => inner.slots.register(
+      { name: 'conversation.input.dock', id: 'dsh-workbench-preset-fallback', locale: PACKAGE_NAME },
+      props => h(PresetFallbackNotice, { app: { ...app, ctx: inner }, sessionId: props.sessionId })))
+  })
+  keep(() => { notice.dispose() })
+  disposers.push(...registerRowConfig(ctx, 'approval-rules', ({ view }) =>
+    view === 'summary' ? t('rules.limit') : h(GuardPresetSettings, { app })))
   keep(applyApprovalCard(app))
   keep(
     ctx.slots.inject('settings.section', () =>

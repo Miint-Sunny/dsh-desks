@@ -10,7 +10,7 @@ import { readJsonConfig, registerJsonConfigRoute, writeJsonConfig } from './data
 import { defaultOwnSessionPrefs, ownSessionPrefsOf } from './session-cards-state.js'
 
 // 同一宿主内的行重载共用进行中的动作；只有父会话拒绝记账才需要留下回执。
-const activeDeliveries = new Set()
+const activeDeliveries = new Map()
 const unwrittenReceipts = new Map()
 
 /** 按 profile、父会话和卡片隔离。文件名不直接使用日志中的 ID。 */
@@ -21,10 +21,20 @@ export function askDelivery(dir, sessionId, cardId) {
   return {
     claim() {
       if (activeDeliveries.has(file)) return false
-      activeDeliveries.add(file)
+      activeDeliveries.set(file, 'preparing')
       return true
     },
     release() { activeDeliveries.delete(file) },
+    // 撤回和过期可以中止准备，不能覆盖已经发出的消息或尚未补记的回执。
+    decision() {
+      const phase = activeDeliveries.get(file)
+      if (phase && phase !== 'preparing') return { reason: phase }
+      const receipt = this.read()
+      if (receipt) return { reason: receipt.record.action === 'start' ? 'started' : 'here', receipt }
+    },
+    mark(phase) {
+      if (activeDeliveries.has(file)) activeDeliveries.set(file, phase)
+    },
     read() {
       if (unwrittenReceipts.has(file)) return unwrittenReceipts.get(file)
       let saved
@@ -317,10 +327,12 @@ export function createCardsStore(file) {
       let store = read()
       for (const id of pending) store = withoutChild(store, id)
       const next = change(store)
+      if (next === store && pending.size === 0) return false
       writeJsonConfig(dirname(file), basename(file), next)
       previous = next
       try { version = stamp() } catch { version = undefined }
       pending.clear()
+      return next !== store
     } finally {
       unlock()
     }
@@ -357,8 +369,18 @@ export function createCardsStore(file) {
       pending.add(childId)
       update(store => store)
     },
-    addNotice(parentId, childId, notice) {
-      update(store => withNotice(store, parentId, childId, notice))
+    noticeVersionOf(parentId, childId) {
+      return view().notices[parentId]?.[childId]?.version
+    },
+    addNotice(parentId, childId, notice, expectedVersion) {
+      return update(store => {
+        const link = store.children[childId]
+        if (link?.parentId !== parentId || link.cardId !== notice.cardId) return store
+        const current = store.notices[parentId]?.[childId]
+        // 同一毫秒内也可能产生多次回报，重试时不能替换其他进程已经写入的新版本。
+        if (current && current.version !== expectedVersion && current.reportedAt >= notice.reportedAt) return store
+        return withNotice(store, parentId, childId, notice)
+      })
     },
     pendingNotices(parentId) {
       return pendingNoticesOf(view(), parentId)

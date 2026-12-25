@@ -1,4 +1,49 @@
 /** 用量统计的纯数值函数；缺少样本的统计量返回 null。 */
+import { moneyAdd, moneySample } from './usage-money.js'
+
+export const USAGE_BASELINE_MIN_DAYS = 5
+
+/** 按统计日回溯固定窗口。重试保留日历日，累计用量只比较当天有主请求的日期。 */
+export function usageBaselineWindow(end, { baselineDays }, requestCount, first = '') {
+  const calendar = Array.from({ length: baselineDays }, (_, i) => shiftDay(end, -i - 1))
+    .filter(day => day >= (first ?? end))
+  return { calendar, active: calendar.filter(day => requestCount(day) > 0) }
+}
+
+/** 同一天累计到各个本地小时末。费用只在取样时舍入，按币种保留明确的零价。 */
+export function usageDailyCurve(hours, lastHour = 23) {
+  let tokens = 0, n = 0
+  const totals = {}, correction = {}
+  return Array.from({ length: lastHour + 1 }, (_, hour) => {
+    const use = hours?.[hour]
+    if (use) {
+      tokens += use.tokens
+      n += use.n
+      for (const [cur, amount] of Object.entries(use.money ?? {})) moneyAdd(totals, cur, amount, correction)
+    }
+    const money = {}
+    for (const cur of Object.keys(totals)) money[cur] = moneySample(totals[cur])
+    return { tokens, n, money }
+  })
+}
+
+/** 监控、明细和图表按各自实际可比的天数判断，费用只计截至该时刻已有价格的日期。 */
+export function usageBaselineReady(samples, { baselineMinDays = USAGE_BASELINE_MIN_DAYS }) {
+  return samples.length >= baselineMinDays
+}
+
+export const usageIsVolume = key => key === 'token' || key === 'req' || key === 'c'
+
+/** 监控和明细共用偏离判断。样本不足时保留样本量和描述统计，不给出 z 值。 */
+export function usageDeviation(key, value, samples, config) {
+  const median = quantile(samples, .5)
+  const m = key === 'c' ? moneySample(median) : median
+  const s = mad(samples, m)
+  const enough = !usageIsVolume(key) || usageBaselineReady(samples, config)
+  const z = enough ? robustZ(value, samples, m, s) : null
+  const anomaly = z != null ? Math.abs(z) >= config.zThreshold : key === 'retry' && s === 0 && value > m
+  return { m, s, n: samples.length, z, anomaly, ...(!enough && { baselineReady: false }) }
+}
 
 /** 插值分位数。@param {number[]} values 样本。@param {number} p 分位点。@returns {number|null} 分位数。 */
 export function quantile(values, p) {

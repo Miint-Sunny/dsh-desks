@@ -20,8 +20,8 @@
  * 图标和用语的规矩见 dsh-ui-guard 的 README。
  */
 import { PACKAGE_NAME, registerRowConfig } from './package.js'
-import { clearInheritedQueue, INBOX_WAIT_MS, rerunDepsOf } from './rerun.js'
-import { mountWindowFocusReload, workbenchPathBelow, defineFeature } from './features.js'
+import { clearInheritedQueue, INBOX_WAIT_MS, mountIconRowStyle, rerunDepsOf } from './rerun.js'
+import { mountSequence, mountWindowFocusReload, workbenchPathBelow, defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 import { settingsFormLabels } from './copy.js'
 
@@ -44,6 +44,8 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.reason.loading': '正在读取检查点…',
   'checkpoints.reason.noUndo': '没有可撤销的恢复',
   'checkpoints.reason.unavailable': '检查点暂不可用：{reason}',
+  'checkpoints.reason.coverageInterrupted': '保存方式切换后，部分轮次缺少文件工具的改动记录。请从切换后的检查点恢复。',
+  'checkpoints.reason.journalIncomplete': '检查点记录不完整，无法恢复这一轮的文件。请选择记录完整的轮次。',
   'checkpoints.reason.rootUnverified': '无法确认保存检查点时的工作目录，不能恢复文件',
   'checkpoints.reason.contentFilter': '仓库使用内容过滤器，无法从此检查点恢复文件。',
   'checkpoints.reason.forkOnly': '缺少可靠的目录记录，不能恢复文件。可以只分叉会话，文件保持不变。',
@@ -78,22 +80,40 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.working.fork': '正在分叉…',
   'checkpoints.working.undo': '正在撤销…',
   'checkpoints.loading': '正在计算将变更的文件…',
-  'checkpoints.files.title': '将变更 {n} 个文件',
-  'checkpoints.files.more': '另有 {n} 个文件',
-  'checkpoints.files.none': '工作区文件与此轮开始前一致，恢复不会改动文件。',
+  'checkpoints.files.title': '共 {n} 个文件',
+  'checkpoints.files.deletions': '将删除 {n} 个文件',
+  'checkpoints.files.previous': '上一页',
+  'checkpoints.files.next': '下一页',
+  'checkpoints.files.page': '第 {page} 页，共 {pages} 页',
+  'checkpoints.files.incomplete': '文件清单不完整，无法恢复。请重新加载插件后重试。',
+  'checkpoints.tag.restore': '恢复',
+  'checkpoints.tag.rename': '恢复原名和内容（现名为“{from}”）',
+  'checkpoints.files.none': '本次恢复不会改动文件',
+  'checkpoints.files.noneRecorded': '已记录的文件中没有需要恢复的改动',
   'checkpoints.tag.delete': '删除',
-  'checkpoints.tag.binary': '二进制',
+  'checkpoints.tag.binary': '恢复二进制文件',
   'checkpoints.tag.submodule': '子模块，不恢复',
-  'checkpoints.tag.ignoredInside': '目录里有被忽略的文件',
+  'checkpoints.tag.ignoredInside': '目录中有被忽略的文件，已跳过',
   'checkpoints.tag.ignoredNow': '已被 Git 忽略，不覆盖',
+  'checkpoints.tag.ignoredBefore': '保存检查点时已被 Git 忽略，保留当前文件',
+  'checkpoints.tag.unverifiedBytes': '无法核对原始编码和换行，跳过此文件',
   'checkpoints.tag.oversized': '无法恢复：文件超过 {mb} MB',
   'checkpoints.tag.oversizedNoLimit': '无法恢复：文件超过大小上限',
   'checkpoints.tag.unsafePath': '无法恢复：目录符号链接指向工作区外',
-  'checkpoints.tag.changedAfter': '恢复后仍与检查点不一致',
+  'checkpoints.tag.changedAfter': '无法恢复：保存的文件副本缺失或损坏',
   'checkpoints.tag.skip': '不恢复',
   'checkpoints.issue.sparse': '此文件不在稀疏检出范围内，已跳过。',
+  'checkpoints.issue.sparseBefore': '保存检查点时，Git 按 skip-worktree 标记跳过了此文件，未读取磁盘内容。',
   'checkpoints.issue.undoIgnored': 'Git 已忽略此文件。取消忽略后重试。',
   'checkpoints.issue.undoSparse': '请将文件纳入稀疏检出范围或取消 skip-worktree 标记后重试。',
+  'checkpoints.issue.pathBlocked': '目标路径受阻，已跳过相关文件。请检查占用该路径的文件或目录。',
+  'checkpoints.issue.unconfirmed': '旧记录无法确认此文件由文件工具新建，已保留。',
+  'checkpoints.issue.missingOriginal': '缺少改动前的文件备份，已跳过。',
+  'checkpoints.issue.pendingWrite': '无法核实文件工具是否已写入或删除此文件，已保留现状。',
+  'checkpoints.issue.missingTurn': '此目录缺少中间轮次的检查点，无法核实原件，已保留现状。',
+  'checkpoints.issue.nameUnverified': '无法核实磁盘上的文件名，已保留当前文件。',
+  'checkpoints.issue.predates': '此文件在保存检查点前已存在，已保留。',
+  'checkpoints.issue.ignoreUnverified': '无法核实保存检查点时的 Git 忽略规则，已保留此文件。',
   'checkpoints.issue.nestedRepo': '此文件属于另一个 Git 仓库或工作树，已跳过。',
   'checkpoints.issue.notAttempted': '操作已中断，此项尚未执行。',
   'checkpoints.issue.record': '{path} 已写入，但未能保存记录。{reason}',
@@ -162,6 +182,9 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.notice.forked': '已从第 {turn} 轮之前分叉，原会话保留。',
   'checkpoints.notice.restoredForked': '已恢复 {n} 个文件，并从第 {turn} 轮之前分叉，原会话保留。',
   'checkpoints.notice.partialForked': '已恢复 {n} 个文件（{skipped} 项没有恢复），并从第 {turn} 轮之前分叉，原会话保留。',
+  'checkpoints.notice.missingOriginal': '因缺少改动前的备份，已跳过“{paths}”。',
+  'checkpoints.notice.pendingWrite': '无法核实文件工具是否已写入或删除“{paths}”，已保留现状。',
+  'checkpoints.notice.missingTurn': '此目录缺少中间轮次的检查点，无法核实“{paths}”的原件，已保留现状。',
   'checkpoints.notice.afterIncomplete': '{notice} 恢复后的状态未能完整记录。只能撤销可核对的改动。',
   'checkpoints.notice.queueTimeout': '已从第 {turn} 轮之前分叉。排队消息加载超时，请在发送前核对新会话的队列。',
   'checkpoints.notice.queueFailed': '已从第 {turn} 轮之前分叉。移除原消息失败（{reason}），请在发送前核对新会话的队列。',
@@ -176,6 +199,8 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.page.presets': '不保存这些预设的会话',
   'checkpoints.page.positiveInteger': '请输入大于 0 的整数',
   'checkpoints.form.unavailable': '检查点设置暂不可用',
+  'checkpoints.configUnreadable': '无法读取检查点设置，已暂停按保留天数清理。请检查 checkpoints.json 的读取权限后重试。',
+  'checkpoints.configMalformed': '检查点设置无效，已暂停按保留天数清理。请修复 checkpoints.json 后重试。',
 }
 
 /** 本功能的英文界面文字，键和 CHECKPOINTS_ZH 一一对应。 */
@@ -194,6 +219,8 @@ export const CHECKPOINTS_EN = {
   'checkpoints.reason.loading': 'Reading checkpoints…',
   'checkpoints.reason.noUndo': 'There is no restore to undo',
   'checkpoints.reason.unavailable': 'Checkpoints are unavailable: {reason}',
+  'checkpoints.reason.coverageInterrupted': 'File tool records are incomplete after a change in backup method. Choose a checkpoint after the change.',
+  'checkpoints.reason.journalIncomplete': 'The checkpoint log is incomplete. Choose a turn with a complete record to restore files.',
   'checkpoints.reason.rootUnverified': 'Files cannot be restored because the checkpoint directory cannot be verified',
   'checkpoints.reason.contentFilter': 'Files cannot be restored from this checkpoint while the repository uses content filters.',
   'checkpoints.reason.forkOnly': 'The directory history is incomplete. Files cannot be restored. You can fork the session without changing files.',
@@ -228,22 +255,40 @@ export const CHECKPOINTS_EN = {
   'checkpoints.working.fork': 'Forking…',
   'checkpoints.working.undo': 'Undoing…',
   'checkpoints.loading': 'Calculating files to change…',
-  'checkpoints.files.title': '{n} files will change',
-  'checkpoints.files.more': '{n} more files',
-  'checkpoints.files.none': 'Workspace files match their state before this turn; restoring changes no files.',
+  'checkpoints.files.title': 'Files ({n})',
+  'checkpoints.files.deletions': 'Files to delete ({n})',
+  'checkpoints.files.previous': 'Previous',
+  'checkpoints.files.next': 'Next',
+  'checkpoints.files.page': 'Page {page} of {pages}',
+  'checkpoints.files.incomplete': 'Can’t restore files because the list is incomplete. Reload the plugin and retry.',
+  'checkpoints.tag.restore': 'Restore',
+  'checkpoints.tag.rename': 'Restore name and contents (currently “{from}”)',
+  'checkpoints.files.none': 'This restore won’t change any files.',
+  'checkpoints.files.noneRecorded': 'None of the recorded files need to be restored.',
   'checkpoints.tag.delete': 'Delete',
-  'checkpoints.tag.binary': 'Binary',
+  'checkpoints.tag.binary': 'Restore binary file',
   'checkpoints.tag.submodule': 'Submodule, not restored',
-  'checkpoints.tag.ignoredInside': 'Directory contains ignored files',
+  'checkpoints.tag.ignoredInside': 'Skipped because the folder contains ignored files',
   'checkpoints.tag.ignoredNow': 'Ignored by Git, not overwritten',
+  'checkpoints.tag.ignoredBefore': 'Ignored by Git at checkpoint time. The current file will be kept.',
+  'checkpoints.tag.unverifiedBytes': 'Skipped because the original encoding and line endings could not be verified.',
   'checkpoints.tag.oversized': 'Cannot restore: file exceeds {mb} MB',
   'checkpoints.tag.oversizedNoLimit': 'Cannot restore: file exceeds the size limit',
   'checkpoints.tag.unsafePath': 'Cannot restore: a directory symlink points outside the workspace',
-  'checkpoints.tag.changedAfter': 'Still differs from the checkpoint after restoring',
+  'checkpoints.tag.changedAfter': 'Cannot restore: the saved copy is missing or damaged',
   'checkpoints.tag.skip': 'Not restored',
   'checkpoints.issue.sparse': 'Skipped because this file is outside the sparse checkout.',
+  'checkpoints.issue.sparseBefore': 'Git didn’t read this file from disk when saving the checkpoint because it was marked skip-worktree.',
   'checkpoints.issue.undoIgnored': 'Git ignores this file. Remove the ignore rule and retry.',
   'checkpoints.issue.undoSparse': 'Include the file in the sparse checkout or clear its skip-worktree flag, then retry.',
+  'checkpoints.issue.pathBlocked': 'Skipped related files because the path is blocked. Check the files and folders at this path.',
+  'checkpoints.issue.unconfirmed': 'Kept because the old record doesn’t confirm that a file tool created this file.',
+  'checkpoints.issue.missingOriginal': 'Skipped because the original file wasn’t backed up.',
+  'checkpoints.issue.pendingWrite': 'Kept unchanged because we couldn’t verify whether a file tool wrote or deleted this file.',
+  'checkpoints.issue.missingTurn': 'Kept because this directory is missing a checkpoint for an earlier turn.',
+  'checkpoints.issue.nameUnverified': 'Kept because we couldn’t verify the filename on disk.',
+  'checkpoints.issue.predates': 'Kept because this file existed before the checkpoint was saved.',
+  'checkpoints.issue.ignoreUnverified': 'Kept because we couldn’t verify the Git ignore rules in effect when the checkpoint was saved.',
   'checkpoints.issue.nestedRepo': 'Skipped because this file belongs to another Git repository or worktree.',
   'checkpoints.issue.notAttempted': 'The operation stopped. This item was not processed.',
   'checkpoints.issue.record': 'Changes to {path} were applied, but the result could not be recorded. {reason}',
@@ -312,6 +357,9 @@ export const CHECKPOINTS_EN = {
   'checkpoints.notice.forked': 'Forked from before turn {turn}. The original session is kept.',
   'checkpoints.notice.restoredForked': 'Restored {n} files and forked from before turn {turn}. The original session is kept.',
   'checkpoints.notice.partialForked': 'Restored {n} files ({skipped} items not restored) and forked from before turn {turn}. The original session is kept.',
+  'checkpoints.notice.missingOriginal': 'Skipped {paths} because no original backup was available.',
+  'checkpoints.notice.pendingWrite': 'Kept {paths} unchanged because we couldn’t verify whether a file tool wrote or deleted them.',
+  'checkpoints.notice.missingTurn': 'Kept {paths} unchanged because this directory is missing a checkpoint for an earlier turn.',
   'checkpoints.notice.afterIncomplete': '{notice} The restore record is incomplete. Only verified changes can be undone.',
   'checkpoints.notice.queueTimeout': 'Forked from before turn {turn}. The queue timed out. Check the new session’s queue before sending.',
   'checkpoints.notice.queueFailed': 'Forked from before turn {turn}. Could not remove the original message ({reason}). Check the new session’s queue before sending.',
@@ -326,6 +374,8 @@ export const CHECKPOINTS_EN = {
   'checkpoints.page.presets': 'Skip checkpoints for sessions on these agent presets',
   'checkpoints.page.positiveInteger': 'Enter a whole number greater than 0',
   'checkpoints.form.unavailable': 'Checkpoint settings are unavailable',
+  'checkpoints.configUnreadable': 'Can’t read checkpoint settings. Age-based cleanup is paused. Check read access to checkpoints.json and retry.',
+  'checkpoints.configMalformed': 'Invalid checkpoint settings. Age-based cleanup is paused. Correct checkpoints.json and retry.',
 }
 
 // ---------- 纯函数：找轮次 ----------
@@ -486,14 +536,19 @@ export function checkpointsEntryView(listState, { turn, seq, running }) {
 
 /** 原因 → 词条键（not-eligible 和 no-checkpoint 同一句）。 */
 const CHECKPOINTS_REASON_KEYS = {
+  'config-unreadable': 'checkpoints.configUnreadable',
+  'config-malformed': 'checkpoints.configMalformed',
   running: 'checkpoints.reason.running',
   'no-checkpoint': 'checkpoints.reason.noCheckpoint',
   'not-eligible': 'checkpoints.reason.noCheckpoint',
   expired: 'checkpoints.reason.expired',
   full: 'checkpoints.reason.full',
   'git-unavailable': 'checkpoints.reason.gitUnavailable',
+  'preview-incomplete': 'checkpoints.files.incomplete',
   'preview-changed': 'checkpoints.reason.previewChanged',
   'fork-directory': 'checkpoints.reason.forkDirectory',
+  'coverage-interrupted': 'checkpoints.reason.coverageInterrupted',
+  'journal-incomplete': 'checkpoints.reason.journalIncomplete',
   'root-unverified': 'checkpoints.reason.rootUnverified',
   'content-filter': 'checkpoints.reason.contentFilter',
   'current-unverified': 'checkpoints.reason.currentUnverified',
@@ -502,6 +557,9 @@ const CHECKPOINTS_REASON_KEYS = {
   disconnected: 'checkpoints.reason.disconnected',
   loading: 'checkpoints.reason.loading',
 }
+
+// 文件不能恢复时，仍可在权限允许的情况下单独分叉。
+const CHECKPOINTS_FORK_ONLY = new Set(['root-unverified', 'content-filter', 'journal-incomplete', 'coverage-interrupted'])
 
 /** 宿主在改文件之前就拒绝的原因：这几种失败时「文件没有改动」一定成立。 */
 const CHECKPOINTS_UNTOUCHED_REASONS = new Set(['running', 'busy', 'expired', 'no-checkpoint', 'not-eligible', 'git-unavailable', 'not-in-repo', 'root-unverified', 'current-unverified', 'directory-mismatch', 'directory-missing', 'bad-request', 'undo-stale', 'fork-directory'])
@@ -620,12 +678,23 @@ export function restoreButtonLabel(option) {
 const CHECKPOINTS_SKIP_TAGS = {
   'ignored-inside': 'checkpoints.tag.ignoredInside',
   'ignored-now': 'checkpoints.tag.ignoredNow',
+  'ignored-before': 'checkpoints.tag.ignoredBefore',
+  'unverified-bytes': 'checkpoints.tag.unverifiedBytes',
+  'path-blocked': 'checkpoints.issue.pathBlocked',
+  unconfirmed: 'checkpoints.issue.unconfirmed',
+  'missing-original': 'checkpoints.issue.missingOriginal',
+  'pending-write': 'checkpoints.issue.pendingWrite',
+  'missing-turn': 'checkpoints.issue.missingTurn',
+  'name-unverified': 'checkpoints.issue.nameUnverified',
+  'predates-checkpoint': 'checkpoints.issue.predates',
+  'ignore-unverified': 'checkpoints.issue.ignoreUnverified',
   'nested-repo': 'checkpoints.issue.nestedRepo',
   'not-attempted': 'checkpoints.issue.notAttempted',
   'disk-full': 'checkpoints.issue.space',
   'permission-denied': 'checkpoints.issue.permission',
   'file-busy': 'checkpoints.issue.busy',
   sparse: 'checkpoints.issue.sparse',
+  'sparse-before': 'checkpoints.issue.sparseBefore',
   'write-failed': 'checkpoints.issue.write',
   'changed-since-preview': 'checkpoints.issue.preview',
   'changed-since-restore': 'checkpoints.issue.restore',
@@ -638,8 +707,8 @@ function checkpointsCount(value) {
 
 /**
  * 文件列表的一行：action 加 reason 变成行里的标签。delete 写「删除」；skip 写原因
- * （oversized 带上单个文件的上限，配置里读不到时写「大小限制」）；restore 不写标签，
- * 右边是「现在 → 检查点」的行数，二进制文件写「二进制」。纯函数。
+ * （oversized 带上单个文件的上限，配置里读不到时写「大小限制」）；restore 写「恢复」，
+ * 右边是「现在 → 检查点」的行数，二进制文件单独标明。纯函数。
  * @param {{path: string, action: string, added?: number, deleted?: number, binary?: boolean, reason?: string}} file preview 的 files 里的一条，或 restore、undo 结果 skipped 里的一条（当作 skip）。
  * @param {{maxFileMB?: number, undo?: boolean}} [options] 宿主配置里单个文件的上限（MB）；undo 为 true 时 skip 的原因照撤销的说法写（撤销没写回的那张列表）。
  * @returns {{path: string, tag?: {key: string, params?: Record<string, string>}, counts?: {added: number, deleted: number}}} 行。
@@ -648,8 +717,9 @@ export function fileRowView(file, { maxFileMB, undo = false } = {}) {
   const path = String(file?.path ?? '')
   if (file?.action === 'delete') return { path, tag: { key: 'checkpoints.tag.delete' } }
   if (file?.action === 'restore') {
+    if (file.from) return { path, tag: { key: 'checkpoints.tag.rename', params: { from: file.from } } }
     if (file.binary === true) return { path, tag: { key: 'checkpoints.tag.binary' } }
-    return { path, counts: { added: checkpointsCount(file.added), deleted: checkpointsCount(file.deleted) } }
+    return { path, tag: { key: 'checkpoints.tag.restore' }, counts: { added: checkpointsCount(file.added), deleted: checkpointsCount(file.deleted) } }
   }
   if (undo && file?.reason === 'ignored-now') return { path, tag: { key: 'checkpoints.issue.undoIgnored' } }
   if (undo && file?.reason === 'sparse') return { path, tag: { key: 'checkpoints.issue.undoSparse' } }
@@ -664,25 +734,19 @@ export function fileRowView(file, { maxFileMB, undo = false } = {}) {
   return { path, tag: { key: tags + (Object.hasOwn(reasons, file?.reason) ? reasons[file.reason] : 'skip') } }
 }
 
-/**
- * 文件列表的表头：会变的文件总数（含不能恢复的那几条，「会变的 3 个
- * 文件」）、列出的行数合计、没列出来的条数。只列了前 50 条（truncated）时合计只覆盖列出来的，
- * 不准，所以不显示合计。纯函数。
- * @param {{files: object[], total: number, truncated: boolean}} preview preview 的回答。
- * @returns {{total: number, added: number, deleted: number, showTotals: boolean, more: number}} 表头。
- */
+// 清单包含跳过项。删除文件数与删去的文本行数分别统计。
 export function summaryOf(preview) {
   const files = Array.isArray(preview?.files) ? preview.files : []
   let added = 0
   let deleted = 0
+  let deletions = 0
   for (const file of files) {
+    if (file?.action === 'delete') deletions++
     if (file?.action === 'skip' || file?.binary === true) continue
     added += checkpointsCount(file?.added)
     deleted += checkpointsCount(file?.deleted)
   }
-  const total = Number.isSafeInteger(preview?.total) && preview.total > 0 ? preview.total : files.length
-  const truncated = preview?.truncated === true
-  return { total, added, deleted, showTotals: !truncated, more: truncated ? Math.max(0, total - files.length) : 0 }
+  return { total: files.length, deletions, added, deleted }
 }
 
 /**
@@ -849,7 +913,7 @@ function checkpointsPreviewChanges(preview) {
  */
 export function checkpointsConfirmTask(state) {
   const choice = state?.choice
-  if (state?.error?.reason === 'root-unverified' || state?.error?.reason === 'content-filter') {
+  if (CHECKPOINTS_FORK_ONLY.has(state?.error?.reason)) {
     return state.error.step !== 'undo' && state.forkAllowed ? 'fork' : undefined
   }
   if (choice === 'both' && !checkpointsCanCombine(state.preview)) return undefined
@@ -885,7 +949,7 @@ function checkpointsCanUndo(state) {
   if (phase === 'done') return state.restored?.undoId !== undefined && state.undone === undefined
   if (phase === 'loading' || phase === 'ready') return true
   return phase === 'error' && (state.error?.step === 'preview' || state.error?.step === 'undo' ||
-    state.error?.reason === 'content-filter' || state.error?.undoId !== undefined)
+    CHECKPOINTS_FORK_ONLY.has(state.error?.reason) || state.error?.undoId !== undefined)
 }
 
 /**
@@ -1005,11 +1069,11 @@ export function checkpointsDialogView(state, { undo, now, cwd, home, maxFileMB }
     return body
   }
 
-  const filtered = state.error?.reason === 'content-filter'
-  if ((filtered || state.error?.reason === 'root-unverified') && state.error.step !== 'undo') {
-    const line = filtered && undoLine(undo, now)
+  if (CHECKPOINTS_FORK_ONLY.has(state.error?.reason) && state.error.step !== 'undo') {
+    const unverified = state.error.reason === 'root-unverified'
+    const line = !unverified && undoLine(undo, now)
     if (line) view.undoLine = { text: line, disabled: false, working: false }
-    const text = !filtered && state.forkAllowed ? { key: 'checkpoints.reason.forkOnly' } : checkpointsReasonText(state.error)
+    const text = unverified && state.forkAllowed ? { key: 'checkpoints.reason.forkOnly' } : checkpointsReasonText(state.error)
     view.body.push({ kind: 'result', tone: 'error', text })
     view.buttons.push(button('cancel', 'checkpoints.button.cancel', state.forkAllowed ? 'ghost' : 'primary', 'close'))
     if (state.forkAllowed) view.buttons.push(button('primary', 'checkpoints.button.fork', 'primary', 'confirm'))
@@ -1048,8 +1112,8 @@ export function checkpointsDialogView(state, { undo, now, cwd, home, maxFileMB }
       } else {
         const summary = summaryOf(state.preview)
         const rows = state.preview.files.map(file => fileRowView(file, { maxFileMB }))
-        view.body.push(summary.total === 0 && rows.length === 0
-          ? { kind: 'note', tone: 'info', text: { key: 'checkpoints.files.none' } }
+        view.body.push(summary.total === 0
+          ? { kind: 'note', tone: 'info', text: { key: state.preview.kind === 'files' ? 'checkpoints.files.noneRecorded' : 'checkpoints.files.none' } }
           : { kind: 'files', summary, rows })
         for (const note of noteLines(state.preview, { cwd })) view.body.push({ kind: 'note', tone: note.tone, text: { key: note.key, params: note.params } })
         view.footerNote = 'checkpoints.footer'
@@ -1169,7 +1233,15 @@ const CHECKPOINTS_ADOPT = {
   preview(body) {
     if (typeof body.root !== 'string' || typeof body.cwdInside !== 'boolean' || (body.kind !== 'git' && body.kind !== 'files')) return undefined
     if (!Array.isArray(body.files) || !Number.isSafeInteger(body.total) || typeof body.truncated !== 'boolean') return undefined
-    const files = body.files.filter(file => checkpointsIsObject(file) && typeof file.path === 'string' && typeof file.action === 'string')
+    const { files, manifest } = body
+    const incomplete = { ok: false, reason: 'preview-incomplete' }
+    if (body.truncated || body.total !== files.length || files.some(file =>
+      !checkpointsIsObject(file) || !file.path || typeof file.path !== 'string' || !['delete', 'restore', 'skip'].includes(file.action))) return incomplete
+    if (manifest !== undefined) {
+      const changes = files.filter(file => file.action !== 'skip')
+      if (!Array.isArray(manifest) || changes.length !== manifest.length || manifest.some((item, index) =>
+        item?.path !== changes[index].path || !item.after || (item.after.kind === 'absent') !== (changes[index].action === 'delete'))) return incomplete
+    }
     const notes = Array.isArray(body.notes) ? body.notes.filter(note => typeof note === 'string') : []
     const preview = { ok: true, root: body.root, cwdInside: body.cwdInside, kind: body.kind, files, total: body.total, truncated: body.truncated, notes }
     for (const key of ['version', 'cwd', 'forkCwd']) if (typeof body[key] === 'string') preview[key] = body[key]
@@ -1436,6 +1508,14 @@ export async function checkpointsForkSession(deps, request) {
     let outcome = 'forked'
     let level = 'info'
     const notices = [checkpointsForkNotice(request.turn, request.restored)]
+    for (const [reason, key] of [
+      ['missing-original', 'checkpoints.notice.missingOriginal'],
+      ['pending-write', 'checkpoints.notice.pendingWrite'],
+      ['missing-turn', 'checkpoints.notice.missingTurn'],
+    ]) {
+      const paths = request.restored?.skipped?.filter(item => item.reason === reason).map(item => item.path)
+      if (paths?.length) notices.push({ key, params: { paths } })
+    }
     try {
       await clearInheritedQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS, deps.t)
     } catch (error) {
@@ -1624,7 +1704,8 @@ function CheckpointsEntry({ app, api, variant, sessionId, target, question, runn
       start(task)
     }
   }
-  const tooltip = blocked ? checkpointsSay(t, checkpointsReasonText(availability)) : label
+  const hint = blocked ? availability : availability.entry
+  const tooltip = hint.reason ? checkpointsSay(t, checkpointsReasonText(hint)) : label
   const onClick = blocked ? undefined : openDialog
   const icon = h(ui.IconClockOutlineRegular, { size: 14 })
   const trigger = variant === 'icon'
@@ -1633,7 +1714,7 @@ function CheckpointsEntry({ app, api, variant, sessionId, target, question, runn
         type: 'button', className: 'dwb-cp-act', 'aria-label': label,
         'aria-disabled': blocked || undefined, 'aria-haspopup': 'dialog', onClick,
       }, icon))
-    : h(ui.Tooltip, { label: tooltip, side: 'bottom', disabled: !blocked },
+    : h(ui.Tooltip, { label: tooltip, side: 'bottom', disabled: !hint.reason },
       h(ui.Button, {
         variant: 'ghost', size: 'sm', className: 'dwb-cp-tailbtn', icon,
         'aria-disabled': blocked || undefined, 'aria-haspopup': 'dialog', onClick,
@@ -1680,33 +1761,45 @@ function CheckpointsDialog({ t, dialog, act, dispatch, subtitle, context }) {
     ...view.body.map((block, at) => h(CheckpointsBlock, { key: at, t, block }))))
 }
 
-/** 弹窗正文的一块：正在算、文件列表、没有恢复的、结果句、说明句。 */
+const CHECKPOINTS_PAGE_SIZE = 50
+
 function CheckpointsBlock({ t, block }) {
+  const [page, setPage] = useState(0)
   const say = value => checkpointsSay(t, value)
-  const counts = ({ added, deleted }) => h('span', { className: 'dwb-cp-counts' },
+  const counts = ({ added, deleted }) => !added && !deleted ? null : h('span', { className: 'dwb-cp-counts' },
     h('span', { className: 'dwb-cp-add' }, `+${added}`),
     h('span', { className: 'dwb-cp-del' }, `−${deleted}`))
   if (block.kind === 'loading') {
     return h('div', { className: 'dwb-cp-line', role: 'status' }, h(ui.IconLoadingOutlineRegular, { size: 14 }), h('span', null, say(block.text)))
   }
   if (block.kind === 'files' || block.kind === 'skipped') {
-    const head = block.kind === 'files'
-      ? h('div', { className: 'dwb-cp-fh' },
-        h('span', null, t('checkpoints.files.title', { n: String(block.summary.total) })),
-        block.summary.showTotals ? counts(block.summary) : null)
-      : h('div', { className: 'dwb-cp-fh' }, h('span', null, say(block.title)))
+    const { summary, rows } = block
+    const title = summary ? t('checkpoints.files.title', { n: String(summary.total) }) : say(block.title)
+    const pages = Math.ceil(rows.length / CHECKPOINTS_PAGE_SIZE)
+    const current = Math.max(0, Math.min(page, pages - 1))
+    const start = current * CHECKPOINTS_PAGE_SIZE
+    const pageButton = (offset, label) => h(ui.Button, {
+      size: 'sm', variant: 'ghost', disabled: current + offset < 0 || current + offset >= pages,
+      onClick: () => setPage(current + offset),
+    }, t(label))
     return h('div', { className: 'dwb-cp-files' },
-      head,
-      h('ul', { className: 'dwb-cp-rows' }, block.rows.map((row, at) => {
-        const issue = row.tag?.key.startsWith('checkpoints.issue.')
-        return h('li', { key: `${at}:${row.path}`, className: 'dwb-cp-row', 'data-issue': issue || undefined },
-          h(ui.FileTypeIcon, { path: row.path, size: 14 }),
-          issue ? h('span', { className: 'dwb-cp-path' }, row.path) : h(ui.PathLabel, { path: row.path, className: 'dwb-cp-path' }),
-          row.tag === undefined ? counts(row.counts) : h('span', { className: 'dwb-cp-tag' }, say(row.tag)))
-      })),
-      block.kind === 'files' && block.summary.more > 0
-        ? h('div', { className: 'dwb-cp-more' }, t('checkpoints.files.more', { n: String(block.summary.more) }))
-        : null)
+      h('div', { className: 'dwb-cp-fh' },
+        h('span', null, title),
+        summary ? h('span', { className: 'dwb-cp-delete-total' }, t('checkpoints.files.deletions', { n: String(summary.deletions) })) : null,
+        summary ? counts(summary) : null),
+      h('ul', { key: start, className: 'dwb-cp-rows', tabIndex: 0, 'aria-label': title },
+        rows.slice(start, start + CHECKPOINTS_PAGE_SIZE).map((row, at) => {
+          const issue = !row.counts && row.tag.key !== 'checkpoints.tag.delete'
+          return h('li', { key: at, className: 'dwb-cp-row', 'data-issue': issue || undefined },
+            h(ui.FileTypeIcon, { path: row.path, size: 14 }),
+            h('span', { className: 'dwb-cp-path' }, row.path),
+            row.counts ? counts(row.counts) : null,
+            h('span', { className: 'dwb-cp-tag' }, say(row.tag)))
+        })),
+      pages > 1 ? h('div', { className: 'dwb-cp-pages' },
+        pageButton(-1, 'checkpoints.files.previous'),
+        h('span', { role: 'status' }, t('checkpoints.files.page', { page: String(current + 1), pages: String(pages) })),
+        pageButton(1, 'checkpoints.files.next')) : null)
   }
   if (block.kind === 'result') {
     return h('div', { className: 'dwb-cp-result', 'data-tone': block.tone, role: block.tone === 'error' ? 'alert' : 'status' },
@@ -1751,7 +1844,8 @@ function CheckpointsConfigPage({ app, api }) {
   const [loaded, setLoaded] = useState(undefined)
   const [draft, setDraft] = useState(undefined)
   const [presets, setPresets] = useState([])
-  const [unavailable, setUnavailable] = useState(false)
+  const [unavailable, setUnavailable] = useState(undefined)
+  const [attempt, setAttempt] = useState(0)
   const [saving, setSaving] = useState(false)
   const [failed, setFailed] = useState(undefined)
   useEffect(() => {
@@ -1760,7 +1854,7 @@ function CheckpointsConfigPage({ app, api }) {
       const result = await api.config.read()
       if (!live) return
       if (!result.ok) {
-        setUnavailable(true)
+        setUnavailable(result.reason)
         return
       }
       setLoaded(result.config)
@@ -1770,13 +1864,16 @@ function CheckpointsConfigPage({ app, api }) {
       if (live && roster?.ok) setPresets(roster.value.presets)
     })()
     return () => { live = false }
-  }, [])
+  }, [attempt])
   const labels = settingsFormLabels(t, failed, 'checkpoints.form.unavailable')
   if (unavailable) {
-    return h(ui.SettingsForm, {
-      labels, onSave: () => {}, onDiscard: () => {},
-      state: { available: false, writable: false, dirty: false, invalid: false, saving: false, failed: false },
-    })
+    const key = CHECKPOINTS_REASON_KEYS[unavailable] ?? 'checkpoints.form.unavailable'
+    return h('div', { className: 'dwb-notify-page' },
+      h('p', { role: 'alert' }, t(key)),
+      h(ui.Button, { size: 'sm', onClick: () => {
+        setUnavailable(undefined)
+        setAttempt(value => value + 1)
+      } }, t('checkpoints.button.retry')))
   }
   if (draft === undefined) return null
   const { config, invalid } = checkpointsConfigFromDraft(loaded, draft)
@@ -1857,18 +1954,19 @@ const CHECKPOINTS_CSS = `
 .dwb-cp-opt-title{font-size:13px;font-weight:500;line-height:22px;color:var(--dsw-alias-label-primary)}
 .dwb-cp-opt-hint{grid-column:2;overflow-wrap:anywhere;user-select:text;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .dwb-cp-files{border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);overflow:hidden}
-.dwb-cp-fh{display:flex;justify-content:space-between;gap:8px;padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-1)}
+.dwb-cp-delete-total{color:var(--dsw-alias-label-primary);font-weight:500}
+.dwb-cp-fh{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-1)}
 .dwb-cp-rows{margin:0;padding:0;list-style:none;max-height:240px;overflow-y:auto}
 .dwb-cp-row{display:flex;align-items:center;gap:8px;padding:5px 12px;border-top:.5px solid var(--dsw-alias-border-l1)}
 .dwb-cp-row svg{flex:none}
-.dwb-cp-path{flex:1 1 auto;min-width:0;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:12px}
+.dwb-cp-path{flex:1 1 auto;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;min-width:0;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:12px}
 .dwb-cp-counts{display:flex;gap:6px;flex:none;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:12px}
 .dwb-cp-add{color:var(--dsw-alias-state-success-primary)}
 .dwb-cp-del{color:var(--dsw-alias-state-error-primary)}
 .dwb-cp-tag{flex:none;font-size:12px;line-height:16px;padding:0 6px;border-radius:var(--dsw-radius-xs);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .dwb-cp-row[data-issue]{display:grid;grid-template-columns:14px minmax(0,1fr);row-gap:2px;overflow-wrap:anywhere;user-select:text}
 .dwb-cp-row[data-issue] .dwb-cp-tag{grid-column:2;white-space:normal;line-height:1.5;border:0;padding:0}
-.dwb-cp-more{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);border-top:.5px solid var(--dsw-alias-border-l1)}
+.dwb-cp-pages{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);border-top:.5px solid var(--dsw-alias-border-l1)}
 .dwb-cp-line{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .dwb-cp-line svg{flex:none;margin-top:2px}
 .dwb-cp-line[data-tone=warning] svg{color:var(--dsw-alias-state-warn-primary)}
@@ -1923,4 +2021,4 @@ export function applyCheckpoints(app, { fetch: fetchImpl = (...args) => globalTh
   }
 }
 
-defineFeature('checkpoints', { inject: CHECKPOINTS_INJECT, zh: CHECKPOINTS_ZH, en: CHECKPOINTS_EN, mount: app => applyCheckpoints(app) })
+defineFeature('checkpoints', { inject: CHECKPOINTS_INJECT, zh: CHECKPOINTS_ZH, en: CHECKPOINTS_EN, mount: app => mountSequence(app, mountIconRowStyle, applyCheckpoints) })

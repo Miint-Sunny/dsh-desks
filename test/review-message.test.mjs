@@ -117,8 +117,8 @@ test('回退的词条：英文不带汉字，中英文插的值一样', () => {
 
 test('回退失败和已回退的说法：英文不带汉字；没见过的码写出码；没记行区间的记录原样显示', () => {
   const failures = [
-    { code: 'running' }, { code: 'conflict-lines', params: { file: 'a.ts', start: 3, end: 7 } },
-    { code: 'conflict-lines', params: { file: 'a.ts', start: 4, end: 4 } }, { code: 'network' }, { code: 'http-500' },
+    { code: 'running' }, { code: 'conflict-changed-file', params: { file: 'a.ts' } },
+    { code: 'turn-unavailable', params: { file: 'a.ts' } }, { code: 'network' }, { code: 'http-500' },
   ]
   const t = (key, params) => (key === 'review.disconnected' ? 'disconnected' : en(key, params))
   for (const failure of failures) {
@@ -126,7 +126,12 @@ test('回退失败和已回退的说法：英文不带汉字；没见过的码�
     assert.doesNotMatch(text, HAN, failure.code)
     assert.doesNotMatch(text, /[{}]/, failure.code)
   }
-  assert.match(turnFailureText(t, failures[2]), /line 4 /)
+  assert.match(turnFailureText(t, failures[1]), /a\.ts changed after this turn/)
+  assert.match(turnFailureText(t, failures[2]), /a\.ts/)
+  assert.notEqual(turnFailureText(t, failures[2]), turnFailureText(t, failures[1]))
+  for (const failure of failures.slice(1, 3)) {
+    assert.match(turnFailureText(panelText(REVIEW_PANEL_ZH), failure), /a\.ts.*对照本轮差异手动修改/)
+  }
   assert.match(turnFailureText(t, failures[4]), /http-500/)
   for (const range of [null, { start: 2, end: 2 }, { start: 2, end: 9 }]) {
     assert.doesNotMatch(revertWhat(en, { range, description: '整个文件' }), HAN)

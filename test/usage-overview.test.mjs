@@ -221,13 +221,13 @@ test('整个概览的金额都是分币种的数（没有人民币口径的 c）
   // 监控的「估算费用」：每个币种自己的今天、基线和异常；没有汇率时没有一个合计的数。
   const vital = data.vitals.find(item => item.key === 'c')
   assert.deepEqual(vital.by, {
-    CNY: { x: 2, m: 1, s: 0, z: null, n: 5, anomaly: true },
+    CNY: { x: 2, m: 1, s: 0, z: null, n: 5, anomaly: false },
     USD: { x: 0.39, m: 0.39, s: 0, z: 0, n: 5, anomaly: false },
   })
   near(vital.x, { CNY: 2, USD: 0.39 }, '今天的估算费用')
   near(vital.m, { CNY: 1, USD: 0.39 }, '基线中位数')
   assert.equal(vital.s, null); assert.equal(vital.z, 0, '各币种里绝对值最大的 z'); assert.equal(vital.n, 5)
-  assert.equal(vital.anomaly, true, '人民币那部分反常就算反常')
+  assert.equal(vital.anomaly, false, '人民币没有 z 值，美元未偏离基线')
   assert.deepEqual([data.quant.cost.by.CNY.n, data.quant.cost.by.CNY.p50, data.quant.cost.by.CNY.max], [6, 1, 2], '每轮费用的人民币部分')
   assert.deepEqual([data.quant.cost.by.USD.n, data.quant.cost.by.USD.p50], [7, 0.39], '每轮费用的美元部分')
   assert.equal('cny' in data.quant.cost, false, '没有汇率时没有人民币合计')
@@ -255,7 +255,7 @@ test('整个概览的金额都是分币种的数（没有人民币口径的 c）
   assert.deepEqual(withRate.topSes.map(item => item.money), data.topSes.map(item => item.money), '会话卡片还是分币种')
   const rmbVital = withRate.vitals.find(item => item.key === 'c')
   approx(rmbVital.x, 4.73, '今天的估算费用'); approx(rmbVital.m, 3.73, '基线中位数'); assert.equal(rmbVital.s, 0); assert.equal(rmbVital.z, null)
-  assert.equal(rmbVital.n, 5); assert.equal(rmbVital.anomaly, true)
+  assert.equal(rmbVital.n, 5); assert.equal(rmbVital.anomaly, false)
   assert.deepEqual(rmbVital.by, vital.by, '各币种自己的照旧')
   // 每轮折成人民币：闪存那几轮 2 元和 1×5，claude 的 7 轮各 2.73；13 个数排开，中位数和最大值都是 2.73。
   assert.deepEqual([withRate.quant.cost.cny.n, withRate.quant.cost.cny.p50, withRate.quant.cost.cny.max], [13, 2.73, 2.73])

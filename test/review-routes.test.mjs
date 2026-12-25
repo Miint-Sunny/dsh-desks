@@ -89,6 +89,13 @@ test('合法坐标：改动处下标缺省是 null（整个文件），服务拿
   ])
 })
 
+test('恢复已删除文件后返回权限和换行核对提示', async () => {
+  const { ctx, routes } = fakeCtx()
+  registerReviewRoutes(ctx, { ...okService(), revert: async () => ({ ok: true, checkRestoredFile: true }) })
+  const response = await call(routes.get('/api/dsh-workbench.review.revert'), { sessionId: 'abc', seq: 3, fileIndex: 0 })
+  assert.equal(response.body.checkRestoredFile, true)
+})
+
 test('已回退状态：GET 的 query 只收 sessionId 和 seq，多余的和路径字段都拒绝', async () => {
   const service = okService()
   const { ctx, routes } = fakeCtx()
@@ -211,6 +218,7 @@ test('全链路：Request 进、真文件回退和撤销，已回退状态跟着
   const { ctx, routes } = fakeCtx()
   registerReviewRoutes(ctx, service)
   const coord = { sessionId: 'sess-1', seq: 3, fileIndex: 0, hunkIndex: 0 }
+  await service.onSessionEvent({ id: coord.sessionId }, { type: 'workspace/changes', seq: 3, time: Date.now(), data: { turn: 3 } })
   const hunkDigest = reviewHunkDigest(await changes.diff(), 0)
   const revert = await call(routes.get('/api/dsh-workbench.review.revert'), { ...coord, hunkDigest })
   assert.equal(revert.status, 200)

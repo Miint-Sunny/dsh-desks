@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, lstat, mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { COMMIT_IDENTITY, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
@@ -31,7 +31,8 @@ async function commitAll(repo, msg) {
 }
 
 async function setupWriteEnv(overrides = {}) {
-  const root = await tempDir('dwb-gr-write-')
+  // 故障按路径注入，要和插件解析后的路径一致。macOS 的默认临时目录是符号链接，先取真实路径。
+  const root = await realpath(await tempDir('dwb-gr-write-'))
   const dataDir = join(root, 'dsh-workbench', 'git-review')
   const reviewDir = join(root, 'dsh-workbench', 'review')
   const trashDir = join(root, 'trash')
@@ -354,6 +355,211 @@ async function writeFixture(options = {}) {
   }
   return { ...env, repo, base, params }
 }
+
+for (const source of ['modules', 'local', 'default', 'override']) {
+  test('子模块忽略规则决定评审清单和全部暂存的范围 ' + source, async () => {
+    const { repo, base, root, service } = await writeFixture()
+    const path = 'vendor/lib [a]', child = join(repo, path)
+    await mkdir(child, { recursive: true })
+    await mustGit(child, ['init', '-b', 'main'])
+    await write(join(child, 'file'), 'one\n')
+    const pointer = await commitAll(child, 'first')
+    const ignored = source === 'modules' || source === 'local'
+    const setting = source === 'modules' || source === 'override' ? '\tignore = all\n' : ''
+    await write(join(repo, '.gitmodules'), '[submodule "tool.core"]\n\tpath = ' + path + '\n' + setting)
+    await mustGit(repo, ['add', '.gitmodules'])
+    await mustGit(repo, ['update-index', '--add', '--cacheinfo', '160000,' + pointer + ',' + path])
+    await mustGit(repo, [...COMMIT_IDENTITY, 'commit', '-qm', 'record module'])
+    if (source === 'local' || source === 'override') {
+      await mustGit(repo, ['config', 'submodule.tool.core.ignore', source === 'local' ? 'all' : 'dirty'])
+    }
+    await write(join(child, 'file'), 'two\n')
+    const changed = await commitAll(child, 'second')
+    const marker = join(root, 'child-filter')
+    await mustGit(child, ['config', 'filter.record.clean', 'touch "' + marker + '" && cat'])
+    await write(join(child, '.git/info/attributes'), 'file filter=record\n')
+    await write(join(child, 'file'), 'changed\n')
+    const unstaged = { ...base, scope: 'unstaged' }
+    const diff = await service.diff(unstaged)
+    const expected = ignored ? ['a.txt'] : ['a.txt', path]
+    assert.deepEqual(diff.files.map(file => file.path), expected)
+    assert.deepEqual((await service.diff({ ...base, scope: 'uncommitted' })).files.map(file => file.path), expected)
+    const status = (await service.status('s1')).repos[0]
+    assert.equal(status.counts.unstaged, expected.length)
+    assert.equal(status.counts.uncommitted, expected.length)
+    const result = await service.stage({ ...unstaged, version: diff.version, path: ignored ? undefined : 'a.txt' })
+    assert.ok(result.ok, JSON.stringify(result))
+    assert.equal((await mustGit(repo, ['show', ':a.txt'])).stdout, 'two\n')
+    assert.equal((await mustGit(repo, ['rev-parse', ':' + path])).stdout.trim(), pointer)
+    assert.equal((await mustGit(child, ['rev-parse', 'HEAD'])).stdout.trim(), changed)
+    assert.equal(existsSync(marker), false)
+  })
+}
+
+test('忽略未检出的子模块时，工作区和暂存区都改过的普通文件只计一次', async () => {
+  const { repo, base, service } = await writeFixture()
+  const pointer = (await mustGit(repo, ['rev-parse', 'HEAD'])).stdout.trim()
+  await write(join(repo, '.gitmodules'), '[submodule "item"]\n\tpath = item\n\tignore = all\n')
+  await mustGit(repo, ['add', '.gitmodules'])
+  await mustGit(repo, ['update-index', '--add', '--cacheinfo', '160000,' + pointer + ',item'])
+  await mustGit(repo, [...COMMIT_IDENTITY, 'commit', '-qm', 'record module'])
+  await write(join(repo, 'a.txt'), 'staged\n')
+  await mustGit(repo, ['add', 'a.txt'])
+  await write(join(repo, 'a.txt'), 'working\n')
+  const status = (await service.status('s1')).repos[0]
+  assert.deepEqual(status.counts, { unstaged: 1, staged: 1, uncommitted: 1 })
+  for (const scope of ['unstaged', 'staged', 'uncommitted']) {
+    const diff = await service.diff({ ...base, scope })
+    assert.deepEqual(diff.files.map(file => file.path), ['a.txt'])
+  }
+  const request = { ...base, scope: 'unstaged' }
+  const { version } = await service.diff(request)
+  assert.ok((await service.stage({ ...request, version })).ok)
+  assert.equal((await mustGit(repo, ['show', ':a.txt'])).stdout, 'working\n')
+  assert.equal((await mustGit(repo, ['rev-parse', ':item'])).stdout.trim(), pointer)
+})
+
+for (const change of ['replace', 'nested', 'undo', 'root', 'save']) {
+  test('Git 回退和撤销核对仓库与文件所在目录 ' + change, async () => {
+    const { repo, root, service, store, base, params } = await writeFixture()
+    const folder = join(repo, 'inner'), path = 'inner/doc', file = join(repo, path)
+    await mkdir(folder)
+    await write(file, 'parent\n')
+    await mustGit(repo, ['add', path])
+    await write(file, 'child\n')
+    const input = await params('unstaged', path)
+    const reverted = change === 'undo' ? await service.revert(input) : null
+    if (reverted) assert.ok(reverted.ok)
+    const live = await readFile(file)
+    const swap = async () => {
+      if (change === 'root') {
+        await rename(repo, join(root, 'previous'))
+        await mkdir(repo)
+        for (const name of ['inner', '.git', 'a.txt']) await rename(join(root, 'previous', name), join(repo, name))
+      } else if (change === 'nested') {
+        await mustGit(folder, ['init', '-b', 'main'])
+        await mustGit(folder, ['add', 'doc'])
+      } else {
+        await rename(folder, join(root, 'previous'))
+        await mkdir(folder)
+        await write(file, live)
+      }
+    }
+    if (change === 'save') {
+      const save = store.save
+      store.save = async record => { await save(record); await swap() }
+    } else await swap()
+    const result = reverted
+      ? await service.undo({ ...base, undoId: reverted.undoId })
+      : await service.revert({ ...input, hunk: change === 'root' ? 'h0' : undefined })
+    assert.equal(result.ok, false)
+    assert.deepEqual(await readFile(file), live)
+    assert.equal((await mustGit(repo, ['show', ':' + path])).stdout, 'parent\n')
+    if (reverted) assert.ok(await store.load(reverted.undoId))
+  })
+}
+
+for (const folder of ['', 'src/sub/']) test(`逐块回退沿用 ${folder}.gitattributes 的 CRLF 规则，撤销恢复原始字节`, async () => {
+  const { repo, service, base } = await writeFixture()
+  if (folder) {
+    await mkdir(join(repo, folder), { recursive: true })
+    await write(join(repo, '.gitattributes'), '*.txt text eol=lf\n')
+  }
+  await write(join(repo, folder, '.gitattributes'), '*.txt text eol=crlf\n')
+  const path = folder + 'two.txt'
+  const file = join(repo, path)
+  const before = Array.from({ length: 24 }, (_, i) => 'line ' + i + '\r\n').join('')
+  const second = before.replace('line 18', 'last')
+  const both = second.replace('line 2\r', 'first\r')
+  await write(file, before)
+  await commitAll(repo, 'crlf')
+  await write(file, both)
+  const request = { ...base, scope: 'unstaged' }
+  const diff = await service.diff(request)
+  const hunks = diff.files.find(item => item.path === path).hunks
+  assert.equal(hunks.length, 2)
+  const result = await service.revert({ ...request, version: diff.version, path, hunk: hunks[0].id })
+  assert.equal(result.ok, true)
+  assert.deepEqual(await readFile(file), Buffer.from(second))
+  assert.equal((await mustGit(repo, ['show', ':' + path])).stdout, before.replaceAll('\r\n', '\n'))
+  assert.equal((await service.undo({ ...base, undoId: result.undoId })).ok, true)
+  assert.deepEqual(await readFile(file), Buffer.from(both))
+})
+
+for (const attr of ['-text', 'text eol=crlf', 'text eol=lf', 'ident']) {
+  test('逐块回退不得改变选区外的字节 ' + attr, async () => {
+    const { service, repo, base } = await writeFixture()
+    const path = 'a.txt', file = join(repo, path)
+    const same = Array.from({ length: 16 }, (_, i) => 'line ' + i + '\n').join('')
+    const before = 'old\n' + same + (attr === 'ident' ? '$Id$\n' : '') + 'old footer\n'
+    const edited = 'new\n' + same + (attr === 'ident' ? '$Id: incoming $\n' : '') + 'own footer\n'
+    const current = Buffer.from(attr === 'text eol=lf' ? edited.replaceAll('\n', '\r\n') : edited)
+    await write(file, before)
+    await write(join(repo, '.gitattributes'), '*.txt ' + attr + '\n')
+    await mustGit(repo, ['add', '-A'])
+    await write(file, current)
+    const request = { ...base, scope: 'unstaged' }
+    const diff = await service.diff(request)
+    assert.equal(diff.files.find(item => item.path === path).hunks.length, 2)
+    const input = { ...request, version: diff.version, path }
+    const result = await service.revert({ ...input, hunk: 'h0' })
+    if (attr === '-text') {
+      assert.ok(result.ok)
+      assert.deepEqual(await readFile(file), Buffer.from(edited.replace(/^new/, 'old')))
+      assert.ok((await service.undo({ ...base, undoId: result.undoId })).ok)
+    } else {
+      assert.equal(result.code, 'whole-file-only')
+      assert.deepEqual(await readFile(file), current)
+      const whole = await service.revert(input)
+      assert.ok(whole.ok)
+      assert.ok((await service.undo({ ...base, undoId: whole.undoId })).ok)
+    }
+    assert.deepEqual(await readFile(file), current)
+    assert.equal((await mustGit(repo, ['show', ':a.txt'])).stdout, before)
+  })
+}
+
+test('使用内容过滤器的文件只允许整文件操作，暂存结果与 Git 一致', async () => {
+  const { service, repo, base, params } = await writeFixture()
+  await mustGit(repo, ['config', 'filter.case=upper.clean', 'tr a-z A-Z'])
+  await mustGit(repo, ['config', 'filter.case=upper.smudge', 'tr A-Z a-z'])
+  await write(join(repo, '.gitattributes'), '*.txt filter=case=upper\nplain.txt -filter\n')
+  await write(join(repo, 'plain.txt'), 'normal\n')
+  await write(join(repo, 'new.txt'), 'new\n')
+  const diff = await service.diff({ ...base, scope: 'unstaged' })
+  const request = { ...base, version: diff.version, scope: 'unstaged', path: 'a.txt' }
+  for (const path of ['a.txt', 'new.txt']) {
+    for (const action of ['stage', 'revert']) {
+      assert.equal((await service[action]({ ...request, path, hunk: 'h0' })).code, 'whole-file-only')
+    }
+    assert.equal(diff.files.find(file => file.path === path).contentFilter, true)
+  }
+  assert.equal(diff.files.find(file => file.path === 'plain.txt').contentFilter, undefined)
+  assert.equal((await mustGit(repo, ['show', ':a.txt'])).stdout, 'one\n')
+  assert.equal(await readFile(join(repo, 'a.txt'), 'utf8'), 'two\n')
+  assert.equal((await service.stage(request)).ok, true)
+  assert.equal((await mustGit(repo, ['show', ':a.txt'])).stdout, 'TWO\n')
+  const staged = await params('staged')
+  assert.equal((await service.unstage({ ...staged, hunk: 'h0' })).code, 'whole-file-only')
+  assert.equal((await service.unstage(staged)).ok, true)
+  assert.equal((await service.revert(await params())).ok, true)
+  assert.equal(await readFile(join(repo, 'a.txt'), 'utf8'), 'one\n')
+})
+
+test('工作区与索引的属性不同时按整文件操作，属性变化后旧的逐块请求失效', async () => {
+  const { service, repo, base, params } = await writeFixture()
+  const earlier = await params()
+  const attributes = join(repo, '.git/info/attributes')
+  await write(attributes, 'a.txt filter=normalize\n')
+  assert.equal((await service.stage({ ...earlier, hunk: 'h0' })).code, 'stale')
+  await write(attributes, '')
+  await write(join(repo, '.gitattributes'), 'a.txt filter=normalize\n')
+  await mustGit(repo, ['add', '.gitattributes'])
+  await write(join(repo, '.gitattributes'), 'a.txt -filter\n')
+  const diff = await service.diff({ ...base, scope: 'unstaged' })
+  assert.equal(diff.files.find(file => file.path === 'a.txt').contentFilter, true)
+  assert.equal((await service.stage({ ...await params(), hunk: 'h0' })).code, 'whole-file-only')
+})
 
 test('a stale version preserves the working file and the index', async () => {
   const { service, repo, params } = await writeFixture()

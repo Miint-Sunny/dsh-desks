@@ -348,6 +348,52 @@ test('gh repo view 不能代答 gh repo delete，删除仓库也不能单独登�
   assert.equal(outcome, 'rejected')
 })
 
+test('命令审批卡保留调用指定的工作目录，未指定时显示会话的当前目录', async t => {
+  const { ask, manager, dir } = await harness(t)
+  for (const toolName of ['bash', 'pwsh']) {
+    await ask(toolName, { toolName, args: { command: 'npm test', workdir: 'ui' } }, ids => {
+      const card = manager.card(ids)
+      assert.equal(card.command, 'npm test')
+      assert.equal(card.workdir, 'ui')
+      assert.equal(card.resolvedWorkdir, join(dir, 'ui'))
+      return 'rejected'
+    })
+  }
+  await ask('default', { args: { command: 'npm test' } }, ids => {
+    assert.equal(manager.card(ids).workdir, dir)
+    return 'rejected'
+  })
+})
+
+test('审批卡按工具解析实际目录，无需授予会话许可', async t => {
+  const { ask, manager, dir, register } = await harness(t)
+  const project = join(dir, 'project')
+  await mkdir(join(project, 'sub'), { recursive: true })
+  await symlink(join(project, 'sub'), join(dir, 'link'))
+  for (const [toolName, expected, reason, extra] of [
+    ['bash', project, null, {}],
+    ['bash', project, 'elevated-command', { sandbox_permissions: 'danger-full-access', justification: 'Test' }],
+    ['bash', project, 'review-denied', {}],
+    ['bash', project, 'destructive', { command: 'git commit --amend' }],
+    ['pwsh', dir, 'unsupported-call', {}],
+  ]) {
+    const args = { command: 'npm test', workdir: 'link/..', ...extra }
+    const review = reason === 'review-denied' ? 'Auto review denied tool bash' : undefined
+    await ask(reason ?? 'ordinary', { toolName, args, reason: review }, async ids => {
+      const card = manager.card(ids)
+      assert.equal(card.workdir, args.workdir)
+      assert.equal(card.resolvedWorkdir, expected)
+      if (reason) {
+        assert.deepEqual(card.sessionAllow, { eligible: false, reason, scope: null })
+        await assert.rejects(register(ids), { code: reason })
+      } else {
+        assert.equal(card.sessionAllow.scope.cwd, expected)
+      }
+      return 'rejected'
+    })
+  }
+})
+
 test('官方自动审核拒绝后，旧会话许可不能代答', async t => {
   const { grant, ask, manager, ctx } = await harness(t)
   await grant('seed', { args: { command: 'git status' } })
@@ -724,6 +770,27 @@ test('审批卡按补丁操作统计行数，移动与正文中的文件头不�
     assert.equal(card.sessionAllow.reason, 'unsupported-call')
     return 'rejected'
   })
+})
+
+test('审计文件写满后仍可转存永久规则，移除会话许可后仍能自动允许', async t => {
+  const { manager, dir, ask, grant, agent, decide, store } = await harness(t, { limits: { maxAuditBytes: 2048 } })
+  const audit = join(dir, 'approval-rules-audit.jsonl')
+  const args = { command: '/bin/echo hello' }
+  await grant('a', { args })
+  const { entries, revision, ruleRevision } = await manager.sessions('s')
+  const target = { sessionId: 's', id: entries[0].id, revision }
+  await writeFile(audit, 'x'.repeat(2048))
+  assert.equal((await manager.promote({ ...target, ruleRevision, options: [] })).saved, true)
+  assert.equal(JSON.parse(await readFile(audit, 'utf8')).kind, 'create-request')
+  await manager.forget(target)
+  await writeFile(audit, 'y'.repeat(2048))
+  assert.equal(await ask('b', { args }), 'allowed-once')
+  decide(agent, 'ask-b', 'allowed-once')
+  await store.dispose()
+  assert.equal((await manager.list()).matches, 1)
+  assert.equal(await readFile(audit + '.1', 'utf8'), 'y'.repeat(2048))
+  const events = (await readFile(audit, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line).kind)
+  assert.deepEqual(events, ['match-attempt', 'automatic-result'])
 })
 
 test('把会话许可保存为规则要重验原命令和选项，已保存的规则优先于会话许可', async t => {

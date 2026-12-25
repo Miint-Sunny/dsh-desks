@@ -12,7 +12,7 @@
  *
  * 顶层名字都带 ap 前缀：客户端各模块拼进同一个作用域。
  */
-import { approvalCommandOf, fileChanges } from '../../lib/approval-call.js'
+import { approvalCommandOf, approvalWorkdirOf, fileChanges } from '../../lib/approval-call.js'
 import { mountModuleStyle } from './style.js'
 import { approvalCardOf, approvalExplainLines, approvalIntentBody, approvalIntentFailure, approvalKeyChoice, approvalNeedsIntent, approvalPermissionLine, approvalScopeLine } from './approval-card-model.js'
 
@@ -39,6 +39,8 @@ const AP_CARD_STYLE = `
 .dwb-ap-facts dd{margin:0;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;white-space:pre-wrap}
 .dwb-ap-cmd{flex:none;color:var(--dsw-alias-label-tertiary);font-family:var(--ds-font-family-code);font-size:13px;line-height:20px;word-break:break-all;white-space:pre-wrap;direction:ltr;unicode-bidi:isolate}
 .dwb-ap-command-fallback{display:block;direction:ltr;unicode-bidi:isolate}
+.dwb-ap-workdir{margin:0 0 4px;font-family:var(--dsw-font-family);word-break:normal;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary)}
+.dwb-ap-workdir code{font-family:var(--ds-font-family-code);unicode-bidi:isolate}
 .dwb-ap-cmd:has(.dwb-ap-official-detail:not(:empty)) .dwb-ap-command-fallback{display:none}
 .dwb-ap-files{flex:none;list-style:none;margin:0;padding:0;display:grid;gap:2px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary)}
 .dwb-ap-files li{display:flex;flex-wrap:wrap;gap:0 8px}
@@ -212,7 +214,7 @@ function apChatRequest(snapshot, callId, toolName) {
       const input = { name: call.name, args }
       const command = approvalCommandOf(input)
       const files = fileChanges(input).map(item => item.path).filter(path => typeof path === 'string')
-      return { command, files }
+      return { command, workdir: approvalWorkdirOf(input), files }
     } catch {
       return null
     }
@@ -226,6 +228,19 @@ function apFileList(t, files) {
     files.map((path, index) => h('li', { key: index }, h('code', null, path))))
 }
 
+/** 官方详情只替换命令文本，工作目录在读卡前后和逐次应答时都保留。 */
+function apCommandDetail(t, command, detail, files, workdir, cwd) {
+  if (detail === null && command === null) return files
+  const directory = (key, path) => h('p', { className: 'dwb-ap-workdir' },
+    t(key), ' ', h('code', { dir: 'ltr' }, path))
+  return h(Fragment, null,
+    workdir || cwd ? directory('apcard.workdir', workdir || cwd) : null,
+    workdir && cwd && cwd !== workdir ? directory('apcard.resolved', cwd) : null,
+    detail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, detail),
+    command === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, command),
+    files)
+}
+
 /** 卡片组件自身渲染失败时的兜底卡；保留官方详情和聊天节点的命令或文件信息。 */
 function apBoundaryCard(props, pending, officialT) {
   const reason = pending.displayReason === undefined ? pending.reason : apResolveText(props.app, pending.displayReason)
@@ -233,15 +248,14 @@ function apBoundaryCard(props, pending, officialT) {
     ? props.renderSlot('conversation.approval.detail', { callId: pending.callId }) : null
   const command = props.chatRequest?.command ?? null
   const files = apFileList(props.app.t, props.chatRequest?.files ?? [])
+  const content = apCommandDetail(props.app.t, command, detail, files, props.chatRequest?.workdir)
   return h('div', { className: 'dwb-ap-root', 'data-approval-key': pending.key },
     h('div', { className: 'dwb-ap-card' },
       h('div', { className: 'dwb-ap-strip' }, h(ui.StateDot, { state: 'warning' }), officialT('waiting')),
       h('div', { className: 'dwb-ap-body', 'data-approval-scroll': '', tabIndex: 0, role: 'group', 'aria-label': officialT('detail.aria') },
         h('div', { className: 'dwb-ap-explain' }, h('div', { className: 'dwb-ap-title' },
           apPermissionTitle(reason ?? officialT('escalation', { toolName: pending.toolName })))),
-        detail === null && command === null ? files : h('div', { className: 'dwb-ap-cmd' },
-          detail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, detail),
-          command === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, command), files)),
+        content === null ? null : h('div', { className: 'dwb-ap-cmd' }, content)),
       h('div', { className: 'dwb-ap-row' },
         h(ApprovalActions, null,
           h(ui.Button, { variant: 'outline', className: 'dwb-ap-reject', onClick: () => pending.answer('rejected') }, officialT('reject')),
@@ -424,12 +438,9 @@ function ApprovalCardView({ app, pending, card, officialT, renderSlot, readState
     ? h('ul', { className: 'dwb-ap-files', 'aria-label': t('apcard.files') },
       card.files.map((file, index) => apFileRow(t, file, index)))
     : apFileList(t, chatRequest?.files ?? [])
-  const commandDetail = requestCommand !== null || officialDetail !== null
-    ? h(Fragment, null,
-      officialDetail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, officialDetail),
-      requestCommand === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, requestCommand),
-      requestFiles)
-    : requestFiles
+  const commandDetail = apCommandDetail(t, requestCommand, officialDetail, requestFiles,
+    card?.workdir ?? chatRequest?.workdir,
+    requestCommand === null ? null : card?.resolvedWorkdir ?? card?.sessionAllow?.scope?.cwd)
   const otherPending = ready ? card.otherPending : 0
   return h('div', {
     className: 'dwb-ap-root', 'data-approval-key': pending.key, 'data-read-state': readState, 'aria-busy': busy, onKeyDown: keydown,

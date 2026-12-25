@@ -154,12 +154,15 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
 
   /** 对话框要的列表，路径带显示写法；失效和登记用同一个判据（usableFolder），被拒绝的外部文件夹带原因。 */
   const listBody = (workspace, workspaces) => {
-    const list = folderList({ workspace, workspaces, settings: store.read(), exists: usableFolder, refuse })
+    const list = folderList({ workspace, workspaces, settings: store.read(), exists: usableFolder, refuse: createExternalRefusal({ homes, dshHomes }) })
     const titleOf = id => workspaces.find(candidate => candidate.id === id)?.title ?? ''
     return {
       ok: true,
       workspace: { id: workspace.id, title: workspace.title, path: workspace.path, display: displayFolder(workspace.path, homes), missing: list.main.missing },
-      subfolders: list.subfolders.map(row => ({ id: row.id, title: titleOf(row.id), path: row.path, display: displayFolder(row.path, homes), writable: row.writable, missing: row.missing })),
+      subfolders: list.subfolders.map(row => ({
+        id: row.id, title: titleOf(row.id), path: row.path, display: displayFolder(row.path, homes), writable: row.writable, missing: row.missing,
+        ...row.writableFrom && { writableFrom: row.writableFrom.map(path => displayFolder(path, homes)) },
+      })),
       externals: list.externals.map(row => ({ path: row.path, display: displayFolder(row.path, homes), missing: row.missing, ...row.refused === undefined ? {} : { refused: row.refused } })),
     }
   }

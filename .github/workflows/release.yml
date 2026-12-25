@@ -20,6 +20,10 @@ jobs:
     if: github.repository == 'Miint-Sunny/dsh-desks'
     runs-on: macos-26
     timeout-minutes: 100
+    env:
+      # 指向不存在的位置：依赖本机 App 的测试带原因跳过，自托管 runner 上也不会启动本机正式 App。DSH_APP_ASAR 不设，相关测试同样跳过。
+      DSH_APP: /nonexistent/dsh-app
+      DSH_PROTOCOL_APP: /nonexistent/dsh-app
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -39,7 +43,7 @@ jobs:
       - name: 检查
         run: |
           node scripts/build-client.mjs
-          node --test --test-concurrency=4 test/{build-packs,release-assets,scoped-packages,public-release,client-bundle,legacy-plugins,bundle-guard,patch-ids,pack-client,features}.test.mjs
+          node --test --test-concurrency=4 test/*.test.mjs
       - name: 仓库里的 packages/ 与源码生成的一致
         run: node scripts/public-release.mjs verify-packages
       - name: 生成五个包

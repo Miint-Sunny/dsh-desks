@@ -12,7 +12,8 @@ import { usageBarView, usageViewStats, usageBarGeometry } from '../src/client/us
 const at = Date.parse('2026-12-20T10:10Z')
 const quote = { day: '2026-12-20', date: '2025-12-19', rate: 7 }
 const charge = (m, t = at, kind = 'main') => ({ t, s: 'a', m, p: 'deepseek-official', kind, turn: t, input: 1e6, prompt: 1e6, hit: 0, rd: 0, wr: 0, out: 0 })
-const prices = parseUsageConfig({ timeZone: 'UTC', prices: [
+// 单点和舍入测试只需一两天的样本，显式缩短比较门槛。
+const prices = parseUsageConfig({ timeZone: 'UTC', baselineMinDays: 1, prices: [
   { pattern: '^known$', cur: 'CNY', off: [1, 0, 0] },
   { pattern: '^free$', cur: 'USD', off: [0, 0, 0] },
   { pattern: '^usd$', cur: 'USD', off: [1, 0, 0] },
@@ -320,6 +321,26 @@ test('G03 按每个小时末判断费用是否可比，较晚的有价请求不�
   assert.deepEqual([view.base[11].n, view.base[11].m], [2, 3])
   const { median, band } = usageBarGeometry(view)
   for (const path of [median, band]) assert.doesNotMatch(path, /NaN|Infinity|^M0 100L/)
+})
+
+test('费用样本逐小时达到门槛后才画基线，其他币种和缺价日不补零', () => {
+  const rows = [costRow(0, 2e6), costRow(1, 1e6, 'known', -1), costRow(2, 3e6),
+    costRow(3, 1e6, 'usd'), costRow(4, 1e6, 'unknown___'), costRow(5, 1e6, 'usd')]
+  const digest = { session: { s: 'a' }, rows, tools: [], retryLog: [], turnEnds: [] }
+  for (const baselineMinDays of [2, 3]) {
+    const data = buildOverview([digest], { ...prices, baselineMinDays }, { now: at })
+    const cost = data.vitals.find(v => v.key === 'c')
+    const view = usageBarView(data, 'today', data.today, 'c:CNY')
+    if (baselineMinDays === 3) {
+      assert.equal(view.base, null)
+      assert.deepEqual(usageVerdict([cost]), { bad: 0, ok: 0, serious: false })
+    } else {
+      assert.deepEqual(view.base[9], { n: 1, m: null, lo: null, hi: null })
+      assert.deepEqual(view.base[10], { n: 2, m: cost.by.CNY.m, lo: 1.5, hi: 2.5 })
+      assert.equal(cost.z, 0)
+      assert.doesNotMatch(usageBarGeometry(view).band, /NaN|Infinity|^M0 100L/)
+    }
+  }
 })
 
 test('G03 无可比历史不画费用基线，今日只有未知价时不显示下降 100%', async t => {

@@ -514,6 +514,48 @@ async function reviewRepo(config) {
   return { repo, service, params, diff: (scope, options) => service.diff({ ...params, scope, ...options }) }
 }
 
+test('过滤器名称含等号时，状态和工作区差异仍按原文读取', async () => {
+  const { repo, diff } = await reviewRepo()
+  await write(join(repo, 'a.txt'), 'BASE\n')
+  await commitAll(repo, 'base')
+  await mustGit(repo, ['config', 'filter.case=upper.clean', 'tr a-z A-Z'])
+  await write(join(repo, '.git/info/attributes'), '*.txt filter=case=upper\n')
+  await write(join(repo, 'a.txt'), 'changed\n')
+  for (const scope of ['unstaged', 'uncommitted']) {
+    const result = await diff(scope)
+    assert.match(JSON.stringify(result.files), /changed/)
+    assert.doesNotMatch(JSON.stringify(result.files), /CHANGED/)
+  }
+})
+
+test('查看父仓库状态和差异时跳过子仓库内部的未提交改动', async () => {
+  const { repo, diff, service } = await reviewRepo()
+  const child = join(repo, 'child')
+  await mustGit(repo, ['init', 'child'])
+  await write(join(child, 'file'), 'start\n')
+  await commitAll(child, 'start')
+  await commitAll(repo, 'parent')
+  await mustGit(repo, ['config', 'submodule.recurse', 'true'])
+  await mustGit(repo, ['config', 'status.submoduleSummary', 'true'])
+  const marker = join(repo, 'filtered')
+  await mustGit(child, ['config', 'filter.record.clean', `touch "${marker}" && cat`])
+  await write(join(child, '.git/info/attributes'), 'file filter=record\n')
+  await write(join(child, 'file'), 'changed\n')
+  const status = await service.status('reader')
+  for (const scope of ['unstaged', 'uncommitted']) assert.deepEqual((await diff(scope)).files, [])
+  assert.equal(status.repos[0].counts.unstaged, 0)
+  assert.equal(existsSync(marker), false)
+})
+
+test('读取提交记录时关闭签名验证，保留原仓库的设置', async () => {
+  const { root, git } = await setupService()
+  await mustGit(root, ['init'])
+  await mustGit(root, ['config', 'log.showSignature', 'true'])
+  const args = ['config', '--bool', 'log.showSignature']
+  assert.equal((await git.run(root, args)).stdout.trim(), 'false')
+  assert.equal((await mustGit(root, args)).stdout.trim(), 'true')
+})
+
 for (const [label, tracked, size] of [
   ['binary untracked', false, 8], ['oversized untracked', false, 96], ['oversized tracked', true, 96],
 ]) {
@@ -654,6 +696,60 @@ test('a separate metadata directory must identify the worktree that owns it', as
   await assert.rejects(discoverRepos(git, [folder]), { code: 'bad-path' })
 })
 
+test('关联仓库无法核验时仍可查看和暂存主仓库，拒绝异常目标和移出会话的旧编号', async () => {
+  const { root, service, setFolders } = await setupService()
+  const main = join(root, 'main')
+  const other = join(root, 'tools')
+  await mustGit(root, ['init', '-b', 'main', main])
+  await write(join(main, 'file'), 'original\n')
+  await commitAll(main, 'base')
+  await write(join(main, 'file'), 'edited\n')
+  await mustGit(root, ['init', '--separate-git-dir', join(root, 'metadata'), other])
+  setFolders('multi', [main])
+  const repo = (await service.status('multi')).repos[0].id
+  const request = { sessionId: 'multi', repo, scope: 'unstaged' }
+  const { version } = await service.diff(request)
+  for (const folders of [[main, other], [other, main]]) {
+    setFolders('multi', folders)
+    const status = await service.status('multi')
+    assert.equal(status.repos.length, 2)
+    assert.equal(status.repos.find(item => item.id === repo).counts.unstaged, 1)
+    const failed = status.repos.find(item => item.name === 'tools')
+    assert.equal(failed.kind, 'unavailable')
+    assert.equal(failed.error, 'bad-path')
+    assert.equal(failed.gitDir, undefined)
+    assert.equal((await service.diff(request)).totals.files, 1)
+    assert.equal((await service.branches('multi', repo)).ok, true)
+    const blocked = { ...request, repo: failed.id, version, path: 'file' }
+    assert.equal((await service.diff(blocked)).code, 'bad-path')
+    assert.equal((await service.stage(blocked)).code, 'bad-path')
+    assert.equal((await mustGit(main, ['show', ':file'])).stdout, 'original\n')
+  }
+  assert.equal((await service.stage({ ...request, version, path: 'file' })).ok, true)
+  assert.equal((await mustGit(main, ['show', ':file'])).stdout, 'edited\n')
+  setFolders('multi', [root])
+  assert.equal((await service.diff(request)).code, 'not-found')
+  assert.equal((await service.stage({ ...request, version, path: 'file' })).code, 'not-found')
+})
+
+test('关联仓库读取状态失败时保留其他仓库，并在修复后重新核验', async () => {
+  const { root, service, setFolders } = await setupService()
+  const main = join(root, 'main')
+  const other = join(root, 'tools')
+  for (const repo of [main, other]) await mustGit(root, ['init', repo])
+  setFolders('multi', [main, other])
+  const initial = (await service.status('multi')).repos
+  const index = join(other, '.git/index')
+  await write(index, 'incomplete')
+  const status = await service.status('multi')
+  assert.equal(status.repos[0].kind, 'git')
+  assert.equal(status.repos[1].error, 'git-failed')
+  assert.equal(status.repos[1].id, initial[1].id)
+  await rm(index)
+  assert.deepEqual((await service.status('multi')).repos, initial)
+  await assert.rejects(service.status('multi', AbortSignal.abort()), { name: 'AbortError' })
+})
+
 test('a registered linked worktree retains its own review index', async () => {
   const { service, setFolders, root } = await setupService()
   const repo = join(root, 'main')
@@ -766,7 +862,7 @@ test('同一次操作里仓库新配置了内容过滤器：之后的查询马�
   await mkdir(home, { recursive: true })
   const base = createLocalSubprocess({ home })
   const spawned = []
-  const subprocess = { resolveExecutable: base.resolveExecutable, spawn(spec) { spawned.push(spec.argv); return base.spawn(spec) } }
+  const subprocess = { resolveExecutable: base.resolveExecutable, spawn(spec) { spawned.push(spec); return base.spawn(spec) } }
   const git = createGitReviewGit({ subprocess, dataDir: join(root, 'data'), timeoutMs: 5000, maxDiffBytes: 1024 })
   const repo = join(root, 'filters')
   await mkdir(repo)
@@ -778,7 +874,9 @@ test('同一次操作里仓库新配置了内容过滤器：之后的查询马�
     spawned.length = 0
     await git.runRead(repo, ['status', '--porcelain'])
   })
-  assert.ok(spawned.some(argv => argv.includes('filter.probe.required=false')), '第二次查询起要带上新驱动的覆盖项')
+  const { env } = spawned.find(spec => spec.argv.includes('status'))
+  const pairs = Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => [env['GIT_CONFIG_KEY_' + i], env['GIT_CONFIG_VALUE_' + i]])
+  assert.equal(new Map(pairs).get('filter.probe.required'), 'false')
 })
 
 test('同短名分支的默认基准保留远端身份', async () => {

@@ -1,14 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, realpath } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../lib/approval-rules.js'
+import { parseApprovalRulesConfig } from '../lib/approval-rules-state.js'
+import { createApprovalRuleStore } from '../lib/approval-rules-store.js'
+import { createExecutableInspector } from '../lib/approval-rules-executable.js'
 
 const prefix = '/api/dsh-workbench.approval-rules.'
 
 // 只替代 Cordis 的事件和路由分发。请求、响应、规则核验、持久化与重读使用实际实现。
-async function host(t) {
+async function host(t, registry = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'approval-routes-')))
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = dir
@@ -25,11 +28,13 @@ async function host(t) {
   }
   const agent = { id: 's', session: { id: 's', header: { cwd: dir } } }
   const ctx = {
+    fiber: { entry: { parent: { ctx: { effect: start => cleanup.push(start()) } } } },
     inject(_deps, install) { started = install(ctx) },
     effect(start) { cleanup.push(start()) },
     on(name, fn) { events.set(name, fn); return () => events.delete(name) },
+    emit(name, ...args) { events.get(name)?.(...args) },
     agents: { list: () => [agent], get: id => id === agent.id ? agent : undefined },
-    agentPresets: { presetForSession: () => null, serviceFor: () => undefined },
+    agentPresets: { presetForSession: () => null, serviceFor: () => undefined, ...registry },
     workingDirectory: { get: () => dir },
     approval: { overrideOf: () => undefined, config: { policy: 'ask' } },
     sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: dir }) },
@@ -78,8 +83,118 @@ async function host(t) {
     emit('tool/result', { message: { source: { callId } } })
     return { outcome, post }
   }
-  return { ask, request, prompt, ctx, agent, routes }
+  return { ask, request, prompt, ctx, agent, routes, dir }
 }
+
+test('启动时预设行已停用，权限台仍能为新会话选择标准模式', async t => {
+  const { ctx } = await host(t, {
+    defaultId: 'dsh-workbench-full',
+    async resolve(id = this.defaultId) {
+      if (id === 'standard') return { id }
+      throw Object.assign(new Error(id), { code: 'agent-preset/not-found', details: { agentPreset: id } })
+    },
+  })
+  assert.equal((await ctx.agentPresets.resolve()).id, 'standard')
+  assert.equal(ctx.agentPresets.defaultId, 'dsh-workbench-full')
+})
+
+test('插件页保存共用的预设排除名单，当前会话立即按新名单判断，清空后不再排除', async t => {
+  const { ctx, dir, ask, request } = await host(t)
+  const file = join(dir, 'dsh-workbench', 'guard-presets.json')
+  const defaults = { excludedPresets: ['whale', 'whale-*'] }
+  assert.deepEqual(await request('presets'), defaults)
+  await assert.rejects(readFile(file), { code: 'ENOENT' })
+  let call = 0
+  async function check(preset, excluded) {
+    ctx.agentPresets.presetForSession = () => preset
+    const callId = 'preset-' + ++call
+    const { outcome } = await ask(callId, async () => {
+      const card = await request('card?sessionId=s&callId=' + callId, undefined, excluded ? 409 : 200)
+      if (excluded) assert.equal(card.error.code, 'request-ended')
+      else assert.equal(card.sessionAllow.eligible, true)
+      return 'rejected'
+    })
+    assert.equal(outcome, 'rejected')
+  }
+  await check('whale', true)
+  await check('whale-extra', true)
+  await check('whalebone', false)
+  const custom = { excludedPresets: ['demo', 'team-*'] }
+  assert.deepEqual(await request('presets', custom), custom)
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), custom)
+  await check('demo', true)
+  await check('team-a', true)
+  await check('demo-a', false)
+  await check('whale-extra', false)
+  for (const excludedPresets of [['*'], ['a*b'], [''], [false], 'whale', ['a'.repeat(129)]]) {
+    assert.equal((await request('presets', { excludedPresets }, 400)).error.code, 'invalid-input')
+  }
+  assert.deepEqual(await request('presets'), custom)
+  await request('presets', { excludedPresets: [] })
+  await check('team-a', false)
+  await check('whale', false)
+  await check('whale-dream', false)
+})
+
+test('旧的破坏性规则逐次询问，查看时不修改文件，仍可停用和移除，普通规则照常生效', async t => {
+  const { ask, request, ctx, agent, dir } = await host(t)
+  const file = join(dir, 'dsh-workbench', 'approval-rules.json')
+  const config = parseApprovalRulesConfig({ executableRoots: ['/bin'] })
+  const legacy = createApprovalRuleStore(file, config)
+  const inspector = createExecutableInspector(config)
+  const commands = ['/bin/rm fixture', '/bin/echo hello']
+  // 只核对程序身份并构造旧文件。两条命令都不执行。
+  for (const [revision, command] of commands.entries()) {
+    const candidate = await inspector.inspect(ctx, { agent }, { command, description: 'example' }, new AbortController().signal)
+    await legacy.create(revision, candidate, [])
+  }
+  await legacy.dispose()
+  const original = await readFile(file, 'utf8')
+  for (const callId of ['first', 'again']) {
+    const response = await ask(callId, async () => {
+      const card = await request('card?sessionId=s&callId=' + callId)
+      assert.equal(card.sessionAllow.reason, 'destructive')
+      return 'rejected'
+    }, { command: commands[0] })
+    assert.equal(response.outcome, 'rejected')
+  }
+  assert.equal((await ask('ordinary', () => 'rejected')).outcome, 'allowed-once')
+  const { revision, rules, matches } = await request('list')
+  assert.equal(matches, 1)
+  assert.equal(rules[0].blockedReason, 'destructive')
+  assert.equal(rules[1].blockedReason, undefined)
+  assert.equal(await readFile(file, 'utf8'), original)
+  const id = rules[0].id
+  const disabled = await request('change', { id, revision, action: 'disable' })
+  assert.equal(disabled.rules[0].enabled, false)
+  assert.equal(disabled.rules[0].blockedReason, 'destructive')
+  assert.ok(!(await readFile(file, 'utf8')).includes('blockedReason'))
+  const remaining = await request('change', { id, revision: disabled.revision, action: 'remove' })
+  assert.deepEqual(remaining.rules, [rules[1]])
+})
+
+test('放宽权限时能登记的会话许可不能转存，附加的普通人工询问可以转存', async t => {
+  const { ask, request } = await host(t)
+  for (const [callId, options] of [
+    ['sandbox', { sandboxPermissions: 'workspace-write' }],
+    ['manual', { command: '/bin/echo ordinary' }],
+  ]) {
+    await ask(callId, async () => {
+      const card = await request('card?sessionId=s&callId=' + callId)
+      assert.equal(card.sessionAllow.eligible, true)
+      await request('intent', { sessionId: 's', callId, approvalId: card.approvalId, intentSeq: 1, allowSession: true })
+      return 'allowed-once'
+    }, options)
+  }
+  const { entries, revision, ruleRevision } = await request('sessions')
+  const elevated = entries.find(entry => entry.scope.sandboxPermissions)
+  assert.equal(elevated.proposal, null)
+  const body = { sessionId: 's', revision, ruleRevision, options: [] }
+  assert.equal((await request('promote', { ...body, id: elevated.id }, 400)).error.code, 'unsupported-call')
+  const manual = entries.find(entry => entry.proposal)
+  assert.equal(manual.proposal.command, '/bin/echo ordinary')
+  assert.equal((await request('promote', { ...body, id: manual.id })).saved, true)
+})
 
 test('提权请求只允许 Git/GitHub 安全清单命令登记会话许可', async t => {
   const { ask, request, ctx } = await host(t)

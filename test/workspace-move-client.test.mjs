@@ -693,8 +693,8 @@ test('页面恢复容许短暂断线，等待同一请求结束后才刷新', as
 })
 
 test('撤销前检查和退出后的结果都说明冲突，中英文显示新增会话数量', async ctx => {
-  for (const [copy, path, count, busy] of [[WORKSPACE_MOVE_ZH, /文件夹.*(又|再次)/, /2 个会话/, /原位置.*占用/],
-    [WORKSPACE_MOVE_EN, /folder.*changed/i, /sessions.*2/i, /original location.*occupied/i]]) {
+  for (const [copy, path, count, busy] of [[WORKSPACE_MOVE_ZH, /文件夹.*(又|再次)/, /2 个会话/, /原文件夹.*重新使用/],
+    [WORKSPACE_MOVE_EN, /folder.*changed/i, /sessions.*2/i, /original folder.*in use/i]]) {
     const translate = (key, params = {}) => copy[key]?.replace(/\{(\w+)\}/g, (_, k) => String(params[k]))
     for (const [code, pattern] of [['path-changed', path], ['new-sessions', count], ['original-occupied', busy]]) {
       const conflict = { code, count: 2 }, ui = timedClient()

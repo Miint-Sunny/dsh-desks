@@ -100,7 +100,7 @@ function setup(t) {
     client.window.dispatchEvent(event)
     return event.defaultPrevented
   }
-  return { document, state, runs, press, ...page(sessionId), client }
+  return { document, state, runs, press, withdraw, ...page(sessionId), client }
 }
 
 test('a step offered by two open copies of the same session stays after either copy closes', (t) => {
@@ -190,4 +190,61 @@ test('⌘↵ in a plaintext-only editor or while the session runs is left alone'
   state.running = true
   assert.equal(press(composer), false)
   assert.deepEqual(runs, [])
+})
+
+test('同一会话的快捷键先选焦点窗格，再按收尾框和卡片顺序执行', async t => {
+  const { press, runs, composer, conversation, client, document, withdraw } = setup(t)
+  withdraw()
+  const right = page('session-a')
+  const { react } = client
+  const h = react.React.createElement
+  const question = (key, stepKind, label) => h(client.get('ChoiceQuestion'), {
+    key: label, app: { t: key => key, ctx: {} }, sessionId: 'session-a', stepKey: key, stepKind,
+    layout: stepKind === 'card' ? 'buttons' : 'rows', options: [label], onAnswer: () => runs.push(label),
+  })
+  const main = question('card:1', 'card', 'Web')
+  const side = question('card:1', 'card', 'Docs')
+  const wrap = question('wrap:4', 'wrapup', '继续')
+  const mount = async (...nodes) => {
+    react.update(h(react.React.Fragment, null, ...nodes))
+    await react.settle()
+    const groups = react.all(node => node.props.className === 'dwb-ch-q')
+    for (const [index, group] of groups.entries()) {
+      group.closest = () => index === 0 ? conversation : right.conversation
+    }
+    document.activeElement = composer
+    client.window.dispatchEvent({ type: 'focusin', target: composer })
+    await react.settle()
+  }
+  t.after(() => react.unmount())
+  await mount(main, side)
+  press(composer)
+  press(right.button)
+  assert.deepEqual(runs, ['Web', 'Docs'])
+  const hints = () => react.all(node => node.props.className === 'dwb-ch-opt-end').map(node => node.props['aria-hidden'])
+  assert.deepEqual(hints(), [undefined, true])
+  document.activeElement = right.composer
+  client.window.dispatchEvent({ type: 'focusin', target: right.composer })
+  await react.settle()
+  assert.deepEqual(hints(), [true, undefined])
+  document.activeElement = null
+  press(null)
+  await react.settle()
+  assert.deepEqual(runs, ['Web', 'Docs'])
+  assert.ok(react.all(node => node.props.role === 'alert').length > 0)
+  await mount(main, side, wrap)
+  document.activeElement = null
+  press(null)
+  assert.deepEqual(runs, ['Web', 'Docs'], '两个窗格的推荐动作不同，不能替用户选择收尾或新建')
+  await react.settle()
+  document.activeElement = right.composer
+  client.window.dispatchEvent({ type: 'focusin', target: right.composer })
+  await react.settle()
+  assert.equal(react.all(node => node.props.role === 'alert').length, 0)
+  press(right.composer)
+  press(composer)
+  await mount(main)
+  press(right.composer)
+  press(composer)
+  assert.deepEqual(runs, ['Web', 'Docs', '继续', 'Web', 'Web'])
 })

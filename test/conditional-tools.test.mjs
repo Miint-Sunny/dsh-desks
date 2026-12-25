@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { registerHooks } from 'node:module'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { hideUnavailablePtcBindingPrompts } from '../lib/preset-prompt-tools.js'
 import { parseToolSdkBindings } from '../lib/tool-sdk-bindings.js'
 import { loadUpstreamTools, ptcSdkFixtures, upstreamToolsSkipReason } from './helpers/upstream-tools.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
+
+test.beforeEach(async t => {
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = await tempDir('conditional-tools-')
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  })
+})
 
 class AgentToolRegistry {
   constructor() {
@@ -196,6 +206,26 @@ test('wrap_up 工具行的标题跟随界面语言', async () => {
   preference = 'zh-CN'
   assert.match(wrapUp.presentCall({ recap: 'x' }).title, /\p{Script=Han}/u)
   await testHost.dispose()
+})
+
+test('记忆行独立读取共享名单，保存后已打开会话的工具和提示词一起更新', async t => {
+  const dir = join(process.env.DSH_HOME, 'dsh-workbench')
+  await mkdir(dir)
+  await writeFile(join(dir, 'guard-presets.json'), JSON.stringify({ excludedPresets: [] }))
+  const whale = agent('whale', { agentPreset: 'whale-dream' })
+  const demo = agent('demo', { agentPreset: 'demo' })
+  const fixture = host([whale, demo])
+  t.after(() => fixture.dispose())
+  fixture.ctx.emit = fixture.emit
+  applyMemory(fixture.ctx, { skipPresets: ['demo'] })
+  assert.equal(fixture.toolsFor(whale).length, 2)
+  assert.match(await fixture.promptFor(whale), /memory_view/)
+  assert.deepEqual(fixture.toolsFor(demo), [])
+  const { guardPresetSettings } = await import('../lib/guard-presets.js')
+  guardPresetSettings(fixture.ctx, dir).write({ excludedPresets: ['whale-*'] })
+  assert.deepEqual(fixture.toolsFor(whale), [])
+  assert.equal(await fixture.promptFor(whale), '')
+  assert.deepEqual(fixture.toolsFor(demo), [])
 })
 
 test('memory tools and guidance follow current session eligibility', async () => {

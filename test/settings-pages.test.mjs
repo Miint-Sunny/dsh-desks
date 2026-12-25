@@ -21,6 +21,11 @@ function install(applyName) {
   const client = loadClient(CLIENT)
   const registered = []
   const ctx = {
+    // 宿主只在依赖齐全时调用挂载函数。这里没有 configForms，默认模式的提示不挂载。
+    inject(names, mount) {
+      if (names.every(name => Object.hasOwn(ctx, name))) mount(ctx)
+      return { dispose() {} }
+    },
     slots: {
       // 生成器写法的工厂（右键菜单图标）在这里不展开：只关心设置页的两个槽位。
       inject: (_slot, make) => { const result = make(); return typeof result === 'function' ? result : () => {} },

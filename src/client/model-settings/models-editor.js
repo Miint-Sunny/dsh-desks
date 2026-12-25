@@ -135,15 +135,16 @@ function ModelPicker({ app, picker, setPicker, rows, disabled, onAdd, onAddAll, 
     footer: h(ui.Button, { variant: 'primary', onClick: onClose }, app.t('done')),
   },
   h('div', { className: 'dms-pbody' },
-    h(TextInput, { id: 'dms-candidate-search', value: picker.query, onChange: query => setPicker({ ...picker, query }), placeholder: app.t('fetchSearch'), label: app.t('fetchSearch') }),
+    h(TextInput, { id: 'dms-candidate-search', value: picker.query, onChange: query => setPicker({ ...picker, query, error: undefined }), placeholder: app.t('fetchSearch'), label: app.t('fetchSearch') }),
     h('div', { className: 'dms-pbar' },
       h(ui.SegmentedControl, {
-        label: app.t('fetchTitle'), value: picker.tab, onChange: tab => setPicker({ ...picker, tab }),
+        label: app.t('fetchTitle'), value: picker.tab, onChange: tab => setPicker({ ...picker, tab, error: undefined }),
         options: [['all', 'pickAll'], ['added', 'pickAdded'], ['notAdded', 'pickNotAdded']].map(([value, key]) => ({ value, label: app.t(key, { count: counts[value] }) })),
       }),
       h('div', { className: 'dms-row' },
         canAdd ? h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => onAddAll(visible.filter(addable)) }, app.t('pickAddAll')) : null,
         canRemove ? h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => onRemoveAll(visible) }, app.t('pickRemoveAll')) : null)),
+    picker.error ? h('p', { className: 'dms-note dms-err', role: 'alert' }, picker.error) : null,
     visible.length === 0 ? h('p', { className: 'dms-note' }, app.t(picker.query.trim().length > 0 ? 'fetchNoMatches' : picker.tab === 'added' ? 'pickEmptyAdded' : 'pickEmptyNotAdded'))
       : h('ul', { className: 'dms-plist' }, visible.map((entry) => {
         const note = originNote(entry)
@@ -173,7 +174,7 @@ function ModelPicker({ app, picker, setPicker, rows, disabled, onAdd, onAddAll, 
 function ModelsEditor(props) {
   const { app, family, rows, inherited, overridePending = false, onChange, onReset, reasoningLevels = [], levelsOnly = false, reasoningOf, inputDefaults, reasoningIds, defaultModel,
     discover, discoverBlocked, catalogIds, savedIds, onSetDefault, isDefault: isDefaultOf, defaultPendingFor, disabled, title = true, showSource = true,
-    heading, headingMeta, hideAdd = false, newRow, protocolOptions, protocolBlocked, extraRows = [], onAddCompanion, onRemoveExtra, endpoint, capabilities,
+    heading, headingMeta, hideAdd = false, newRow, protocolOptions, protocolBlocked, extraRows = [], onPick, adoptExtra, endpoint, capabilities,
     catalogFollowStatus, onFollowCatalog } = props
   const [expanded, setExpanded] = useState(() => new Set())
   const [buffers, setBuffers] = useState(() => new Map())
@@ -273,30 +274,32 @@ function ModelsEditor(props) {
       if (current()) setBusy(false)
     }
   }
-  // 选择器里「已添加」也算上目录外的模型（伴随条目里的）；要走伴随条目的行交给 onAddCompanion。
+  // 选择器一次提交两份结果。确认前保留展开状态、输入缓冲和行键，成功后按 ID 对齐。
   const pickerRows = [...rows, ...extraRows]
-  const addPicked = (entries) => {
-    const usable = entries.filter(entry => entry.candidate?.blocked !== true)
-    const companions = usable.filter(entry => entry.candidate?.companionApi !== undefined)
-    if (companions.length > 0) onAddCompanion?.(companions)
-    const own = usable.filter(entry => entry.candidate?.companionApi === undefined)
-    if (own.length > 0) emit(addPickedModels(rows, own, family, endpoint, capabilities))
+  const applyPicked = (models, extras) => {
+    if (disabled) return
+    if (!onPick) { onChange(models); return }
+    const result = onPick(models, extras)
+    if (result?.pending) setPicker(undefined)
+    else setPicker({ ...picker, error: result?.error })
   }
-  const removeById = (id) => {
+  const addPicked = entries => {
+    const usable = entries.filter(entry => !entry.added && entry.candidate?.blocked !== true)
+    const own = usable.filter(entry => entry.candidate.companionApi === undefined)
+    const companions = usable.filter(entry => entry.candidate.companionApi !== undefined)
+    applyPicked(addPickedModels(rows, own, family, endpoint, capabilities),
+      companions.length ? [...extraRows, ...companions.map(({ candidate }) => adoptExtra(candidate))] : extraRows)
+  }
+  const removeOne = id => {
     const index = rows.findIndex(row => row.id === id)
-    if (index >= 0) removeRow(index)
-    else onRemoveExtra?.(id)
+    if (index >= 0) applyPicked(rows.filter((_, at) => at !== index), extraRows)
+    else applyPicked(rows, extraRows.filter(row => row.id !== id))
   }
-  const removePicked = (ids) => {
-    setBuffers(new Map())
-    setExpanded(new Set())
-    // 只有确实要删这份目录里的行时才改它：只选中目录外的模型时调 onChange 会把继承的目录整份写进用户层（不再跟随安装包）。
-    const own = new Set([...ids].filter(id => rows.some(row => row.id === id)))
-    if (own.size > 0) {
-      keys.current = keys.current.filter((_, at) => !own.has(rows[at]?.id))
-      emit(removeModelsById(rows, own))
-    }
-    for (const id of ids) if (!rows.some(row => row.id === id)) onRemoveExtra?.(id)
+  const removePicked = ids => {
+    // 同名行在选择器里只出现一次，优先移除主目录中的行。
+    const own = new Set(rows.map(row => row.id).filter(id => ids.has(id)))
+    const extra = new Set([...ids].filter(id => !own.has(id)))
+    applyPicked(own.size ? removeModelsById(rows, own) : rows, extra.size ? removeModelsById(extraRows, extra) : extraRows)
   }
 
   const menuItems = (index) => {
@@ -401,10 +404,11 @@ function ModelsEditor(props) {
   return h(Fragment, null,
     heading !== undefined ? h('div', { className: 'dms-sec' }, h('span', null, heading, ' ', h('span', { className: 'dms-meta' }, headingMeta ?? '')))
       : title ? h('div', { className: 'dms-sec' }, h('span', null, app.t('models'), ' ',
-        h('span', { className: 'dms-meta' }, [app.t('modelsCount', { count: rows.length }), ...showSource ? [sourceText] : []].join(' · ')))) : null,
+        props.waitingForCatalog ? null : h('span', { className: 'dms-meta' }, [app.t('modelsCount', { count: rows.length }), ...showSource ? [sourceText] : []].join(' · ')))) : null,
     catalogFollowStatus?.fixed === true ? h('div', { className: 'dms-fixed-models' },
       h('p', { className: 'dms-note' }, catalogFollowStatus.messageKey === undefined
         ? app.t('fixedModelsCount', { count: catalogFollowStatus.missing }) : app.t(catalogFollowStatus.messageKey)),
+      catalogFollowStatus.retry,
       h(ui.Button, { variant: 'outline', size: 'sm', disabled: disabled || catalogFollowStatus.available !== true || onFollowCatalog === undefined, onClick: onFollowCatalog }, app.t('followCatalog')))
       : null,
     rows.length === 0 && !inherited && showSource ? h('p', { className: 'dms-hint' }, app.t('modelsEmpty')) : null,
@@ -489,7 +493,7 @@ function ModelsEditor(props) {
     }),
     picker === undefined ? null : h(ModelPicker, {
       app, picker, setPicker, rows: pickerRows, disabled, onClose: () => setPicker(undefined),
-      onAdd: entry => addPicked([entry]), onAddAll: addPicked, onRemove: removeById,
+      onAdd: entry => addPicked([entry]), onAddAll: addPicked, onRemove: removeOne,
       onRemoveAll: entries => removePicked(new Set(entries.filter(entry => entry.added).map(entry => entry.id))),
     }),
     h('div', { className: 'dms-row' },

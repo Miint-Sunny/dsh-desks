@@ -1,6 +1,6 @@
 /** 用量标签页的完整明细；窗口过滤与基线均使用统计时区，不保存额外日志。 */
 import { calendar } from './usage-config.js'
-import { quantile, robustZ, mad, shiftDay } from './usage-stats.js'
+import { quantile, shiftDay, usageBaselineWindow, usageDeviation } from './usage-stats.js'
 import { moneyOf } from './usage-money.js'
 const sum = (a, f) => a.reduce((n, x) => n + f(x), 0)
 const tokens = r => r.input + r.rd + r.wr + r.out
@@ -9,16 +9,6 @@ function grouped(values, key) {
   const map = new Map()
   for (const value of values) { const id = key(value); if (!map.has(id)) map.set(id, []); map.get(id).push(value) }
   return map
-}
-function baseline(rows, today, hour, config, value) {
-  let first = ''
-  for (const r of rows) if (first === '' || r.day < first) first = r.day
-  const days = Array.from({ length: config.baselineDays }, (_, i) => shiftDay(today, -i - 1)).filter(d => first && d >= first)
-  const daily = grouped(rows.filter(r => r.hour <= hour), r => r.day)
-  const history = days.map(d => sum(daily.get(d) ?? [], value))
-  const current = daily.has(today) ? sum(daily.get(today), value) : null
-  const median = quantile(history, .5), z = robustZ(current, history)
-  return { todayTokens: current, median, baselineN: history.length, z, anomaly: current !== null && median !== null && (z === null ? mad(history) === 0 && current > median : Math.abs(z) >= config.zThreshold) }
 }
 function requestSummary(rows, retryLog, ends) {
   const main = rows.filter(r => r.kind === 'main'), prompt = sum(main, r => r.prompt)
@@ -29,7 +19,20 @@ function requestSummary(rows, retryLog, ends) {
 }
 
 /** 生成四个维度，包含完整条目和样本量。@param {object} input 已按范围选择、计价并添加日历字段的请求及摘要。@returns {object} 会话、模型、工具、提供方明细；每行的 `money` 是费用，各币种自己的数。 */
-export function usageBreakdown({ rows, tools, sessions, retryLog, turnEnds, today, hour, config }) {
+export function usageBreakdown({ rows, tools, sessions, retryLog, turnEnds, today, hour, config, activeDays }) {
+  if (!activeDays) {
+    const main = grouped(rows.filter(r => r.kind === 'main'), r => r.day)
+    activeDays = usageBaselineWindow(today, config, day => main.get(day)?.length).active
+  }
+  function baseline(items, value) {
+    const daily = new Map()
+    for (const r of items) if (r.hour <= hour) daily.set(r.day, (daily.get(r.day) ?? 0) + value(r))
+    // 当前范围用过 DSH 但未使用该项时，历史用量为零。今日无观测仍保留空值。
+    const history = activeDays.map(day => daily.get(day) ?? 0)
+    const todayTokens = daily.get(today) ?? null
+    const { m, n, z, anomaly } = usageDeviation('token', todayTokens, history, config)
+    return { todayTokens, median: m, baselineN: n, z, anomaly }
+  }
   const since = shiftDay(today, 1 - config.recentDays), inside = r => r.day >= since && r.day <= today
   const at = calendar(config.timeZone), sessionMap = new Map(sessions.map(s => [s.s, s]))
   const recentRetriesAll = retryLog.filter(inside), recentEndsAll = turnEnds.filter(inside)
@@ -52,7 +55,7 @@ export function usageBreakdown({ rows, tools, sessions, retryLog, turnEnds, toda
     return [...groups].flatMap(([name, all]) => {
       const recent = all.filter(inside), retries = withRetry ? (retriesByKey.get(name) ?? []) : [], ends = withRetry ? (endsByKey.get(name) ?? []) : []
       if (!recent.length && !retries.length && !ends.length && !extraSessions?.has(name)) return []
-      return [{ name, ...requestSummary(recent, retries, ends), ...(!withRetry ? { retries: null, errors: null, aborted: null, reasons: null } : {}), ...baseline(all, today, hour, config, tokens), providers: [...new Set(recent.map(r => r.p))].filter(Boolean) }]
+      return [{ name, ...requestSummary(recent, retries, ends), ...(!withRetry ? { retries: null, errors: null, aborted: null, reasons: null } : {}), ...baseline(all, tokens), providers: [...new Set(recent.map(r => r.p))].filter(Boolean) }]
     })
   }
   const sessionRows = requests(r => r.s, true, toolSessions).map(r => {
@@ -63,7 +66,7 @@ export function usageBreakdown({ rows, tools, sessions, retryLog, turnEnds, toda
   const toolRows = [...toolGroups].flatMap(([name, all]) => {
     const recent = all.filter(inside)
     if (!recent.length) return []
-    return [{ name, calls: recent.length, errors: recent.filter(t => t.err).length, errorRate: recent.filter(t => t.err).length / recent.length, tokens: sum(recent, t => t.tok), duration: distribution(recent.map(t => t.ms / 1000)), result: distribution(recent.map(t => t.tok)), ...baseline(all, today, hour, config, t => t.tok) }]
+    return [{ name, calls: recent.length, errors: recent.filter(t => t.err).length, errorRate: recent.filter(t => t.err).length / recent.length, tokens: sum(recent, t => t.tok), duration: distribution(recent.map(t => t.ms / 1000)), result: distribution(recent.map(t => t.tok)), ...baseline(all, t => t.tok) }]
   })
   return applyAnomalyMinShare({ sessions: sessionRows, models: requests(r => r.m, false), tools: toolRows, providers: requests(r => r.p, true) }, config.anomalyMinShare)
 }

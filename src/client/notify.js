@@ -2,7 +2,7 @@
  * 系统通知（dsh-workbench/notify 的网页部分）。
  *
  * 订阅 ctx.uiSession.sessionStatus 的 running 和 pendingInteraction：
- * 会话完成、等待审批、等待回答、计划待审，而 DSH 不在前台时，发系统通知（网页的
+ * 会话完成、出错、等待审批、等待回答、计划待审，而 DSH 不在前台时，发系统通知（网页的
  * Notification）。标题是会话名，正文默认只写状态。同一会话连续变化只留
  * 最新一条（新的通知出来前先关掉旧的）。点通知回到 DSH 并打开那个会话。
  *
@@ -18,9 +18,12 @@ import { registerRowConfig } from './package.js'
 import { settingsFormLabels } from './copy.js'
 import { clientPlatform, defineFeature } from './features.js'
 import { NOTIFY_EVENT_KEYS, defaultNotifyConfig } from '../../lib/notify-defaults.js'
+import { cardTurnOutcome } from '../../lib/session-cards-state.js'
 
 const NOTIFY_ZH = {
   'notify.state.completed': '已完成',
+  'notify.state.error': '出错',
+  'notify.state.ended': '已结束',
   'notify.state.approval': '等待审批',
   'notify.state.question': '等待回答',
   'notify.state.planReview': '计划待审',
@@ -28,7 +31,7 @@ const NOTIFY_ZH = {
   'notify.page.summary': 'DSH 不在前台时发送 macOS 通知；点击通知打开对应会话。',
   'notify.page.summaryWindows': 'DSH 不在前台时发送系统通知；点击通知打开对应会话。',
   'notify.page.events': '会话进入这些状态时通知',
-  'notify.page.event.completed': '已完成',
+  'notify.page.event.completed': '完成或出错',
   'notify.page.event.approval': '等待审批',
   'notify.page.event.question': '等待回答',
   'notify.page.event.planReview': '计划待审',
@@ -45,6 +48,8 @@ const NOTIFY_ZH = {
 }
 const NOTIFY_EN = {
   'notify.state.completed': 'Completed',
+  'notify.state.error': 'Turn failed',
+  'notify.state.ended': 'Ended',
   'notify.state.approval': 'Waiting for approval',
   'notify.state.question': 'Waiting for an answer',
   'notify.state.planReview': 'Plan review',
@@ -52,7 +57,7 @@ const NOTIFY_EN = {
   'notify.page.summary': 'Sends macOS notifications while DSH is not in the foreground. Clicking a notification opens its session.',
   'notify.page.summaryWindows': 'Sends system notifications while DSH is not in the foreground. Clicking a notification opens its session.',
   'notify.page.events': 'Notify when a session enters these states',
-  'notify.page.event.completed': 'Completed',
+  'notify.page.event.completed': 'Completed or failed',
   'notify.page.event.approval': 'Waiting for approval',
   'notify.page.event.question': 'Waiting for an answer',
   'notify.page.event.planReview': 'Plan review',
@@ -196,33 +201,40 @@ function createNotifier(app) {
   }
 }
 
-/** 尽力读一条会话里最后一条回复的第一句（「在通知里显示回复的第一句」开着时用）。 */
-async function replyFirstLine(app, sessionId) {
-  const sessions = app.ctx.sessions
-  if (sessions === undefined) return undefined
+/** running 变为 false 只表示本轮结束。只在最后一个 turn/start 之后查找同一轮的结果和可选的回复预览。 */
+async function turnNotification(app, sessionId, showFirstLine) {
   let reference
   try {
-    reference = sessions.retain(sessionId, { source: 'workbenchNotify' })
+    reference = app.ctx.sessions.retain(sessionId, { source: 'workbenchNotify' })
     await reference.ready
-  } catch {
-    reference?.release()
-    return undefined
-  }
-  try {
     const entries = reference.binding.eventSource.getSnapshot().entries
-    for (let at = entries.length - 1; at >= 0; at--) {
-      const entry = entries[at].event
-      if (entry?.type === 'turn/start') break
-      if (entry?.type !== 'assistant/message') continue
-      const text = blocksText(entry.data?.message?.content)
-      const line = text.trim().split('\n')[0] ?? ''
-      if (line) return line.length > 60 ? `${line.slice(0, 60)}…` : line
+    const start = entries.findLastIndex(entry => entry.event.type === 'turn/start')
+    const turn = entries[start]?.event.data?.turn
+    if (!Number.isSafeInteger(turn) || turn < 1) return { state: 'ended' }
+    let state = 'ended', line
+    for (let at = entries.length - 1; at > start; at--) {
+      const { type, event } = entries[at]
+      if (type !== 'event' || event.data?.turn !== turn) continue
+      if (event.type === 'turn/end') {
+        // 列表可能比会话窗口先收到新消息。两个时间都来自宿主的会话记录。
+        const lastPromptAt = app.ctx.sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.sessionListMetadata?.lastPromptAt
+        if (event.time < lastPromptAt) return { state: 'ended' }
+        const outcome = cardTurnOutcome(event.data.reason)
+        if (outcome === 'stopped') return { state: 'stopped' }
+        if (outcome === 'done') state = 'completed'
+        if (outcome === 'error') state = 'error'
+        if (!showFirstLine) break
+      }
+      if (showFirstLine && !line && event.type === 'assistant/message') {
+        const first = blocksText(event.data.message?.content).trim().split('\n')[0]
+        line = first.length > 60 ? `${first.slice(0, 60)}…` : first
+      }
     }
-    return undefined
+    return { state, line }
   } catch {
-    return undefined
+    return { state: 'ended' }
   } finally {
-    reference.release()
+    reference?.release()
   }
 }
 
@@ -283,18 +295,19 @@ function startWatcher(app, configStore) {
       for (const item of batch) {
         const { sessionId, event } = item
         if (pending.get(sessionId) !== item) continue
-        const show = line => {
+        const show = ({ state = event, line } = {}) => {
           if (pending.get(sessionId) !== item) return
           pending.delete(sessionId)
+          if (state === 'stopped') return
           const current = configStore.get()
           if (!current?.events[event] || (isFrontmost() && !current.notifyForeground)
             || current.excludedPresets.includes(presets.read(sessionId))) return
           const title = app.ctx.sessions?.list.getSnapshot().byId[sessionId]?.displayTitle ?? sessionId
-          const state = app.t(`notify.state.${event}`)
-          notifier.show(sessionId, title, current.showFirstLine && line ? app.t('notify.stateLine', { state, line }) : state)
+          const label = app.t(`notify.state.${state}`)
+          notifier.show(sessionId, title, current.showFirstLine && line ? app.t('notify.stateLine', { state: label, line }) : label)
         }
-        if (event === 'completed' && configStore.get().showFirstLine) {
-          void replyFirstLine(app, sessionId).then(show)
+        if (event === 'completed') {
+          void turnNotification(app, sessionId, configStore.get().showFirstLine).then(show)
         } else {
           show()
         }

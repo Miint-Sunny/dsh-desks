@@ -88,6 +88,7 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
   const other = { id: 'w2', title: 'other', path: '/work/other', sessionIds: [] }
   const pending = new Map()
   const services = {
+    llm: { async isModelInCatalog() { return true }, async resolveCallConfig() {} },
     typertGateway: {
       getPendingRemoteEvents: () => [...pending].flatMap(([agentId, kinds]) => kinds.map(kind => ({
         agentId, event: kind === 'approval' ? 'approval/request' : kind === 'question' ? 'user-questions/request' : 'other',
@@ -195,7 +196,10 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
       session: { id, header: { cwd: where.path }, snapshotEvents: () => events.get(id) ?? [] },
       followup(message) { this.followups.push(message) },
       inject(message) { this.injected.push(message) },
-      model: { current: () => model },
+      model: {
+        current: () => model,
+        select(value) { model = value; selectedModels.push({ sessionId: id, ...value }) },
+      },
     }
     recordSinks.set(agent.session, records)
     agents.set(id, agent)
@@ -219,7 +223,7 @@ function createHost({ children = {}, notices, failPrompt = false, worktrees, las
       cold.delete(id)
       return agents.has(id) ? { agent: agents.get(id) } : { error: 'unknown' }
     },
-    async selectModel(request) { selectedModels.push(request) },
+    async selectModel() { throw new Error('unexpected default model change') },
     async prompt(request) {
       prompts.push(request)
       const fails = typeof failPrompt === 'function' ? failPrompt(request.sessionId) : failPrompt && request.sessionId.startsWith('child-')
@@ -1403,11 +1407,10 @@ async function setupAskParent(t, agentOptions = {}, prefs = { ownSession: 'ask' 
 
 /** 模拟子会话选好模型、还没发首条消息时，父会话的权限或状态发生变化。 */
 function afterModelSelection(row, change) {
-  const selectModel = row.sessionController.selectModel.bind(row.sessionController)
-  row.sessionController.selectModel = async request => {
-    await selectModel(request)
-    change()
-  }
+  row.on('agent/created', ({ agent }) => {
+    const select = agent.model.select
+    agent.model.select = value => { select(value); change() }
+  })
 }
 
 test('Card A parent lifecycle: cold resume publishes the live agent; stale or archived actions leave preferences and messages alone', async t => {
@@ -2352,11 +2355,11 @@ test('copy contract: removed Card A v1 keys are gone and the proposal, withdrawa
   assert.match(SESSION_CARDS_HOST.en.toolDescription, /With ask: true it asks the user at the end of this turn whether to start it in its own session\. With withdraw: true, provide title and omit brief to withdraw a pending card\.$/)
   assert.match(
     SESSION_CARDS_HOST.zh.prompt,
-    /用户这一轮交代的事和这个会话正在做的事无关、适合单独做时，可以调用 propose_session 并填 ask: true，在这一轮末尾问用户要不要另开会话，然后结束这一轮，用户选之前不要做这件事。一轮最多问一次；用户亲口说了要另开会话的，照 userQuote 直接开，不要问。$/,
+    /用户这一轮交代的事和这个会话正在做的事无关、适合单独做时，可以调用 propose_session 并填 ask: true，在这一轮末尾问用户要不要另开会话，然后结束这一轮，用户选之前不要做这件事。一轮最多问一次。符合 userQuote 条件时，摘录请求并省略 ask。$/,
   )
   assert.match(
     SESSION_CARDS_HOST.en.prompt,
-    /When the user's task in this turn is unrelated to what this session is doing and fits its own session, you may call propose_session with ask: true to ask at the end of this turn whether to start it in its own session, then end the turn and do not do the task until they choose\. Ask at most once per turn; when the user asked for a separate session in their own words, start it with userQuote instead of asking\.$/,
+    /When the user's task in this turn is unrelated to what this session is doing and fits its own session, you may call propose_session with ask: true to ask at the end of this turn whether to start it in its own session, then end the turn and do not do the task until they choose\. Ask at most once per turn\. When the request meets the userQuote requirements, quote it and omit ask\.$/,
   )
 })
 
@@ -2562,7 +2565,7 @@ for (const entry of ['普通提议', '改选的询问卡', '直接新建']) {
     if (entry === '改选的询问卡') host.events.set(parent.id, pendingAskCard(1, 'stop', '检查'))
     if (entry === '直接新建') host.events.set(parent.id, turnOf(1, '请另开一个会话检查'))
     const entered = Promise.withResolvers(), release = Promise.withResolvers()
-    row.sessionController.selectModel = () => { entered.resolve(); return release.promise }
+    row.get('llm').resolveCallConfig = () => { entered.resolve(); return release.promise }
     const action = entry === '直接新建'
       ? propose(host, parent, { title: '检查', brief: '检查文档', userQuote: '另开一个会话' }).catch(error => error)
       : start()
@@ -2688,4 +2691,335 @@ test('新通知不扫描父会话历史，子会话释放后仍发完已安排�
   host.ask(again, 'question')
   await host.settle()
   assert.equal(parent.followups.at(-1).source.last, '')
+})
+
+for (const messages of [
+  ['另开一个会话整理文档还是留在这里做，你觉得呢？'],
+  ['请另开一个会话整理文档。', '等一下，不用了。留在这里做。'],
+  ['请另开一个会话整理文档。', '不要另开一个会话整理文档。'],
+  ['请另开一个', '会话整理文档。'],
+  ['请帮我改这句文案：', '另开一个会话'],
+  ['我说的是不要', '另开一个会话'],
+  ['这次请先不要另开一个会话。', '改主意了，请另开一个会话。'],
+  ['请另开一个会话核对说明。先别开，等我确认。'],
+  ["Open a new session for the docs. Actually, don't do that."],
+]) {
+  test(`保留新会话提议，等待用户确认：${messages.join(' / ')}`, async t => {
+    const { host, row } = await setupPendingStart(t, 'pending')
+    const [first, ...rest] = messages
+    host.events.set('parent', [...turnOf(1, first), ...rest.map(text => turnOf(1, text)[1])])
+    const result = await propose(host, row.agents.get('parent'), {
+      title: '整理文档', brief: '整理', userQuote: first.startsWith('Open') ? 'Open a new session' : '另开一个会话',
+    })
+    assert.equal(result.notStarted, 'quote')
+    assert.equal(result.card.started, undefined)
+    assert.deepEqual(host.created, [])
+    assert.deepEqual(host.prompts, [])
+  })
+}
+
+/** rc.5 先记入收件箱，当前工具返回后才在下一步取出并写入 user/message。 */
+function queueForNextStep(host, parent, kind) {
+  const events = host.events.get(parent.id)
+  const message = { ...turnOf(2, '不用了，留在这里做。')[1].data, source: { kind } }
+  const data = { target: 'next-step', start: parent.inbox.nextStep.length, inserted: [message] }
+  const event = { type: 'agent/inbox/spliced', data, seq: events.length }
+  events.push(event)
+  parent.inbox.nextStep = [...parent.inbox.nextStep, message]
+  host.emit('session/event', parent.session, event)
+  return message
+}
+
+for (const [name, args] of [['按原话直接新建', { userQuote: '另开一个会话' }], ['总是新建会话', { ask: true }]]) {
+  for (const [timing, source] of [['创建前', 'user'], ['发送前', 'user'], ['创建前', 'context'], ['发送前', 'context']]) {
+    test(`${name}：${timing}收到${source === 'user' ? '用户插话时保留卡片' : '插件上下文时仍发送任务'}`, async t => {
+      const { host, row } = await setupPendingStart(t, 'pending', { prefs: { ownSession: 'always-new' } })
+      const parent = row.agents.get('parent')
+      parent.status = 'running'
+      const events = turnOf(1, '请另开一个会话检查说明。')
+      const [call, reply] = pendingCard(1, 'call-1', '检查说明')
+      events.push(call)
+      host.events.set(parent.id, events)
+      const entered = Promise.withResolvers(), release = Promise.withResolvers()
+      const wait = () => { entered.resolve(); return release.promise }
+      if (timing === '创建前') {
+        const catalog = row.modelController.catalog
+        row.modelController.catalog = async () => { await wait(); return catalog() }
+      } else row.get('llm').resolveCallConfig = wait
+      const action = propose(host, parent, { title: '检查说明', brief: '检查文档', ...args })
+      await entered.promise
+      const message = queueForNextStep(host, parent, source)
+      release.resolve()
+      const result = await action
+      assert.deepEqual(parent.inbox.nextStep, [message])
+      reply.data.meta = result
+      const [card] = [...events, reply].reduce(cardsFold, cardsInit()).cards
+      if (source === 'context') {
+        assert.equal(card.state, 'started')
+        assert.deepEqual(host.prompts.map(p => p.sessionId), ['child-1'])
+        assert.deepEqual(host.archived, [])
+      } else {
+        assert.equal(card.state, 'pending')
+        assert.deepEqual(host.prompts, [])
+        assert.deepEqual(host.storedChildren(), {})
+        assert.equal(host.created.length, timing === '创建前' ? 0 : 1)
+        assert.deepEqual(host.archived, timing === '创建前' ? [] : ['child-1'])
+      }
+    })
+  }
+}
+
+test('创建工作树期间收到用户插话，归档空会话后保留卡片并说明保留的工作树', async t => {
+  const worktrees = worktreeService('retained')
+  const { host, row } = await setupPendingStart(t, 'pending', { worktrees })
+  const parent = row.agents.get('parent')
+  host.events.set(parent.id, turnOf(1, '请另开一个会话检查说明。'))
+  const create = worktrees.create
+  worktrees.create = async agent => {
+    const worktree = await create(agent)
+    queueForNextStep(host, parent, 'user')
+    return worktree
+  }
+  const args = { title: '检查说明', brief: '检查文档', userQuote: '另开一个会话', options: { worktree: true } }
+  const result = await propose(host, parent, args)
+  assert.equal(result.notStarted, 'quote')
+  assert.equal(result.card.started, undefined)
+  assert.equal(renderPropose(host, args, result).includes(WORKTREE.path), true)
+  assert.deepEqual(host.prompts, [])
+  assert.deepEqual(host.archived, ['child-1'])
+  assert.deepEqual(host.storedChildren(), {})
+})
+
+test('处理待确认的询问卡时，用户插话不影响手动新建', async t => {
+  const { host, parent, act } = await setupAskParent(t)
+  const message = queueForNextStep(host, parent, 'user')
+  assert.equal((await act('start')).status, 200)
+  assert.deepEqual(host.prompts.map(p => p.sessionId), ['child-1'])
+  assert.deepEqual(parent.inbox.nextStep, [message])
+})
+
+test('直接新建时在选模型期间收到更正，保留提议并清理空会话', async t => {
+  const { host, row } = await setupPendingStart(t, 'pending')
+  const events = turnOf(1, '请另开一个会话整理文档。')
+  host.events.set('parent', events)
+  afterModelSelection(row, () => events.push(turnOf(1, '不用了。')[1]))
+  const result = await propose(host, row.agents.get('parent'), {
+    title: '整理文档', brief: '整理', userQuote: '另开一个会话',
+  })
+  assert.equal(result.notStarted, 'quote')
+  assert.deepEqual(host.prompts, [])
+  assert.deepEqual(host.archived, ['child-1'])
+})
+
+for (const [name, pending] of [['普通提议', pendingCard], ['询问卡', pendingAskCard]]) {
+  const route = '/api/dsh-workbench.session-cards.act'
+  async function setup(t) {
+    const { host, row } = await setupPendingStart(t, 'job')
+    const parent = row.agents.get('parent')
+    const events = [...turnOf(1, '核对'), ...pending(1, 'job', '核对')]
+    host.events.set(parent.id, events)
+    recordSinks.set(parent.session, { push: ({ type, data }) => events.push({ type, data, ignorable: true }) })
+    const act = verb => host.post(route, { sessionId: parent.id, cardId: 'job', verb,
+      ...(pending === pendingCard && verb === 'start' ? { options: START_OPTIONS } : {}) })
+    const withdraw = () => propose(host, parent, { title: '核对', withdraw: true })
+    return { host, row, parent, events, act, withdraw, state: () => events.reduce(cardsFold, cardsInit()).cards[0].state }
+  }
+
+  for (const reason of ['withdrawn', 'expired']) test(name + '准备期间停止投递并清理空会话 ' + reason, async t => {
+    const { host, row, events, act, withdraw, state } = await setup(t)
+    const entered = Promise.withResolvers(), release = Promise.withResolvers()
+    row.get('llm').resolveCallConfig = () => { entered.resolve(); return release.promise }
+    const action = act('start')
+    await entered.promise
+    if (reason === 'expired') events[3].data.meta.card.createdAt = 0
+    const result = await withdraw()
+    release.resolve()
+    const response = await action
+    assert.equal(result.withdrawn, reason === 'withdrawn')
+    assert.equal(response.status, 409)
+    assert.equal(state(), reason)
+    assert.deepEqual(host.prompts, [])
+    assert.deepEqual(host.archived, ['child-1'])
+    assert.deepEqual(host.storedChildren(), {})
+  })
+
+  for (const verb of ['start', 'here']) test(name + '发送中和已有回执时不再撤回或过期 ' + verb, async t => {
+    const { row, events, act, withdraw, state } = await setup(t)
+    const entered = Promise.withResolvers(), release = Promise.withResolvers()
+    row.sessionController.prompt = () => { entered.resolve(); return release.promise }
+    const action = act(verb)
+    await entered.promise
+    events[3].data.meta.card.createdAt = 0
+    const during = await withdraw()
+    release.resolve({ accepted: true })
+    assert.equal((await action).status, 200)
+    assert.equal(during.withdrawn, false)
+    assert.equal(during.reason, 'sending')
+    assert.equal(state(), verb === 'start' ? 'started' : 'here')
+
+    const next = await setup(t)
+    recordSinks.set(next.parent.session, { push() { throw new Error('log unavailable') } })
+    assert.equal((await next.act(verb)).status, 503)
+    recordSinks.set(next.parent.session, next.host.records)
+    const result = await next.withdraw()
+    assert.equal(result.withdrawn, false)
+    assert.equal(result.reason, verb === 'start' ? 'started' : 'here')
+    assert.equal((await next.act(verb)).status, 200)
+    assert.equal(next.host.prompts.length, 1)
+  })
+}
+
+test('询问卡在读取目录期间换模型，宿主拒绝按旧摘要启动', async t => {
+  const { host, row, parent } = await setupAskParent(t)
+  const expectedCurrent = (await host.get('/api/dsh-workbench.session-cards.context?sessionId=parent')).body.value.current
+  const catalog = row.modelController.catalog
+  row.modelController.catalog = async () => {
+    parent.model.current = () => ({ provider: 'p', model: 'flash', reasoningEffort: 'high' })
+    return catalog()
+  }
+  const reply = await host.post('/api/dsh-workbench.session-cards.act', {
+    sessionId: 'parent', cardId: 'a1', verb: 'start', expectedCurrent,
+  })
+  assert.equal(reply.status, 409)
+  assert.equal(reply.body.error.code, 'target-changed')
+  assert.deepEqual(host.created, [])
+  assert.deepEqual(host.prompts, [])
+})
+
+for (const failPrompt of [false, true]) test('子会话选模不改写默认模型和提供商，首条消息' + (failPrompt ? '失败' : '成功'), async t => {
+  const { host, row, start } = await setupPendingStart(t, 'local', { failPrompt })
+  const defaults = []
+  row.sessionController.selectModel = async request => { defaults.push(request) }
+  const catalog = row.modelController.catalog
+  row.modelController.catalog = async () => {
+    const value = await catalog()
+    value.routableProviders.push('other')
+    value.groups.push({ ...value.groups[0], id: 'other' })
+    return value
+  }
+  const model = { provider: 'other', model: 'flash' }
+  const reply = await start({ model })
+  assert.equal(reply.status, failPrompt ? 500 : 200)
+  assert.deepEqual(defaults, [])
+  assert.deepEqual(host.selectedModels, [{ ...model, sessionId: 'child-1', reasoningEffort: 'high' }])
+  assert.deepEqual(host.storedLastModel(), failPrompt ? null : model)
+  assert.deepEqual(host.archived, failPrompt ? ['child-1'] : [])
+})
+
+test('选定的模型已下线或调用设置不可用时不发送首条消息', async t => {
+  for (const available of [false, true]) {
+    const { host, start } = await setupPendingStart(t, 'unavailable')
+    const checked = []
+    host.services.llm = {
+      async isModelInCatalog(provider, model) { checked.push([provider, model]); return available },
+      async resolveCallConfig() { throw new Error('unavailable') },
+    }
+    assert.equal((await start()).status, 500)
+    assert.deepEqual(checked, [['p', 'pro']])
+    assert.deepEqual(host.selectedModels, [])
+    assert.deepEqual(host.prompts, [])
+    assert.deepEqual(host.archived, ['child-1'])
+  }
+})
+
+test('子会话准备期间实际接收任务的模型变化时停止发送', async t => {
+  const { host, row, start } = await setupPendingStart(t, 'changed')
+  afterModelSelection(row, () => {
+    row.agents.get('child-1').model.current = () => ({ provider: 'other', model: 'pro', reasoningEffort: 'high' })
+  })
+  const reply = await start()
+  assert.equal(reply.status, 409)
+  assert.equal(reply.body.error.code, 'target-changed')
+  assert.deepEqual(host.prompts, [])
+  assert.deepEqual(host.archived, ['child-1'])
+})
+
+async function lockedReport(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = createHost({ children: { child: { parentId: 'parent', cardId: 'job', title: '检查', startedAt: 1 } } })
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent')
+  const child = host.addAgent('child')
+  const row = await host.open()
+  t.after(() => row.dispose())
+  const file = join(host.home, 'dsh-workbench', 'session-cards.json')
+  mkdirSync(file + '.lock')
+  const unlock = () => renameSync(file + '.lock', file + '.released')
+  const tick = async ms => { t.mock.timers.tick(ms); await host.settle() }
+  host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 1 } })
+  host.emit('session/event', child.session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '完成核对' }] } } })
+  host.emit('session/event', child.session, { type: 'turn/end', time: 123, data: { reason: { kind: 'completed' } } })
+  host.emit('agent/status', { agent: child, status: 'idle' })
+  await tick(400)
+  assert.deepEqual(host.storedNotices(), {})
+  return { host, row, parent, child, file, unlock, tick }
+}
+
+test('回报存档短暂被占用，释放后仍按原时间保存并只唤醒一次', async t => {
+  const { host, parent, child, unlock, tick } = await lockedReport(t)
+  host.emit('agent/disposed', { agent: child })
+  unlock()
+  await tick(250)
+  const notice = host.storedNotices().parent?.child
+  assert.equal(notice?.reportedAt, 123)
+  assert.equal(notice.last, '完成核对')
+  assert.equal(notice.delivered, true)
+  host.emit('agent/status', { agent: parent, status: 'idle' })
+  await tick(500)
+  assert.equal(parent.followups.length, 1)
+})
+
+test('重试回报时保留其他进程同一时刻写入的新版本', async t => {
+  const { host, parent, unlock, tick, file } = await lockedReport(t)
+  const { withNotice, parseCardsStore } = await import('../lib/session-cards-store.js')
+  const saved = withNotice(parseCardsStore(JSON.parse(readFileSync(file, 'utf8'))), 'parent', 'child', {
+    title: '检查', cardId: 'job', reportedAt: 123, state: 'waiting', last: '待确认',
+  })
+  writeFileSync(file, JSON.stringify(saved))
+  unlock()
+  await tick(500)
+  assert.deepEqual(host.storedNotices(), saved.notices)
+  assert.deepEqual(parent.followups, [])
+})
+
+test('回报存档持续被占用时提示未送达，停用后停止重试', async t => {
+  const { host, row, parent, unlock, tick } = await lockedReport(t)
+  for (let i = 0; i < 8; i++) await tick(5000)
+  assert.deepEqual(host.records.map(record => record.data.action), ['report-delayed'])
+  await row.dispose()
+  unlock()
+  await tick(10000)
+  assert.deepEqual(host.storedNotices(), {})
+  assert.deepEqual(parent.followups, [])
+})
+
+test('待重试的回报被同一子会话的新状态替换', async t => {
+  const { host, parent, child, unlock, tick } = await lockedReport(t)
+  host.emit('session/event', child.session, { type: 'turn/start', data: { turn: 2 } })
+  await host.ask(child, 'question')
+  await host.settle()
+  unlock()
+  await tick(250)
+  assert.equal(host.storedNotices().parent?.child.state, 'waiting')
+  assert.deepEqual(parent.followups.map(item => item.source.state), ['waiting'])
+})
+
+test('卡片到期时优先补记已经投递的动作', async t => {
+  for (const pending of [pendingCard, pendingAskCard]) {
+    const { host, row, start } = await setupPendingStart(t, 'job')
+    const parent = row.agents.get('parent')
+    const events = [...turnOf(1, '核对'), ...pending(1, 'job', '核对')]
+    host.events.set(parent.id, events)
+    recordSinks.set(parent.session, { push() { throw new Error('log unavailable') } })
+    assert.equal((await start()).body.error.code, 'record-pending')
+    recordSinks.set(parent.session, { push: ({ type, data }) => events.push({ type, data, ignorable: true }) })
+    events[3].data.meta.card.createdAt = 0
+    host.emit('session/event', parent.session, { type: 'turn/start', data: { turn: 2 } })
+    await host.settle()
+    const card = events.reduce(cardsFold, cardsInit()).cards[0]
+    assert.equal(card.state, 'started')
+    assert.equal(card.childId, 'child-1')
+    assert.equal((await propose(host, parent, { title: '核对', withdraw: true })).reason, 'started')
+    assert.equal(host.prompts.length, 1)
+  }
 })

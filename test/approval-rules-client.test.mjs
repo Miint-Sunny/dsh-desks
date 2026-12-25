@@ -3,12 +3,124 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { loadClient, textOf } from './react-harness.mjs'
 import { commandScope } from '../lib/approval-session-scope.js'
 import { parseApprovalRulesConfig } from '../lib/approval-rules-state.js'
 
 const CLIENT = new URL('../lib/client.js', import.meta.url)
 const json = value => Response.json(value)
+
+test('审批规则的中英文介绍和页面写明默认何时询问、人工询问及两种许可的范围', () => {
+  const client = loadClient(CLIENT)
+  for (const [lang, terms] of [
+    ['zh', [/默认在沙箱中直接运行命令，放宽权限时才请求审批/, /人工/, /bash/, /会话/, /永久/, /项目/]],
+    ['en', [/by default, DSH runs commands in a sandbox without asking/i, /manual/i, /bash/, /session/i, /permanent/i, /project/i]],
+  ]) {
+    const { meta } = JSON.parse(readFileSync(new URL('../locale/approval-rules/' + lang + '.json', import.meta.url)))
+    const page = client.get('RULES_' + lang.toUpperCase())['rules.limit']
+    for (const term of terms) {
+      assert.match(meta.description, term)
+      assert.match(page, term)
+    }
+  }
+})
+
+test('空白会话暂用标准模式时提示默认模式不可用，重新启用、切换模式或开始会话后移除提示', async () => {
+  const client = loadClient(CLIENT)
+  const { react } = client
+  const row = { blank: true, projectionValues: { agentPreset: 'standard' } }
+  const value = { selectedDefault: 'dsh-workbench-coding' }
+  const subscribe = () => () => {}
+  let enabled = false
+  const app = {
+    ctx: {
+      sessions: { list: { subscribe, getSnapshot: () => ({ byId: { s: row } }) } },
+      configForms: { get: () => ({ subscribe, getSnapshot: () => ({ status: 'ready', value }) }) },
+      remote: { agentPresets: { list: async () => ({ ok: true, value: { presets: [{ id: 'standard' }] } }) } },
+    },
+    store: { subscribe, has: () => enabled }, t: key => client.get('RULES_ZH')[key],
+  }
+  const banner = async () => {
+    react.mount(react.React.createElement(client.get('PresetFallbackNotice'), { app, sessionId: 's' }))
+    await react.settle()
+    return react.all(n => n.props.role === 'status').map(textOf).join('')
+  }
+  assert.match(await banner(), /默认模式.*不可用.*标准模式/)
+  enabled = true
+  assert.equal(await banner(), '')
+  enabled = false
+  value.selectedDefault = 'other'
+  assert.equal(await banner(), '')
+  value.selectedDefault = 'dsh-workbench-full'
+  assert.match(await banner(), /标准模式/)
+  row.projectionValues.agentPreset = 'ptc'
+  assert.equal(await banner(), '')
+  row.projectionValues.agentPreset = 'standard'
+  row.blank = false
+  assert.equal(await banner(), '')
+})
+
+test('永久规则可按调用名和程序路径搜索，未记录调用名的旧规则仍显示原路径', async () => {
+  const rules = ['view', 'vim', undefined].map((invocation, i) => ({
+    id: String(i), enabled: true, invocation, executable: '/usr/bin/vim',
+    projectPath: '/work', cwd: '/work', sandboxMode: 'read-only',
+    pattern: { fixed: ['README.md'], optional: [] },
+  }))
+  const client = loadClient(CLIENT, {
+    fetch: async url => url.endsWith('.sessions') ? json({ entries: [] })
+      : url.endsWith('.explanation') ? json({ level: 'off' }) : json({ revision: 1, rules }),
+  })
+  const { react } = client
+  const app = { t: key => key, ctx: { contextMenus: { register() {} } } }
+  react.mount(react.React.createElement(client.get('ApprovalRulesPanel'), { app }))
+  await react.settle()
+  const rows = () => react.all(n => n.type === 'article').map(textOf)
+  const all = rows()
+  assert.equal(all.length, 3)
+  for (const row of all) assert.ok(row.includes('/usr/bin/vim'), row)
+  assert.ok(all[0].includes('view README.md'), all[0])
+  assert.ok(all[1].includes('vim README.md'), all[1])
+  assert.ok(all[2].includes('/usr/bin/vim README.md'), all[2])
+  const search = async value => {
+    react.fire(react.one(n => n.props.className === 'dwb-rules-search'), 'onChange', { target: { value } })
+    await react.settle()
+    return rows()
+  }
+  assert.deepEqual(await search('VIEW'), [all[0]])
+  assert.deepEqual(await search('view README.md'), [all[0]])
+  assert.deepEqual(await search('/usr/bin/vim'), all)
+})
+
+test('破坏性旧规则显示逐次审批的原因，保留停用和移除操作，停用后不提供启用', async () => {
+  for (const [lang, reason] of [['ZH', /删除或强制覆盖/], ['EN', /delete or force-overwrite/]]) {
+    const rule = { id: 'r', enabled: true, blockedReason: 'destructive', executable: '/bin/rm', pattern: { fixed: ['fixture'], optional: [] } }
+    let menu
+    const client = loadClient(CLIENT, {
+      fetch: async url => {
+        if (url.includes('.explanation')) return json({ level: 'off' })
+        if (url.includes('.sessions')) return json({ entries: [] })
+        if (url.includes('.change')) rule.enabled = false
+        return json({ revision: 1, rules: [rule] })
+      },
+    })
+    const t = key => client.get('RULES_' + lang)[key] ?? client.get('APCARD_' + lang)[key]
+    const { react } = client
+    const app = { t, ctx: { contextMenus: { register(entry) { menu = entry } } } }
+    react.mount(react.React.createElement(client.get('ApprovalRulesPanel'), { app }))
+    await react.settle()
+    const row = () => textOf(react.one(node => node.type === 'article'))
+    assert.match(row(), reason)
+    assert.ok(!row().includes(t('rules.enabled')))
+    const actions = () => menu.resolve({ owner: menu.id, id: 'r' })
+    assert.deepEqual(actions().map(item => item.label), [t('rules.disable'), t('rules.remove')])
+    await actions()[0].run()
+    await react.settle()
+    assert.match(row(), reason)
+    assert.ok(row().includes(t('rules.disabled')))
+    assert.deepEqual(actions().map(item => item.label), [t('rules.remove')])
+  }
+})
 
 test('会话内允许按宿主范围显示完整命令或允许的参数，不把命令开头当成许可', () => {
   const client = loadClient(CLIENT)
@@ -155,6 +267,65 @@ test('改动规则后刷新转存版本，确认框保留打开时的目录、�
   assert.ok(!dialog.includes('/work/a'))
   assert.deepEqual(react.all(n => n.props?.className?.includes('dwb-rules-allow') && n.type === 'article')
     .map(n => textOf(n).includes('/work/')), [true, true])
+})
+
+test('保存审批规则时不能取消、重复提交或切换许可，失败后可取消或重试', async () => {
+  const entries = ['a', 'b'].map(id => ({
+    id, sessionId: 's', createdAt: 1, promotionIssue: null,
+    scope: { toolName: 'bash', cwd: '/work', sandboxMode: 'read-only', target: { kind: 'exact', command: 'echo ' + id } },
+    proposal: { command: 'echo ' + id, pattern: { fixed: [id], required: [], offered: [] } },
+  }))
+  const submissions = []
+  const client = loadClient(CLIENT, {
+    fetch: async (url, init) => {
+      if (url.includes('.explanation')) return json({ level: 'off' })
+      if (url.includes('.sessions')) return json({ entries, ruleRevision: 0, revision: 1 })
+      if (url.includes('.promote')) {
+        const save = Promise.withResolvers()
+        submissions.push({ ...save, id: JSON.parse(init.body).id })
+        return save.promise
+      }
+      return json({ revision: 0, rules: [] })
+    },
+  })
+  const { react } = client
+  const app = { t: k => k, clock: k => k, ctx: { contextMenus: { register() {} } } }
+  const button = (label, index = 0) => react.all(n => n.type === 'button' && textOf(n) === label)[index]
+  const dialog = () => react.one(n => n.type === 'dialog')
+  react.mount(react.React.createElement(client.get('ApprovalRulesPanel'), { app }))
+  await react.settle()
+  react.fire(button('rules.promote.open'), 'onClick')
+  await react.settle()
+  const submit = button('rules.promote.confirm')
+  const firstDialog = react.instancesOf(client.get('RulesPromoteDialog'))[0].props
+  react.fire(submit, 'onClick')
+  react.fire(submit, 'onClick')
+  await react.settle()
+  assert.equal(button('rules.cancel').props.disabled, true)
+  assert.equal(button('form.saving').props.disabled, true)
+  assert.equal(react.fire(dialog(), 'onKeyDown', { key: 'Escape' }).defaultPrevented, true)
+  assert.equal(react.fire(dialog(), 'onCancel').defaultPrevented, true)
+  react.fire(button('rules.promote.open', 1), 'onClick')
+  await react.settle()
+  assert.ok(textOf(dialog()).includes('echo ' + submissions[0].id))
+  assert.equal(submissions.length, 1)
+  submissions[0].resolve(Response.json({ error: { code: 'state-changed' } }, { status: 409 }))
+  await react.settle()
+  assert.match(textOf(dialog()), /rules.state-changed/)
+  assert.equal(button('rules.promote.confirm').props.disabled, false)
+  react.fire(button('rules.cancel'), 'onClick')
+  await react.settle()
+  assert.equal(react.all(n => n.type === 'dialog').length, 0)
+  react.fire(button('rules.promote.open', 1), 'onClick')
+  await react.settle()
+  firstDialog.onSaved()
+  await react.settle()
+  react.fire(button('rules.promote.confirm'), 'onClick')
+  await react.settle()
+  assert.notEqual(submissions[1].id, submissions[0].id)
+  submissions[1].resolve(json({ saved: true }))
+  await react.settle()
+  assert.equal(react.all(n => n.type === 'dialog').length, 0)
 })
 
 test('审批规则页同时挂两份（插件页的配置页和设置页）：菜单登记不重名，菜单项只作用在打开它的那一份', async () => {

@@ -14,7 +14,7 @@ To install only one, enter its name:
 
 | Plugin | Name to enter | What it does |
 |---|---|---|
-| Session Desk | `dsh-session-desk` | Organize and search sessions, restore to before a message, regenerate, get notified on completion |
+| Session Desk | `dsh-session-desk` | Organize and search sessions, restore to before a message, regenerate, get notified when a turn completes or fails |
 | Review Desk | `dsh-review-desk` | Read, comment on, roll back and commit code changes, review plans, publish pages |
 | Usage Desk | `dsh-usage-desk` | Model settings, token and cost statistics, balances and quotas, context breakdown |
 | Guard Desk | `dsh-guard-desk` | Approval rules, protection for DSH data and workspaces, MCP tool management, Code mode and Full mode |
@@ -47,7 +47,7 @@ Token and estimated-cost statistics from session logs, balances and quotas for s
 
 <img src="https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-1.en.webp" alt="Approval card" width="640">
 
-Save approval rules for frequent commands, and get asked before an agent changes DSH data or moves or deletes a workspace folder. Also: writable folders, MCP tool management, project memory, Code mode and Full mode. [Details](docs/guard-desk.en.md)
+By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. If an extra manual check asks about a simple bash command, you can save a verified session permission as a permanent rule across sessions in the same project and directory. Guard Desk asks before an agent changes DSH data or moves or deletes a workspace folder. It also provides writable folders, MCP tool management, project memory, Code mode and Full mode. [Details](docs/guard-desk.en.md)
 
 ## Requirements
 
@@ -61,7 +61,7 @@ Save approval rules for frequent commands, and get asked before an agent changes
 
 The plugins collect and report no usage data. Their data stays on your computer in `$DSH_HOME/dsh-workbench/` and is kept after uninstalling.
 
-They use the network only to query balances and quotas, the exchange rate and model capability data, when you click **Check connection** or **Fetch available models**, when you push code, and when a page you preview refers to outside resources. For each address, whether a key is sent and how to turn it off, see [Network and local data](docs/network.en.md).
+They use the network mainly to query balances and quotas, the exchange rate and model capability data, when you click **Check connection** or **Fetch available models**, when you push code, when you open a plugin's details page and its description contains images, and when a page you preview refers to outside resources. Features such as title generation and compaction send requests to a model, and MCP servers you configure connect on their own. For every address, whether a key is sent and how to turn it off, see [Network and local data](docs/network.en.md).
 
 ## Limitations
 
@@ -69,6 +69,10 @@ They use the network only to query balances and quotas, the exchange rate and mo
 - **DSH data and workspace protection** guards against mistakes. It cannot stop a deliberate bypass.
 - Checkpoints do not keep extended attributes or hard links and are not a backup.
 - Costs are estimates and can differ from your bill.
+
+## Contributing
+
+See [Development and testing](CONTRIBUTING.en.md) for dependency setup, builds, and test commands that do not launch the DSH app on your machine. Pull requests run the full test suite on GitHub.
 
 ## License
 

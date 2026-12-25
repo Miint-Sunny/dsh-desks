@@ -391,21 +391,12 @@ window.__ModuleLoader__.load({
   .dwb-notify-info{background:var(--dsw-alias-interactive-bg-hover);border-radius:var(--dsw-radius-lg);padding:10px 12px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
   `
 
-  /**
-   * 回答和提问下方的图标排（官方 ui-chat 的 MessageIconActions，排是带 data-clock 的 div）：官方按钮之间隔 8px，这里收到 2px；回答排最后的时间那一格（用量和时间）离前面的按钮 4px，格内间隔 6px。
-   * 工作台加进这一排的按钮组（rerun 的 .dwb-rr）用同一个 --dwb-icon-gap，排里每个按钮之间都一样宽。选择器带元素名，比官方的单个类名优先。
-   */
-  const ICON_ROW_CSS = `
-  div[data-clock]{--dwb-icon-gap:2px;gap:var(--dwb-icon-gap)}
-  div[data-clock='end'] > span:last-child{margin-left:4px;gap:6px}
-  `
-
   /** 把样式挂到文档上；返回移除函数。 */
   function mountStyle(ctx) {
     ctx.effect(() => {
       const style = document.createElement('style')
       style.dataset.plugin = PACKAGE_ID + '-shared'
-      style.textContent = CSS + ICON_ROW_CSS
+      style.textContent = CSS
       document.head.appendChild(style)
       return () => { style.remove() }
     }, 'dsh-workbench: styles')
@@ -3266,52 +3257,77 @@ window.__ModuleLoader__.load({
     }
   }
 
-  /**
-   * 这个会话 ⌘↵ 会执行的推荐项。
-   * @param {string | undefined} sessionId 会话。
-   * @returns {string | undefined} 推荐项的 key。
-   */
-  function nextStepOf(sessionId) {
-    const entries = sessionId === undefined ? undefined : nextSteps.get(sessionId)
-    return entries === undefined ? undefined : pickNextStep([...entries.values()].map(list => list.at(-1)))
+  function conversationOf(node) {
+    return node?.closest?.('[data-conversation-session]') ?? undefined
   }
 
-  /**
-   * 执行这个会话的推荐项（⌘↵ 落到这里）：同一个推荐项开着几份时，交给最后登记、还在的那份。
-   * @param {string | undefined} sessionId 会话。
-   * @returns {boolean} 有推荐项并执行了。
-   */
-  function runNextStep(sessionId) {
-    const key = nextStepOf(sessionId)
-    const entry = key === undefined ? undefined : nextSteps.get(sessionId)?.get(key)?.at(-1)
-    if (entry === undefined) return false
-    entry.run()
+  /** 先在焦点所在的对话容器内选推荐项，避免其他窗格的收尾框或卡片抢走快捷键。 */
+  function recommendedSteps(sessionId, pane) {
+    const entries = nextSteps.get(sessionId)
+    if (!entries) return []
+    const groups = new Map()
+    for (const list of entries.values()) {
+      for (const item of list) {
+        const owner = conversationOf(item.root?.current)
+        if (!groups.has(owner)) groups.set(owner, [])
+        groups.get(owner).push(item)
+      }
+    }
+    // 焦点不在对话中时，先算出每个窗格的推荐项，再核对它们是否相同。
+    const hasOwners = [...groups.keys()].some(Boolean)
+    const panes = pane && hasOwners ? [groups.get(pane) ?? []] : [...groups.values()]
+    return panes.flatMap(candidates => {
+      const key = pickNextStep(candidates)
+      return candidates.filter(item => item.key === key)
+    })
+  }
+
+  function nextStepOf(sessionId, pane) {
+    return recommendedSteps(sessionId, pane)[0]?.key
+  }
+
+  function runNextStep(sessionId, pane) {
+    const entries = recommendedSteps(sessionId, pane)
+    const first = entries[0]
+    if (!first) return false
+    const choice = first.selection?.()
+    if (entries.length > 1 && (choice === undefined || entries.some(item => item.key !== first.key || item.selection?.() !== choice))) {
+      for (const item of entries) item.ambiguous?.()
+      return false
+    }
+    first.run()
     return true
   }
 
-  /** 组件里登记推荐项：step 是 undefined 时不登记（按钮不能点）。run 总是调最新一次渲染给的。 */
+  /** 每份组件单独登记，按键时再读它所在的窗格和最新的选择。 */
   function useOfferNextStep(sessionId, key, step) {
-    const runRef = useRef(undefined)
-    runRef.current = step?.run
-    const live = step !== undefined
-    const kind = step?.kind
-    const order = step?.order
+    const ref = useRef(undefined)
+    ref.current = step
+    const { kind, order, root } = step ?? {}
     useEffect(() => {
-      if (!live || sessionId === undefined) return undefined
-      return offerNextStep(sessionId, key, { kind, order, run: () => { runRef.current?.() } })
-    }, [sessionId, key, live, kind, order])
+      if (kind === undefined || sessionId === undefined) return undefined
+      return offerNextStep(sessionId, key, {
+        kind, order, root, selection: () => ref.current?.selection,
+        run: () => ref.current?.run(),
+        ambiguous: () => ref.current?.ambiguous(),
+      })
+    }, [sessionId, key, kind, order, root])
   }
 
-  /** 组件里看：⌘↵ 现在会不会执行这个 key（会就在按钮上标出键位）。 */
-  function useIsNextStep(sessionId, key) {
-    const [current, setCurrent] = useState(() => nextStepOf(sessionId))
+  /** 只在快捷键能确定选中的那一份上显示键位。多份候选时返回 null，保留手动选择提示。 */
+  function useIsNextStep(sessionId, key, root) {
+    const [current, setCurrent] = useState(false)
     useEffect(() => {
-      const update = () => { setCurrent(nextStepOf(sessionId)) }
+      const update = () => {
+        const pane = typeof document === 'undefined' ? undefined : conversationOf(document.activeElement)
+        const steps = recommendedSteps(sessionId, pane)
+        setCurrent(steps.length > 1 ? null : steps[0]?.key === key && steps[0]?.root === root)
+      }
       update()
       nextStepWatchers.add(update)
       return () => { nextStepWatchers.delete(update) }
-    }, [sessionId])
-    return current === key
+    }, [sessionId, key, root])
+    return current
   }
 
   /** ⌘↵ 在这台设备上的写法（DSH 的 describeBinding）；拿不到就按苹果的写。 */
@@ -3390,8 +3406,9 @@ window.__ModuleLoader__.load({
     const onKeyDown = (event) => {
       if (!isNextStepChord(event)) return
       const element = keyTargetOf(event)
-      const sessionId = element?.closest?.('[data-conversation-session]')?.getAttribute('data-conversation-session') ?? mainViewSession(ctx)
-      const key = nextStepOf(sessionId)
+      const pane = conversationOf(element)
+      const sessionId = pane?.getAttribute('data-conversation-session') ?? mainViewSession(ctx)
+      const key = nextStepOf(sessionId, pane)
       if (key === undefined) return
       const binding = ctx.sessions?.binding(sessionId)
       const running = binding?.session?.getSnapshot?.()?.running === true
@@ -3406,7 +3423,11 @@ window.__ModuleLoader__.load({
       if (!shouldRunNextStep({ chord: true, focus, modal: topModal(), overlay: overlayOpen(), pending, running, hasTarget: true })) return
       event.preventDefault()
       event.stopPropagation()
-      runNextStep(sessionId)
+      runNextStep(sessionId, pane)
+    }
+    for (const type of ['focusin', 'focusout']) {
+      window.addEventListener(type, announceNextSteps, true)
+      disposers.push(() => window.removeEventListener(type, announceNextSteps, true))
     }
     window.addEventListener('keydown', onKeyDown, true)
     disposers.push(() => { window.removeEventListener('keydown', onKeyDown, true) })
@@ -3512,6 +3533,7 @@ window.__ModuleLoader__.load({
     'choice.none': '{n} 个选项，没有选',
     'choice.sendFailed': '发送失败：{reason}',
     'choice.retry': '重试',
+    'choice.choosePane': '无法确定要使用哪个窗格的选项，请直接点击该窗格中的按钮',
     'choice.expand': '展开',
     'choice.collapse': '收起',
   }
@@ -3521,6 +3543,7 @@ window.__ModuleLoader__.load({
     'choice.none': '{n} options, none chosen',
     'choice.sendFailed': 'Send failed: {reason}',
     'choice.retry': 'Retry',
+    'choice.choosePane': 'Select the button in the pane you want to use.',
     'choice.expand': 'Show more',
     'choice.collapse': 'Show less',
   }
@@ -3562,6 +3585,7 @@ window.__ModuleLoader__.load({
   .dwb-ch-opt-label,.dwb-ch-opt-detail{overflow-wrap:anywhere}
   .dwb-ch-opt-detail{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
   .dwb-ch-opt-end{display:flex;flex:none;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary);font-size:12px}
+  .dwb-ch-opt-end[aria-hidden=true]{visibility:hidden}
   .dwb-ch-opts .dwb-ch-opt:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}
   .dwb-ch-opts .dwb-ch-opt[data-emph],.dwb-ch-opts .dwb-ch-opt[data-emph]:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}
   .dwb-ch-opt:disabled{cursor:default}
@@ -3663,8 +3687,10 @@ window.__ModuleLoader__.load({
   }
 
   /** 一行选项。 */
-  function ChoiceOption({ app, row, phase, isNext, hint, button = false, onChoose }) {
-    const end = optionEnd(app, row, { phase, isNext, hint })
+  function ChoiceOption({ app, row, phase, isNext, hint, button = false, reserveKeys, onChoose }) {
+    // 按下鼠标时焦点会先换到这个窗格。给键位留出宽度，避免松开时按钮已经移走。
+    const reserved = reserveKeys && row.index === 0 && !isNext
+    const end = optionEnd(app, row, { phase, isNext: isNext || reserved, hint })
     return h('button', {
       type: 'button',
       className: 'dwb-ch-opt',
@@ -3678,7 +3704,7 @@ window.__ModuleLoader__.load({
     h('span', { className: 'dwb-ch-opt-body' },
       h('span', { className: 'dwb-ch-opt-label' }, row.label),
       row.detail === undefined ? null : h('span', { className: 'dwb-ch-opt-detail' }, row.detail)),
-    end === undefined ? null : h('span', { className: 'dwb-ch-opt-end' }, end))
+    end === undefined ? null : h('span', { className: 'dwb-ch-opt-end', 'aria-hidden': reserved || undefined }, end))
   }
 
   /**
@@ -3718,21 +3744,29 @@ window.__ModuleLoader__.load({
     const shown = keep ? rows : rows.filter(row => !row.rest)
     const rest = keep ? [] : rows.filter(row => row.rest)
     useEffect(() => { setExpanded(false) }, [stepKey, phase])
+    const root = useRef(null)
+    const [ambiguous, setAmbiguous] = useState(false)
     const choose = index => {
+      setAmbiguous(false)
       if (rows[index]?.disabled === false) onAnswer(index)
     }
     const offered = offer && rows[0]?.disabled === false
-    useOfferNextStep(sessionId, stepKey, offered ? { kind: stepKind, order: stepOrder, run: () => choose(0) } : undefined)
-    const isNext = useIsNextStep(sessionId, stepKey)
+    useOfferNextStep(sessionId, stepKey, offered ? {
+      kind: stepKind, order: stepOrder, root, selection: JSON.stringify(props.stepOptions ?? options[0]),
+      run: () => choose(0), ambiguous: () => setAmbiguous(true),
+    } : undefined)
+    const isNext = useIsNextStep(sessionId, stepKey, root)
+    useEffect(() => { if (isNext !== null || !offered) setAmbiguous(false) }, [isNext, offered])
     const buttons = props.layout === 'buttons' && (phase === 'pending' || phase === 'sending')
-    const option = row => h(ChoiceOption, { key: `${row.index}`, app, row, phase, isNext, hint: hints?.[row.index], button: buttons, onChoose: choose })
-    return h('div', { className: 'dwb-ch-q', 'data-testid': 'dwb-ch-question', 'data-done': phase === 'answered' || phase === 'none' ? '' : undefined },
+    const option = row => h(ChoiceOption, { key: `${row.index}`, app, row, phase, isNext, hint: hints?.[row.index], button: buttons, reserveKeys: buttons && offer && phase === 'pending', onChoose: choose })
+    return h('div', { ref: root, className: 'dwb-ch-q', 'data-testid': 'dwb-ch-question', 'data-done': phase === 'answered' || phase === 'none' ? '' : undefined },
       ask === undefined && tag === undefined ? null : h('div', { className: 'dwb-ch-q-head' },
         tag === undefined ? null : h('span', { className: 'dwb-ch-tag' }, tag),
         ask === undefined ? null : h('p', { className: 'dwb-ch-ask' }, ask)),
       h('div', { className: 'dwb-ch-opts', 'data-layout': buttons ? 'buttons' : undefined, role: buttons ? 'group' : 'radiogroup', 'aria-label': ask === undefined || ask === '' ? label : ask },
         buttons ? [option(shown[0]), props.afterFirst, ...shown.slice(1).map(option)] : shown.map(option)),
       props.children,
+      ambiguous && offered ? h('p', { className: 'dwb-ch-line', role: 'alert' }, app.t('choice.choosePane')) : null,
       more === undefined ? null : h('button', {
         type: 'button',
         className: 'dwb-ch-more',
@@ -4114,7 +4148,7 @@ window.__ModuleLoader__.load({
    * 系统通知（dsh-workbench/notify 的网页部分）。
    *
    * 订阅 ctx.uiSession.sessionStatus 的 running 和 pendingInteraction：
-   * 会话完成、等待审批、等待回答、计划待审，而 DSH 不在前台时，发系统通知（网页的
+   * 会话完成、出错、等待审批、等待回答、计划待审，而 DSH 不在前台时，发系统通知（网页的
    * Notification）。标题是会话名，正文默认只写状态。同一会话连续变化只留
    * 最新一条（新的通知出来前先关掉旧的）。点通知回到 DSH 并打开那个会话。
    *
@@ -4129,6 +4163,8 @@ window.__ModuleLoader__.load({
 
   const NOTIFY_ZH = {
     'notify.state.completed': '已完成',
+    'notify.state.error': '出错',
+    'notify.state.ended': '已结束',
     'notify.state.approval': '等待审批',
     'notify.state.question': '等待回答',
     'notify.state.planReview': '计划待审',
@@ -4136,7 +4172,7 @@ window.__ModuleLoader__.load({
     'notify.page.summary': 'DSH 不在前台时发送 macOS 通知；点击通知打开对应会话。',
     'notify.page.summaryWindows': 'DSH 不在前台时发送系统通知；点击通知打开对应会话。',
     'notify.page.events': '会话进入这些状态时通知',
-    'notify.page.event.completed': '已完成',
+    'notify.page.event.completed': '完成或出错',
     'notify.page.event.approval': '等待审批',
     'notify.page.event.question': '等待回答',
     'notify.page.event.planReview': '计划待审',
@@ -4153,6 +4189,8 @@ window.__ModuleLoader__.load({
   }
   const NOTIFY_EN = {
     'notify.state.completed': 'Completed',
+    'notify.state.error': 'Turn failed',
+    'notify.state.ended': 'Ended',
     'notify.state.approval': 'Waiting for approval',
     'notify.state.question': 'Waiting for an answer',
     'notify.state.planReview': 'Plan review',
@@ -4160,7 +4198,7 @@ window.__ModuleLoader__.load({
     'notify.page.summary': 'Sends macOS notifications while DSH is not in the foreground. Clicking a notification opens its session.',
     'notify.page.summaryWindows': 'Sends system notifications while DSH is not in the foreground. Clicking a notification opens its session.',
     'notify.page.events': 'Notify when a session enters these states',
-    'notify.page.event.completed': 'Completed',
+    'notify.page.event.completed': 'Completed or failed',
     'notify.page.event.approval': 'Waiting for approval',
     'notify.page.event.question': 'Waiting for an answer',
     'notify.page.event.planReview': 'Plan review',
@@ -4304,33 +4342,40 @@ window.__ModuleLoader__.load({
     }
   }
 
-  /** 尽力读一条会话里最后一条回复的第一句（「在通知里显示回复的第一句」开着时用）。 */
-  async function replyFirstLine(app, sessionId) {
-    const sessions = app.ctx.sessions
-    if (sessions === undefined) return undefined
+  /** running 变为 false 只表示本轮结束。只在最后一个 turn/start 之后查找同一轮的结果和可选的回复预览。 */
+  async function turnNotification(app, sessionId, showFirstLine) {
     let reference
     try {
-      reference = sessions.retain(sessionId, { source: 'workbenchNotify' })
+      reference = app.ctx.sessions.retain(sessionId, { source: 'workbenchNotify' })
       await reference.ready
-    } catch {
-      reference?.release()
-      return undefined
-    }
-    try {
       const entries = reference.binding.eventSource.getSnapshot().entries
-      for (let at = entries.length - 1; at >= 0; at--) {
-        const entry = entries[at].event
-        if (entry?.type === 'turn/start') break
-        if (entry?.type !== 'assistant/message') continue
-        const text = blocksText(entry.data?.message?.content)
-        const line = text.trim().split('\n')[0] ?? ''
-        if (line) return line.length > 60 ? `${line.slice(0, 60)}…` : line
+      const start = entries.findLastIndex(entry => entry.event.type === 'turn/start')
+      const turn = entries[start]?.event.data?.turn
+      if (!Number.isSafeInteger(turn) || turn < 1) return { state: 'ended' }
+      let state = 'ended', line
+      for (let at = entries.length - 1; at > start; at--) {
+        const { type, event } = entries[at]
+        if (type !== 'event' || event.data?.turn !== turn) continue
+        if (event.type === 'turn/end') {
+          // 列表可能比会话窗口先收到新消息。两个时间都来自宿主的会话记录。
+          const lastPromptAt = app.ctx.sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.sessionListMetadata?.lastPromptAt
+          if (event.time < lastPromptAt) return { state: 'ended' }
+          const outcome = cardTurnOutcome(event.data.reason)
+          if (outcome === 'stopped') return { state: 'stopped' }
+          if (outcome === 'done') state = 'completed'
+          if (outcome === 'error') state = 'error'
+          if (!showFirstLine) break
+        }
+        if (showFirstLine && !line && event.type === 'assistant/message') {
+          const first = blocksText(event.data.message?.content).trim().split('\n')[0]
+          line = first.length > 60 ? `${first.slice(0, 60)}…` : first
+        }
       }
-      return undefined
+      return { state, line }
     } catch {
-      return undefined
+      return { state: 'ended' }
     } finally {
-      reference.release()
+      reference?.release()
     }
   }
 
@@ -4391,18 +4436,19 @@ window.__ModuleLoader__.load({
         for (const item of batch) {
           const { sessionId, event } = item
           if (pending.get(sessionId) !== item) continue
-          const show = line => {
+          const show = ({ state = event, line } = {}) => {
             if (pending.get(sessionId) !== item) return
             pending.delete(sessionId)
+            if (state === 'stopped') return
             const current = configStore.get()
             if (!current?.events[event] || (isFrontmost() && !current.notifyForeground)
               || current.excludedPresets.includes(presets.read(sessionId))) return
             const title = app.ctx.sessions?.list.getSnapshot().byId[sessionId]?.displayTitle ?? sessionId
-            const state = app.t(`notify.state.${event}`)
-            notifier.show(sessionId, title, current.showFirstLine && line ? app.t('notify.stateLine', { state, line }) : state)
+            const label = app.t(`notify.state.${state}`)
+            notifier.show(sessionId, title, current.showFirstLine && line ? app.t('notify.stateLine', { state: label, line }) : label)
           }
-          if (event === 'completed' && configStore.get().showFirstLine) {
-            void replyFirstLine(app, sessionId).then(show)
+          if (event === 'completed') {
+            void turnNotification(app, sessionId, configStore.get().showFirstLine).then(show)
           } else {
             show()
           }
@@ -5279,11 +5325,24 @@ window.__ModuleLoader__.load({
 
   // ---------- 挂载 ----------
 
-  /**
-   * 本功能自己的样式（style.js 是共用文件，别的分支同时在改，不往里加）。
-   * 两个按钮照 DSH 回答图标排（ui-chat 的 MessageIconActions）的尺寸：按钮 28px、图标 17px，随 --dsh-content-font-delta 放大。
-   * 两个按钮之间用根行给整排定的间隔 --dwb-icon-gap（style.js 的 ICON_ROW_CSS），和排里其他按钮之间一样；没有这个变量时照官方 8px。
-   */
+  /** 重新生成和检查点共用官方的 MessageIconActions。两项都停用时，恢复官方的图标和时间间距。 */
+  const ICON_ROW_CSS = `
+  div[data-clock]{--dwb-icon-gap:2px;gap:var(--dwb-icon-gap)}
+  div[data-clock='end'] > span:last-child{margin-left:4px;gap:6px}
+  `
+
+  function mountIconRowStyle(app) {
+    const style = app.iconRowStyle ??= { users: 0, remove: mountModuleStyle('dsh-workbench-icon-row', ICON_ROW_CSS) }
+    style.users++
+    return () => {
+      if (--style.users === 0) {
+        delete app.iconRowStyle
+        style.remove()
+      }
+    }
+  }
+
+  /** 按钮和图标沿用 DSH 的尺寸，按钮间距与同一行的其他图标一致。 */
   const RERUN_CSS = `
   .dwb-rr{display:inline-flex;gap:var(--dwb-icon-gap, 8px);align-items:center}
   .dwb-rr-act{display:inline-flex;align-items:center;justify-content:center;width:calc(28px + var(--dsh-content-font-delta, 0px));height:calc(28px + var(--dsh-content-font-delta, 0px));padding:6px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
@@ -5374,7 +5433,7 @@ window.__ModuleLoader__.load({
     }
   }
 
-  defineFeature('rerun', { inject: RERUN_INJECT, zh: RERUN_ZH, en: RERUN_EN, mount: applyRerun })
+  defineFeature('rerun', { inject: RERUN_INJECT, zh: RERUN_ZH, en: RERUN_EN, mount: app => mountSequence(app, mountIconRowStyle, applyRerun) })
 
   // ---- lib/reply-text.js ----
   /**
@@ -7981,6 +8040,8 @@ window.__ModuleLoader__.load({
     'checkpoints.reason.loading': '正在读取检查点…',
     'checkpoints.reason.noUndo': '没有可撤销的恢复',
     'checkpoints.reason.unavailable': '检查点暂不可用：{reason}',
+    'checkpoints.reason.coverageInterrupted': '保存方式切换后，部分轮次缺少文件工具的改动记录。请从切换后的检查点恢复。',
+    'checkpoints.reason.journalIncomplete': '检查点记录不完整，无法恢复这一轮的文件。请选择记录完整的轮次。',
     'checkpoints.reason.rootUnverified': '无法确认保存检查点时的工作目录，不能恢复文件',
     'checkpoints.reason.contentFilter': '仓库使用内容过滤器，无法从此检查点恢复文件。',
     'checkpoints.reason.forkOnly': '缺少可靠的目录记录，不能恢复文件。可以只分叉会话，文件保持不变。',
@@ -8015,22 +8076,40 @@ window.__ModuleLoader__.load({
     'checkpoints.working.fork': '正在分叉…',
     'checkpoints.working.undo': '正在撤销…',
     'checkpoints.loading': '正在计算将变更的文件…',
-    'checkpoints.files.title': '将变更 {n} 个文件',
-    'checkpoints.files.more': '另有 {n} 个文件',
-    'checkpoints.files.none': '工作区文件与此轮开始前一致，恢复不会改动文件。',
+    'checkpoints.files.title': '共 {n} 个文件',
+    'checkpoints.files.deletions': '将删除 {n} 个文件',
+    'checkpoints.files.previous': '上一页',
+    'checkpoints.files.next': '下一页',
+    'checkpoints.files.page': '第 {page} 页，共 {pages} 页',
+    'checkpoints.files.incomplete': '文件清单不完整，无法恢复。请重新加载插件后重试。',
+    'checkpoints.tag.restore': '恢复',
+    'checkpoints.tag.rename': '恢复原名和内容（现名为“{from}”）',
+    'checkpoints.files.none': '本次恢复不会改动文件',
+    'checkpoints.files.noneRecorded': '已记录的文件中没有需要恢复的改动',
     'checkpoints.tag.delete': '删除',
-    'checkpoints.tag.binary': '二进制',
+    'checkpoints.tag.binary': '恢复二进制文件',
     'checkpoints.tag.submodule': '子模块，不恢复',
-    'checkpoints.tag.ignoredInside': '目录里有被忽略的文件',
+    'checkpoints.tag.ignoredInside': '目录中有被忽略的文件，已跳过',
     'checkpoints.tag.ignoredNow': '已被 Git 忽略，不覆盖',
+    'checkpoints.tag.ignoredBefore': '保存检查点时已被 Git 忽略，保留当前文件',
+    'checkpoints.tag.unverifiedBytes': '无法核对原始编码和换行，跳过此文件',
     'checkpoints.tag.oversized': '无法恢复：文件超过 {mb} MB',
     'checkpoints.tag.oversizedNoLimit': '无法恢复：文件超过大小上限',
     'checkpoints.tag.unsafePath': '无法恢复：目录符号链接指向工作区外',
-    'checkpoints.tag.changedAfter': '恢复后仍与检查点不一致',
+    'checkpoints.tag.changedAfter': '无法恢复：保存的文件副本缺失或损坏',
     'checkpoints.tag.skip': '不恢复',
     'checkpoints.issue.sparse': '此文件不在稀疏检出范围内，已跳过。',
+    'checkpoints.issue.sparseBefore': '保存检查点时，Git 按 skip-worktree 标记跳过了此文件，未读取磁盘内容。',
     'checkpoints.issue.undoIgnored': 'Git 已忽略此文件。取消忽略后重试。',
     'checkpoints.issue.undoSparse': '请将文件纳入稀疏检出范围或取消 skip-worktree 标记后重试。',
+    'checkpoints.issue.pathBlocked': '目标路径受阻，已跳过相关文件。请检查占用该路径的文件或目录。',
+    'checkpoints.issue.unconfirmed': '旧记录无法确认此文件由文件工具新建，已保留。',
+    'checkpoints.issue.missingOriginal': '缺少改动前的文件备份，已跳过。',
+    'checkpoints.issue.pendingWrite': '无法核实文件工具是否已写入或删除此文件，已保留现状。',
+    'checkpoints.issue.missingTurn': '此目录缺少中间轮次的检查点，无法核实原件，已保留现状。',
+    'checkpoints.issue.nameUnverified': '无法核实磁盘上的文件名，已保留当前文件。',
+    'checkpoints.issue.predates': '此文件在保存检查点前已存在，已保留。',
+    'checkpoints.issue.ignoreUnverified': '无法核实保存检查点时的 Git 忽略规则，已保留此文件。',
     'checkpoints.issue.nestedRepo': '此文件属于另一个 Git 仓库或工作树，已跳过。',
     'checkpoints.issue.notAttempted': '操作已中断，此项尚未执行。',
     'checkpoints.issue.record': '{path} 已写入，但未能保存记录。{reason}',
@@ -8099,6 +8178,9 @@ window.__ModuleLoader__.load({
     'checkpoints.notice.forked': '已从第 {turn} 轮之前分叉，原会话保留。',
     'checkpoints.notice.restoredForked': '已恢复 {n} 个文件，并从第 {turn} 轮之前分叉，原会话保留。',
     'checkpoints.notice.partialForked': '已恢复 {n} 个文件（{skipped} 项没有恢复），并从第 {turn} 轮之前分叉，原会话保留。',
+    'checkpoints.notice.missingOriginal': '因缺少改动前的备份，已跳过“{paths}”。',
+    'checkpoints.notice.pendingWrite': '无法核实文件工具是否已写入或删除“{paths}”，已保留现状。',
+    'checkpoints.notice.missingTurn': '此目录缺少中间轮次的检查点，无法核实“{paths}”的原件，已保留现状。',
     'checkpoints.notice.afterIncomplete': '{notice} 恢复后的状态未能完整记录。只能撤销可核对的改动。',
     'checkpoints.notice.queueTimeout': '已从第 {turn} 轮之前分叉。排队消息加载超时，请在发送前核对新会话的队列。',
     'checkpoints.notice.queueFailed': '已从第 {turn} 轮之前分叉。移除原消息失败（{reason}），请在发送前核对新会话的队列。',
@@ -8113,6 +8195,8 @@ window.__ModuleLoader__.load({
     'checkpoints.page.presets': '不保存这些预设的会话',
     'checkpoints.page.positiveInteger': '请输入大于 0 的整数',
     'checkpoints.form.unavailable': '检查点设置暂不可用',
+    'checkpoints.configUnreadable': '无法读取检查点设置，已暂停按保留天数清理。请检查 checkpoints.json 的读取权限后重试。',
+    'checkpoints.configMalformed': '检查点设置无效，已暂停按保留天数清理。请修复 checkpoints.json 后重试。',
   }
 
   /** 本功能的英文界面文字，键和 CHECKPOINTS_ZH 一一对应。 */
@@ -8131,6 +8215,8 @@ window.__ModuleLoader__.load({
     'checkpoints.reason.loading': 'Reading checkpoints…',
     'checkpoints.reason.noUndo': 'There is no restore to undo',
     'checkpoints.reason.unavailable': 'Checkpoints are unavailable: {reason}',
+    'checkpoints.reason.coverageInterrupted': 'File tool records are incomplete after a change in backup method. Choose a checkpoint after the change.',
+    'checkpoints.reason.journalIncomplete': 'The checkpoint log is incomplete. Choose a turn with a complete record to restore files.',
     'checkpoints.reason.rootUnverified': 'Files cannot be restored because the checkpoint directory cannot be verified',
     'checkpoints.reason.contentFilter': 'Files cannot be restored from this checkpoint while the repository uses content filters.',
     'checkpoints.reason.forkOnly': 'The directory history is incomplete. Files cannot be restored. You can fork the session without changing files.',
@@ -8165,22 +8251,40 @@ window.__ModuleLoader__.load({
     'checkpoints.working.fork': 'Forking…',
     'checkpoints.working.undo': 'Undoing…',
     'checkpoints.loading': 'Calculating files to change…',
-    'checkpoints.files.title': '{n} files will change',
-    'checkpoints.files.more': '{n} more files',
-    'checkpoints.files.none': 'Workspace files match their state before this turn; restoring changes no files.',
+    'checkpoints.files.title': 'Files ({n})',
+    'checkpoints.files.deletions': 'Files to delete ({n})',
+    'checkpoints.files.previous': 'Previous',
+    'checkpoints.files.next': 'Next',
+    'checkpoints.files.page': 'Page {page} of {pages}',
+    'checkpoints.files.incomplete': 'Can’t restore files because the list is incomplete. Reload the plugin and retry.',
+    'checkpoints.tag.restore': 'Restore',
+    'checkpoints.tag.rename': 'Restore name and contents (currently “{from}”)',
+    'checkpoints.files.none': 'This restore won’t change any files.',
+    'checkpoints.files.noneRecorded': 'None of the recorded files need to be restored.',
     'checkpoints.tag.delete': 'Delete',
-    'checkpoints.tag.binary': 'Binary',
+    'checkpoints.tag.binary': 'Restore binary file',
     'checkpoints.tag.submodule': 'Submodule, not restored',
-    'checkpoints.tag.ignoredInside': 'Directory contains ignored files',
+    'checkpoints.tag.ignoredInside': 'Skipped because the folder contains ignored files',
     'checkpoints.tag.ignoredNow': 'Ignored by Git, not overwritten',
+    'checkpoints.tag.ignoredBefore': 'Ignored by Git at checkpoint time. The current file will be kept.',
+    'checkpoints.tag.unverifiedBytes': 'Skipped because the original encoding and line endings could not be verified.',
     'checkpoints.tag.oversized': 'Cannot restore: file exceeds {mb} MB',
     'checkpoints.tag.oversizedNoLimit': 'Cannot restore: file exceeds the size limit',
     'checkpoints.tag.unsafePath': 'Cannot restore: a directory symlink points outside the workspace',
-    'checkpoints.tag.changedAfter': 'Still differs from the checkpoint after restoring',
+    'checkpoints.tag.changedAfter': 'Cannot restore: the saved copy is missing or damaged',
     'checkpoints.tag.skip': 'Not restored',
     'checkpoints.issue.sparse': 'Skipped because this file is outside the sparse checkout.',
+    'checkpoints.issue.sparseBefore': 'Git didn’t read this file from disk when saving the checkpoint because it was marked skip-worktree.',
     'checkpoints.issue.undoIgnored': 'Git ignores this file. Remove the ignore rule and retry.',
     'checkpoints.issue.undoSparse': 'Include the file in the sparse checkout or clear its skip-worktree flag, then retry.',
+    'checkpoints.issue.pathBlocked': 'Skipped related files because the path is blocked. Check the files and folders at this path.',
+    'checkpoints.issue.unconfirmed': 'Kept because the old record doesn’t confirm that a file tool created this file.',
+    'checkpoints.issue.missingOriginal': 'Skipped because the original file wasn’t backed up.',
+    'checkpoints.issue.pendingWrite': 'Kept unchanged because we couldn’t verify whether a file tool wrote or deleted this file.',
+    'checkpoints.issue.missingTurn': 'Kept because this directory is missing a checkpoint for an earlier turn.',
+    'checkpoints.issue.nameUnverified': 'Kept because we couldn’t verify the filename on disk.',
+    'checkpoints.issue.predates': 'Kept because this file existed before the checkpoint was saved.',
+    'checkpoints.issue.ignoreUnverified': 'Kept because we couldn’t verify the Git ignore rules in effect when the checkpoint was saved.',
     'checkpoints.issue.nestedRepo': 'Skipped because this file belongs to another Git repository or worktree.',
     'checkpoints.issue.notAttempted': 'The operation stopped. This item was not processed.',
     'checkpoints.issue.record': 'Changes to {path} were applied, but the result could not be recorded. {reason}',
@@ -8249,6 +8353,9 @@ window.__ModuleLoader__.load({
     'checkpoints.notice.forked': 'Forked from before turn {turn}. The original session is kept.',
     'checkpoints.notice.restoredForked': 'Restored {n} files and forked from before turn {turn}. The original session is kept.',
     'checkpoints.notice.partialForked': 'Restored {n} files ({skipped} items not restored) and forked from before turn {turn}. The original session is kept.',
+    'checkpoints.notice.missingOriginal': 'Skipped {paths} because no original backup was available.',
+    'checkpoints.notice.pendingWrite': 'Kept {paths} unchanged because we couldn’t verify whether a file tool wrote or deleted them.',
+    'checkpoints.notice.missingTurn': 'Kept {paths} unchanged because this directory is missing a checkpoint for an earlier turn.',
     'checkpoints.notice.afterIncomplete': '{notice} The restore record is incomplete. Only verified changes can be undone.',
     'checkpoints.notice.queueTimeout': 'Forked from before turn {turn}. The queue timed out. Check the new session’s queue before sending.',
     'checkpoints.notice.queueFailed': 'Forked from before turn {turn}. Could not remove the original message ({reason}). Check the new session’s queue before sending.',
@@ -8263,6 +8370,8 @@ window.__ModuleLoader__.load({
     'checkpoints.page.presets': 'Skip checkpoints for sessions on these agent presets',
     'checkpoints.page.positiveInteger': 'Enter a whole number greater than 0',
     'checkpoints.form.unavailable': 'Checkpoint settings are unavailable',
+    'checkpoints.configUnreadable': 'Can’t read checkpoint settings. Age-based cleanup is paused. Check read access to checkpoints.json and retry.',
+    'checkpoints.configMalformed': 'Invalid checkpoint settings. Age-based cleanup is paused. Correct checkpoints.json and retry.',
   }
 
   // ---------- 纯函数：找轮次 ----------
@@ -8423,14 +8532,19 @@ window.__ModuleLoader__.load({
 
   /** 原因 → 词条键（not-eligible 和 no-checkpoint 同一句）。 */
   const CHECKPOINTS_REASON_KEYS = {
+    'config-unreadable': 'checkpoints.configUnreadable',
+    'config-malformed': 'checkpoints.configMalformed',
     running: 'checkpoints.reason.running',
     'no-checkpoint': 'checkpoints.reason.noCheckpoint',
     'not-eligible': 'checkpoints.reason.noCheckpoint',
     expired: 'checkpoints.reason.expired',
     full: 'checkpoints.reason.full',
     'git-unavailable': 'checkpoints.reason.gitUnavailable',
+    'preview-incomplete': 'checkpoints.files.incomplete',
     'preview-changed': 'checkpoints.reason.previewChanged',
     'fork-directory': 'checkpoints.reason.forkDirectory',
+    'coverage-interrupted': 'checkpoints.reason.coverageInterrupted',
+    'journal-incomplete': 'checkpoints.reason.journalIncomplete',
     'root-unverified': 'checkpoints.reason.rootUnverified',
     'content-filter': 'checkpoints.reason.contentFilter',
     'current-unverified': 'checkpoints.reason.currentUnverified',
@@ -8439,6 +8553,9 @@ window.__ModuleLoader__.load({
     disconnected: 'checkpoints.reason.disconnected',
     loading: 'checkpoints.reason.loading',
   }
+
+  // 文件不能恢复时，仍可在权限允许的情况下单独分叉。
+  const CHECKPOINTS_FORK_ONLY = new Set(['root-unverified', 'content-filter', 'journal-incomplete', 'coverage-interrupted'])
 
   /** 宿主在改文件之前就拒绝的原因：这几种失败时「文件没有改动」一定成立。 */
   const CHECKPOINTS_UNTOUCHED_REASONS = new Set(['running', 'busy', 'expired', 'no-checkpoint', 'not-eligible', 'git-unavailable', 'not-in-repo', 'root-unverified', 'current-unverified', 'directory-mismatch', 'directory-missing', 'bad-request', 'undo-stale', 'fork-directory'])
@@ -8557,12 +8674,23 @@ window.__ModuleLoader__.load({
   const CHECKPOINTS_SKIP_TAGS = {
     'ignored-inside': 'checkpoints.tag.ignoredInside',
     'ignored-now': 'checkpoints.tag.ignoredNow',
+    'ignored-before': 'checkpoints.tag.ignoredBefore',
+    'unverified-bytes': 'checkpoints.tag.unverifiedBytes',
+    'path-blocked': 'checkpoints.issue.pathBlocked',
+    unconfirmed: 'checkpoints.issue.unconfirmed',
+    'missing-original': 'checkpoints.issue.missingOriginal',
+    'pending-write': 'checkpoints.issue.pendingWrite',
+    'missing-turn': 'checkpoints.issue.missingTurn',
+    'name-unverified': 'checkpoints.issue.nameUnverified',
+    'predates-checkpoint': 'checkpoints.issue.predates',
+    'ignore-unverified': 'checkpoints.issue.ignoreUnverified',
     'nested-repo': 'checkpoints.issue.nestedRepo',
     'not-attempted': 'checkpoints.issue.notAttempted',
     'disk-full': 'checkpoints.issue.space',
     'permission-denied': 'checkpoints.issue.permission',
     'file-busy': 'checkpoints.issue.busy',
     sparse: 'checkpoints.issue.sparse',
+    'sparse-before': 'checkpoints.issue.sparseBefore',
     'write-failed': 'checkpoints.issue.write',
     'changed-since-preview': 'checkpoints.issue.preview',
     'changed-since-restore': 'checkpoints.issue.restore',
@@ -8575,8 +8703,8 @@ window.__ModuleLoader__.load({
 
   /**
    * 文件列表的一行：action 加 reason 变成行里的标签。delete 写「删除」；skip 写原因
-   * （oversized 带上单个文件的上限，配置里读不到时写「大小限制」）；restore 不写标签，
-   * 右边是「现在 → 检查点」的行数，二进制文件写「二进制」。纯函数。
+   * （oversized 带上单个文件的上限，配置里读不到时写「大小限制」）；restore 写「恢复」，
+   * 右边是「现在 → 检查点」的行数，二进制文件单独标明。纯函数。
    * @param {{path: string, action: string, added?: number, deleted?: number, binary?: boolean, reason?: string}} file preview 的 files 里的一条，或 restore、undo 结果 skipped 里的一条（当作 skip）。
    * @param {{maxFileMB?: number, undo?: boolean}} [options] 宿主配置里单个文件的上限（MB）；undo 为 true 时 skip 的原因照撤销的说法写（撤销没写回的那张列表）。
    * @returns {{path: string, tag?: {key: string, params?: Record<string, string>}, counts?: {added: number, deleted: number}}} 行。
@@ -8585,8 +8713,9 @@ window.__ModuleLoader__.load({
     const path = String(file?.path ?? '')
     if (file?.action === 'delete') return { path, tag: { key: 'checkpoints.tag.delete' } }
     if (file?.action === 'restore') {
+      if (file.from) return { path, tag: { key: 'checkpoints.tag.rename', params: { from: file.from } } }
       if (file.binary === true) return { path, tag: { key: 'checkpoints.tag.binary' } }
-      return { path, counts: { added: checkpointsCount(file.added), deleted: checkpointsCount(file.deleted) } }
+      return { path, tag: { key: 'checkpoints.tag.restore' }, counts: { added: checkpointsCount(file.added), deleted: checkpointsCount(file.deleted) } }
     }
     if (undo && file?.reason === 'ignored-now') return { path, tag: { key: 'checkpoints.issue.undoIgnored' } }
     if (undo && file?.reason === 'sparse') return { path, tag: { key: 'checkpoints.issue.undoSparse' } }
@@ -8601,25 +8730,19 @@ window.__ModuleLoader__.load({
     return { path, tag: { key: tags + (Object.hasOwn(reasons, file?.reason) ? reasons[file.reason] : 'skip') } }
   }
 
-  /**
-   * 文件列表的表头：会变的文件总数（含不能恢复的那几条，「会变的 3 个
-   * 文件」）、列出的行数合计、没列出来的条数。只列了前 50 条（truncated）时合计只覆盖列出来的，
-   * 不准，所以不显示合计。纯函数。
-   * @param {{files: object[], total: number, truncated: boolean}} preview preview 的回答。
-   * @returns {{total: number, added: number, deleted: number, showTotals: boolean, more: number}} 表头。
-   */
+  // 清单包含跳过项。删除文件数与删去的文本行数分别统计。
   function summaryOf(preview) {
     const files = Array.isArray(preview?.files) ? preview.files : []
     let added = 0
     let deleted = 0
+    let deletions = 0
     for (const file of files) {
+      if (file?.action === 'delete') deletions++
       if (file?.action === 'skip' || file?.binary === true) continue
       added += checkpointsCount(file?.added)
       deleted += checkpointsCount(file?.deleted)
     }
-    const total = Number.isSafeInteger(preview?.total) && preview.total > 0 ? preview.total : files.length
-    const truncated = preview?.truncated === true
-    return { total, added, deleted, showTotals: !truncated, more: truncated ? Math.max(0, total - files.length) : 0 }
+    return { total: files.length, deletions, added, deleted }
   }
 
   /**
@@ -8786,7 +8909,7 @@ window.__ModuleLoader__.load({
    */
   function checkpointsConfirmTask(state) {
     const choice = state?.choice
-    if (state?.error?.reason === 'root-unverified' || state?.error?.reason === 'content-filter') {
+    if (CHECKPOINTS_FORK_ONLY.has(state?.error?.reason)) {
       return state.error.step !== 'undo' && state.forkAllowed ? 'fork' : undefined
     }
     if (choice === 'both' && !checkpointsCanCombine(state.preview)) return undefined
@@ -8822,7 +8945,7 @@ window.__ModuleLoader__.load({
     if (phase === 'done') return state.restored?.undoId !== undefined && state.undone === undefined
     if (phase === 'loading' || phase === 'ready') return true
     return phase === 'error' && (state.error?.step === 'preview' || state.error?.step === 'undo' ||
-      state.error?.reason === 'content-filter' || state.error?.undoId !== undefined)
+      CHECKPOINTS_FORK_ONLY.has(state.error?.reason) || state.error?.undoId !== undefined)
   }
 
   /**
@@ -8942,11 +9065,11 @@ window.__ModuleLoader__.load({
       return body
     }
 
-    const filtered = state.error?.reason === 'content-filter'
-    if ((filtered || state.error?.reason === 'root-unverified') && state.error.step !== 'undo') {
-      const line = filtered && undoLine(undo, now)
+    if (CHECKPOINTS_FORK_ONLY.has(state.error?.reason) && state.error.step !== 'undo') {
+      const unverified = state.error.reason === 'root-unverified'
+      const line = !unverified && undoLine(undo, now)
       if (line) view.undoLine = { text: line, disabled: false, working: false }
-      const text = !filtered && state.forkAllowed ? { key: 'checkpoints.reason.forkOnly' } : checkpointsReasonText(state.error)
+      const text = unverified && state.forkAllowed ? { key: 'checkpoints.reason.forkOnly' } : checkpointsReasonText(state.error)
       view.body.push({ kind: 'result', tone: 'error', text })
       view.buttons.push(button('cancel', 'checkpoints.button.cancel', state.forkAllowed ? 'ghost' : 'primary', 'close'))
       if (state.forkAllowed) view.buttons.push(button('primary', 'checkpoints.button.fork', 'primary', 'confirm'))
@@ -8985,8 +9108,8 @@ window.__ModuleLoader__.load({
         } else {
           const summary = summaryOf(state.preview)
           const rows = state.preview.files.map(file => fileRowView(file, { maxFileMB }))
-          view.body.push(summary.total === 0 && rows.length === 0
-            ? { kind: 'note', tone: 'info', text: { key: 'checkpoints.files.none' } }
+          view.body.push(summary.total === 0
+            ? { kind: 'note', tone: 'info', text: { key: state.preview.kind === 'files' ? 'checkpoints.files.noneRecorded' : 'checkpoints.files.none' } }
             : { kind: 'files', summary, rows })
           for (const note of noteLines(state.preview, { cwd })) view.body.push({ kind: 'note', tone: note.tone, text: { key: note.key, params: note.params } })
           view.footerNote = 'checkpoints.footer'
@@ -9106,7 +9229,15 @@ window.__ModuleLoader__.load({
     preview(body) {
       if (typeof body.root !== 'string' || typeof body.cwdInside !== 'boolean' || (body.kind !== 'git' && body.kind !== 'files')) return undefined
       if (!Array.isArray(body.files) || !Number.isSafeInteger(body.total) || typeof body.truncated !== 'boolean') return undefined
-      const files = body.files.filter(file => checkpointsIsObject(file) && typeof file.path === 'string' && typeof file.action === 'string')
+      const { files, manifest } = body
+      const incomplete = { ok: false, reason: 'preview-incomplete' }
+      if (body.truncated || body.total !== files.length || files.some(file =>
+        !checkpointsIsObject(file) || !file.path || typeof file.path !== 'string' || !['delete', 'restore', 'skip'].includes(file.action))) return incomplete
+      if (manifest !== undefined) {
+        const changes = files.filter(file => file.action !== 'skip')
+        if (!Array.isArray(manifest) || changes.length !== manifest.length || manifest.some((item, index) =>
+          item?.path !== changes[index].path || !item.after || (item.after.kind === 'absent') !== (changes[index].action === 'delete'))) return incomplete
+      }
       const notes = Array.isArray(body.notes) ? body.notes.filter(note => typeof note === 'string') : []
       const preview = { ok: true, root: body.root, cwdInside: body.cwdInside, kind: body.kind, files, total: body.total, truncated: body.truncated, notes }
       for (const key of ['version', 'cwd', 'forkCwd']) if (typeof body[key] === 'string') preview[key] = body[key]
@@ -9373,6 +9504,14 @@ window.__ModuleLoader__.load({
       let outcome = 'forked'
       let level = 'info'
       const notices = [checkpointsForkNotice(request.turn, request.restored)]
+      for (const [reason, key] of [
+        ['missing-original', 'checkpoints.notice.missingOriginal'],
+        ['pending-write', 'checkpoints.notice.pendingWrite'],
+        ['missing-turn', 'checkpoints.notice.missingTurn'],
+      ]) {
+        const paths = request.restored?.skipped?.filter(item => item.reason === reason).map(item => item.path)
+        if (paths?.length) notices.push({ key, params: { paths } })
+      }
       try {
         await clearInheritedQueue(reference.binding.session, deps.inboxWaitMs ?? INBOX_WAIT_MS, deps.t)
       } catch (error) {
@@ -9561,7 +9700,8 @@ window.__ModuleLoader__.load({
         start(task)
       }
     }
-    const tooltip = blocked ? checkpointsSay(t, checkpointsReasonText(availability)) : label
+    const hint = blocked ? availability : availability.entry
+    const tooltip = hint.reason ? checkpointsSay(t, checkpointsReasonText(hint)) : label
     const onClick = blocked ? undefined : openDialog
     const icon = h(ui.IconClockOutlineRegular, { size: 14 })
     const trigger = variant === 'icon'
@@ -9570,7 +9710,7 @@ window.__ModuleLoader__.load({
           type: 'button', className: 'dwb-cp-act', 'aria-label': label,
           'aria-disabled': blocked || undefined, 'aria-haspopup': 'dialog', onClick,
         }, icon))
-      : h(ui.Tooltip, { label: tooltip, side: 'bottom', disabled: !blocked },
+      : h(ui.Tooltip, { label: tooltip, side: 'bottom', disabled: !hint.reason },
         h(ui.Button, {
           variant: 'ghost', size: 'sm', className: 'dwb-cp-tailbtn', icon,
           'aria-disabled': blocked || undefined, 'aria-haspopup': 'dialog', onClick,
@@ -9617,33 +9757,45 @@ window.__ModuleLoader__.load({
       ...view.body.map((block, at) => h(CheckpointsBlock, { key: at, t, block }))))
   }
 
-  /** 弹窗正文的一块：正在算、文件列表、没有恢复的、结果句、说明句。 */
+  const CHECKPOINTS_PAGE_SIZE = 50
+
   function CheckpointsBlock({ t, block }) {
+    const [page, setPage] = useState(0)
     const say = value => checkpointsSay(t, value)
-    const counts = ({ added, deleted }) => h('span', { className: 'dwb-cp-counts' },
+    const counts = ({ added, deleted }) => !added && !deleted ? null : h('span', { className: 'dwb-cp-counts' },
       h('span', { className: 'dwb-cp-add' }, `+${added}`),
       h('span', { className: 'dwb-cp-del' }, `−${deleted}`))
     if (block.kind === 'loading') {
       return h('div', { className: 'dwb-cp-line', role: 'status' }, h(ui.IconLoadingOutlineRegular, { size: 14 }), h('span', null, say(block.text)))
     }
     if (block.kind === 'files' || block.kind === 'skipped') {
-      const head = block.kind === 'files'
-        ? h('div', { className: 'dwb-cp-fh' },
-          h('span', null, t('checkpoints.files.title', { n: String(block.summary.total) })),
-          block.summary.showTotals ? counts(block.summary) : null)
-        : h('div', { className: 'dwb-cp-fh' }, h('span', null, say(block.title)))
+      const { summary, rows } = block
+      const title = summary ? t('checkpoints.files.title', { n: String(summary.total) }) : say(block.title)
+      const pages = Math.ceil(rows.length / CHECKPOINTS_PAGE_SIZE)
+      const current = Math.max(0, Math.min(page, pages - 1))
+      const start = current * CHECKPOINTS_PAGE_SIZE
+      const pageButton = (offset, label) => h(ui.Button, {
+        size: 'sm', variant: 'ghost', disabled: current + offset < 0 || current + offset >= pages,
+        onClick: () => setPage(current + offset),
+      }, t(label))
       return h('div', { className: 'dwb-cp-files' },
-        head,
-        h('ul', { className: 'dwb-cp-rows' }, block.rows.map((row, at) => {
-          const issue = row.tag?.key.startsWith('checkpoints.issue.')
-          return h('li', { key: `${at}:${row.path}`, className: 'dwb-cp-row', 'data-issue': issue || undefined },
-            h(ui.FileTypeIcon, { path: row.path, size: 14 }),
-            issue ? h('span', { className: 'dwb-cp-path' }, row.path) : h(ui.PathLabel, { path: row.path, className: 'dwb-cp-path' }),
-            row.tag === undefined ? counts(row.counts) : h('span', { className: 'dwb-cp-tag' }, say(row.tag)))
-        })),
-        block.kind === 'files' && block.summary.more > 0
-          ? h('div', { className: 'dwb-cp-more' }, t('checkpoints.files.more', { n: String(block.summary.more) }))
-          : null)
+        h('div', { className: 'dwb-cp-fh' },
+          h('span', null, title),
+          summary ? h('span', { className: 'dwb-cp-delete-total' }, t('checkpoints.files.deletions', { n: String(summary.deletions) })) : null,
+          summary ? counts(summary) : null),
+        h('ul', { key: start, className: 'dwb-cp-rows', tabIndex: 0, 'aria-label': title },
+          rows.slice(start, start + CHECKPOINTS_PAGE_SIZE).map((row, at) => {
+            const issue = !row.counts && row.tag.key !== 'checkpoints.tag.delete'
+            return h('li', { key: at, className: 'dwb-cp-row', 'data-issue': issue || undefined },
+              h(ui.FileTypeIcon, { path: row.path, size: 14 }),
+              h('span', { className: 'dwb-cp-path' }, row.path),
+              row.counts ? counts(row.counts) : null,
+              h('span', { className: 'dwb-cp-tag' }, say(row.tag)))
+          })),
+        pages > 1 ? h('div', { className: 'dwb-cp-pages' },
+          pageButton(-1, 'checkpoints.files.previous'),
+          h('span', { role: 'status' }, t('checkpoints.files.page', { page: String(current + 1), pages: String(pages) })),
+          pageButton(1, 'checkpoints.files.next')) : null)
     }
     if (block.kind === 'result') {
       return h('div', { className: 'dwb-cp-result', 'data-tone': block.tone, role: block.tone === 'error' ? 'alert' : 'status' },
@@ -9688,7 +9840,8 @@ window.__ModuleLoader__.load({
     const [loaded, setLoaded] = useState(undefined)
     const [draft, setDraft] = useState(undefined)
     const [presets, setPresets] = useState([])
-    const [unavailable, setUnavailable] = useState(false)
+    const [unavailable, setUnavailable] = useState(undefined)
+    const [attempt, setAttempt] = useState(0)
     const [saving, setSaving] = useState(false)
     const [failed, setFailed] = useState(undefined)
     useEffect(() => {
@@ -9697,7 +9850,7 @@ window.__ModuleLoader__.load({
         const result = await api.config.read()
         if (!live) return
         if (!result.ok) {
-          setUnavailable(true)
+          setUnavailable(result.reason)
           return
         }
         setLoaded(result.config)
@@ -9707,13 +9860,16 @@ window.__ModuleLoader__.load({
         if (live && roster?.ok) setPresets(roster.value.presets)
       })()
       return () => { live = false }
-    }, [])
+    }, [attempt])
     const labels = settingsFormLabels(t, failed, 'checkpoints.form.unavailable')
     if (unavailable) {
-      return h(ui.SettingsForm, {
-        labels, onSave: () => {}, onDiscard: () => {},
-        state: { available: false, writable: false, dirty: false, invalid: false, saving: false, failed: false },
-      })
+      const key = CHECKPOINTS_REASON_KEYS[unavailable] ?? 'checkpoints.form.unavailable'
+      return h('div', { className: 'dwb-notify-page' },
+        h('p', { role: 'alert' }, t(key)),
+        h(ui.Button, { size: 'sm', onClick: () => {
+          setUnavailable(undefined)
+          setAttempt(value => value + 1)
+        } }, t('checkpoints.button.retry')))
     }
     if (draft === undefined) return null
     const { config, invalid } = checkpointsConfigFromDraft(loaded, draft)
@@ -9794,18 +9950,19 @@ window.__ModuleLoader__.load({
   .dwb-cp-opt-title{font-size:13px;font-weight:500;line-height:22px;color:var(--dsw-alias-label-primary)}
   .dwb-cp-opt-hint{grid-column:2;overflow-wrap:anywhere;user-select:text;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
   .dwb-cp-files{border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);overflow:hidden}
-  .dwb-cp-fh{display:flex;justify-content:space-between;gap:8px;padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-1)}
+  .dwb-cp-delete-total{color:var(--dsw-alias-label-primary);font-weight:500}
+  .dwb-cp-fh{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-1)}
   .dwb-cp-rows{margin:0;padding:0;list-style:none;max-height:240px;overflow-y:auto}
   .dwb-cp-row{display:flex;align-items:center;gap:8px;padding:5px 12px;border-top:.5px solid var(--dsw-alias-border-l1)}
   .dwb-cp-row svg{flex:none}
-  .dwb-cp-path{flex:1 1 auto;min-width:0;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:12px}
+  .dwb-cp-path{flex:1 1 auto;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;min-width:0;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:12px}
   .dwb-cp-counts{display:flex;gap:6px;flex:none;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:12px}
   .dwb-cp-add{color:var(--dsw-alias-state-success-primary)}
   .dwb-cp-del{color:var(--dsw-alias-state-error-primary)}
   .dwb-cp-tag{flex:none;font-size:12px;line-height:16px;padding:0 6px;border-radius:var(--dsw-radius-xs);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary);white-space:nowrap}
   .dwb-cp-row[data-issue]{display:grid;grid-template-columns:14px minmax(0,1fr);row-gap:2px;overflow-wrap:anywhere;user-select:text}
   .dwb-cp-row[data-issue] .dwb-cp-tag{grid-column:2;white-space:normal;line-height:1.5;border:0;padding:0}
-  .dwb-cp-more{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);border-top:.5px solid var(--dsw-alias-border-l1)}
+  .dwb-cp-pages{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary);border-top:.5px solid var(--dsw-alias-border-l1)}
   .dwb-cp-line{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
   .dwb-cp-line svg{flex:none;margin-top:2px}
   .dwb-cp-line[data-tone=warning] svg{color:var(--dsw-alias-state-warn-primary)}
@@ -9860,7 +10017,7 @@ window.__ModuleLoader__.load({
     }
   }
 
-  defineFeature('checkpoints', { inject: CHECKPOINTS_INJECT, zh: CHECKPOINTS_ZH, en: CHECKPOINTS_EN, mount: app => applyCheckpoints(app) })
+  defineFeature('checkpoints', { inject: CHECKPOINTS_INJECT, zh: CHECKPOINTS_ZH, en: CHECKPOINTS_EN, mount: app => mountSequence(app, mountIconRowStyle, applyCheckpoints) })
 
   // ---- src/client/turn-nav-model.js ----
   /** Turn navigation's semantic host selector and DSH stylesheet compatibility checks. */
@@ -10989,63 +11146,40 @@ window.__ModuleLoader__.load({
     /开(?:一个|一|个)?(?:新的?|单独的?|独立的?|另一个|另外一个)会话/gu,
     /\b(?:open|start|create|launch|begin|spin up|kick off)\s+(?:up\s+)?(?:(?:a|an|one)\s+)?(?:brand\s+)?(?:new|separate|fresh|different|dedicated|another)\s+session\b/gu,
   ]
-  /** 同一小句里写在要求前面、表示不要的词（「不如」这类不算）。 */
-  const REFUSAL = /不要|不用|不必|不需要|无需|没必要|别|勿|不想|不准|不许|不该|不应该|先不|暂时不|暂不|而不是|不(?:再|能|会|愿意|打算|考虑|允许)?\s*$|禁止|\b(?:don['’]?t|doesn['’]?t|won['’]?t|can['’]?t|shouldn['’]?t|wouldn['’]?t|mustn['’]?t|cannot|no need|not|never|without|instead of|rather than)\b/u
+  /** 否定、改口、暂缓或征求意见都可能出现在请求前后，按整条消息判断。 */
+  const REFUSAL = /不(?:要|用|必|需要|想|准|许|该|应该|是|行|开|再|能|会|愿意|打算|考虑|允许)|先不|暂(?:时)?不|无需|没必要|(?<![特识区分级类])别|勿|禁止|算了|改主意|取消|在(?:这里|这儿|当前会话|本会话)|\b(?:(?:do|does|wo|ca|should|would|must|could|did|is|was)n['’]?t|cannot|no|not|never|without|instead of|rather than|unnecessary|nevermind|changed my mind|on second thought|stay here|keep (?:it|this) (?:here|in (?:this|the current) session)|cancel|stop)\b/u
+  // 要求等待，或用户要自己同意、查看、收到通知后再开始的，一律出卡。看用户有没有把自己放进流程，不逐句列举。
+  const DEFER = /等[我你待等一下会]|暂缓|暂停|稍后|稍等|晚点|以后再|再说|征得|征求|先(?:问|确认|看看|放)|[让诉问跟向经]我|给我(?:看|过)|我.{0,6}(?:同意|确认|许可|批准|允许|过目|点头)|(?:同意|确认|许可|批准|允许|过目|点头).{0,2}[后再才了]|\b(?:wait|hold (?:on|off)|pause|postpone|delay|later|until|(?:ask|confirm|check) first|(?:ask|tell|show|let|by|with) me|my (?:permission|approval|consent|confirmation|ok|okay|go-ahead|sign-?off|review)|(?:after|once|when|unless|if) i|after (?:confirmation|approval)|(?:get|ask for|need|with|without) (?:permission|approval|consent)|before you|i (?:approve|confirm|agree|ok|okay))\b/u
+  const QUESTION = /\?|还是|或者|是否|可否|能否|可不可以|合适不合适|好不好|怎么(?:样|看)|如何(?:[。,;!.]|$)|[吗么呢](?:[。,;!.]|$)|你们?(?:觉得|建议|认为|看呢|的意见)|(?:征求|听听)你们?的?(?:意见|建议)|\b(?:or|whether|do you think|what (?:do|would) you|would you recommend|any suggestions|(?:should|shall|could|can|would) (?:we|you|i))\b/u
   /** 介绍按钮、说明或假设时，命令的字样只是被提及。 */
-  const MENTION = /文案|字样|示例|假如|假设|如果|说过|写着|说明(?:里|上|中)?(?:写|说)|\b(?:if|unless|how to|for example|the phrase|instructions? (?:say|says|said)|button (?:labeled|labelled))\b/u
+  const MENTION = /文案|字样|示例|例如|请问|怎么|如何|不确定|假如|假设|如果|说过|写着|我(?:会|打算|准备|自己)|说明(?:里|上|中)?(?:写|说)|\b(?:if|unless|how (?:to|do|can|would)|for example|i(?:['’]ll| will| am going to)|the phrase|instructions? (?:say|says|said)|button (?:labeled|labelled))\b/u
   const LABEL_AFTER_ASK = /^\s*(?:这(?:几个字|句话)|(?:是|指的是|作为).{0,32}(?:文案|标签|字样|名称)|(?:is|was)\s+(?:(?:the|a|an)\s+)?(?:label|phrase|text|wording)\b)/u
   /** 引号或代码里的文字可能是界面名称、文档或他人原话，改由用户在卡片上确认。 */
   const QUOTED_TEXT = /「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|«[^»]*»|"[^"]*"|\x60[^\x60]*\x60|(?<![\p{L}\p{N}])'[^']*'(?![\p{L}\p{N}])/gu
 
-  /** text[at] 是不是小句的分隔：句号、逗号、分号、问号、叹号（全角的经 NFKC 已是半角），英文句点要后面是空白或结尾。 */
-  function breaksAt(text, at) {
-    const char = text[at]
-    if ('。!?;,'.includes(char)) return true
-    return char === '.' && (at + 1 >= text.length || text[at + 1] === ' ')
-  }
-
   /**
-   * 核对所在小句，排除引述、询问，以及出现在动作前后的明确否定。
-   * @param {string} text 规范化以后的整段话。
-   * @param {number} start 要求的起点。
-   * @param {number} end 要求的终点。
-   * @returns {boolean} 是。
-   */
-  function plainAsk(text, start, end) {
-    let from = start
-    while (from > 0 && !breaksAt(text, from - 1)) from -= 1
-    const prefix = text.slice(from, start)
-    if (REFUSAL.test(prefix) || MENTION.test(prefix) || /能否|是否|可否|能不能|可不可以|\b(?:should|shall|could|can)\s+(?:we|you|i)\s*$/u.test(prefix)) return false
-    for (const segment of text.matchAll(QUOTED_TEXT)) {
-      if (segment.index < start && end <= segment.index + segment[0].length) return false
-    }
-    let to = end
-    while (to < text.length && !breaksAt(text, to)) to += 1
-    const suffix = text.slice(end, to).trim()
-    if (/^(?:这件事|的话)?(?:就|先|暂时|还是)?(?:不必|没必要|不用|不需要|无需|不要|算了|不行)|^(?:is |was )?(?:not (?:needed|necessary)|unnecessary)\b/u.test(suffix)) return false
-    return text[to] !== '?' && !/(?:[吗么呢]|好不好|行不行|是否合适|可不可以|怎么样)$/u.test(suffix) && !LABEL_AFTER_ASK.test(suffix)
-  }
-
-  /**
-   * 模型说「用户这一轮亲口要求另开会话」时，核对它摘录的原话：逐字出现在这一轮用户自己发的
-   * 话里（不计大小写、全半角和空白的差别），并且摘录里有一处真的是要求另开会话（有动作也有会话，
-   * 前面没有「不要」之类，也不是在问要不要开）。核对不过就只能出卡。
+   * 核对本轮唯一一条用户消息。摘录必须包含明确的请求，不能只是提到会话。
    * @param {string} quote 模型摘录的原话。
-   * @param {string} turnText 这一轮用户发的话（投影里记的）。
+   * @param {string|string[]} turnText 单条原话或投影保留的用户消息。
    * @returns {boolean} 核对通过。
    */
   function quoteFromUser(quote, turnText) {
+    if (Array.isArray(turnText) && turnText.length !== 1) return false
+    const text = squash(Array.isArray(turnText) ? turnText[0] : turnText)
     const words = squash(quote)
-    const text = squash(turnText)
-    if (words.length < 2) return false
-    const spans = []
-    for (let at = text.indexOf(words); at >= 0; at = text.indexOf(words, at + 1)) spans.push([at, at + words.length])
-    if (spans.length === 0) return false
+    if (!words || !text.includes(words)) return false
+    // 引文不参与判断，保留原位置以核对摘录的范围。
+    const plain = text.replace(QUOTED_TEXT, part => '…'.repeat(part.length))
+    if (REFUSAL.test(plain) || DEFER.test(plain) || QUESTION.test(plain)) return false
     for (const pattern of ASK_FOR_SESSION) {
-      for (const match of text.matchAll(pattern)) {
-        const start = match.index
-        const end = start + match[0].length
-        if (spans.some(([from, to]) => start >= from && end <= to) && plainAsk(text, start, end)) return true
+      for (const match of plain.matchAll(pattern)) {
+        const index = match.index
+        const end = index + match[0].length
+        const from = text.lastIndexOf(words, index)
+        if (from < 0 || from + words.length < end) continue
+        const before = plain.slice(0, index)
+        if (MENTION.test(before) || /觉得|建议|考虑|不$/u.test(before)) continue
+        if (!LABEL_AFTER_ASK.test(plain.slice(end))) return true
       }
     }
     return false
@@ -11120,7 +11254,7 @@ window.__ModuleLoader__.load({
    * 模型没定模型时，第一次用当前会话的模型，以后用上一次选的模型（它已不在模型目录里时用当前会话的）；
    * 其余没定的和当前会话一样。
    * 工作树默认不用。给了 choices 时，当前会话的权限（custom、取不到）、Agent 预设、工作区不在可选
-   * 里的，换成可选的一项，默认选项总能直接开始：权限换成工作区内修改，没有就仅可查看，绝不换成
+   * 里的，换成可选的一项。提议明确指定的工作区和预设失效时保留原值。权限换成工作区内修改，没有就仅可查看，绝不换成
    * 完全权限；预设换成标准模式，没有就第一项；工作区换成当前会话所在的那个，没有就第一项。
    * @param {{proposed?: object, current?: object, lastModel?: {provider: string, model: string}, models?: Array<object>, choices?: object}} input
    *   模型定的选项（已解析成标准值）、当前会话的选项、上一次选的模型、模型目录（默认取 choices.models）、宿主现在能选的。
@@ -11139,9 +11273,9 @@ window.__ModuleLoader__.load({
       /** 依次取第一个可选的。 */
       const pick = (allowed, ...candidates) => candidates.find(value => value !== undefined && allowed.includes(value))
       const workspaces = choices.workspaces.map(item => item.id)
-      workspaceId = pick(workspaces, proposed.workspaceId, current.workspaceId) ?? workspaces[0]
+      workspaceId = proposed.workspaceId ?? pick(workspaces, current.workspaceId) ?? workspaces[0]
       const presets = choices.presets.map(item => item.id)
-      agentPreset = pick(presets, proposed.agentPreset, current.agentPreset, FALLBACK_PRESET) ?? presets[0]
+      agentPreset = proposed.agentPreset ?? pick(presets, current.agentPreset, FALLBACK_PRESET) ?? presets[0]
       const permissions = choices.permissions.map(item => item.value)
       permission = permissions.length === 0 ? undefined : pick(permissions, proposed.permission, current.permission, ...FALLBACK_PERMISSIONS)
     }
@@ -11153,6 +11287,13 @@ window.__ModuleLoader__.load({
       reasoningEffort: fitEffort(proposed.reasoningEffort ?? current.reasoningEffort, info),
       permission,
     }
+  }
+
+  /** 询问卡沿用设置时，摘要与实际发送目标必须一致。同名模型还要核对提供商。 */
+  function sameSessionSettings(left, right) {
+    return left?.workspaceId === right?.workspaceId && left?.agentPreset === right?.agentPreset
+      && left?.model?.provider === right?.model?.provider && left?.model?.model === right?.model?.model
+      && left?.reasoningEffort === right?.reasoningEffort && left?.permission === right?.permission
   }
 
   /** 比较名字用：全半角、大小写、首尾空白不算差别。 */
@@ -11248,6 +11389,11 @@ window.__ModuleLoader__.load({
     return resolved
   }
 
+  function unavailableCardTarget(options, choices) {
+    if (!choices.workspaces.some(item => item.id === options.workspaceId)) return 'workspace'
+    if (!choices.presets.some(item => item.id === options.agentPreset)) return 'preset'
+  }
+
   /** 开始时选项不对：带着是哪一项，网页按它报错。 */
   function invalidStart(field) {
     const error = new Error(`invalid ${field}`)
@@ -11266,9 +11412,9 @@ window.__ModuleLoader__.load({
   function validateStartOptions(options, choices) {
     if (!isRecord(options)) throw invalidStart('options')
     const { workspaceId, worktree, agentPreset, model, reasoningEffort, permission } = options
-    if (!choices.workspaces.some(item => item.id === workspaceId)) throw invalidStart('workspace')
+    const missing = unavailableCardTarget(options, choices)
+    if (missing) throw invalidStart(missing)
     if (typeof worktree !== 'boolean' || (worktree && !choices.worktree)) throw invalidStart('worktree')
-    if (!choices.presets.some(item => item.id === agentPreset)) throw invalidStart('preset')
     const info = isRecord(model) ? choices.models.find(item => item.provider === model.provider && item.model === model.model) : undefined
     if (info === undefined) throw invalidStart('model')
     const efforts = (info.efforts ?? []).map(item => item.id)
@@ -11283,7 +11429,7 @@ window.__ModuleLoader__.load({
 
   /** 投影的空状态。turnText 是这一轮用户发的话（核对原话用，不发给网页）。 */
   function cardsInit() {
-    return { lastTurn: 0, turnOutcome: null, turnText: '', turnSource: null, calls: {}, cards: [] }
+    return { lastTurn: 0, turnOutcome: null, turnText: [], turnSource: null, calls: {}, cards: [] }
   }
 
   /** 先排除引用和缩进代码再截长，避免丢掉行首标记后把它们当成用户原话。 */
@@ -11357,7 +11503,7 @@ window.__ModuleLoader__.load({
     const data = event.data
     switch (event.type) {
       case 'turn/start':
-        return typeof data?.turn === 'number' ? { ...state, lastTurn: data.turn, turnOutcome: 'open', turnText: '', turnSource: null } : state
+        return typeof data?.turn === 'number' ? { ...state, lastTurn: data.turn, turnOutcome: 'open', turnText: [], turnSource: null } : state
       case 'turn/end':
         return data?.turn === state.lastTurn ? { ...state, turnOutcome: cardTurnOutcome(data.reason) } : state
       case 'user/message': {
@@ -11366,9 +11512,9 @@ window.__ModuleLoader__.load({
           ? (source?.kind === 'user' ? 'user' : 'automatic')
           : state.turnSource
         if (source?.kind === 'user') {
-          const text = unquotedUserText(data.content)
-          if (text === '') return { ...state, turnSource }
-          return { ...state, turnSource, turnText: `${state.turnText}\n${text}`.slice(-MAX_TURN_TEXT) }
+          // 本轮已有用户消息或由自动事件发起时，不再保留可供直接新建的原话。
+          const text = state.turnSource === null && !state.turnText.length ? unquotedUserText(data.content) : ''
+          return { ...state, turnSource, turnText: [text.length > MAX_TURN_TEXT ? '' : text] }
         }
         if (source?.kind !== REPORT_SOURCE) return { ...state, turnSource }
         const reports = Array.isArray(source.reports) ? source.reports : [source]
@@ -11379,6 +11525,7 @@ window.__ModuleLoader__.load({
           if (at < 0) continue
           const last = typeof report.last === 'string' ? report.last.slice(0, MAX_REPORT_LAST) : ''
           cards[at] = { ...cards[at], report: { state: report.state, last } }
+          delete cards[at].reportDelayed
         }
         return { ...state, turnSource, cards }
       }
@@ -11416,14 +11563,13 @@ window.__ModuleLoader__.load({
         const at = state.cards.findIndex(card => card.id === data.cardId)
         if (at < 0) return state
         const target = state.cards[at]
-        if (target.kind === 'ask') {
-          if (data.action === 'withdraw' || data.action === 'expire') {
-            if (target.state !== 'pending') return state
-            const cards = state.cards.slice()
-            cards[at] = { ...target, state: data.action === 'withdraw' ? 'withdrawn' : 'expired' }
-            return { ...state, cards }
-          }
-          if (target.state !== 'pending') return state
+        if (data.action === 'report-delayed' && target.state === 'started' && target.childId === data.childId) {
+          const cards = state.cards.slice()
+          cards[at] = { ...target, reportDelayed: true }
+          return { ...state, cards }
+        }
+        if (target.state !== 'pending') return state
+        if (target.kind === 'ask' && data.action !== 'withdraw' && data.action !== 'expire') {
           if (data.action === 'start') {
             if (!hasAskStart(data.childId, data.options)) return state
             if (data.remember !== undefined && data.remember !== 'always-new') return state
@@ -11440,8 +11586,7 @@ window.__ModuleLoader__.load({
         }
         // 只认 RECORD_ACTIONS 自己的键：toString 这类原型上的名字、['dismiss'] 这类数组都不算。
         const next = typeof data.action === 'string' && Object.hasOwn(RECORD_ACTIONS, data.action) ? RECORD_ACTIONS[data.action] : undefined
-        if (next === undefined || (next === 'started' && typeof data.childId !== 'string')
-          || (next !== 'started' && target.state !== 'pending')) return state
+        if (next === undefined || (next === 'started' && typeof data.childId !== 'string')) return state
         const cards = state.cards.slice()
         cards[at] = next === 'started'
           ? { ...target, state: next, childId: data.childId, started: isRecord(data.options) ? data.options : {} }
@@ -11500,13 +11645,16 @@ window.__ModuleLoader__.load({
    * @throws {Error} 形状不对时（检查点作废，从空状态重放）。
    */
   function parseCardsState(value) {
-    if (!isRecord(value) || !Number.isInteger(value.lastTurn) || typeof value.turnText !== 'string'
+    if (!isRecord(value) || !Number.isInteger(value.lastTurn)
+      || (typeof value.turnText !== 'string' && !(Array.isArray(value.turnText) && value.turnText.every(text => typeof text === 'string')))
       || (value.turnSource !== undefined && value.turnSource !== null && value.turnSource !== 'user' && value.turnSource !== 'automatic')
       || !isRecord(value.calls) || !Array.isArray(value.cards)) {
       throw new Error('workbenchSessionCards state is malformed')
     }
     return {
-      lastTurn: value.lastTurn, turnOutcome: parseTurnOutcome(value.turnOutcome), turnText: value.turnText, turnSource: value.turnSource ?? null,
+      lastTurn: value.lastTurn, turnOutcome: parseTurnOutcome(value.turnOutcome), turnSource: value.turnSource ?? null,
+      // 旧检查点把多条消息拼在一起，无法确认边界，保留卡片供用户决定。
+      turnText: Array.isArray(value.turnText) ? value.turnText : [],
       calls: value.calls, cards: value.cards.map(parseCard),
     }
   }
@@ -12331,7 +12479,7 @@ window.__ModuleLoader__.load({
   }
 
   /** 卡片 A 右上角的「不再询问」菜单；选了哪一项交给 onPick。 */
-  function AskMenu({ app, disabled, onPick }) {
+  function AskMenu({ app, disabled, startDisabled, onPick }) {
     const t = app.t
     const [menuOpen, setMenuOpen] = useState(false)
     const open = menuOpen && !disabled
@@ -12339,7 +12487,7 @@ window.__ModuleLoader__.load({
       open,
       onClose: () => setMenuOpen(false),
       items: [
-        { id: 'always-new', label: t('ask.alwaysNew') },
+        { id: 'always-new', label: t('ask.alwaysNew'), disabled: startDisabled },
         { id: 'always-here', label: t('ask.alwaysHere') },
         { id: 'settings', label: t('ask.settings'), separatorBefore: true },
       ],
@@ -12544,10 +12692,12 @@ window.__ModuleLoader__.load({
     'scard.presetName.cordis': '创造模式',
     'scard.dismissedNote': '已关闭，未开新会话。',
     'scard.withdrawnNote': '已撤回，未开新会话。',
+    'scard.reportDelayed': '回报尚未送达。请打开新会话查看进度。',
     'scard.expiredNote': '已过期，未开新会话。',
     'scard.failed': '操作未完成：{reason}',
     'scard.error.invalid-options': '选项「{field}」已不可用，请重新选择。',
     'scard.error.card-decided': '此卡片已处理。',
+    'scard.error.target-changed': '当前会话的设置已更改。请核对选项后再新建会话。',
     'scard.error.busy': '这张卡片正在处理中。',
     'scard.error.card-not-found': '找不到这张卡片，请刷新后重试。',
     'scard.error.session-unavailable': '当前会话不可用。',
@@ -12635,10 +12785,12 @@ window.__ModuleLoader__.load({
     'scard.presetName.cordis': 'Creator mode',
     'scard.dismissedNote': 'Closed; no session was started.',
     'scard.withdrawnNote': 'Withdrawn; no session was started.',
+    'scard.reportDelayed': 'The report hasn’t arrived yet. Open the new session to check its progress.',
     'scard.expiredNote': 'Expired; no session was started.',
     'scard.failed': 'Not done: {reason}',
     'scard.error.invalid-options': 'The option "{field}" is no longer available. Choose again.',
     'scard.error.card-decided': 'This card has already been handled.',
+    'scard.error.target-changed': 'The current session settings changed. Review the options before starting a new session.',
     'scard.error.busy': 'This card is being handled.',
     'scard.error.card-not-found': 'This card was not found. Refresh and try again.',
     'scard.error.session-unavailable': 'This session is unavailable.',
@@ -12774,7 +12926,7 @@ window.__ModuleLoader__.load({
   }
 
   /** 显示名查找：工作区、预设、模型、推理等级、权限。 */
-  function cardNamesOf(app, context) {
+  function cardNamesOf(app, context, showProvider = false) {
     const t = app.t
     const choices = context?.choices
     const modelNames = new Map()
@@ -12784,7 +12936,7 @@ window.__ModuleLoader__.load({
     }
     const modelLabel = item => {
       const label = item.name ?? item.model
-      return modelNames.get(label) > 1 ? `${label} · ${item.providerName ?? item.provider}` : label
+      return showProvider || modelNames.get(label) > 1 ? `${label} · ${item.providerName ?? item.provider}` : label
     }
     return {
       workspace: id => {
@@ -12828,8 +12980,8 @@ window.__ModuleLoader__.load({
   /**
    * 卡片的动作（宿主的 /act）。
    * @param {object} app 入口准备的上下文。
-   * @param {{sessionId: string, cardId: string, verb: 'start' | 'here' | 'dismiss', options?: object, text?: string, remember?: 'always-new' | 'always-here'}} body 请求体。
-   * @returns {Promise<{reason?: string, notSaved?: boolean}>} reason 是没做成时给人看的原因；notSaved 是「总是……」的设置没存上。
+   * @param {{sessionId: string, cardId: string, verb: 'start' | 'here' | 'dismiss', options?: object, expectedCurrent?: object, text?: string, remember?: 'always-new' | 'always-here'}} body 请求体。
+   * @returns {Promise<{reason?: string, changed?: boolean, notSaved?: boolean}>} reason 是没做成时给人看的原因；notSaved 是「总是……」的设置没存上。
    */
   async function sessionCardAct(app, body) {
     const t = app.t
@@ -12839,6 +12991,7 @@ window.__ModuleLoader__.load({
       if (result?.ok) return { notSaved: result.notSaved === true }
       const code = result?.error?.code
       if (code === 'invalid-options') return { reason: t('scard.error.invalid-options', { field: t(`scard.field.${result.error.field ?? 'workspace'}`) }) }
+      if (code === 'target-changed') return { reason: t('scard.error.target-changed'), changed: true }
       if (code === 'ask-not-inheritable') {
         const reason = ASK_REASONS.includes(result.error.reason) ? result.error.reason : 'options'
         return { reason: t('ask.error.notInheritable', { reason: t(`ask.reason.${reason}`) }) }
@@ -12917,7 +13070,7 @@ window.__ModuleLoader__.load({
   }
 
   /** 一张卡（卡片 A 和卡片 B 都是它，差别见文件开头）。 */
-  function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSessions }) {
+  function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSessions, useProjection }) {
     const t = app.t
     const ask = card.kind === 'ask'
     const pending = card.state === 'pending'
@@ -12941,6 +13094,9 @@ window.__ModuleLoader__.load({
     const [acknowledged, setAcknowledged] = useState(false)
     const live = useRef(true)
     useEffect(() => () => { live.current = false }, [])
+    const selection = useProjection?.('modelSelection')?.next
+    const inherits = ask && Object.keys(edits).length === 0
+    const parentModel = pending && ask ? selection : undefined
     const childStatus = useSessionStatus(map => (card.childId === undefined ? undefined : map.get(card.childId)))
     const child = useSessions?.(list => card.childId === undefined ? undefined : list.byId?.[card.childId])
     useEffect(() => {
@@ -12951,14 +13107,21 @@ window.__ModuleLoader__.load({
     useEffect(() => {
       if (!needsContext) return undefined
       let reading = true
-      loadCardContext(app, sessionId).then((value) => { if (reading) { setContext(value); setLoadError(undefined) } }, (error) => { if (reading) setLoadError(cardErrorText(app.t, error?.code)) })
+      if (pending && ask) {
+        // 父会话换模型后，不能用上一次的选项或确认继续新建。
+        setContext(undefined)
+        setConfirming(undefined)
+      }
+      loadCardContext(app, sessionId, (pending && ask) || readAttempt > 0).then(value => {
+        if (reading) { setContext(value); setLoadError(undefined) }
+      }, error => {
+        if (reading) setLoadError(cardErrorText(app.t, error?.code))
+      })
       return () => { reading = false }
-    }, [sessionId, needsContext, readAttempt])
+    }, [sessionId, needsContext, readAttempt, parentModel?.provider, parentModel?.model, parentModel?.reasoningEffort])
     const defaults = context === undefined ? undefined
       : cardDefaults({ proposed: card.options, current: context.current, lastModel: ask ? undefined : context.lastModel ?? undefined, choices: context.choices })
     const options = defaults === undefined ? undefined : { ...defaults, ...edits }
-    // 卡片 A 没改过选项就不带选项，宿主原样沿用当前会话的设置；选项读不出来也不影响它。
-    const inherits = ask && Object.keys(edits).length === 0
     const act = async (verb, remember) => {
       setLast({ verb, remember })
       setBusy(verb)
@@ -12966,7 +13129,8 @@ window.__ModuleLoader__.load({
       setNote(undefined)
       const result = await sessionCardAct(app, {
         sessionId, cardId: card.id, verb,
-        ...(verb === 'start' && !inherits ? { options } : {}),
+        // 沿用设置时只传核对依据，不能把旧摘要当作用户改选的选项。
+        ...(verb === 'start' ? (inherits ? { expectedCurrent: context.current } : { options }) : {}),
         ...(verb === 'here' ? { text: t('scard.hereMessage', { title: card.title }) } : {}),
         ...(remember === undefined ? {} : { remember }),
       })
@@ -12977,6 +13141,10 @@ window.__ModuleLoader__.load({
       }
       if (!live.current) return
       setBusy(undefined)
+      if (result.changed) {
+        setContext(undefined)
+        setReadAttempt(n => n + 1)
+      }
       if (result.reason !== undefined) setFailure(result.reason)
       else if (result.notSaved) setNote(t('ask.notSaved'))
     }
@@ -12985,25 +13153,33 @@ window.__ModuleLoader__.load({
      * 权限可能在官方的权限菜单里改过，所以按重读到的权限判断；读不到就不开始，写明原因。
      */
     const requestStart = async (remember) => {
-      if (!idle) return
-      if (inherits) { void act('start', remember); return }
-      if (options === undefined) return
+      if (!idle || options === undefined) return
       setLast({ verb: 'start', remember })
       setBusy('start')
       setFailure(undefined)
       let permission
       try {
         const fresh = await loadCardContext(app, sessionId, true)
+        if (!live.current) return
         setContext(fresh)
         setLoadError(undefined)
-        // 保留卡片展示过的选择，目录变动不能替用户改选。
-        setEdits(options)
+        if (inherits) {
+          if (!sameSessionSettings(context.current, fresh.current)) {
+            setFailure(t('scard.error.target-changed'))
+            return
+          }
+        } else {
+          // 保留卡片展示过的选择，目录变动不能替用户改选。
+          setEdits(options)
+        }
         validateStartOptions(options, fresh.choices)
         permission = fresh.current?.permission
       } catch (error) {
         if (error?.code === 'invalid-options') {
           setOptionsOpen(true)
-          setFailure(t('scard.error.invalid-options', { field: t(`scard.field.${error.field}`) }))
+          if (error.field !== 'workspace' && error.field !== 'preset') {
+            setFailure(t('scard.error.invalid-options', { field: t(`scard.field.${error.field}`) }))
+          }
         } else setFailure(cardErrorText(t, error?.code))
         return
       } finally {
@@ -13016,12 +13192,12 @@ window.__ModuleLoader__.load({
       const { why, remember } = confirming
       setConfirming(undefined)
       setAcknowledged(true)
-      if (why === 'select') setEdits(current => ({ ...current, permission: FULL_ACCESS }))
+      if (why === 'select') setEdits({ ...options, permission: FULL_ACCESS })
       else void act('start', remember)
     }
     const editOptions = (patch) => {
       if (Object.hasOwn(patch, 'permission') && patch.permission !== FULL_ACCESS) setAcknowledged(false)
-      setEdits(current => ({ ...current, ...patch }))
+      setEdits({ ...options, ...patch })
     }
     /** 「不再询问」菜单（卡片 A）。 */
     const pickMenu = (id) => {
@@ -13038,15 +13214,16 @@ window.__ModuleLoader__.load({
     }
     useAskEsc(sessionId, ask && offered, () => { if (idle) void act('here') })
     const escShown = usePageFocus(ask && offered)
-    const names = cardNamesOf(app, context)
-    // 卡片 B 要等默认选项算出来才能开始；读不出来时只停用「新建会话」。
-    const waiting = pending && !ask && options === undefined
+    const names = cardNamesOf(app, context, ask)
+    const waiting = pending && options === undefined
+    const missing = pending && options && unavailableCardTarget(options, context.choices)
     const question = h(ChoiceQuestion, {
       app,
       sessionId,
       stepKey: `card:${card.id}`,
       stepKind: 'card',
       stepOrder: card.order,
+      stepOptions: { options, inherits },
       label: card.title,
       layout: 'buttons',
       options: [{ label: t('ask.new') }, { label: t('scard.here') }],
@@ -13054,7 +13231,7 @@ window.__ModuleLoader__.load({
       sending: busy === 'start' ? 0 : busy === 'here' ? 1 : undefined,
       live: pending,
       offer: card.turn === latestTurn,
-      disabled: !idle || (waiting && loadError === undefined),
+      disabled: !idle || (waiting && !ask && loadError === undefined),
       disabledOptions: waiting ? [0] : [],
       hints: [undefined, escShown && idle ? escKeys(app.ctx.shortcuts) : undefined],
       afterFirst: h('button', {
@@ -13088,6 +13265,7 @@ window.__ModuleLoader__.load({
           : null,
       },
       h('div', { className: 'dwb-ch-body' },
+        started && card.reportDelayed === true ? h('p', { className: 'dwb-scard-report', role: 'status' }, t('scard.reportDelayed')) : null,
         started && card.report?.last ? h('p', { className: 'dwb-scard-report' }, t('scard.lastLine', { text: card.report.last })) : null,
         question,
         noteLine))
@@ -13096,7 +13274,7 @@ window.__ModuleLoader__.load({
       focus: true, label: t(ask ? 'ask.question' : 'scard.head'), testId: ask ? 'dwb-ask-card' : 'dwb-session-card', 'data-state': 'pending',
       icon: 'IconNewChatOutlineRegular', title: card.title, desc: h(ChoiceDesc, { app, text: card.brief }),
       trailing: ask
-        ? h(AskMenu, { app, disabled: !idle, onPick: pickMenu })
+        ? h(AskMenu, { app, disabled: !idle, startDisabled: waiting, onPick: pickMenu })
         : h(ui.Button, { variant: 'ghost', className: 'dwb-wrapup-close', 'aria-label': t('scard.close'), disabled: !idle, onClick: () => { void act('dismiss') } },
           h(ui.IconCloseOutlineRegular, { size: 16 })),
     },
@@ -13111,6 +13289,8 @@ window.__ModuleLoader__.load({
         type: 'button', className: 'dwb-ch-link', disabled: !idle,
         onClick: () => { setLoadError(undefined); setReadAttempt(n => n + 1) },
       }, t('choice.retry')) : null,
+      missing && !failure ? h('p', { className: 'dwb-ch-line', 'data-tone': 'error', role: 'alert' },
+        t('scard.error.invalid-options', { field: t(`scard.field.${missing}`) })) : null,
       failure === undefined ? null : h(ChoiceFailure, { app, text: ask ? failure : t('scard.failed', { reason: failure }), onRetry: retryLast }),
       noteLine),
     confirming !== undefined ? h(FullAccessConfirm, { app, onCancel: () => setConfirming(undefined), onConfirm: confirmFullAccess }) : null)
@@ -13137,7 +13317,7 @@ window.__ModuleLoader__.load({
     const rest = cards.length - 1
     const shown = open ? cards : [leadCardOf(cards)]
     return h('div', { className: 'dwb-scards', 'data-stack': rest > 0 ? '' : undefined },
-      shown.map(card => h(SessionCard, { key: card.id, app, card, sessionId, latestTurn: view.lastTurn, useSessionStatus, useSessions })),
+      shown.map(card => h(SessionCard, { key: card.id, app, card, sessionId, latestTurn: view.lastTurn, useSessionStatus, useSessions, useProjection })),
       rest > 0
         ? h('button', { key: 'rest', type: 'button', className: 'dwb-scards-rest', 'aria-expanded': open, onClick: () => { setOpen(!open) } },
           h('span', null, open ? app.t('choice.collapse') : app.t('scard.rest', { n: rest })),

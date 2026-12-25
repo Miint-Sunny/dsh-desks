@@ -391,21 +391,12 @@ window.__ModuleLoader__.load({
   .dwb-notify-info{background:var(--dsw-alias-interactive-bg-hover);border-radius:var(--dsw-radius-lg);padding:10px 12px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
   `
 
-  /**
-   * 回答和提问下方的图标排（官方 ui-chat 的 MessageIconActions，排是带 data-clock 的 div）：官方按钮之间隔 8px，这里收到 2px；回答排最后的时间那一格（用量和时间）离前面的按钮 4px，格内间隔 6px。
-   * 工作台加进这一排的按钮组（rerun 的 .dwb-rr）用同一个 --dwb-icon-gap，排里每个按钮之间都一样宽。选择器带元素名，比官方的单个类名优先。
-   */
-  const ICON_ROW_CSS = `
-  div[data-clock]{--dwb-icon-gap:2px;gap:var(--dwb-icon-gap)}
-  div[data-clock='end'] > span:last-child{margin-left:4px;gap:6px}
-  `
-
   /** 把样式挂到文档上；返回移除函数。 */
   function mountStyle(ctx) {
     ctx.effect(() => {
       const style = document.createElement('style')
       style.dataset.plugin = PACKAGE_ID + '-shared'
-      style.textContent = CSS + ICON_ROW_CSS
+      style.textContent = CSS
       document.head.appendChild(style)
       return () => { style.remove() }
     }, 'dsh-workbench: styles')
@@ -630,6 +621,12 @@ window.__ModuleLoader__.load({
     return typeof text === 'string' ? text : null
   }
 
+  function approvalWorkdirOf({ name, args }, fallback) {
+    if (name !== 'bash' && name !== 'pwsh') return null
+    const path = args.workdir === undefined ? fallback?.() : args.workdir
+    return typeof path === 'string' && path.length ? path : null
+  }
+
   const approvalLines = text => typeof text !== 'string' ? null : text ? text.replace(/\n$/, '').split('\n').length : 0
 
   // 统计参数中实际给出的增删行。没有旧内容时不读取目标文件，也不推测删了几行。
@@ -719,6 +716,8 @@ window.__ModuleLoader__.load({
     'apcard.fact.undo': '能否撤销',
     'apcard.fact.ifRejected': '拒绝以后',
     'apcard.files': '文件清单',
+    'apcard.workdir': '工作目录',
+    'apcard.resolved': '实际目录',
     'apcard.op.read': '读取',
     'apcard.op.write': '写入',
     'apcard.op.add': '创建',
@@ -786,6 +785,8 @@ window.__ModuleLoader__.load({
     'apcard.fact.undo': 'Reversible',
     'apcard.fact.ifRejected': 'If rejected',
     'apcard.files': 'File list',
+    'apcard.workdir': 'Working directory',
+    'apcard.resolved': 'Resolved directory',
     'apcard.op.read': 'Read',
     'apcard.op.write': 'Write',
     'apcard.op.add': 'Create',
@@ -893,6 +894,8 @@ window.__ModuleLoader__.load({
     if (!approvalIsCount(data.otherPending) || !Number.isSafeInteger(data.maxNoteChars) || data.maxNoteChars <= 0) return null
     if (!(data.title === null || approvalIsText(data.title) || approvalIsLocalized(data.title))) return null
     if (!approvalIsTextOrNull(data.command) || !Array.isArray(data.files) || !data.files.every(approvalFileKnown)) return null
+    if (data.workdir !== undefined && !approvalIsTextOrNull(data.workdir)) return null
+    if (data.resolvedWorkdir !== undefined && !approvalIsTextOrNull(data.resolvedWorkdir)) return null
     if (!(data.guard === null || (approvalIsObject(data.guard) && APPROVAL_GUARD_KINDS.has(data.guard.kind)))) return null
     if (!APPROVAL_LEVELS.has(data.level)) return null
     if (typeof data.intentRegistered !== 'boolean' || !approvalIsCount(data.intentSeq)) return null
@@ -900,6 +903,7 @@ window.__ModuleLoader__.load({
     const allow = data.sessionAllow
     if (!approvalIsObject(allow) || typeof allow.eligible !== 'boolean' || !approvalIsTextOrNull(allow.reason)) return null
     if (allow.eligible && !(approvalIsObject(allow.scope) && approvalTargetKnown(allow.scope.target))) return null
+    if (allow.scope?.cwd !== undefined && !approvalIsText(allow.scope.cwd)) return null
     return data
   }
 
@@ -1104,6 +1108,8 @@ window.__ModuleLoader__.load({
   .dwb-ap-facts dd{margin:0;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;white-space:pre-wrap}
   .dwb-ap-cmd{flex:none;color:var(--dsw-alias-label-tertiary);font-family:var(--ds-font-family-code);font-size:13px;line-height:20px;word-break:break-all;white-space:pre-wrap;direction:ltr;unicode-bidi:isolate}
   .dwb-ap-command-fallback{display:block;direction:ltr;unicode-bidi:isolate}
+  .dwb-ap-workdir{margin:0 0 4px;font-family:var(--dsw-font-family);word-break:normal;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary)}
+  .dwb-ap-workdir code{font-family:var(--ds-font-family-code);unicode-bidi:isolate}
   .dwb-ap-cmd:has(.dwb-ap-official-detail:not(:empty)) .dwb-ap-command-fallback{display:none}
   .dwb-ap-files{flex:none;list-style:none;margin:0;padding:0;display:grid;gap:2px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary)}
   .dwb-ap-files li{display:flex;flex-wrap:wrap;gap:0 8px}
@@ -1277,7 +1283,7 @@ window.__ModuleLoader__.load({
         const input = { name: call.name, args }
         const command = approvalCommandOf(input)
         const files = fileChanges(input).map(item => item.path).filter(path => typeof path === 'string')
-        return { command, files }
+        return { command, workdir: approvalWorkdirOf(input), files }
       } catch {
         return null
       }
@@ -1291,6 +1297,19 @@ window.__ModuleLoader__.load({
       files.map((path, index) => h('li', { key: index }, h('code', null, path))))
   }
 
+  /** 官方详情只替换命令文本，工作目录在读卡前后和逐次应答时都保留。 */
+  function apCommandDetail(t, command, detail, files, workdir, cwd) {
+    if (detail === null && command === null) return files
+    const directory = (key, path) => h('p', { className: 'dwb-ap-workdir' },
+      t(key), ' ', h('code', { dir: 'ltr' }, path))
+    return h(Fragment, null,
+      workdir || cwd ? directory('apcard.workdir', workdir || cwd) : null,
+      workdir && cwd && cwd !== workdir ? directory('apcard.resolved', cwd) : null,
+      detail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, detail),
+      command === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, command),
+      files)
+  }
+
   /** 卡片组件自身渲染失败时的兜底卡；保留官方详情和聊天节点的命令或文件信息。 */
   function apBoundaryCard(props, pending, officialT) {
     const reason = pending.displayReason === undefined ? pending.reason : apResolveText(props.app, pending.displayReason)
@@ -1298,15 +1317,14 @@ window.__ModuleLoader__.load({
       ? props.renderSlot('conversation.approval.detail', { callId: pending.callId }) : null
     const command = props.chatRequest?.command ?? null
     const files = apFileList(props.app.t, props.chatRequest?.files ?? [])
+    const content = apCommandDetail(props.app.t, command, detail, files, props.chatRequest?.workdir)
     return h('div', { className: 'dwb-ap-root', 'data-approval-key': pending.key },
       h('div', { className: 'dwb-ap-card' },
         h('div', { className: 'dwb-ap-strip' }, h(ui.StateDot, { state: 'warning' }), officialT('waiting')),
         h('div', { className: 'dwb-ap-body', 'data-approval-scroll': '', tabIndex: 0, role: 'group', 'aria-label': officialT('detail.aria') },
           h('div', { className: 'dwb-ap-explain' }, h('div', { className: 'dwb-ap-title' },
             apPermissionTitle(reason ?? officialT('escalation', { toolName: pending.toolName })))),
-          detail === null && command === null ? files : h('div', { className: 'dwb-ap-cmd' },
-            detail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, detail),
-            command === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, command), files)),
+          content === null ? null : h('div', { className: 'dwb-ap-cmd' }, content)),
         h('div', { className: 'dwb-ap-row' },
           h(ApprovalActions, null,
             h(ui.Button, { variant: 'outline', className: 'dwb-ap-reject', onClick: () => pending.answer('rejected') }, officialT('reject')),
@@ -1489,12 +1507,9 @@ window.__ModuleLoader__.load({
       ? h('ul', { className: 'dwb-ap-files', 'aria-label': t('apcard.files') },
         card.files.map((file, index) => apFileRow(t, file, index)))
       : apFileList(t, chatRequest?.files ?? [])
-    const commandDetail = requestCommand !== null || officialDetail !== null
-      ? h(Fragment, null,
-        officialDetail === null ? null : h('span', { className: 'dwb-ap-official-detail' }, officialDetail),
-        requestCommand === null ? null : h('span', { className: 'dwb-ap-command-fallback' }, requestCommand),
-        requestFiles)
-      : requestFiles
+    const commandDetail = apCommandDetail(t, requestCommand, officialDetail, requestFiles,
+      card?.workdir ?? chatRequest?.workdir,
+      requestCommand === null ? null : card?.resolvedWorkdir ?? card?.sessionAllow?.scope?.cwd)
     const otherPending = ready ? card.otherPending : 0
     return h('div', {
       className: 'dwb-ap-root', 'data-approval-key': pending.key, 'data-read-state': readState, 'aria-busy': busy, onKeyDown: keydown,
@@ -1629,11 +1644,23 @@ window.__ModuleLoader__.load({
     'rules.mode.workspace-write': '工作区内修改',
     'rules.mode.danger-full-access': '完全权限',
     'rules.title': '审批规则',
-    'rules.guide': '管理同项目命令的人工询问规则',
-    'rules.limit': '符合规则的命令不再询问；已启用的自动审查照常进行。',
+    'rules.presetFallback': '默认模式不可用，本次会话暂用标准模式',
+    'rules.guide': '管理同一项目中自动允许命令的审批规则',
+    'rules.limit': 'DSH 默认在沙箱中直接运行命令，放宽权限时才请求审批，这类请求不能存为永久规则。「当前会话内允许」只对本会话生效。若其他插件为简单 bash 命令请求人工审批，核验通过后可将会话许可存为永久规则，供同一项目和目录下的其他会话使用。',
+    'rules.manual': '逐次审批',
+    'rules.destructive': '此命令涉及删除或强制覆盖，旧规则不再自动允许',
+    'rules.presets.label': '排除的 Agent 预设',
+    'rules.presets.loading': '正在读取预设名单…',
+    'rules.presets.scope': '审批规则、MCP 工具管理和项目记忆共用此名单。清空后，各功能单独配置的排除项仍然有效。',
+    'rules.presets.hint': '每行填写一个预设 ID。末尾加 * 表示匹配前缀，例如 whale-*。',
+    'rules.presets.invalid': '最多填写 128 项，每项不超过 128 个字符。ID 不能含空格，* 只能放在 ID 末尾。',
+    'rules.presets.unavailable': '无法读取预设名单',
+    'rules.presets.retry': '重试',
+    'rules.presets.writeFailed': '已保留填写的内容，请重试',
     'rules.cancel': '取消',
     'rules.refresh': '刷新',
     'rules.cwd': '工作目录',
+    'rules.executable': '程序路径',
     'rules.fixed': '固定参数',
     'rules.optional': '允许的末尾参数',
     'rules.noOptional': '不允许其他参数',
@@ -1679,11 +1706,23 @@ window.__ModuleLoader__.load({
     'rules.mode.workspace-write': 'Workspace write',
     'rules.mode.danger-full-access': 'Full access',
     'rules.title': 'Approval rules',
-    'rules.guide': 'Manage project command rules for human approval requests',
-    'rules.limit': 'Commands that match a rule are no longer asked about; enabled automatic review still runs.',
+    'rules.presetFallback': 'Your default mode is unavailable. This session is using Standard mode.',
+    'rules.guide': 'Manage approval rules that automatically allow commands in the same project',
+    'rules.limit': 'By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. Those requests cannot be saved as permanent rules. Session permissions apply to one session. If another plugin requests manual approval for a simple bash command, you can save a verified permission as a permanent rule for the same project and directory.',
+    'rules.manual': 'Manual approval',
+    'rules.destructive': 'This command can delete or force-overwrite data. The saved rule no longer allows it automatically.',
+    'rules.presets.label': 'Excluded Agent presets',
+    'rules.presets.loading': 'Loading preset list…',
+    'rules.presets.scope': 'Approval rules, MCP tool management and Project memory share this list. Clearing it keeps any separate exclusions for each feature.',
+    'rules.presets.hint': 'Enter one preset ID per line. Add * at the end to match a prefix, as in whale-*.',
+    'rules.presets.invalid': 'Enter up to 128 IDs of up to 128 characters each. Use no spaces and put * only after an ID.',
+    'rules.presets.unavailable': 'Could not load the preset list',
+    'rules.presets.retry': 'Retry',
+    'rules.presets.writeFailed': 'Your changes are still here. Try again.',
     'rules.cancel': 'Cancel',
     'rules.refresh': 'Refresh',
     'rules.cwd': 'Working directory',
+    'rules.executable': 'Program path',
     'rules.fixed': 'Fixed arguments',
     'rules.optional': 'Allowed trailing options',
     'rules.noOptional': 'No other arguments are allowed',
@@ -1739,6 +1778,12 @@ window.__ModuleLoader__.load({
     RULES_PAGE = 'dsh-workbench-approval-rules',
     RULES_KIND = 'wbrules'
   const RULES_STYLE = `
+  .dwb-rules-presets{display:grid;gap:8px;min-width:0;grid-template-columns:minmax(0,1fr);color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+  .dwb-rules-presets label{font-weight:500}
+  .dwb-rules-presets p{margin:0;font-size:12px;color:var(--dsw-alias-label-secondary)}
+  .dwb-rules-presets textarea{box-sizing:border-box;width:100%;min-width:0;resize:vertical;padding:8px;font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm)}
+  .dwb-rules-presets textarea:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
+  @media(max-width:500px){.dwb-rules-presets textarea{font-size:16px}}
   .dwb-rules,.dwb-rules-dialog{color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5}.dwb-rules{height:100%;overflow:auto;padding:16px;box-sizing:border-box;container:rules/inline-size}.dwb-rules *,.dwb-rules-dialog *{box-sizing:border-box;min-width:0}.dwb-rules h2,.dwb-rules h3,.dwb-rules-dialog h3,.dwb-rules p,.dwb-rules-dialog p{margin:0}.dwb-rules h2,.dwb-rules h3,.dwb-rules-dialog h3{font-size:14px;font-weight:500}:where(.dwb-rules) button,:where(.dwb-rules) input:not([type=checkbox]),:where(.dwb-rules-dialog) button{font:inherit;color:inherit;background:var(--dsw-alias-settings-card-fill);border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);padding:4px 8px;min-height:28px}:where(.dwb-rules) button,:where(.dwb-rules-dialog) button{cursor:pointer}:where(.dwb-rules) button:disabled,:where(.dwb-rules-dialog) button:disabled{opacity:.5;cursor:default}.dwb-rules :focus-visible,.dwb-rules-dialog :focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}.dwb-rules-head{display:flex;align-items:center;gap:8px;margin-bottom:12px}.dwb-rules-head h2{flex:1}.dwb-rules-note{font-size:12px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;margin-block:10px!important}.dwb-rules-search{width:100%;margin:14px 0}.dwb-rules-row{padding:12px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);overflow-wrap:anywhere;cursor:context-menu}.dwb-rules-row[data-enabled=false]{color:var(--dsw-alias-label-secondary)}.dwb-rules-row header{display:flex;align-items:start;gap:12px;justify-content:space-between}.dwb-rules-row code,.dwb-rules-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;font-family:var(--ds-font-family-code)}
   .dwb-rules-section{display:grid;gap:4px;padding-bottom:16px;margin-bottom:16px;border-bottom:.5px solid var(--dsw-alias-border-l2)}.dwb-rules-explain{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:16px}.dwb-rules-explain .dwb-rules-note{margin-block:2px 0!important}.dwb-rules-explain>[role=status]{grid-column:1/-1}.dwb-rules-allow{cursor:default}.dwb-rules-allow:last-of-type{border-bottom:0;padding-bottom:0}.dwb-rules-allow .dwb-rules-note{margin-block:4px 0!important}.dwb-rules-allow-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;flex:none}.dwb-rules-saved{margin-bottom:2px!important}
   @container rules (max-width:420px){.dwb-rules-explain{grid-template-columns:1fr}.dwb-rules-row header{flex-wrap:wrap}}
@@ -1764,6 +1809,59 @@ window.__ModuleLoader__.load({
   }
   function rulesError(t, code) {
     return t(Object.hasOwn(RULES_ZH, 'rules.' + code) ? 'rules.' + code : 'rules.fail')
+  }
+
+  function GuardPresetSettings({ app }) {
+    const { t } = app
+    const id = React.useId()
+    const field = useRef(null)
+    const [loaded, setLoaded] = useState(null)
+    const [draft, setDraft] = useState('')
+    const [saving, setSaving] = useState(false)
+    const [error, setError] = useState('')
+    const [attempt, retry] = useState(0)
+    const adopt = value => {
+      const text = value.excludedPresets.join('\n')
+      setLoaded(text)
+      setDraft(text)
+    }
+    useEffect(() => {
+      const abort = new AbortController()
+      void rulesRequest('presets', {}, abort.signal, 'GET')
+        .then(value => { if (!abort.signal.aborted) adopt(value) })
+        .catch(() => { if (!abort.signal.aborted) setError('unavailable') })
+      return () => abort.abort()
+    }, [attempt])
+    if (loaded === null) return error
+      ? h('div', { role: 'alert' }, t('rules.presets.unavailable'), ' ',
+        h(ui.Button, { size: 'sm', onClick: () => { setError(''); retry(n => n + 1) } }, t('rules.presets.retry')))
+      : h('p', { role: 'status' }, t('rules.presets.loading'))
+    const save = async () => {
+      const excludedPresets = draft.split('\n').map(line => line.trim()).filter(Boolean)
+      setSaving(true)
+      setError('')
+      try {
+        adopt(await rulesRequest('presets', { excludedPresets }))
+      } catch (e) {
+        setError(e.message === 'invalid-input' ? 'invalid' : 'writeFailed')
+        field.current?.focus()
+      } finally { setSaving(false) }
+    }
+    return h(ui.SettingsForm, {
+      labels: settingsFormLabels(t, error === 'writeFailed' ? t('rules.presets.writeFailed') : undefined, 'rules.presets.unavailable'),
+      state: { available: true, writable: true, dirty: draft !== loaded, invalid: false, saving, failed: error === 'writeFailed' },
+      onSave: () => { void save() },
+      onDiscard: () => { setDraft(loaded); setError('') },
+    }, h('div', { className: 'dwb-rules-presets' },
+      h('label', { htmlFor: id }, t('rules.presets.label')),
+      h('p', { id: id + '-scope' }, t('rules.presets.scope')),
+      h('textarea', {
+        id, ref: field, rows: 4, dir: 'ltr', spellCheck: false, value: draft, readOnly: saving,
+        'aria-invalid': error === 'invalid',
+        'aria-describedby': id + '-scope ' + id + '-hint',
+        onChange: e => { setDraft(e.target.value); setError('') },
+      }),
+      h('p', { id: id + '-hint', role: 'status' }, t(error === 'invalid' ? 'rules.presets.invalid' : 'rules.presets.hint'))))
   }
   /** “审批说明”三档。保存时带上当前界面语言，宿主按它规定详细说明的行首。 */
   function ApprovalExplainSetting({ app }) {
@@ -1829,13 +1927,19 @@ window.__ModuleLoader__.load({
     const proposal = entry.proposal
     const [options, setOptions] = useState(proposal.pattern.required)
     const [busy, setBusy] = useState(false)
+    const saving = useRef(false)
     const [error, setError] = useState('')
     const dialog = useRef(null)
     useEffect(() => {
       dialog.current?.showModal?.()
       return () => { if (dialog.current?.open) dialog.current.close() }
     }, [])
+    const cancel = () => { if (!saving.current) onClose() }
     const save = async () => {
+      if (saving.current) return
+      saving.current = true
+      // 两个按钮都会停用，让确认框继续接收 Esc。
+      dialog.current?.focus?.()
       setBusy(true)
       setError('')
       try {
@@ -1843,13 +1947,18 @@ window.__ModuleLoader__.load({
         onSaved()
       } catch (e) {
         setError(rulesError(t, e.message))
+        saving.current = false
         setBusy(false)
       }
     }
     return h('dialog', {
       ref: dialog, className: 'dwb-rules-dialog', 'aria-label': t('rules.promote.title'),
-      onKeyDown: e => e.stopPropagation(),
-      onCancel: e => { e.preventDefault(); onClose() },
+      closedby: busy ? 'none' : 'closerequest',
+      onKeyDown: e => {
+        e.stopPropagation()
+        if (e.key === 'Escape' && saving.current) e.preventDefault()
+      },
+      onCancel: e => { e.preventDefault(); cancel() },
     },
     h('h3', null, t('rules.promote.title')),
     h('pre', null, proposal.command),
@@ -1869,8 +1978,9 @@ window.__ModuleLoader__.load({
     h('p', { className: 'dwb-rules-note' }, t('rules.scope')),
     error ? h('p', { role: 'status' }, error) : null,
     h('div', { className: 'dwb-rules-actions' },
-      h('button', { type: 'button', onClick: onClose }, t('rules.cancel')),
-      h('button', { type: 'button', disabled: busy, onClick: () => { void save() } }, t('rules.promote.confirm'))))
+      h('button', { type: 'button', disabled: busy, onClick: cancel }, t('rules.cancel')),
+      h('button', { type: 'button', disabled: busy, 'aria-live': 'polite', onClick: () => { void save() } },
+        t(busy ? 'form.saving' : 'rules.promote.confirm'))))
   }
   /** 会话内允许的列表：当前会话排最前；能删除，能存为审批规则的给按钮，不能的写原因。 */
   function ApprovalSessionAllows({ app, revision: outer, onPromoted }) {
@@ -1904,6 +2014,7 @@ window.__ModuleLoader__.load({
     }
     const rows = data ? approvalSessionRows(data.entries, currentId) : []
     const issueNote = rulesPromoteIssueNote(t, rows)
+    const closePromotion = () => setPromoting(current => current === promoting ? null : current)
     return h('section', { className: 'dwb-rules-section' },
       h('h3', null, t('rules.session.title')),
       issueNote === null ? null : h('p', { className: 'dwb-rules-note dwb-rules-issues' }, issueNote),
@@ -1920,7 +2031,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dwb-rules-allow-actions' },
                   issue === null ? h('button', { type: 'button', disabled: busy || data.outer !== outer, onClick: () => {
                     // 只确认打开对话框时看见的许可和规则版本，刷新后也不替换。
-                    setPromoting({ entry, revision: data.revision, ruleRevision: data.ruleRevision })
+                    setPromoting(current => current ?? { entry, revision: data.revision, ruleRevision: data.ruleRevision })
                   } }, t('rules.promote.open')) : null,
                   h('button', { type: 'button', disabled: busy, onClick: () => { void forget(entry) } }, t('rules.session.forget')))),
               entry.scope.cwd ? h('p', { className: 'dwb-rules-note' },
@@ -1929,8 +2040,8 @@ window.__ModuleLoader__.load({
           }),
       promoting ? h(RulesPromoteDialog, {
         app, ...promoting,
-        onClose: () => setPromoting(null),
-        onSaved: () => { setPromoting(null); onPromoted() },
+        onClose: closePromotion,
+        onSaved: () => { closePromotion(); onPromoted() },
       }) : null)
   }
   function ApprovalRulesPanel({ app, close }) {
@@ -1980,24 +2091,23 @@ window.__ModuleLoader__.load({
             if (target.owner !== owner) return []
             const { id } = target
             const rule = data?.rules.find((r) => r.id === id)
-            return rule
-              ? [
-                  {
-                    id: 'toggle',
-                    label: t(rule.enabled ? 'rules.disable' : 'rules.enable'),
-                    icon: { key: rule.enabled ? 'dwb-rules-disable' : 'dwb-rules-enable' },
-                    disabled: busy,
-                    run: () => change(id, rule.enabled ? 'disable' : 'enable'),
-                  },
-                  {
-                    id: 'remove',
-                    label: t('rules.remove'),
-                    icon: { key: 'dwb-rules-remove' },
-                    disabled: busy,
-                    run: () => change(id, 'remove'),
-                  },
-                ]
-              : []
+            if (!rule) return []
+            const items = []
+            if (rule.enabled || !rule.blockedReason) items.push({
+              id: 'toggle',
+              label: t(rule.enabled ? 'rules.disable' : 'rules.enable'),
+              icon: { key: rule.enabled ? 'dwb-rules-disable' : 'dwb-rules-enable' },
+              disabled: busy,
+              run: () => change(id, rule.enabled ? 'disable' : 'enable'),
+            })
+            items.push({
+              id: 'remove',
+              label: t('rules.remove'),
+              icon: { key: 'dwb-rules-remove' },
+              disabled: busy,
+              run: () => change(id, 'remove'),
+            })
+            return items
           },
         }),
       [data, busy, owner],
@@ -2021,13 +2131,12 @@ window.__ModuleLoader__.load({
         },
       )
     }
-    const rows =
-      data?.rules.filter((r) =>
-        [r.projectPath, r.cwd, r.executable, ...r.pattern.fixed, ...r.pattern.optional]
-          .join(' ')
-          .toLowerCase()
-          .includes(query.trim().toLowerCase()),
-      ) ?? []
+    const search = query.trim().toLowerCase()
+    const rows = data?.rules.filter(r => {
+      const args = [...r.pattern.fixed, ...r.pattern.optional]
+      return [r.projectPath, r.cwd, r.executable, ...args].join(' ').toLowerCase().includes(search) ||
+        (r.invocation && [r.invocation, ...args].join(' ').toLowerCase().includes(search))
+    }) ?? []
     return h(
       'div',
       { className: 'dwb-rules' },
@@ -2066,16 +2175,18 @@ window.__ModuleLoader__.load({
                       key: r.id,
                       className: 'dwb-rules-row',
                       tabIndex: 0,
-                      'data-enabled': r.enabled,
+                      'data-enabled': r.enabled && !r.blockedReason,
                       onContextMenu: (e) => menu(e, r.id),
                       onKeyDown: (e) => menu(e, r.id),
                     },
                     h(
                       'header',
                       null,
-                      h('code', null, [r.executable, ...r.pattern.fixed].join(' ')),
-                      h('span', null, t(r.enabled ? 'rules.enabled' : 'rules.disabled')),
+                      h('code', null, [r.invocation ?? r.executable, ...r.pattern.fixed].join(' ')),
+                      h('span', null, t(!r.enabled ? 'rules.disabled' : r.blockedReason ? 'rules.manual' : 'rules.enabled')),
                     ),
+                    r.blockedReason === 'destructive' ? h('p', { className: 'dwb-rules-note' }, t('rules.destructive')) : null,
+                    r.invocation ? h('p', { className: 'dwb-rules-note' }, t('rules.executable') + ' · ' + r.executable) : null,
                     h('p', { className: 'dwb-rules-note' }, r.projectPath),
                     h(
                       'p',
@@ -2096,11 +2207,48 @@ window.__ModuleLoader__.load({
           ),
     )
   }
+  /** 预设行停用后，仍可能有旧配置提供同名预设。以宿主当前的预设列表为准。 */
+  function PresetFallbackNotice({ app, sessionId }) {
+    const { ctx, store, t } = app
+    const enabled = useSyncExternalStore(store.subscribe, () => store.has('presets'))
+    const list = ctx.sessions.list
+    const standard = useSyncExternalStore(fn => list.subscribe(fn), () => {
+      const row = list.getSnapshot().byId[sessionId]
+      return row?.blank === true && row.projectionValues?.agentPreset === 'standard'
+    })
+    const form = ctx.configForms.get('agent-preset-registry')
+    const id = useSyncExternalStore(fn => form.subscribe(fn), () => {
+      const { status, value } = form.getSnapshot()
+      if (status === 'ready') return value?.selectedDefault ?? value?.default
+    })
+    const [missing, setMissing] = useState(null)
+    const check = !enabled && standard && ['dsh-workbench-coding', 'dsh-workbench-full'].includes(id)
+    useEffect(() => {
+      if (!check) { setMissing(null); return }
+      let active = true
+      void ctx.remote.agentPresets.list().then(result => {
+        if (active && result.ok && !result.value.presets.some(row => row.id === id)) setMissing(id)
+      }).catch(() => {})
+      return () => { active = false }
+    }, [check, id])
+    return check && missing === id
+      ? h('p', { className: 'dwb-rules-note', role: 'status' }, t('rules.presetFallback'))
+      : null
+  }
   function applyApprovalRules(app) {
     const { ctx, t } = app,
       disposers = [],
       keep = (d) => disposers.push(d)
     keep(mountModuleStyle(RULES_PAGE, RULES_STYLE))
+    // 读取默认预设要用 configForms。DSH 没有这个服务时只是不显示提示，其余照常。
+    const notice = ctx.inject(['slots', 'sessions', 'remote', 'remote.agentPresets', 'configForms'], inner => {
+      inner.slots.inject('conversation.input.dock', () => inner.slots.register(
+        { name: 'conversation.input.dock', id: 'dsh-workbench-preset-fallback', locale: PACKAGE_NAME },
+        props => h(PresetFallbackNotice, { app: { ...app, ctx: inner }, sessionId: props.sessionId })))
+    })
+    keep(() => { notice.dispose() })
+    disposers.push(...registerRowConfig(ctx, 'approval-rules', ({ view }) =>
+      view === 'summary' ? t('rules.limit') : h(GuardPresetSettings, { app })))
     keep(applyApprovalCard(app))
     keep(
       ctx.slots.inject('settings.section', () =>
@@ -2180,7 +2328,7 @@ window.__ModuleLoader__.load({
     'mcp.noSession': '打开一个会话后刷新',
     'mcp.loading': '正在读取 MCP 工具…',
     'mcp.empty': '当前没有 MCP 插件或工具',
-    'mcp.excluded': '小鲸鱼预设不应用本页的可见性规则，也不计入本页统计。',
+    'mcp.excluded': '当前预设已排除，不应用本页的可见性规则，也不计入本页统计',
     'mcp.since': '统计开始：{time}',
     'mcp.measure':
       '仅统计此后观测到的普通 MCP 工具调用，不含 PTC 内部派发。统计覆盖非排除预设的会话。',
@@ -2247,7 +2395,7 @@ window.__ModuleLoader__.load({
     'mcp.noSession': 'Open a session, then refresh',
     'mcp.loading': 'Reading MCP tools…',
     'mcp.empty': 'No MCP plugins or tools are available',
-    'mcp.excluded': 'Whale presets are excluded from these visibility rules and statistics.',
+    'mcp.excluded': 'The current preset is excluded from these visibility rules and statistics.',
     'mcp.since': 'Observed since: {time}',
     'mcp.measure':
       'Ordinary MCP tool calls observed after this time, excluding PTC internal dispatches. Counts span sessions outside excluded presets.',
@@ -3249,7 +3397,7 @@ window.__ModuleLoader__.load({
     'trust.settings.empty': '没有已信任的工作区。',
     'trust.settings.trustedAt': '信任于 {time}',
     'trust.settings.revoke': '撤销信任',
-    'trust.settings.loadFailed': '无法读取已信任的工作区。',
+    'trust.settings.loadFailed': '无法读取或更新已信任的工作区。请重新打开此页面后重试。',
   }
 
   const WORKSPACE_TRUST_EN = {
@@ -3283,7 +3431,7 @@ window.__ModuleLoader__.load({
     'trust.settings.empty': 'No trusted workspaces.',
     'trust.settings.trustedAt': 'Trusted {time}',
     'trust.settings.revoke': 'Revoke trust',
-    'trust.settings.loadFailed': 'Could not read the trusted workspaces.',
+    'trust.settings.loadFailed': 'Could not read or update the trusted workspaces. Reopen this page and try again.',
   }
 
   // ---- src/client/workspace-trust.js ----
@@ -3803,9 +3951,9 @@ window.__ModuleLoader__.load({
     'move.memoryRetained': '共享或无法确认归属的项目记忆保留在原位置。',
     'move.memoryUnreadable': '原位置的项目记忆无法读取，不迁移。',
     'move.oldPaths': '会话记录中的原路径不会更新；继续这些会话时，模型需按新路径查找文件。',
-    'move.quitTip': '迁移需要退出 DSH：DSH 关闭后开始迁移，完成后自动重新打开。迁移前自动备份，完成后可撤销。',
-    'move.quitTip.terminal': '迁移需要退出 DSH：在终端中退出后开始迁移，完成后需要重新启动 DSH。迁移前自动备份，完成后可撤销。',
-    'move.quitTip.manual': '请手动退出 DSH，迁移完成后重新启动 DSH。迁移前会自动备份，完成后可撤销。',
+    'move.quitTip': '迁移需要退出 DSH：DSH 关闭后开始迁移，完成后自动重新打开。迁移前自动备份，默认 30 天内可以撤销；迁移后新建会话或修改工作区设置，可能无法撤销。',
+    'move.quitTip.terminal': '点击“开始迁移”后，在终端中退出 DSH，随即开始迁移；完成后需要重新启动 DSH。迁移前自动备份，默认 30 天内可以撤销；迁移后新建会话或修改工作区设置，可能无法撤销。',
+    'move.quitTip.manual': '点击“开始迁移”后，请手动退出 DSH；迁移完成后重新启动 DSH。迁移前自动备份，默认 30 天内可以撤销；迁移后新建会话或修改工作区设置，可能无法撤销。',
     'move.recheck': '重新检查',
     'move.start': '退出并迁移',
     'move.start.terminal': '开始迁移',
@@ -3848,8 +3996,8 @@ window.__ModuleLoader__.load({
     'move.revealFailed': '无法显示迁移记录，请重试。',
     'move.undoTitle': '撤销此次迁移？',
     'move.undoBody': '将退出 DSH，把 {count} 个会话移回原位置，并还原迁移改过的工作区设置，然后重新打开。文件夹中的文件不受影响；原文件夹不存在时，撤销后工作区显示“此文件夹不存在”。',
-    'move.undoBody.terminal': '需要在终端中退出 DSH，把 {count} 个会话移回原位置，并还原迁移改过的工作区设置，完成后需要重新启动 DSH。文件夹中的文件不受影响。',
-    'move.undoBody.manual': '请手动退出 DSH。系统将把 {count} 个会话移回原位置，还原迁移改过的工作区设置。文件夹中的文件不受影响。完成后请重新启动 DSH。',
+    'move.undoBody.terminal': '点击“开始撤销”后，在终端中退出 DSH。退出后会把 {count} 个会话移回原位置，并还原迁移改过的工作区设置；完成后需要重新启动 DSH。文件夹中的文件不受影响。',
+    'move.undoBody.manual': '点击“开始撤销”后，请手动退出 DSH。退出后会把 {count} 个会话移回原位置，并还原迁移改过的工作区设置。文件夹中的文件不受影响。完成后请重新启动 DSH。',
     'move.undoKeeps': '迁移后会话里新写的内容一起保留，随会话回到原位置。',
     'move.undoConfirm': '退出并撤销',
     'move.undoConfirm.terminal': '开始撤销',
@@ -3862,7 +4010,7 @@ window.__ModuleLoader__.load({
     'move.undoRefused.others': '迁移后工作区登记或插件数据有变更，撤销会覆盖这些变更。',
     'move.conflict.path-changed': '迁移后，工作区的文件夹已再次更改。',
     'move.conflict.new-sessions': '迁移后，此工作区新增了 {count} 个会话。',
-    'move.conflict.original-occupied': '原位置已被占用。请先移走占用该位置的数据，再重试。',
+    'move.conflict.original-occupied': '未做更改：原文件夹已被重新使用，例如重新添加为工作区。请从工作区列表中移除对应的工作区后重试，不要移动文件夹中的文件。',
     'move.conflict.trust-changed': '迁移涉及的工作区信任设置已更改。',
     'move.conflict.folders-changed': '迁移涉及的工作区文件夹设置已更改。',
     'move.conflict.checkpoint-changed': '检查点的路径或内容与迁移记录不符。',
@@ -3872,8 +4020,8 @@ window.__ModuleLoader__.load({
     'move.undoRefused.gone': '此次迁移已无法撤销。',
     'move.recoverTitle': '上次迁移未完成',
     'move.recoverBody': '{source} 迁移到 {target} 时中断。部分会话可能已在新位置。恢复到迁移前的状态需要退出 DSH，完成后自动重新打开。恢复前请勿继续这些会话。',
-    'move.recoverBody.terminal': '{source} 迁移到 {target} 时中断。请先在终端中退出 DSH，待恢复完成后重新启动 DSH。恢复前请勿继续这些会话。',
-    'move.recoverBody.manual': '{source} 迁移到 {target} 时中断。部分会话可能已在新位置。请手动退出 DSH，待恢复完成后重新启动 DSH。恢复前请勿继续这些会话。',
+    'move.recoverBody.terminal': '{source} 迁移到 {target} 时中断。点击“开始恢复”后，在终端中退出 DSH，待恢复完成后重新启动 DSH。恢复前请勿继续这些会话。',
+    'move.recoverBody.manual': '{source} 迁移到 {target} 时中断。部分会话可能已在新位置。点击“开始恢复”后，请手动退出 DSH，待恢复完成后重新启动 DSH。恢复前请勿继续这些会话。',
     'move.recoverLater': '稍后',
     'move.recoverConfirm': '退出并恢复',
     'move.recoverConfirm.terminal': '开始恢复',
@@ -3925,9 +4073,9 @@ window.__ModuleLoader__.load({
     'move.memoryRetained': 'Shared memory and memory with unclear ownership stay at the old location.',
     'move.memoryUnreadable': 'The project memory at the old location cannot be read and does not move.',
     'move.oldPaths': 'Paths written in session logs are not updated. When you continue these sessions, the model has to find files at the new path.',
-    'move.quitTip': 'Moving requires quitting DSH: the move starts after DSH closes, and DSH reopens when it finishes. A backup is made first, and the move can be undone.',
-    'move.quitTip.terminal': 'Moving requires quitting DSH: quit it in the terminal to start the move, then start DSH again when it finishes. A backup is made first, and the move can be undone.',
-    'move.quitTip.manual': 'Quit DSH manually to start the move. A backup is made first so you can undo the move. Start DSH again when the move finishes.',
+    'move.quitTip': 'Moving requires quitting DSH: the move starts after DSH closes, and DSH reopens when it finishes. A backup is made first, and by default you can undo the move for 30 days. Creating sessions or changing workspace settings after the move may prevent undoing it.',
+    'move.quitTip.terminal': 'Click “Start move”, then quit DSH in the terminal. The move starts after DSH quits. When it finishes, start DSH again. A backup is made first, and by default you can undo the move for 30 days. Creating sessions or changing workspace settings after the move may prevent undoing it.',
+    'move.quitTip.manual': 'Click “Start move”, then quit DSH manually. The move starts after DSH quits. When it finishes, start DSH again. A backup is made first, and by default you can undo the move for 30 days. Creating sessions or changing workspace settings after the move may prevent undoing it.',
     'move.recheck': 'Check again',
     'move.start': 'Quit and move',
     'move.start.terminal': 'Start move',
@@ -3970,8 +4118,8 @@ window.__ModuleLoader__.load({
     'move.revealFailed': 'Could not show the move record. Try again.',
     'move.undoTitle': 'Undo this move?',
     'move.undoBody': 'DSH will quit and return {count} sessions to their original location. It will restore the workspace settings changed by the move, then reopen. Files in the folders are not affected. If the old folder no longer exists, the workspace will show “This folder does not exist”.',
-    'move.undoBody.terminal': 'Quit DSH in the terminal to return {count} sessions to their original location and restore the workspace settings changed by the move, then start DSH again. Files in the folders are not affected.',
-    'move.undoBody.manual': 'Quit DSH manually to return {count} sessions to their original location and restore the workspace settings changed by the move. Files in the folders are not affected. Start DSH again when the undo finishes.',
+    'move.undoBody.terminal': 'Click “Start undo”, then quit DSH in the terminal. After DSH quits, {count} sessions return to their original location and the workspace settings changed by the move are restored. When it finishes, start DSH again. Files in the folders are not affected.',
+    'move.undoBody.manual': 'Click “Start undo”, then quit DSH manually. After DSH quits, {count} sessions return to their original location and the workspace settings changed by the move are restored. When it finishes, start DSH again. Files in the folders are not affected.',
     'move.undoKeeps': 'Content written in these sessions since the move is kept and goes back with them.',
     'move.undoConfirm': 'Quit and undo',
     'move.undoConfirm.terminal': 'Start undo',
@@ -3984,7 +4132,7 @@ window.__ModuleLoader__.load({
     'move.undoRefused.others': 'The workspace registry or plugin data changed after the move. Undoing would overwrite those changes.',
     'move.conflict.path-changed': 'The workspace folder has changed again since the move.',
     'move.conflict.new-sessions': 'Sessions added to this workspace since the move: {count}.',
-    'move.conflict.original-occupied': 'The original location is occupied. Move the data there to another location and try again.',
+    'move.conflict.original-occupied': 'Nothing was changed. The original folder is in use again, for example because it was added back as a workspace. Remove that workspace from the workspace list and try again. Do not move the files in the folder.',
     'move.conflict.trust-changed': 'The trust setting for the moved workspace has changed.',
     'move.conflict.folders-changed': 'Folder settings affected by the move have changed.',
     'move.conflict.checkpoint-changed': 'The checkpoint path or data no longer matches the move record.',
@@ -3994,8 +4142,8 @@ window.__ModuleLoader__.load({
     'move.undoRefused.gone': 'This move can no longer be undone.',
     'move.recoverTitle': 'The last move did not finish',
     'move.recoverBody': 'Moving {source} to {target} was interrupted. Some sessions may already be at the new location. Restoring requires quitting DSH, and DSH reopens when it finishes. Do not continue these sessions before restoring.',
-    'move.recoverBody.terminal': 'Moving {source} to {target} was interrupted. Quit DSH in the terminal, then start DSH again after the restore finishes. Do not continue these sessions before restoring.',
-    'move.recoverBody.manual': 'Moving {source} to {target} was interrupted. Some sessions may already be at the new location. Quit DSH manually, then start it again after the restore finishes. Do not continue these sessions before restoring.',
+    'move.recoverBody.terminal': 'Moving {source} to {target} was interrupted. Click “Start restore”, then quit DSH in the terminal. After the restore finishes, start DSH again. Do not continue these sessions before restoring.',
+    'move.recoverBody.manual': 'Moving {source} to {target} was interrupted. Some sessions may already be at the new location. Click “Start restore”, then quit DSH manually. After the restore finishes, start DSH again. Do not continue these sessions before restoring.',
     'move.recoverLater': 'Later',
     'move.recoverConfirm': 'Quit and restore',
     'move.recoverConfirm.terminal': 'Start restore',
@@ -4765,6 +4913,10 @@ window.__ModuleLoader__.load({
     'folders.writeAccess': '“{name}”的会话能否写主文件夹',
     'folders.readOnly': '只读',
     'folders.writable': '可写',
+    'folders.writableFrom': '主文件夹由上层授权可写（{paths}）',
+    'folders.grantHere': '是否单独允许“{name}”的会话写入主文件夹',
+    'folders.inherit': '沿用上层',
+    'folders.grant': '单独授权',
     'folders.external': '外部文件夹，和主文件夹同一档',
     'folders.externalTag': '外部文件夹',
     'folders.externalMissing': '未找到此文件夹，工作区的会话暂时无法写入',
@@ -4811,6 +4963,10 @@ window.__ModuleLoader__.load({
     'folders.writeAccess': 'Whether sessions of “{name}” can write the main folder',
     'folders.readOnly': 'Read-only',
     'folders.writable': 'Writable',
+    'folders.writableFrom': 'The main folder is writable via {paths}',
+    'folders.grantHere': 'Grant sessions in “{name}” separate write access to the main folder',
+    'folders.inherit': 'Inherit',
+    'folders.grant': 'Grant here',
     'folders.external': 'External folder, same access as the main folder',
     'folders.externalTag': 'External folder',
     'folders.externalMissing': 'Folder not found; the workspace’s sessions cannot write to it for now',
@@ -5210,12 +5366,17 @@ window.__ModuleLoader__.load({
         }))
       }
       for (const row of data.subfolders) {
+        const inherited = row.writableFrom?.length > 0
+        const note = inherited ? t('folders.writableFrom', { paths: row.writableFrom.join(' · ') }) : t('folders.subfolder')
         rows.push(folderRow({
-          key: `sub-${row.id}`, child: true, display: row.display, note: row.missing ? t('folders.notFound') : t('folders.subfolder'), warn: row.missing,
+          key: `sub-${row.id}`, child: true, display: row.display, note: row.missing ? t('folders.notFound') : note, warn: row.missing,
           side: h(ui.SegmentedControl, {
-            id: `dwb-wf-${row.id}`, className: 'dwb-wf-seg', label: t('folders.writeAccess', { name: row.title }), disabled: busy,
+            id: `dwb-wf-${row.id}`, className: 'dwb-wf-seg', label: t(inherited ? 'folders.grantHere' : 'folders.writeAccess', { name: row.title }), disabled: busy,
             value: row.writable ? 'writable' : 'read-only',
-            options: [{ value: 'read-only', label: t('folders.readOnly') }, { value: 'writable', label: t('folders.writable') }],
+            options: [
+              { value: 'read-only', label: t(inherited ? 'folders.inherit' : 'folders.readOnly') },
+              { value: 'writable', label: t(inherited ? 'folders.grant' : 'folders.writable') },
+            ],
             onChange: value => { void setWritable(row, value) },
           }),
           remove: { name: row.title, onClick: () => { setConfirming(row) } },
@@ -5315,7 +5476,7 @@ window.__ModuleLoader__.load({
   .dwb-wf-glyph svg { display: block; }
   .dwb-wf-text { display: grid; gap: 2px; min-width: 0; }
   .dwb-wf-dir { font-family: var(--dsw-alias-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
-  .dwb-wf-note { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+  .dwb-wf-note { font-size: 12px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
   .dwb-wf-warn { color: var(--dsw-alias-state-warn-label); }
   .dwb-wf-tag { font-size: 12px; color: var(--dsw-alias-label-tertiary); white-space: nowrap; }
   .dwb-wf-spacer { width: 24px; }
@@ -5337,6 +5498,7 @@ window.__ModuleLoader__.load({
     .dwb-wf { padding: 16px; }
     .dwb-wf-row { grid-template-columns: 16px minmax(0, 1fr) 24px; }
     .dwb-wf-row > .dwb-wf-tag, .dwb-wf-row > .dwb-wf-seg, .dwb-wf-row > .dwb-mv-side { grid-column: 2; grid-row: 2; justify-self: start; }
+    .dwb-wf-row > .dwb-wf-seg { grid-column-end: -1; }
     .dwb-wf-row > .dwb-wf-iconbtn, .dwb-wf-row > .dwb-wf-spacer { grid-column: 3; grid-row: 1; }
   }
   `

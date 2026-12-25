@@ -4,6 +4,7 @@
  */
 import { usageQuantile } from './usage-model.js'
 import { moneySum, moneyToCny, moneySample } from '../../lib/usage-money.js'
+import { shiftDay, usageBaselineReady, usageBaselineWindow, usageDailyCurve } from '../../lib/usage-stats.js'
 
 const USAGE_CHART_DAY_MS = 86400000
 const USAGE_SEGMENT_DAYS = 30
@@ -114,15 +115,7 @@ export function usageUseValue(use, metric, rate) {
   return metric === 'c' ? moneyToCny(use.money, rate) : (use.money?.[metric.slice(2)] ?? 0)
 }
 
-/**
- * 日期加减。
- * @param {string} day `YYYY-MM-DD`。
- * @param {number} offset 天数，可以是负数。
- * @returns {string} `YYYY-MM-DD`。
- */
-export function usageShiftDay(day, offset) {
-  return new Date(usageNoon(day) + offset * USAGE_CHART_DAY_MS).toISOString().slice(0, 10)
-}
+export const usageShiftDay = shiftDay
 
 /**
  * 上面的轴：每个月占哪几列。只占一列的月放不下字，只留最后一个，靠右写。
@@ -391,44 +384,29 @@ export function usageBarSlots(data, kind, end) {
 }
 
 /**
- * 基线：前几天里每天取同样窗口的累计，每个小时取中位数和 p25、p75。第一次使用之前的日子不算。
+ * 每个本地小时末与监控比较同一批日期。24 小时图从当日零点开始比较，避免把前一晚计入当日基线。
  * @param {object} data 用量接口的回答。
  * @param {'today' | '24h' | 'day'} kind 窗口。
  * @param {string} end 窗口结束那天。
  * @param {string} metric 指标（见 usageUseValue）。
  * @param {number} [rate] 汇率，金额折成人民币的指标要。
- * @returns {Array<{m: number|null, lo: number|null, hi: number|null, n: number}> | null} 每小时一个点；截至当前时段没有可比的日子时是 null。
+ * @returns {Array<{m: number|null, lo: number|null, hi: number|null, n: number}> | null} 截至当前时段可比天数不足时返回 null。
  */
 export function usageBaseline(data, kind, end, metric, rate) {
   const target = usageBarSlots(data, kind, end)
-  const curves = []
-  for (let back = 1; back <= data.baselineDays; back++) {
-    const day = usageShiftDay(end, -back)
-    const slots = usageBarSlots(data, kind, day)
-    if (slots[0].day < (data.life.first ?? data.today)) break
-    if (![...new Set(slots.map(slot => slot.day))].every(d => usageHasHours(data, d))) continue
-    let sum = 0
-    let next = 0
-    // 与监控共用计价口径。累计到该小时末有过所选币种的记录才入样，明确零价也算。
-    let eligible = metric === 'tokens' || metric === 'n'
-    const add = use => {
-      eligible ||= usageHasMetric(use, metric)
-      sum += usageUseValue(use, metric, rate)
-    }
-    // 滚动窗口按经过的小时比较，日历日按本地时钟的同一小时末比较。
-    curves.push(target.map((slot, index) => {
-      if (kind === '24h') add(slots[index].use)
-      else while (next < slots.length && slots[next].hour <= slot.hour) add(slots[next++].use)
-      return eligible ? usageMetricSample(sum, metric) : null
-    }))
-  }
-  const last = target.findLastIndex(slot => !slot.future)
-  if (!curves.some(curve => curve[last] != null)) return null
-  return target.map((_, index) => {
-    const column = curves.map(curve => curve[index]).filter(value => value != null)
-    const quantile = p => column.length ? usageMetricSample(usageQuantile(column, p), metric) : null
+  const { active } = usageBaselineWindow(end, data, day => data.year[day]?.n, data.life.first)
+  const days = active.filter(day => data.recentHours?.[day] && usageHasHours(data, day))
+  if (!usageBaselineReady(days, data)) return null
+  const curves = days.map(day => usageDailyCurve(data.recentHours[day]))
+  const points = target.map(({ day, hour }) => {
+    const column = day !== end ? [] : curves.map(curve => curve[hour])
+      .filter(use => usageHasMetric(use, metric))
+      .map(use => usageMetricSample(usageUseValue(use, metric, rate), metric))
+    if (!usageBaselineReady(column, data)) return { n: column.length, m: null, lo: null, hi: null }
+    const quantile = p => usageMetricSample(usageQuantile(column, p), metric)
     return { n: column.length, m: quantile(.5), lo: quantile(.25), hi: quantile(.75) }
   })
+  return points[target.findLastIndex(slot => !slot.future)]?.m == null ? null : points
 }
 
 /**
@@ -482,14 +460,19 @@ export function usageBarView(data, kind, end, metric, rate) {
     return run
   })
   const base = lines ? usageBaseline(data, kind, end, metric, rate) : null
+  // 跨午夜时，柱子、选中小时的累计和占比仍覆盖整个窗口。与基线比较的曲线只取当日。
+  const daily = kind === '24h' && base ? usageDailyCurve(data.recentHours?.[end]) : null
+  const plotted = daily ? slots.map(slot => slot.day === end ? valueOf(daily[slot.hour]) : null) : cum
+  const reading = daily ? daily[slots.at(-1).hour] : total
+  const current = usageHasMetric(reading, metric) ? usageMetricSample(plotted[done.length - 1], metric) : null
   const peak = Math.max(
     0,
     ...done.map(slot => valueOf(slot.use)),
-    ...(lines ? cum.filter(value => value !== null) : []),
-    ...(base === null ? [] : base.filter(point => point.n).map(point => point.hi)),
+    ...(lines ? plotted.filter(value => value !== null) : []),
+    ...(base === null ? [] : base.filter(point => point.m != null).map(point => point.hi)),
   )
   const hitAny = done.some(slot => usageHitRate(slot.use) !== null)
-  return { kind, end, metric, rate, slots: usageHourReadings(slots, total.money, rate), lines, total, cum, base, hitAny, top: usageNiceMax(peak), empty: peak === 0, last: done.length - 1 }
+  return { kind, end, metric, rate, slots: usageHourReadings(slots, total.money, rate), lines, total, cum, plotted, current, base, hitAny, top: usageNiceMax(peak), empty: peak === 0, last: done.length - 1 }
 }
 
 /**
@@ -556,21 +539,21 @@ export function usageBarGeometry(view) {
   const points = values => values.flatMap((value, index) => value == null ? [] : [`${x(index + 1)} ${y(value)}`])
   const line = values => (values[0] == null ? 'M' : 'M0 100L') + points(values).join('L')
   // 累计费用从首个有价小时起才有样本。只有末点时不补线，分位上下界重合时不画带。
-  const valid = view.base?.filter(point => point.n > 0) ?? []
+  const valid = view.base?.filter(point => point.m != null) ?? []
   const base = valid.length > 1 ? view.base : null
   const spread = valid.some(point => y(point.hi) !== y(point.lo))
   const single = valid.length === 1 ? valid[0] : null
   return {
     heights,
     hit,
-    band: base === null || !spread ? null : `${line(base.map(point => point.hi))}L${points(base.map(point => point.lo)).reverse().join('L')}${base[0].n ? 'L0 100' : ''}Z`,
+    band: base === null || !spread ? null : `${line(base.map(point => point.hi))}L${points(base.map(point => point.lo)).reverse().join('L')}${base[0].m != null ? 'L0 100' : ''}Z`,
     median: base === null ? null : line(base.map(point => point.m)),
     medianPoint: single && {
       top: y(single.m),
       interval: spread ? { top: y(single.hi), bottom: (single.lo / view.top * 100).toFixed(2) } : null,
     },
-    cum: line(view.cum),
-    dot: { left: x(view.last + 1), top: y(view.cum[view.last]) },
+    cum: line(view.plotted),
+    dot: { left: x(view.last + 1), top: y(view.plotted[view.last]) },
   }
 }
 
@@ -607,7 +590,7 @@ export function usageViewStats(view) {
     }
   }
   const baseline = view.base?.[view.last]?.m
-  const current = usageHasMetric(view.total, view.metric) ? usageMetricSample(view.cum[view.last], view.metric) : null
+  const current = view.current
   return { ...common, lines: true, vsMedian: current != null && baseline > 0 ? current / baseline - 1 : null }
 }
 

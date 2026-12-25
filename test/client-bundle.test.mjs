@@ -4,6 +4,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, posix } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { loadClient } from './react-harness.mjs'
 import { buildPacks } from '../scripts/build-packs.mjs'
 import { CLIENT_ORDER } from '../scripts/client-bundle.mjs'
 
@@ -57,6 +59,50 @@ test('整包和四个台的网页头部解构同一组 React 钩子，都有 use
     const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
     for (const dependency of clientPackages) assert.ok(manifest.dsh.client.inject.includes(dependency), `${name}: ${dependency}`)
   }
+})
+
+test('回答栏图标间距只随会话台的重新生成和检查点生效', async t => {
+  const scratch = mkdtempSync(join(tmpdir(), 'dwb-icons-'))
+  t.after(() => rmSync(scratch, { recursive: true, force: true }))
+  const packs = buildPacks({ output: join(scratch, 'packs') }).filter(pack => pack.name !== 'dsh-desks')
+  assert.equal(packs.length, 4)
+  const clients = packs.map(({ name, dir }) => [name, pathToFileURL(join(dir, 'lib/client.js'))])
+  clients.push(['dsh-workbench', new URL('../lib/client.js', import.meta.url)])
+  for (const [name, file] of clients) await t.test(name, () => {
+    const session = name === 'dsh-session-desk' || name === 'dsh-workbench'
+    const source = readFileSync(file, 'utf8')
+    for (const selector of ['div[data-clock]', "div[data-clock='end'] > span:last-child"]) {
+      assert.equal(source.includes(selector), session, selector)
+    }
+    const styles = new Set()
+    const client = loadClient(file, { document: {
+      head: { appendChild: node => styles.add(node) },
+      createElement: () => ({ dataset: {}, remove() { styles.delete(this) } }),
+      addEventListener() {}, removeEventListener() {},
+    } })
+    const ctx = {
+      slots: { inject: () => () => {} }, effect: run => run(), on: () => () => {},
+      uiSession: { sessionStatus: { getSnapshot: () => new Map(), subscribe: () => () => {} } },
+    }
+    client.get('mountStyle')(ctx)
+    const app = { ctx }, mounted = new Map()
+    const check = (...ids) => {
+      client.get('reconcileFeatures')(mounted, id => ids.includes(id), client.get('FEATURE_UI'), app)
+      const css = [...styles].map(style => style.textContent).join('\n')
+      const expected = session && ids.length ? 1 : 0
+      assert.equal(css.match(/div\[data-clock\]\{--dwb-icon-gap:2px/g)?.length ?? 0, expected, ids.join(','))
+      assert.equal(css.match(/div\[data-clock='end'\] > span:last-child\{margin-left:4px;gap:6px/g)?.length ?? 0, expected, ids.join(','))
+    }
+    check()
+    check('rerun')
+    check('rerun', 'checkpoints')
+    check('checkpoints')
+    check()
+    check('checkpoints')
+    check('rerun', 'checkpoints')
+    check('rerun')
+    check()
+  })
 })
 
 test('拼进 lib/client.js 的各模块顶层名字互不重名：同一个作用域里后一个会悄悄盖住前一个', () => {

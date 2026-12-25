@@ -25,16 +25,16 @@ test('模型明细给出样本量、缓存比例、时延分位数与自身基�
  assert.ok(data.breakdown)
  const model=data.breakdown.models.find(r=>r.name==='deepseek-v4-flash')
  assert.equal(model.retries,null);assert.equal(model.req,2);assert.equal(model.ttft.n,2);assert.equal(model.ttft.p50,2);assert.equal(model.baselineN,1)
- assert.equal(model.anomaly,true);assert.ok(model.hit>=0&&model.hit<=1)
+ assert.equal(model.z,null);assert.equal(model.anomaly,false);assert.ok(model.hit>=0&&model.hit<=1)
 })
 
 
 function anomalyFixture() {
  const names=['small-mad','small-z','edge','large-stable'], rows=[], tools=[]
- for(const [index,name] of names.entries()) for(let day=3;day<=6;day++) {
+ for(const [index,name] of names.entries()) for(let day=1;day<=6;day++) {
   const current=day===6, t=Date.parse(`2026-11-0${day}T02:00:00Z`)
-  const requestTokens=current?[100,100,500,9300][index]:[0,day-2,0,9300][index]
-  const toolTokens=current?[10,1,5,84][index]:[0,(day-2)/100,0,84][index]
+  const requestTokens=current?[100,100,500,9300][index]:[0,day,day,9300][index]
+  const toolTokens=current?[10,1,5,84][index]:[0,day/100,day/100,84][index]
   rows.push({s:name,m:name,p:name,t,day:`2026-11-0${day}`,hour:10,kind:'main',input:requestTokens,rd:0,wr:0,out:0,prompt:requestTokens,c:0,ttft:1000,dec:1000})
   tools.push({s:name,name,t,tok:toolTokens,ms:100,err:false})
  }
@@ -51,10 +51,12 @@ test('四维明细按各自今日总量筛异常，同时处理 z 和 MAD 为零
   assert.equal(byName['large-stable'].anomaly,false,dimension+' stable large')
   assert.ok(byName['small-z'].z>3);assert.equal(byName['small-mad'].z,null)
  }
- assert.equal(after.tools.find(r=>r.name==='small-mad').anomaly,true,'工具独立分母，10 / 100 达到门槛')
+ assert.equal(after.tools.find(r=>r.name==='small-mad').anomaly,false,'工具占比达 10%，但 MAD 为零且没有 z 值')
  assert.equal(after.tools.find(r=>r.name==='small-z').anomaly,false)
  assert.equal(after.tools.find(r=>r.name==='edge').anomaly,true)
  for(const dimension of Object.keys(after)) {
+  assert.equal(before[dimension].find(r=>r.name==='small-mad').anomaly,false,'关闭占比限制后仍不标记没有 z 值的明细')
+  assert.equal(before[dimension].find(r=>r.name==='small-z').anomaly,true)
   assert.equal(after[dimension].length,before[dimension].length)
   for(const row of after[dimension]) {
    const old=before[dimension].find(r=>r.name===row.name)

@@ -7,7 +7,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import fs, { mkdir, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -478,8 +479,6 @@ test('会话根移走、链接断开或扫描中途缺项时不按缺席清理�
     assert.ok(await store.readRestore('lost'))
   }
   await check()
-  const { default: fs } = await import('node:fs/promises')
-  const { syncBuiltinESMExports } = await import('node:module')
   await fs.symlink(volume, root, 'dir')
   await check()
   const project = join(root, '--project--')
@@ -508,6 +507,105 @@ test('会话根移走、链接断开或扫描中途缺项时不按缺席清理�
   assert.deepEqual(await store.listSessionIds(), ['lost'])
   assert.ok(await store.readRestore('lost'))
 })
+
+async function cleanupScene(t, options = {}) {
+  const home = tempDirSync('dwb-retain-'), data = join(home, 'dsh-workbench')
+  const dataRoot = join(data, 'checkpoints'), store = createCheckpointsStore(dataRoot)
+  const warnings = [], old = new Date(Date.now() - 20 * 86_400_000)
+  const service = createLocalCheckpointsService({
+    dataRoot, agents: new Map(), logger: { warn: text => warnings.push(text) }, ...options,
+  })
+  t.after(() => service.dispose())
+  for (const id of ['saved', 'other']) {
+    const point = { kind: 'files', captures: {}, turn: 1, seq: 0, time: old.getTime(), root: home }
+    await store.appendEntry(id, point)
+    await store.writeRestore(id, { ...point, time: Date.now() })
+  }
+  const retained = async () => {
+    assert.equal((await store.readEntries('saved')).length, 1)
+    assert.ok(await store.readRestore('saved'))
+    assert.ok(warnings.length, '清理日志应说明保留原因')
+  }
+  return { home, data, store, old, retained, cleanup: service.cleanup }
+}
+
+for (const [name, level] of [['根目录的上级', 0], ['默认根目录', 1], ['指定根目录', 1], ['项目目录', 2], ['会话目录', 3]]) {
+  test('旧会话存储中' + name + '链接断开时保留检查点和撤销备份，重新连接后再核实', async t => {
+    const sessionPersistence = { list: async () => [], stat: async () => undefined }
+    const { home, store, retained, cleanup } = await cleanupScene(t, { sessionPersistence })
+    const parts = ['legacy', 'sessions', 'project', 'saved']
+    if (name === '默认根目录') parts[0] = '.'
+    else sessionPersistence.rootPath = join(home, ...parts.slice(0, 2))
+    const link = join(home, ...parts.slice(0, level + 1)), volume = join(home, 'volume')
+    await mkdir(join(link, '..'), { recursive: true })
+    await symlink(volume, link, 'dir')
+    await cleanup()
+    await retained()
+    await mkdir(join(volume, ...parts.slice(level + 1)), { recursive: true })
+    await cleanup()
+    assert.deepEqual(await store.listSessionIds(), ['saved'])
+    assert.ok(await store.readRestore('saved'))
+  })
+}
+
+for (const pass of [1, 2]) {
+  test(`第 ${pass} 次读取检查点目录时间失败时保留该会话，仍清理其他过期会话`, async t => {
+    const { store, old, retained, cleanup } = await cleanupScene(t)
+    const dir = store.sessionDir('saved')
+    await utimes(store.sessionDir('other'), old, old)
+    if (pass === 2) await utimes(dir, old, old)
+    const stat = fs.stat
+    let reads = 0
+    const hook = t.mock.method(fs, 'stat', (path, ...args) => {
+      if (path === dir && ++reads >= pass) throw Object.assign(new Error('stat failed'), { code: 'EIO' })
+      return stat(path, ...args)
+    })
+    syncBuiltinESMExports()
+    try { await cleanup() } finally { hook.mock.restore(); syncBuiltinESMExports() }
+    assert.equal(reads, pass)
+    await retained()
+    assert.deepEqual(await store.listSessionIds(), ['saved'])
+    await cleanup()
+    assert.equal(existsSync(dir), pass === 1)
+  })
+}
+
+for (const [name, content] of [['checkpoints.jsonl', ''], ['checkpoints-v2.jsonl'], ['journal.json', '{"status":"done"}'], ['archived.json', '{}']]) {
+  test(name + ' 的链接断开时不按缺少记录清理，重新连接后正常清理', async t => {
+    const { home, data, store, old, retained, cleanup } = await cleanupScene(t)
+    const dir = store.sessionDir('saved'), volume = join(home, 'volume')
+    const parent = name === 'journal.json' ? join(data, 'workspace-moves', 'move') : name === 'archived.json' ? store.root : dir
+    await mkdir(parent, { recursive: true })
+    const path = join(parent, name), copy = join(home, 'copy')
+    if (content === undefined) await rename(path, copy)
+    else await writeFile(copy, content)
+    await symlink(volume, path, 'file')
+    await utimes(dir, old, old)
+    await cleanup()
+    await rename(copy, volume)
+    await retained()
+    await cleanup()
+    assert.deepEqual(await store.listSessionIds(), ['other'])
+  })
+}
+
+for (const archive of [true, false]) {
+  test((archive ? '归档表' : '迁移记录') + '无效时保留原记录并暂停清理', async t => {
+    const { data, store, old, retained, cleanup } = await cleanupScene(t)
+    const parent = archive ? store.root : join(data, 'workspace-moves', 'move')
+    await mkdir(parent, { recursive: true })
+    const path = join(parent, archive ? 'archived.json' : 'journal.json')
+    const invalid = archive ? '{"saved":null}' : '{}'
+    await writeFile(path, invalid)
+    await utimes(store.sessionDir('saved'), old, old)
+    await cleanup()
+    await retained()
+    assert.equal(await readFile(path, 'utf8'), invalid)
+    await writeFile(path, archive ? '{}' : '{"status":"done"}')
+    await cleanup()
+    assert.deepEqual(await store.listSessionIds(), ['other'])
+  })
+}
 
 test('还没有旧 JSONL 目录时按列表和单项查询清理', async t => {
   const home = tempDirSync('dwb-sqlite-'), dataRoot = join(home, 'dsh-workbench', 'checkpoints')
@@ -580,5 +678,45 @@ for (const late of [true, false]) {
     const archived = await store.readArchived()
     assert.equal(archived.still, original)
     assert.ok(archived.reopened >= now, '重新归档不能沿用上次的时间')
+  })
+}
+
+for (const [content, reason] of [['{', 'config-malformed'], ['{}', 'config-malformed'], [null, 'config-unreadable']]) {
+  test('读取检查点设置失败时暂停两种按时间清理，拒绝覆盖设置 ' + (content ?? '无法读取'), async t => {
+    const configDir = tempDirSync('dwb-retention-'), dataRoot = join(configDir, 'checkpoints')
+    const path = join(configDir, 'checkpoints.json')
+    const store = createCheckpointsStore(dataRoot)
+    const old = Date.now(), now = old + 20 * 86_400_000
+    const service = createLocalCheckpointsService({
+      dataRoot, configDir, agents: { get: () => undefined }, clock: () => now,
+      archivedSessionIds: () => ['archived'],
+    })
+    t.after(() => service.dispose())
+    for (const id of ['archived', 'expired']) {
+      await store.appendEntry(id, { kind: 'files', time: id === 'archived' ? now : old, turn: 1, seq: 0, captures: {} })
+    }
+    await store.writeArchived({ archived: old })
+    const api = createCheckpointsApi((url, init) => service.configFetch(new Request('http://localhost/' + url, init)))
+    const { config } = await api.config.read()
+    assert.equal(config.keepDays, 14)
+    const base = { ...config, keepDays: 90 }
+    assert.equal((await api.config.write(base)).ok, true)
+    if (content === null) {
+      await rm(path)
+      await mkdir(path)
+    } else await writeFile(path, content)
+    await service.cleanup()
+    assert.deepEqual((await store.listSessionIds()).sort(), ['archived', 'expired'])
+    assert.equal((await api.config.read()).reason, reason)
+    for (const initial of [base, undefined]) assert.equal((await api.config.write(config, initial)).reason, reason)
+    if (content === null) await rm(path, { recursive: true })
+    else assert.equal(await readFile(path, 'utf8'), content)
+    writeCheckpointsConfig(configDir, base)
+    assert.deepEqual((await api.config.read()).config, base)
+    await service.cleanup()
+    assert.equal((await store.listSessionIds()).length, 2)
+    assert.equal((await api.config.write(config, base)).ok, true)
+    await service.cleanup()
+    assert.deepEqual(await store.listSessionIds(), [])
   })
 }

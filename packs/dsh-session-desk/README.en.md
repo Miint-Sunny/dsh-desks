@@ -2,7 +2,7 @@
 
 [简体中文](https://github.com/Miint-Sunny/dsh-desks/blob/main/packages/dsh-session-desk/README.md)
 
-Organize and find sessions in the DSH desktop app, go back to before a message, regenerate replies and get notified when work finishes.
+Organize and find sessions in the DSH desktop app, go back to before a message, regenerate replies and get notified when a turn completes or fails.
 
 ![The end of a turn showing the task list, file changes, a new session proposal and next-step options](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-session-desk/screenshots/session-1.en.webp)
 
@@ -31,7 +31,7 @@ Each feature has its own row on the Plugins page and can be turned on or off sep
 
   ![A checkpoint restore preview listing the files that will change](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-session-desk/screenshots/session-3.en.webp)
 - **Regenerate and edit message**: forks a new session from before a message and resends; the original stays.
-- **System notifications**: notifies you when a session finishes or needs action while DSH is not in the foreground.
+- **System notifications** alert you when a session completes, fails or needs action. By default, alerts appear while DSH is in the background. Stopping a turn yourself sends no notification.
 - **Prevent sleep while running**: keeps the system awake while agents or background jobs run (macOS only).
 - **Quit confirmation for plugin tasks**: asks before DSH quits or updates while another plugin has work running.
 

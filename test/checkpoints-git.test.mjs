@@ -286,7 +286,7 @@ test('git 层：.gitignore 在检查点之后改过，原本被忽略的文件�
     await assert.rejects(readFile(join(scene.repo, 'readme.md')), /ENOENT/)
     assert.equal(await snapshotTree(scene.runner, workspace), target)
     assert.equal(await dirHash(join(scene.repo, '.git')), before)
-    assert.deepEqual(result.skipped, [])
+    assert.deepEqual(result.skipped, [{ path: 'build/out.txt', reason: 'ignored-before' }])
   } finally {
     await rm(scene.work, { recursive: true, force: true })
   }
@@ -732,7 +732,7 @@ test('目录不可枚举但 Git 退出零，建点和撤销快照都必须失败
   const diagnostics = []
   const runner = { async run(args, opts) {
     const result = await s.runner.run(args, opts)
-    if (args[0] === 'add') diagnostics.push(result)
+    if (args[0] === 'ls-files' || args[0] === 'add') diagnostics.push(result)
     return result
   } }
   await chmod(sub, 0)

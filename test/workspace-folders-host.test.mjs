@@ -233,6 +233,30 @@ test('路由 add-external：宿主端重新分类，只收外部文件夹；收�
   assert.deepEqual(scope.live('main-1'), [])
 })
 
+test('上层授权生效后，中间工作区显示来源，撤销本层授权不影响上层授权', async t => {
+  const paths = fixture(t)
+  const deep = join(paths.sub, 'deep')
+  mkdirSync(deep)
+  const scope = fakeScope(paths)
+  scope.workspaces.push({ id: 'w-deep', path: deep, title: 'deep' })
+  applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh })
+  scope.emit('agent/created', { agent: agentAt('deep', deep) })
+  const { get, post } = await client(scope, 'w-sub')
+  const grant = (workspaceId, writable) => post({ action: 'set-writable', workspaceId, subfolderId: 'w-deep', writable })
+  await grant('w-main', true)
+  assert.deepEqual(scope.live('deep'), [paths.main])
+  assert.deepEqual((await get()).body.subfolders[0].writableFrom, ['~/main/'])
+  assert.equal((await grant('w-sub', true)).body.subfolders[0].writable, true)
+  assert.deepEqual(scope.live('deep'), [paths.main, paths.sub])
+  const row = (await grant('w-sub', false)).body.subfolders[0]
+  assert.equal(row.writable, false)
+  assert.deepEqual(row.writableFrom, ['~/main/'])
+  assert.deepEqual(scope.live('deep'), [paths.main])
+  await grant('w-main', false)
+  assert.equal((await get()).body.subfolders[0].writableFrom, undefined)
+  assert.deepEqual(scope.live('deep'), [])
+})
+
 test('路由 set-writable：「只读 / 可写」切换后子文件夹的会话马上跟着变；不是嵌在里面的工作区不收', async (t) => {
   const paths = fixture(t)
   const scope = fakeScope(paths)

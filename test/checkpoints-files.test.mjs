@@ -61,6 +61,19 @@ test('files：restoreTargets 取第 N 轮及以后最早碰过的那份', () => 
   assert.equal(restoreTargets(entries, 5).size, 0)
 })
 
+test('files：较晚一轮缺少原件时，仍使用较早一轮已保存的原件', () => {
+  const original = { kind: 'file', sha1: 'a'.repeat(40), mode: 0o644 }
+  const entries = [
+    { turn: 1, kind: 'files', captures: { note: original } },
+    { turn: 2, kind: 'files', captures: {}, gaps: ['note', 'draft'] },
+    { turn: 3, kind: 'files', captures: { draft: original } },
+  ]
+  assert.deepEqual(restoreTargets(entries, 1).get('note'), original)
+  // 从缺少原件的那一轮开始恢复时，后来保存的副本不能代替原件。
+  assert.deepEqual([...restoreTargets(entries, 2)], [['note', { kind: 'missing-original' }], ['draft', { kind: 'missing-original' }]])
+  assert.deepEqual(restoreTargets(entries, 3).get('draft'), original)
+})
+
 test('files：lineCounts（首尾相同的行之外整段算，二进制两边都是 0）', () => {
   const b = text => Buffer.from(text)
   assert.deepEqual(lineCounts(b('a\nb\nc\n'), b('a\nB\nc\n')), { added: 1, deleted: 1, binary: false })

@@ -9,6 +9,15 @@ test('配置补全默认值，并拒绝无效数字、正则、时区和分组',
   assert.deepEqual(mod.parseUsageConfig({prices:[{pattern:'x',cur:'USD',off:[1,.1,4,1.25]}]}).prices[0].off,[1,.1,4,1.25],'第四位是缓存写入价')
   for(const bad of [null,[],{baselineDays:0},{baselineDays:Infinity},{missHitBelow:2},{timeZone:'bad/time'},{prices:[{pattern:'[',cur:'CNY',off:[1,2,3]}]},{groups:[{id:'all',preset:'^x'}]},{groups:[{id:'a',preset:'x'},{id:'a',preset:'y'}]},{wakeGroup:'absent'},{peak:{hours:[[12,9]]}},{typo:1}]) assert.throws(()=>mod.parseUsageConfig(bad))
 })
+test('用量基线默认至少 5 天，最少天数必须是正整数且不能超过统计窗口', () => {
+  assert.equal(mod.parseUsageConfig().baselineMinDays, 5)
+  assert.equal(mod.parseUsageConfig({ baselineDays: 2 }).baselineMinDays, 2, '旧配置只指定短窗口时仍可用')
+  assert.equal(mod.parseUsageConfig({ baselineMinDays: 14 }).baselineMinDays, 14)
+  for (const baselineMinDays of [0, -1, 1.5, '5', null, Infinity, 15]) {
+    assert.throws(() => mod.parseUsageConfig({ baselineMinDays }), /baselineMinDays/)
+  }
+  assert.throws(() => mod.parseUsageConfig({ baselineDays: 4, baselineMinDays: 5 }), /baselineMinDays/)
+})
 test('老配置里的 usdCny 还读得进来，但不再起作用（值是什么都不看，也不留在配置里）', () => {
   for(const usdCny of [7,'x',-1,null]) { const c=mod.parseUsageConfig({timeZone:'UTC',usdCny}); assert.equal('usdCny' in c,false,String(usdCny)) }
 })

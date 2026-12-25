@@ -162,14 +162,18 @@ test('7 天：168 根柱子，只有柱子没有线', () => {
   assert.equal(view.slots[0].day, '2026-11-01')
 })
 
-test('基线：前 14 天每天的累计取分位数，第一次使用之前的日子不算', () => {
+test('前 14 天至少有 5 个主请求日才画基线，分位数只取这些日期的累计值', () => {
   const base = usageBaseline(sample(), 'day', '2026-11-07', 'tokens')
   // 12 时的累计是 400 × 第几天，前 14 天是第 5 到第 18 天，中位数是第 11.5 天。
   assert.equal(base[12].m, 4600)
   assert.equal(base[0].m, 1150, '0 时只有 100 × 第几天')
   assert.ok(base[12].lo < base[12].m && base[12].m < base[12].hi)
   const short = usageBaseline(sample({ first: '2026-11-05', days: 3 }), 'day', '2026-11-07', 'tokens')
-  assert.equal(short[12].m, 600, '前面只有两天可比，400 和 800')
+  assert.equal(short, null)
+  const five = sample({ first: '2026-11-02', days: 6 })
+  assert.deepEqual(usageBaseline(five, 'day', five.today, 'tokens')[12], { n: 5, m: 1200, lo: 800, hi: 1600 })
+  five.year['2026-11-04'].n = 0
+  assert.equal(usageBaseline(five, 'day', five.today, 'tokens'), null)
   assert.equal(usageBaseline(sample({ first: '2026-11-07', days: 1 }), 'day', '2026-11-07', 'tokens'), null, '第一天没有可比的日子')
 })
 
@@ -178,7 +182,20 @@ test('基线跟着指标走，24 小时也按同一时刻往回算', () => {
   assert.equal(usageBaseline(data, 'day', '2026-11-07', 'n')[12].m, 4)
   const window = usageBaseline(data, '24h', '2026-11-07', 'tokens')
   assert.equal(window.length, 24)
-  assert.ok(window[23].m > window[0].m)
+  assert.equal(window[23].m, usageBaseline(data, 'today', data.today, 'tokens')[data.nowH].m)
+})
+
+test('24 小时图保留前一晚的柱子和窗口累计，比较中位数时只取今天的用量', () => {
+  const data = sample({ nowH: 18 })
+  data.recentHours['2026-11-06'][23] = { tokens: 8000, n: 8, money: { CNY: 8 } }
+  for (const metric of ['tokens', 'n', 'c:CNY']) {
+    const day = usageBarView(data, 'today', data.today, metric)
+    const rolling = usageBarView(data, '24h', data.today, metric)
+    assert.equal(rolling.total.tokens, day.total.tokens + 8000)
+    assert.equal(usageHourStats(rolling, rolling.last).cum, rolling.cum.at(-1))
+    assert.deepEqual(rolling.base.slice(5), day.base.slice(0, 19))
+    assert.equal(usageViewStats(rolling).vsMedian, usageViewStats(day).vsMedian)
+  }
 })
 
 test('高轴最大值取整到好读的数，并且不小于实际值', () => {
@@ -264,8 +281,11 @@ test('A14 A58 只有时段完整的存档进入基线，缺失的历史不补零
   const data = sample()
   data.hoursSince = '2026-11-06'
   for (const day of Object.keys(data.recentHours)) if (day < data.hoursSince) delete data.recentHours[day]
-  assert.equal(usageBaseline(data, 'day', data.today, 'tokens')[12].m, 7200)
+  assert.equal(usageBaseline(data, 'day', data.today, 'tokens'), null)
   assert.equal(usageBaseline(data, '24h', data.today, 'tokens'), null)
+  data.baselineMinDays = 1
+  assert.equal(usageBaseline(data, 'day', data.today, 'tokens')[12].m, 7200)
+  assert.equal(usageBaseline(data, '24h', data.today, 'tokens').at(-1).m, 7200)
   assert.equal(usageBaseline(data, 'day', data.hoursSince, 'tokens'), null)
 })
 

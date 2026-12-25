@@ -72,6 +72,18 @@ test('preset exclusions and configuration are explicit',()=>{
  for(const x of [{maxBytes:0},{maxBytes:1.2},{skipPresets:['']},{skipPresets:'whale'}])assert.throws(()=>parseMemoryConfig(x))
 })
 
+test('记忆保留旧名单对精确名称的覆盖，清空共享名单后只按显式配置排除', () => {
+  const presets = ['whale', 'whale-dream', 'whale-other', 'whalebone', 'demo', 'demo-a']
+  const excluded = (options, shared) => presets.filter(agentPreset =>
+    !memoryEligible({ cwd: '/project', agentPreset }, parseMemoryConfig(options), shared))
+  assert.deepEqual(excluded({}), ['whale', 'whale-dream', 'whale-other'])
+  assert.deepEqual(excluded({ skipPresets: [] }), ['whale-dream', 'whale-other'])
+  assert.deepEqual(excluded({ skipPresets: ['demo'] }), ['whale-dream', 'whale-other', 'demo'])
+  assert.deepEqual(excluded({}, []), [])
+  assert.deepEqual(excluded({ skipPresets: ['whale-dream', 'demo'] }, []), ['whale-dream', 'demo'])
+  assert.deepEqual(excluded({}, ['whale', 'demo-*']), ['whale', 'demo-a'])
+})
+
 test('子智能体或正委派深度排除记忆；侧边对话、rewind 与普通会话保留', () => {
   const config = parseMemoryConfig(), base = { cwd: '/project', agentPreset: 'coding' }
   assert.equal(memoryEligible({ ...base, origin: 'subagent' }, config), false)

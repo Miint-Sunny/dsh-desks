@@ -7,7 +7,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import fs, { mkdir, readdir, readFile, rm, writeFile, symlink, lstat, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,7 +21,8 @@ import { createLocalCheckpointsService, createLocalSubprocess, fileToolChange, r
  * @returns 情景：service、store、目录。
  */
 async function filesScenario() {
-  const work = mkdtempSync(join(tmpdir(), 'dwb-filesflow-'))
+  // 故障按路径注入，要和插件解析后的路径一致。macOS 的默认临时目录是符号链接，先取真实路径。
+  const work = mkdtempSync(join(realpathSync(tmpdir()), 'dwb-filesflow-'))
   const cwd = join(work, 'workspace')
   await mkdir(cwd, { recursive: true })
   const home = join(work, 'dsh-home')
@@ -170,13 +171,14 @@ test('补丁预检没有提交时，恢复不能删除后来手工创建的同�
   await service.onFsIntent(target, exec, () => ({ kind: 'createIfAbsent' }), 'fs/write-intent')
   // 另一项预检不匹配，整批没有 fs/observed。
   service.onSessionEvent({ id: 's1', header: { cwd } }, { type: 'turn/end', seq: 11, data: { turn: 1 } })
+  await service.list('s1')
   await writeFile(path, 'manual')
   const preview = await (await service.preview('s1', 1)).json()
   assert.deepEqual(preview.files, [])
   assert.equal((await (await service.restore('s1', 1)).json()).restored, 0)
   assert.equal(await readFile(path, 'utf8'), 'manual')
   const lines = (await readFile(join(store.sessionDir('s1'), 'checkpoints-v2.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
-  assert.equal(lines.at(-1).pendingCapture.draft.kind, 'absent')
+  assert.equal(lines.find(line => line.pendingCapture?.draft).pendingCapture.draft.kind, 'absent')
   assert.ok(lines.every(line => !Object.hasOwn(line.captures, 'draft')))
 })
 
@@ -361,7 +363,7 @@ test('files 种类：processPath 对非本地目标抛错时，钩子照样交�
 })
 
 test('files 种类：没有可用的 git 时也记 files 种类', async () => {
-  const work = mkdtempSync(join(tmpdir(), 'dwb-filesflow-'))
+  const work = mkdtempSync(join(realpathSync(tmpdir()), 'dwb-filesflow-'))
   try {
     const cwd = join(work, 'workspace')
     await mkdir(cwd, { recursive: true })
@@ -462,6 +464,96 @@ async function edits(t, initial, ...turns) {
 
 const original = { a: 'a0', c: 'c0', z: 'z0' }
 const edited = { a: 'a1', c: 'c1', z: 'z1' }
+
+for (const [from, to, value] of [['Old', 'New', 'same'], ['Title', 'title', 'same'],
+  ['Title', 'title', 'changed'], ['café', 'cafe\u0301', 'same']]) {
+  test(`文件改名后恢复原名和内容，重启后可撤销（${from} → ${to}，${value}）`, async t => {
+    const s = await edits(t, { [from]: 'same' }, { [from]: null, [to]: value })
+    const alias = existsSync(s.file(from))
+    const preview = await (await s.service.preview('s1', 1)).json()
+    if (alias) {
+      assert.deepEqual(preview.files.map(row => [row.path, row.from, row.action]), [[from, to, 'restore']])
+      assert.equal(preview.counts.delete, 0)
+    }
+    const result = await (await s.service.restore('s1', 1, preview.version, preview.cwd, preview.manifest)).json()
+    assert.equal(result.ok, true)
+    assert.deepEqual(await readdir(s.cwd), [from])
+    assert.equal(await s.read(from), 'same')
+    assert.deepEqual((await (await s.service.preview('s1', 1)).json()).files, [])
+    await s.restart()
+    assert.equal((await s.undo()).status, 200)
+    assert.deepEqual(await readdir(s.cwd), [to])
+    assert.equal(await s.read(to), value)
+  })
+}
+
+for (const fault of ['副本损坏', '无法核实文件名', '预览后改名', '写回失败']) {
+  test('仅大小写不同的改名遇到' + fault + '时保留当前文件，其他文件仍可恢复', async t => {
+    const s = await edits(t, { Title: 'old', b: 'before' }, { Title: null, title: 'new', b: 'after' })
+    if (!existsSync(s.file('Title'))) return t.skip('此卷区分大小写')
+    if (fault === '副本损坏') {
+      const [entry] = await s.store.readEntries('s1')
+      await writeFile(join(s.store.capturesDir('s1'), entry.captures.Title.sha1), 'damaged')
+    }
+    const checkNames = run => fault === '无法核实文件名' ? withIO('realpath', async (resolve, path, ...args) => {
+      if (path === s.file('Title')) throw ioError('EIO')
+      return resolve(path, ...args)
+    }, run) : run()
+    const p = await (await checkNames(() => s.service.preview('s1', 1))).json()
+    if (fault === '无法核实文件名') {
+      assert.deepEqual(p.counts, { restore: 1, delete: 0, skip: 2 })
+      assert.equal(p.files.find(row => row.path === 'Title').reason, 'name-unverified')
+    }
+    const confirm = () => checkNames(() => s.service.restore('s1', 1, p.version, p.cwd, p.manifest))
+    if (fault === '预览后改名') await fs.rename(s.file('title'), s.file('TITLE'))
+    const response = fault === '写回失败' ? await withIO('rename', (rename, from, to) => {
+      if (from.includes('.dwb-restore-') && to === s.file('Title')) throw ioError('EACCES')
+      return rename(from, to)
+    }, confirm) : await confirm()
+    const result = await response.json()
+    assert.equal(result.restored, 1)
+    assert.ok(result.skipped.some(item => item.path === 'Title'))
+    assert.deepEqual((await readdir(s.cwd)).sort(), [fault === '预览后改名' ? 'TITLE' : 'title', 'b'].sort())
+    assert.equal(await s.read('title'), 'new')
+    assert.equal(await s.read('b'), 'before')
+  })
+}
+
+test('新文件名的写入未经确认时，恢复不会通过旧文件名覆盖同一文件', async t => {
+  const s = await edits(t, { Title: 'original', other: 'before' })
+  if (!existsSync(s.file('title'))) return t.skip('此卷区分大小写')
+  const exec = await startTurn(s.service, 's1', 1, s.cwd)
+  await toolWrites(s.service, exec, s.file('other'), 'after')
+  await toolWrites(s.service, exec, s.file('Title'), null)
+  await s.service.onFsIntent({ path: s.file('title'), targetKey: 'title' }, exec, () => ({}), 'fs/write-intent')
+  await s.write('title', 'manual')
+  s.service.onSessionEvent({ id: 's1' }, { type: 'turn/end' })
+  await s.restart()
+
+  const preview = await (await s.service.preview('s1', 1)).json()
+  const issues = [{ path: 'Title', reason: 'name-unverified' }, { path: 'title', reason: 'pending-write' }]
+  assert.deepEqual(preview.files.filter(row => row.action === 'skip').map(({ path, reason }) => ({ path, reason })), issues)
+  const result = await (await s.service.restore('s1', 1, preview.version, preview.cwd, preview.manifest)).json()
+  assert.deepEqual(result.skipped, issues)
+  assert.equal(await s.read('title'), 'manual')
+  assert.equal(await s.read('other'), 'before')
+  assert.equal((await s.undo()).status, 200)
+  assert.equal(await s.read('title'), 'manual')
+  assert.equal(await s.read('other'), 'after')
+})
+
+test('同一文件的两个硬链接按各自的目录项恢复', async t => {
+  const s = await edits(t, { a: 'original' }, { a: 'updated', b: 'new' })
+  await rm(s.file('b'))
+  await fs.link(s.file('a'), s.file('b'))
+  const p = await (await s.service.preview('s1', 1)).json()
+  assert.deepEqual(p.counts, { restore: 1, delete: 1, skip: 0 })
+  assert.equal((await s.restore()).status, 200)
+  assert.equal(await s.read('a'), 'original')
+  assert.equal(existsSync(s.file('b')), false)
+  assert.equal((await s.undo()).status, 200)
+  for (const name of ['a', 'b']) assert.equal(await s.read(name), 'updated')
+})
 
 for (const [code, reason] of [['ENOSPC', 'disk-full'], ['EACCES', 'permission-denied'], ['EBUSY', 'file-busy'], ['EIO', 'write-failed']]) {
   test('文件恢复中途发布失败，只撤销真正写回的文件并保留失败原因 ' + code, async t => {
@@ -886,6 +978,61 @@ for (const when of ['下次追加', '轮次结束', '轮次结束仍失败']) {
   })
 }
 
+for (const phase of ['写入后退出', '确认和补写均失败', '仅预检', '正常确认']) {
+  test('重启后恢复文件副本时核对写入确认（' + phase + '）', async t => {
+    const s = await edits(t, { a: 'A', keep: 'original' }, { keep: 'changed' })
+    const exec = await startTurn(s.service, 's1', 2, s.cwd)
+    const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+    let failures = 0
+    await withIO('appendFile', (append, path, line, ...args) => {
+      if (phase === '确认和补写均失败' && path === log && JSON.parse(line).captures?.a) {
+        failures++
+        throw ioError('ENOSPC')
+      }
+      return append(path, line, ...args)
+    }, async () => {
+      const targets = ['a', 'draft'].map(name => ({ path: s.file(name), targetKey: name }))
+      for (const target of targets) await s.service.onFsIntent(target, exec, () => ({}), 'fs/write-intent')
+      for (const target of targets) {
+        if (phase === '仅预检') continue
+        await s.write(target.targetKey, 'B')
+        if (phase !== '写入后退出') await s.service.onFsObserved(target, { kind: 'present', version: '1' }, exec)
+      }
+      if (phase !== '写入后退出') s.service.onSessionEvent({ id: 's1' }, { type: 'turn/end' })
+      await s.service.list('s1')
+    })
+    if (phase === '确认和补写均失败') assert.ok(failures >= 2)
+    await s.restart()
+    const unsure = ['写入后退出', '确认和补写均失败'].includes(phase)
+    const issues = unsure ? ['a', 'draft'].map(path => ({ path, reason: 'pending-write' })) : []
+    const check = async turn => {
+      const p = await (await s.service.preview('s1', turn)).json()
+      assert.deepEqual(p.files.filter(item => item.action === 'skip').map(({ path, reason }) => ({ path, reason })), issues)
+      return p
+    }
+    await check(2)
+    if (unsure) {
+      await rm(s.file('draft'))
+      await s.write('draft', 'manual')
+    }
+    const third = await startTurn(s.service, 's1', 3, s.cwd)
+    await toolWrites(s.service, third, s.file('a'), 'C')
+    await toolWrites(s.service, third, s.file('created'), 'new')
+    const p = await check(1)
+    const result = await (await s.service.restore('s1', 1, p.version, p.cwd, p.manifest)).json()
+    assert.deepEqual(result.skipped, issues)
+    assert.equal(await s.read('a'), unsure ? 'C' : 'A')
+    assert.equal(await s.read('keep'), 'original')
+    assert.equal(existsSync(s.file('created')), false)
+    if (unsure) assert.equal(await s.read('draft'), 'manual')
+    else assert.equal(existsSync(s.file('draft')), false)
+    assert.equal((await s.undo()).status, 200)
+    assert.equal(await s.read('a'), 'C')
+    assert.equal((await s.restore(3)).status, 200)
+    assert.equal(await s.read('a'), phase === '仅预检' ? 'A' : 'B')
+  })
+}
+
 test('轮次结束早于确认写盘时，在同一队列补写首份原件', async t => {
   const s = await edits(t, { a: 'original' })
   const exec = await startTurn(s.service, 's1', 1, s.cwd)
@@ -933,4 +1080,299 @@ test('轮次刚结束时，列表刷新和首次预览都等最后一项确认�
   const result = await s.service.restore('s1', 1, p.version, p.cwd, p.manifest)
   assert.equal((await result.json()).restored, 2)
   assert.deepEqual(await Promise.all([s.read('a'), s.read('z')]), ['old-a', 'old-z'])
+})
+
+test('首次备份超时且工具写入后，重启仍跳过缺少原件的路径，下一轮可单独恢复', async t => {
+  const s = await edits(t, { a: 'A', keep: 'original' })
+  writeCheckpointsConfig(join(s.home, 'dsh-workbench'), {
+    keepDays: 14, maxStoreMB: 2048, skipPresets: [], waitSeconds: 1, maxFileMB: 1,
+  })
+  const first = await startTurn(s.service, 's1', 1, s.cwd)
+  const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  let delayed = false
+  await withIO('appendFile', async (append, path, line, ...rest) => {
+    if (path === log && !delayed && JSON.parse(line).pendingCapture?.a) {
+      delayed = true
+      await new Promise(resolve => setTimeout(resolve, 1100))
+    }
+    return append(path, line, ...rest)
+  }, () => toolWrites(s.service, first, s.file('a'), 'B'))
+  assert.equal(delayed, true)
+  await toolWrites(s.service, first, s.file('a'), 'B2')
+  await toolWrites(s.service, first, s.file('keep'), 'changed')
+  s.service.onSessionEvent({ id: 's1' }, { type: 'turn/end' })
+  await toolWrites(s.service, await startTurn(s.service, 's1', 2, s.cwd), s.file('a'), 'C')
+  await s.restart()
+  const p = await (await s.service.preview('s1', 1)).json()
+  const issue = { path: 'a', reason: 'missing-original' }
+  assert.deepEqual(p.files.map(row => [row.path, row.action, row.reason]), [
+    ['keep', 'restore', undefined], ['a', 'skip', issue.reason],
+  ])
+  const result = await (await s.service.restore('s1', 1, p.version, p.cwd, p.manifest)).json()
+  assert.deepEqual(result.skipped, [issue])
+  assert.equal(await s.read('keep'), 'original')
+  assert.equal(await s.read('a'), 'C')
+  assert.equal((await (await s.restore(2)).json()).restored, 1)
+  assert.equal(await s.read('a'), 'B2')
+})
+
+test('确认日志只写入半行时隔开后续记录，重启后可恢复并撤销完整轮次', async t => {
+  const s = await edits(t, { a: 'A' })
+  const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  const first = await startTurn(s.service, 's1', 1, s.cwd)
+  let fragment
+  await withIO('appendFile', async (append, path, line, ...rest) => {
+    if (path !== log || !JSON.parse(line).captures?.a) return append(path, line, ...rest)
+    fragment = line.slice(0, 20)
+    await append(path, fragment, ...rest)
+    throw ioError('ENOSPC')
+  }, () => toolWrites(s.service, first, s.file('a'), 'B'))
+  s.service.onSessionEvent({ id: 's1' }, { type: 'turn/end' })
+  await toolWrites(s.service, await startTurn(s.service, 's1', 2, s.cwd), s.file('a'), 'C')
+  await s.restart()
+  const list = async () => (await s.service.list('s1')).json()
+  const preview = async turn => (await s.service.preview('s1', turn)).json()
+  const p = await preview(2)
+  assert.equal(p.ok, true, p.reason)
+  assert.ok((await readFile(log, 'utf8')).split('\n').includes(fragment))
+  assert.deepEqual((await list()).entries.map(entry => entry.reason), ['journal-incomplete', undefined])
+  assert.equal((await preview(1)).reason, 'journal-incomplete')
+  assert.equal((await s.restore(1)).status, 409)
+  assert.equal(await s.read('a'), 'C')
+  const restored = await (await s.service.restore('s1', 2, p.version, p.cwd, p.manifest)).json()
+  assert.equal(restored.restored, 1)
+  assert.equal(await s.read('a'), 'B')
+  await s.restart()
+  assert.equal((await list()).undo.undoId, restored.undoId)
+  assert.equal((await s.undo()).status, 200)
+  assert.equal(await s.read('a'), 'C')
+  await s.restore(2)
+  await fs.appendFile(log, '{"turn":3')
+  assert.equal((await list()).undo, null)
+  assert.equal((await s.undo()).status, 409)
+})
+
+test('残行后的孤立文件增量不能作为新轮次的完整记录', async t => {
+  const s = await edits(t, { a: 'A' }, { a: 'B' }, { a: 'C' }, { a: 'D' })
+  const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  const lines = (await readFile(log, 'utf8')).trim().split('\n')
+  const index = lines.findIndex(line => JSON.parse(line).turn === 2)
+  lines[index] = lines[index].slice(0, 15)
+  await writeFile(log, lines.join('\n') + '\n')
+  await s.restart()
+  for (const turn of [1, 2]) assert.equal((await (await s.restore(turn)).json()).reason, 'journal-incomplete')
+  assert.equal((await s.restore(3)).status, 200)
+  assert.equal(await s.read('a'), 'C')
+})
+
+test('恢复旧文件副本时写回已保存的原件，保留无法确认由工具新建的文件', async t => {
+  const s = await edits(t, { note: 'old' }, { note: 'edited', added: 'new' })
+  const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  const lines = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse)
+  const first = lines[0]
+  const prior = lines.find(line => line.pendingCapture?.note).pendingCapture.note
+  lines.push({ ...first, pendingCapture: { draft: prior } })
+  lines.push({ ...first, captures: { draft: { kind: 'absent' }, other: prior, ['__proto__']: { kind: 'absent' } } })
+  const original = lines.map(line => JSON.stringify(line)).join('\n') + '\n'
+  await writeFile(log, original)
+  for (const name of ['other', 'draft', '__proto__']) await s.write(name, 'manual')
+  await s.restart()
+  const p = await (await s.service.preview('s1', 1)).json()
+  const unknown = ['__proto__', 'draft'].map(path => ({ path, reason: 'unconfirmed' }))
+  assert.deepEqual(p.files.filter(row => row.action === 'skip').map(({ path, reason }) => ({ path, reason })), unknown)
+  const result = await (await s.service.restore('s1', 1, p.version, p.cwd, p.manifest)).json()
+  assert.deepEqual(result.skipped, unknown)
+  assert.equal(result.restored, 3)
+  assert.equal(await s.read('note'), 'old')
+  assert.equal(await s.read('other'), 'old')
+  assert.equal(existsSync(s.file('added')), false)
+  for (const { path } of unknown) assert.equal(await s.read(path), 'manual')
+  assert.equal(await readFile(log, 'utf8'), original)
+})
+
+for (const mode of ['超过存储上限', '轮初写入失败', '连续记录']) {
+  test('文件副本逐项核对跨轮次的原件（' + mode + '）', async t => {
+    const original = Buffer.alloc(1024 * 1024, 65)
+    const s = await edits(t, { a: 'A', b: original, gone: 'original' }, { b: 'first', first: 'created' })
+    const end = turn => s.service.onSessionEvent({ id: 's1' }, { type: 'turn/end', data: { turn } })
+    end(1)
+    const config = maxStoreMB => writeCheckpointsConfig(join(s.home, 'dsh-workbench'), {
+      keepDays: 14, maxStoreMB, skipPresets: [], waitSeconds: 5, maxFileMB: 1,
+    })
+    if (mode === '超过存储上限') config(1)
+    await s.restart()
+    const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+    let failed = false
+    await withIO('appendFile', (append, path, ...args) => {
+      if (mode === '轮初写入失败' && path === log && !failed) {
+        failed = true
+        throw ioError('ENOSPC')
+      }
+      return append(path, ...args)
+    }, async () => {
+      const second = await startTurn(s.service, 's1', 2, s.cwd)
+      await toolWrites(s.service, second, s.file('a'), 'B')
+      end(2)
+    })
+    assert.equal(failed, mode === '轮初写入失败')
+    config(8)
+    const third = await startTurn(s.service, 's1', 3, s.cwd)
+    for (const [name, value] of Object.entries({ a: 'C', b: 'latest', gone: null, later: 'new' })) {
+      await toolWrites(s.service, third, s.file(name), value)
+    }
+    end(3)
+    await s.restart()
+    const gap = mode !== '连续记录'
+    assert.deepEqual((await s.store.readEntries('s1')).map(row => row.turn), gap ? [1, 3] : [1, 2, 3])
+    const p = await (await s.service.preview('s1', 1)).json()
+    const issues = gap ? ['a', 'gone', 'later'].map(path => ({ path, reason: 'missing-turn' })) : []
+    assert.deepEqual(p.files.filter(row => row.action === 'skip').map(({ path, reason }) => ({ path, reason })), issues)
+    const result = await (await s.service.restore('s1', 1, p.version, p.cwd, p.manifest)).json()
+    assert.deepEqual(result.skipped, issues)
+    assert.deepEqual(await readFile(s.file('b')), original)
+    assert.equal(existsSync(s.file('first')), false)
+    assert.equal(await s.read('a'), gap ? 'C' : 'A')
+    assert.equal(existsSync(s.file('later')), gap)
+    assert.equal(existsSync(s.file('gone')), !gap)
+    assert.equal((await s.undo()).status, 200)
+    assert.equal(await s.read('b'), 'latest')
+    assert.equal((await s.restore(3)).status, 200)
+    assert.equal(await s.read('a'), 'B')
+    assert.equal(await s.read('gone'), 'original')
+    assert.equal(existsSync(s.file('later')), false)
+  })
+}
+
+test('文件副本与 Git 快照切换后，旧轮次只恢复文件工具的改动，缺失增量时不写中间版本', async t => {
+  const s = await edits(t, { b: 'B0' }, { a: 'A1' })
+  s.service.onSessionEvent({ id: 's1' }, { type: 'turn/end' })
+  await s.restart()
+  assert.equal((await runGit(s.cwd, ['init'])).exitCode, 0)
+  const second = await startTurn(s.service, 's1', 2, s.cwd)
+  await toolWrites(s.service, second, s.file('b'), 'B2')
+  await toolWrites(s.service, second, s.file('c'), 'C2')
+  await s.write('manual', 'keep')
+  s.service.onSessionEvent({ id: 's1' }, { type: 'turn/end' })
+  const git = await (await s.service.preview('s1', 2)).json()
+  assert.equal(git.kind, 'git')
+  assert.ok(git.files.some(file => file.path === 'manual'))
+  await s.write('.gitattributes', '*.bin filter=lfs\n')
+  await toolWrites(s.service, await startTurn(s.service, 's1', 3, s.cwd), s.file('b'), 'B3')
+  await s.restart()
+  const p = await (await s.service.preview('s1', 1)).json()
+  assert.deepEqual(p.files.map(file => file.path), ['a', 'c', 'b'])
+  const confirm = () => s.service.restore('s1', 1, p.version, p.cwd, p.manifest)
+  const result = await (await confirm()).json()
+  assert.equal(result.restored, 3)
+  assert.equal(await s.read('b'), 'B0')
+  assert.equal(await s.read('manual'), 'keep')
+  assert.equal((await s.undo()).status, 200)
+  assert.equal(await s.read('b'), 'B3')
+  assert.equal((await (await s.restore(3)).json()).restored, 1)
+  assert.equal(await s.read('b'), 'B2')
+  await s.undo()
+  const log = join(s.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  const lines = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse)
+  const older = lines.filter(line => line.kind !== 'git' || (!line.pendingCapture && !Object.keys(line.captures ?? {}).length))
+  for (const line of older) if (line.kind === 'git') delete line.captures
+  await writeFile(log, older.map(line => JSON.stringify(line)).join('\n') + '\n')
+  assert.equal((await (await s.service.preview('s1', 1)).json()).reason, 'coverage-interrupted')
+  assert.equal((await (await confirm()).json()).reason, 'coverage-interrupted')
+  assert.equal(await s.read('a'), 'A1')
+  assert.equal(await s.read('b'), 'B3')
+  assert.equal(await s.read('c'), 'C2')
+})
+
+for (const stage of ['预览', '确认', '撤销']) {
+  test('文件和目录互换时，' + stage + '前出现的其他文件阻止整组操作，独立路径仍可恢复', async t => {
+    const undo = stage === '撤销'
+    const s = await edits(t, { z: 'old' })
+    const from = undo ? 'a/sub/b' : 'a', to = undo ? 'a' : 'a/sub/b'
+    if (undo) await mkdir(s.file('a/sub'), { recursive: true })
+    await s.write(from, 'before')
+    const exec = await startTurn(s.service, 's1', 1, s.cwd)
+    const change = (name, value) => toolWrites(s.service, exec, s.file(name), value)
+    await change(from, null)
+    if (undo) await rm(s.file('a'), { recursive: true })
+    else await mkdir(s.file('a/sub'), { recursive: true })
+    await change(to, 'after')
+    await change('z', 'new')
+    const block = () => s.write('a/other', 'manual')
+    if (stage === '预览') await block()
+    const p = await (await s.service.preview('s1', 1)).json()
+    const skipped = ['a', 'a/sub/b'].map(path => ({ path, reason: 'path-blocked' }))
+    if (stage === '预览') {
+      assert.deepEqual(p.counts, { delete: 0, restore: 1, skip: 2 })
+      assert.deepEqual(p.files.filter(row => row.action === 'skip').map(({ path, reason }) => ({ path, reason })), skipped)
+    }
+    if (stage === '确认') await block()
+    let result = await (await s.service.restore('s1', 1, p.version, p.cwd, p.manifest)).json()
+    if (undo) {
+      await block()
+      result = await (await s.undo()).json()
+    }
+    assert.equal(result.restored, 1)
+    assert.deepEqual(result.skipped.sort((x, y) => x.path.length - y.path.length), skipped)
+    assert.equal(await s.read('a/sub/b'), undo ? 'before' : 'after')
+    assert.equal(await s.read('a/other'), 'manual')
+    assert.equal(await s.read('z'), undo ? 'new' : 'old')
+    await rm(s.file('a/other'))
+    assert.equal((await (await (undo ? s.undo() : s.restore())).json()).restored, 2)
+    assert.equal(await s.read('a'), undo ? 'after' : 'before')
+  })
+}
+
+test('文件副本可写回同名空目录，确认前新增内容时保留目录', async t => {
+  const s = await edits(t, { note: 'original' }, { note: null })
+  await mkdir(s.file('note'))
+  const preview = async () => (await s.service.preview('s1', 1)).json()
+  const p = await preview()
+  assert.deepEqual(p.files.map(row => row.action), ['restore'])
+  await s.write('note/other', 'manual')
+  const confirm = () => s.service.restore('s1', 1, p.version, p.cwd, p.manifest).then(r => r.json())
+  assert.equal((await confirm()).restored, 0)
+  assert.equal(await s.read('note/other'), 'manual')
+  await rm(s.file('note/other'))
+  assert.equal((await confirm()).restored, 1)
+  assert.equal(await s.read('note'), 'original')
+  assert.equal((await s.undo()).status, 200)
+  assert.equal(existsSync(s.file('note')), false)
+})
+
+test('父文件阻挡和子文件副本丢失时，预览与恢复都保留父文件', async t => {
+  const s = await edits(t, {})
+  await mkdir(s.file('dir'))
+  await s.write('dir/note', 'original')
+  const exec = await startTurn(s.service, 's1', 1, s.cwd)
+  await toolWrites(s.service, exec, s.file('dir/note'), null)
+  await fs.rmdir(s.file('dir'))
+  await s.write('dir', 'manual')
+  const p = await (await s.service.preview('s1', 1)).json()
+  assert.equal(p.files[0].reason, 'path-blocked')
+  await rm(s.file('dir'))
+  await toolWrites(s.service, exec, s.file('dir'), 'tool')
+  await rm(s.store.capturesDir('s1'), { recursive: true })
+  const result = await (await s.restore()).json()
+  assert.equal(result.restored, 0)
+  assert.equal(result.skipped.length, 2)
+  assert.equal(await s.read('dir'), 'tool')
+})
+
+test('切换到 Git 后快照超时，继续为旧文件副本保存工具改动，不采用迟到的树', async t => {
+  const s = await edits(t, { note: 'original' }, {})
+  s.service.onSessionEvent({ id: 's1' }, { type: 'turn/end' })
+  assert.equal((await runGit(s.cwd, ['init'])).exitCode, 0)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tool = startTurn(s.service, 's1', 2, s.cwd)
+  t.mock.timers.tick(5000)
+  const exec = await tool
+  t.mock.timers.reset()
+  await toolWrites(s.service, exec, s.file('note'), 'changed')
+  await s.write('manual', 'keep')
+  await s.restart()
+  const result = await (await s.restore(1)).json()
+  assert.equal(result.restored, 1)
+  assert.equal(await s.read('note'), 'original')
+  assert.equal(await s.read('manual'), 'keep')
+  assert.ok((await s.store.readEntries('s1')).every(item => item.kind === 'files'))
 })

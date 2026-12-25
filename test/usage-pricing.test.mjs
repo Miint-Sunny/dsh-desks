@@ -193,7 +193,7 @@ for (const rate of [null, rmb]) {
     assert.deepEqual([missing.n, missing.m, missing.z, missing.anomaly], [0, null, null, false])
     assert.deepEqual([missing.by.CNY.n, missing.by.CNY.m, missing.by.CNY.anomaly], [0, null, false])
     const priced = cost(['unknown___', 'free'])
-    assert.deepEqual([priced.n, priced.m, priced.anomaly], [1, rate ? 0 : { CNY: 0 }, true])
+    assert.deepEqual([priced.n, priced.m, priced.z, priced.anomaly], [1, rate ? 0 : { CNY: 0 }, null, false])
     const both = cost(['known', 'unknown___', 'free'])
     assert.deepEqual([both.n, both.by.CNY.m], [2, .5])
   })
@@ -210,7 +210,7 @@ test('F06 历史只有其他币种时无汇率不补本币零价，有汇率时�
 
 // 单价为每百万 Token 一元，三笔总价固定为 0.30。
 const observedAt = Date.parse('2026-12-20T10:10:00Z')
-const samplePrices = parseUsageConfig({ timeZone: 'UTC', prices: [
+const samplePrices = parseUsageConfig({ timeZone: 'UTC', baselineMinDays: 1, prices: [
   { pattern: '^a$', cur: 'CNY', off: [1, 0, 0] },
   { pattern: '^b$', cur: 'USD', off: [1, 0, 0] },
   { pattern: '^small$', cur: 'CNY', off: [.1, 0, 0] },

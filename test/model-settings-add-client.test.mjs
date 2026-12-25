@@ -20,8 +20,10 @@ function openCustom(t, { name, stored }) {
   const app = {
     t: (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`),
     // 协议选项从 schema 的 union 读；推理档位读不到时为空。
-    schema: { rehydrate: value => value, nodeAtPath: (_, path) => (path.at(-1) === 'api' ? { type: 'union', list: [{ value: 'openai-completions' }, { value: 'anthropic-messages' }] } : undefined) },
+    schema: { rehydrate: value => value, getPath: (value, path) => path.reduce((at, key) => at?.[key], value),
+      nodeAtPath: (_, path) => (path.at(-1) === 'api' ? { type: 'union', list: [{ value: 'openai-completions' }, { value: 'anthropic-messages' }] } : undefined) },
     ops: {
+      async describeCredentials(refs) { return { ok: true, value: Object.fromEntries(refs.map(ref => [ref, { configured: false }])) } },
       async writeSettings(ns, ops, revision) {
         calls.push(['write', ns, ops[0].path.join('.'), revision])
         return { kind: 'written', view: {} }

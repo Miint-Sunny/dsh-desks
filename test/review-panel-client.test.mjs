@@ -202,6 +202,29 @@ test('未暂存：工具栏写范围、文件数和行数，分支栏写分支�
   // 读差异只带第 8 节的三个参数。
   assert.deepEqual(view.host.gets.find(q => q.scope === 'unstaged'), { sessionId: SESSION, repo: REPO, scope: 'unstaged' })
 })
+test('内容过滤器文件仍可预览和整文件操作，工具栏和右键菜单都不提供逐块写入', async t => {
+  const host = reviewHost()
+  const filtered = { ...redirectTs(), contentFilter: true }
+  host.diffs.unstaged = diffOf('unstaged', [filtered, loginMd()])
+  host.diffs.staged = diffOf('staged', [filtered])
+  const view = await openPanel(t, { host })
+  const item = view.file(filtered.path)
+  assert.match(textOf(item), /rememberTarget/)
+  assert.match(textOf(item), /rp\.err\.wholeFileOnly.*rememberTarget/)
+  assert.doesNotMatch(textOf(view.file('docs/login.md')), /rp\.err\.wholeFileOnly/)
+  assert.doesNotMatch(textOf(item), /rp\.(stageHunk|revertHunk)/)
+  view.within(item, 'rp.stage')
+  view.within(view.file('docs/login.md'), 'rp.stageHunk')
+  const block = view.react.one(node => node.props?.['data-hunk'] === 'h0' && item.contains(node))
+  view.react.fire(block, 'onContextMenu', { clientX: 10, clientY: 20 })
+  await view.react.settle()
+  const items = view.menus.get('file').resolve(view.menuOpens.at(-1).target.value)
+  assert.deepEqual(items.map(entry => entry.label), ['rp.addComment', 'rp.copyHunk'])
+  await view.navigate({ scope: 'staged' })
+  view.within(view.file(filtered.path), 'rp.unstage')
+  assert.match(textOf(view.file(filtered.path)), /rp\.err\.wholeFileOnly/)
+  assert.equal(view.buttons('rp.unstageHunk').length, 0)
+})
 test('暂存这一处：POST 带令牌头和 JSON、范围、版本号、路径和这一处的编号，之后重读状态和差异', async (t) => {
   const view = await openPanel(t)
   const before = view.host.gets.length
@@ -354,6 +377,81 @@ test('切换仓库时先撤下旧仓库的文件，等待新仓库的差异', as
   await view.react.settle()
   assert.equal(hadOldFile, false)
   assert.match(view.text(), /second\.md/)
+})
+for (const action of ['default', 'same', 'switch', 'missing']) {
+  test('默认仓库暂时不可读时保留选择，只有主动切换才操作另一仓库 ' + action, async t => {
+    const host = reviewHost(), first = host.repos[0]
+    const second = repoStatus({ id: 'fedcba9876543210', root: '/work/docs', name: 'docs' })
+    host.repos.push(second)
+    host.diffs.unstaged = ({ repo }) => diffOf('unstaged', [{ ...redirectTs(), path: 'README.md' }], repo)
+    const view = await openPanel(t, { host })
+    const menu = () => view.menu('dwb-rp-repo-menu').props
+    assert.equal(menu().selectedId, first.id)
+    if (action === 'same') menu().onSelect(first.id)
+    await view.setRunning(true)
+    host.repos = action === 'missing' ? [second] : [second, { ...first, kind: 'unavailable', error: 'git-failed' }]
+    await view.setRunning(false)
+    assert.equal(menu().selectedId, first.id)
+    assert.ok(menu().items.find(item => item.id === first.id).disabled)
+    assert.match(view.text(), action === 'missing' ? /rp\.repo\.unverified/ : /rp\.repo\.failed/)
+    assert.equal(view.buttons('rp.stage').length, 0)
+    assert.equal(view.buttons('rp.stageAll').length, 0)
+    assert.deepEqual(host.gets.filter(q => q.scope).map(q => q.repo), [first.id])
+    if (action === 'switch') {
+      menu().onSelect(second.id)
+      await view.react.settle()
+    }
+    host.repos = [first, second]
+    if (action === 'switch') await view.reconnect()
+    else await view.click(view.button('rp.retry'))
+    const expected = action === 'switch' ? second.id : first.id
+    assert.equal(menu().selectedId, expected)
+    await view.click(view.within(view.file('README.md'), 'rp.stage'))
+    assert.deepEqual(host.posts.map(item => [item.repo, item.version]), [[expected, expected]])
+  })
+}
+
+test('单仓库读取失败后可重试并恢复暂存', async t => {
+  const host = reviewHost(), original = host.fetch
+  let failed = false
+  host.fetch = (...args) => failed ? json({ ok: false, code: 'git-failed' }, 500) : original(...args)
+  const view = await openPanel(t, { host })
+  failed = true
+  await view.click(view.byLabel('rp.refresh'))
+  assert.match(view.text(), /rp\.err\.gitFailed/)
+  assert.equal(view.buttons('rp.stage').length, 0)
+  failed = false
+  await view.click(view.button('rp.retry'))
+  await view.click(view.within(view.file('src/auth/redirect.ts'), 'rp.stage'))
+  assert.equal(host.posts.at(-1).repo, REPO)
+})
+
+test('已选仓库无法核验时，菜单保留目录名，不自动把操作转到其他仓库', async t => {
+  const host = reviewHost()
+  const second = 'fedcba9876543210'
+  const tools = { id: second, name: 'tools', root: '/work/tools' }
+  host.repos.push(repoStatus(tools))
+  const view = await openPanel(t, { host })
+  const menu = () => view.menu('dwb-rp-repo-menu').props
+  menu().onSelect(second)
+  await view.react.settle()
+  for (const [error, reason] of [['bad-path', 'rp.repo.unverified'], ['too-large', 'rp.repo.tooLarge'], ['git-failed', 'rp.repo.failed']]) {
+    host.repos[1] = { ...tools, kind: 'unavailable', error }
+    await view.click(view.byLabel('rp.refresh'))
+    assert.equal(menu().selectedId, second)
+    assert.equal(menu().items[1].disabled, true)
+    assert.equal(elementText(menu().items[1].label), 'tools' + reason)
+    assert.match(view.text(), /rp\.repo\.unavailable/)
+    assert.ok(view.text().includes(reason))
+    assert.doesNotMatch(view.text(), /rp\.notGit/)
+    const scopes = view.menu('dwb-rp-scope-menu').props.items
+    assert.ok(scopes.slice(0, 4).every(item => item.disabled && elementText(item.label).includes('rp.menu.readFailed')))
+    assert.equal(view.buttons('rp.stageAll').length, 0)
+  }
+  menu().onSelect(REPO)
+  await view.react.settle()
+  await view.click(view.within(view.file('src/auth/redirect.ts'), 'rp.stage'))
+  assert.equal(host.posts.at(-1).repo, REPO)
 })
 test('手动刷新重读基准分支，选仓库时清除上一仓库的对比范围', async (t) => {
   const host = reviewHost()
@@ -632,11 +730,11 @@ test('轮次：读 DSH 的改动摘要和差异，回退这一处走改动审阅
 })
 test('轮次：回退被拒时按宿主回的错误码和参数取字；已回退条带按行区间取字，没记行区间的记录显示存下的说法', async (t) => {
   const host = reviewHost()
-  host.turnAnswer = { ok: false, reason: 'conflict', code: 'conflict-lines', params: { file: 'save.ts', start: 40, end: 41 } }
+  host.turnAnswer = { ok: false, reason: 'conflict', code: 'conflict-changed-file', params: { file: 'save.ts' } }
   const view = await openPanel(t, { host, params: { scope: 'turn', seq: 50, turn: 5 } })
   await view.within(view.file('src/editor/save.ts'), 'rp.revertHunk').props.onClick()
   await view.react.settle()
-  assert.match(textOf(view.file('src/editor/save.ts')), /rp\.turn\.conflict-lines \{"file":"save\.ts","start":40,"end":41\}/)
+  assert.match(textOf(view.file('src/editor/save.ts')), /rp\.turn\.conflict-changed-file \{"file":"save\.ts"\}/)
 
   for (const [record, shown] of [
     [{ range: { start: 3, end: 7 }, description: '存下的说法' }, /review\.revertedStrip \{"what":"rp\.what\.lines /],
@@ -985,16 +1083,58 @@ test('从另一行发起评论并刷新后仍可分别续写两份草稿', async
   await openLineComment(view, 15)
   assert.equal(commentInput(view).props.value, '乙')
 })
-test('刷新变更重读曾经失败的单文件差异', async t => {
-  const host = reviewHost()
-  const fetch = host.fetch
-  let offline = true
-  host.fetch = (url, init) => offline && String(url).includes('changes.diff') ? json({}, 503) : fetch(url, init)
+for (const endpoint of ['summary', 'diff']) {
+  test('轮次读取失败时提示刷新，只有 404 才显示改动不可用 ' + endpoint, async t => {
+    const host = reviewHost(), original = host.fetch
+    let failure = () => json({}, 503)
+    host.fetch = async (url, init) => failure && String(url).includes('changes.' + endpoint) ? failure() : original(url, init)
+    const view = await openPanel(t, { host, params: { scope: 'turn', seq: 50, turn: 5 } })
+    const refresh = () => view.click(view.byLabel('rp.refresh'))
+    const check = () => {
+      assert.match(view.text(), endpoint === 'summary' ? /review\.summaryFailed/ : /review\.diffFailed/)
+      assert.doesNotMatch(view.text(), /review\.missing|beginWrite/)
+      assert.equal(view.buttons('rp.revertFile').length, 0)
+    }
+    check()
+    for (const reply of [
+      () => { throw new Error('offline') },
+      () => new Response('invalid'),
+      () => json(endpoint === 'summary' ? { files: [null] } : { kind: 'text', before: true, after: true, hunks: [null] }),
+      () => json(endpoint === 'summary' ? {} : { kind: 'text', hunks: [] }),
+    ]) {
+      failure = reply
+      await refresh()
+      check()
+    }
+    failure = () => json({}, 404)
+    await refresh()
+    assert.match(view.text(), /review\.missingTitle/)
+    if (endpoint === 'summary') assert.match(view.text(), /review\.missingBody/)
+    assert.doesNotMatch(view.text(), /review\.(summaryFailed|diffFailed)/)
+    failure = undefined
+    await refresh()
+    assert.match(view.text(), /beginWrite/)
+    assert.doesNotMatch(view.text(), /review\.(missing|summaryFailed|diffFailed)/)
+  })
+}
+
+test('单文件差异读取失败不影响其他文件，刷新时只补读失败的文件', async t => {
+  const host = reviewHost(), original = host.fetch, calls = [0, 0]
+  const files = ['first', 'second'].map(path => ({ path, display: path }))
+  host.fetch = (url, init) => {
+    if (String(url).includes('changes.summary')) return json({ files })
+    if (String(url).includes('changes.diff')) {
+      const index = Number(new URL(url, 'http://host').searchParams.get('index'))
+      if (++calls[index] === 1 && index === 0) return json({}, 503)
+    }
+    return original(url, init)
+  }
   const view = await openPanel(t, { host, params: { scope: 'turn', seq: 50, turn: 5 } })
-  assert.doesNotMatch(view.text(), /beginWrite/)
-  offline = false
+  assert.match(textOf(view.file('first')), /review\.diffFailed/)
+  assert.match(textOf(view.file('second')), /beginWrite/)
   await view.click(view.byLabel('rp.refresh'))
-  assert.match(view.text(), /beginWrite/)
+  assert.match(textOf(view.file('first')), /beginWrite/)
+  assert.deepEqual(calls, [2, 1])
 })
 test('分支勾选变化会通知独立的工具栏读取进度', async t => {
   const view = await openPanel(t, { params: { scope: 'branch' } })
@@ -1076,12 +1216,22 @@ test('范围菜单重开会重试临时失败的轮次摘要', async t => {
   const open = async () => { menu().anchor.props.onClick({ currentTarget: null }); await view.react.settle() }
   await open()
   assert.equal(menu().items.find(item => item.id === 'turn:50').disabled, true)
+  assert.match(elementText(menu().items.find(item => item.id === 'turn:50').label), /rp\.menu\.readFailed/)
   menu().onClose()
   await view.react.settle()
   await open()
   assert.equal(reads, 2)
   assert.equal(menu().items.find(item => item.id === 'turn:50').disabled, false)
 })
+test('轮次恢复已删除文件后提示核对权限和换行', async t => {
+  const host = reviewHost(), original = host.fetch
+  host.fetch = async (url, init) => String(url).includes('review.revert')
+    ? json({ ok: true, checkRestoredFile: true }) : original(url, init)
+  const view = await openPanel(t, { host, params: { scope: 'turn', seq: 50, turn: 5 } })
+  await view.click(view.within(view.file('src/editor/save.ts'), 'rp.revertHunk'))
+  assert.deepEqual(view.notices(), ['rp.checkRestoredFile'])
+})
+
 test('轮次撤销成功但记录清理失败，面板提示实际结果', async t => {
   const host = reviewHost(), original = host.fetch
   host.turnReverts = [{ fileIndex: 0, hunkIndex: null, display: 'src/editor/save.ts', description: '整个文件' }]

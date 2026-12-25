@@ -67,10 +67,12 @@ const SESSION_CARDS_ZH = {
   'scard.presetName.cordis': '创造模式',
   'scard.dismissedNote': '已关闭，未开新会话。',
   'scard.withdrawnNote': '已撤回，未开新会话。',
+  'scard.reportDelayed': '回报尚未送达。请打开新会话查看进度。',
   'scard.expiredNote': '已过期，未开新会话。',
   'scard.failed': '操作未完成：{reason}',
   'scard.error.invalid-options': '选项「{field}」已不可用，请重新选择。',
   'scard.error.card-decided': '此卡片已处理。',
+  'scard.error.target-changed': '当前会话的设置已更改。请核对选项后再新建会话。',
   'scard.error.busy': '这张卡片正在处理中。',
   'scard.error.card-not-found': '找不到这张卡片，请刷新后重试。',
   'scard.error.session-unavailable': '当前会话不可用。',
@@ -158,10 +160,12 @@ const SESSION_CARDS_EN = {
   'scard.presetName.cordis': 'Creator mode',
   'scard.dismissedNote': 'Closed; no session was started.',
   'scard.withdrawnNote': 'Withdrawn; no session was started.',
+  'scard.reportDelayed': 'The report hasn’t arrived yet. Open the new session to check its progress.',
   'scard.expiredNote': 'Expired; no session was started.',
   'scard.failed': 'Not done: {reason}',
   'scard.error.invalid-options': 'The option "{field}" is no longer available. Choose again.',
   'scard.error.card-decided': 'This card has already been handled.',
+  'scard.error.target-changed': 'The current session settings changed. Review the options before starting a new session.',
   'scard.error.busy': 'This card is being handled.',
   'scard.error.card-not-found': 'This card was not found. Refresh and try again.',
   'scard.error.session-unavailable': 'This session is unavailable.',
@@ -297,7 +301,7 @@ function loadCardContext(app, sessionId, fresh = false) {
 }
 
 /** 显示名查找：工作区、预设、模型、推理等级、权限。 */
-function cardNamesOf(app, context) {
+function cardNamesOf(app, context, showProvider = false) {
   const t = app.t
   const choices = context?.choices
   const modelNames = new Map()
@@ -307,7 +311,7 @@ function cardNamesOf(app, context) {
   }
   const modelLabel = item => {
     const label = item.name ?? item.model
-    return modelNames.get(label) > 1 ? `${label} · ${item.providerName ?? item.provider}` : label
+    return showProvider || modelNames.get(label) > 1 ? `${label} · ${item.providerName ?? item.provider}` : label
   }
   return {
     workspace: id => {
@@ -351,8 +355,8 @@ function cardErrorText(t, code) {
 /**
  * 卡片的动作（宿主的 /act）。
  * @param {object} app 入口准备的上下文。
- * @param {{sessionId: string, cardId: string, verb: 'start' | 'here' | 'dismiss', options?: object, text?: string, remember?: 'always-new' | 'always-here'}} body 请求体。
- * @returns {Promise<{reason?: string, notSaved?: boolean}>} reason 是没做成时给人看的原因；notSaved 是「总是……」的设置没存上。
+ * @param {{sessionId: string, cardId: string, verb: 'start' | 'here' | 'dismiss', options?: object, expectedCurrent?: object, text?: string, remember?: 'always-new' | 'always-here'}} body 请求体。
+ * @returns {Promise<{reason?: string, changed?: boolean, notSaved?: boolean}>} reason 是没做成时给人看的原因；notSaved 是「总是……」的设置没存上。
  */
 async function sessionCardAct(app, body) {
   const t = app.t
@@ -362,6 +366,7 @@ async function sessionCardAct(app, body) {
     if (result?.ok) return { notSaved: result.notSaved === true }
     const code = result?.error?.code
     if (code === 'invalid-options') return { reason: t('scard.error.invalid-options', { field: t(`scard.field.${result.error.field ?? 'workspace'}`) }) }
+    if (code === 'target-changed') return { reason: t('scard.error.target-changed'), changed: true }
     if (code === 'ask-not-inheritable') {
       const reason = ASK_REASONS.includes(result.error.reason) ? result.error.reason : 'options'
       return { reason: t('ask.error.notInheritable', { reason: t(`ask.reason.${reason}`) }) }
@@ -440,7 +445,7 @@ function SessionCardOptions({ app, context, options, onChange, onFullAccess, ack
 }
 
 /** 一张卡（卡片 A 和卡片 B 都是它，差别见文件开头）。 */
-function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSessions }) {
+function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSessions, useProjection }) {
   const t = app.t
   const ask = card.kind === 'ask'
   const pending = card.state === 'pending'
@@ -464,6 +469,9 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
   const [acknowledged, setAcknowledged] = useState(false)
   const live = useRef(true)
   useEffect(() => () => { live.current = false }, [])
+  const selection = useProjection?.('modelSelection')?.next
+  const inherits = ask && Object.keys(edits).length === 0
+  const parentModel = pending && ask ? selection : undefined
   const childStatus = useSessionStatus(map => (card.childId === undefined ? undefined : map.get(card.childId)))
   const child = useSessions?.(list => card.childId === undefined ? undefined : list.byId?.[card.childId])
   useEffect(() => {
@@ -474,14 +482,21 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
   useEffect(() => {
     if (!needsContext) return undefined
     let reading = true
-    loadCardContext(app, sessionId).then((value) => { if (reading) { setContext(value); setLoadError(undefined) } }, (error) => { if (reading) setLoadError(cardErrorText(app.t, error?.code)) })
+    if (pending && ask) {
+      // 父会话换模型后，不能用上一次的选项或确认继续新建。
+      setContext(undefined)
+      setConfirming(undefined)
+    }
+    loadCardContext(app, sessionId, (pending && ask) || readAttempt > 0).then(value => {
+      if (reading) { setContext(value); setLoadError(undefined) }
+    }, error => {
+      if (reading) setLoadError(cardErrorText(app.t, error?.code))
+    })
     return () => { reading = false }
-  }, [sessionId, needsContext, readAttempt])
+  }, [sessionId, needsContext, readAttempt, parentModel?.provider, parentModel?.model, parentModel?.reasoningEffort])
   const defaults = context === undefined ? undefined
     : cardDefaults({ proposed: card.options, current: context.current, lastModel: ask ? undefined : context.lastModel ?? undefined, choices: context.choices })
   const options = defaults === undefined ? undefined : { ...defaults, ...edits }
-  // 卡片 A 没改过选项就不带选项，宿主原样沿用当前会话的设置；选项读不出来也不影响它。
-  const inherits = ask && Object.keys(edits).length === 0
   const act = async (verb, remember) => {
     setLast({ verb, remember })
     setBusy(verb)
@@ -489,7 +504,8 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
     setNote(undefined)
     const result = await sessionCardAct(app, {
       sessionId, cardId: card.id, verb,
-      ...(verb === 'start' && !inherits ? { options } : {}),
+      // 沿用设置时只传核对依据，不能把旧摘要当作用户改选的选项。
+      ...(verb === 'start' ? (inherits ? { expectedCurrent: context.current } : { options }) : {}),
       ...(verb === 'here' ? { text: t('scard.hereMessage', { title: card.title }) } : {}),
       ...(remember === undefined ? {} : { remember }),
     })
@@ -500,6 +516,10 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
     }
     if (!live.current) return
     setBusy(undefined)
+    if (result.changed) {
+      setContext(undefined)
+      setReadAttempt(n => n + 1)
+    }
     if (result.reason !== undefined) setFailure(result.reason)
     else if (result.notSaved) setNote(t('ask.notSaved'))
   }
@@ -508,25 +528,33 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
    * 权限可能在官方的权限菜单里改过，所以按重读到的权限判断；读不到就不开始，写明原因。
    */
   const requestStart = async (remember) => {
-    if (!idle) return
-    if (inherits) { void act('start', remember); return }
-    if (options === undefined) return
+    if (!idle || options === undefined) return
     setLast({ verb: 'start', remember })
     setBusy('start')
     setFailure(undefined)
     let permission
     try {
       const fresh = await loadCardContext(app, sessionId, true)
+      if (!live.current) return
       setContext(fresh)
       setLoadError(undefined)
-      // 保留卡片展示过的选择，目录变动不能替用户改选。
-      setEdits(options)
+      if (inherits) {
+        if (!sameSessionSettings(context.current, fresh.current)) {
+          setFailure(t('scard.error.target-changed'))
+          return
+        }
+      } else {
+        // 保留卡片展示过的选择，目录变动不能替用户改选。
+        setEdits(options)
+      }
       validateStartOptions(options, fresh.choices)
       permission = fresh.current?.permission
     } catch (error) {
       if (error?.code === 'invalid-options') {
         setOptionsOpen(true)
-        setFailure(t('scard.error.invalid-options', { field: t(`scard.field.${error.field}`) }))
+        if (error.field !== 'workspace' && error.field !== 'preset') {
+          setFailure(t('scard.error.invalid-options', { field: t(`scard.field.${error.field}`) }))
+        }
       } else setFailure(cardErrorText(t, error?.code))
       return
     } finally {
@@ -539,12 +567,12 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
     const { why, remember } = confirming
     setConfirming(undefined)
     setAcknowledged(true)
-    if (why === 'select') setEdits(current => ({ ...current, permission: FULL_ACCESS }))
+    if (why === 'select') setEdits({ ...options, permission: FULL_ACCESS })
     else void act('start', remember)
   }
   const editOptions = (patch) => {
     if (Object.hasOwn(patch, 'permission') && patch.permission !== FULL_ACCESS) setAcknowledged(false)
-    setEdits(current => ({ ...current, ...patch }))
+    setEdits({ ...options, ...patch })
   }
   /** 「不再询问」菜单（卡片 A）。 */
   const pickMenu = (id) => {
@@ -561,15 +589,16 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
   }
   useAskEsc(sessionId, ask && offered, () => { if (idle) void act('here') })
   const escShown = usePageFocus(ask && offered)
-  const names = cardNamesOf(app, context)
-  // 卡片 B 要等默认选项算出来才能开始；读不出来时只停用「新建会话」。
-  const waiting = pending && !ask && options === undefined
+  const names = cardNamesOf(app, context, ask)
+  const waiting = pending && options === undefined
+  const missing = pending && options && unavailableCardTarget(options, context.choices)
   const question = h(ChoiceQuestion, {
     app,
     sessionId,
     stepKey: `card:${card.id}`,
     stepKind: 'card',
     stepOrder: card.order,
+    stepOptions: { options, inherits },
     label: card.title,
     layout: 'buttons',
     options: [{ label: t('ask.new') }, { label: t('scard.here') }],
@@ -577,7 +606,7 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
     sending: busy === 'start' ? 0 : busy === 'here' ? 1 : undefined,
     live: pending,
     offer: card.turn === latestTurn,
-    disabled: !idle || (waiting && loadError === undefined),
+    disabled: !idle || (waiting && !ask && loadError === undefined),
     disabledOptions: waiting ? [0] : [],
     hints: [undefined, escShown && idle ? escKeys(app.ctx.shortcuts) : undefined],
     afterFirst: h('button', {
@@ -611,6 +640,7 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
         : null,
     },
     h('div', { className: 'dwb-ch-body' },
+      started && card.reportDelayed === true ? h('p', { className: 'dwb-scard-report', role: 'status' }, t('scard.reportDelayed')) : null,
       started && card.report?.last ? h('p', { className: 'dwb-scard-report' }, t('scard.lastLine', { text: card.report.last })) : null,
       question,
       noteLine))
@@ -619,7 +649,7 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
     focus: true, label: t(ask ? 'ask.question' : 'scard.head'), testId: ask ? 'dwb-ask-card' : 'dwb-session-card', 'data-state': 'pending',
     icon: 'IconNewChatOutlineRegular', title: card.title, desc: h(ChoiceDesc, { app, text: card.brief }),
     trailing: ask
-      ? h(AskMenu, { app, disabled: !idle, onPick: pickMenu })
+      ? h(AskMenu, { app, disabled: !idle, startDisabled: waiting, onPick: pickMenu })
       : h(ui.Button, { variant: 'ghost', className: 'dwb-wrapup-close', 'aria-label': t('scard.close'), disabled: !idle, onClick: () => { void act('dismiss') } },
         h(ui.IconCloseOutlineRegular, { size: 16 })),
   },
@@ -634,6 +664,8 @@ function SessionCard({ app, card, sessionId, latestTurn, useSessionStatus, useSe
       type: 'button', className: 'dwb-ch-link', disabled: !idle,
       onClick: () => { setLoadError(undefined); setReadAttempt(n => n + 1) },
     }, t('choice.retry')) : null,
+    missing && !failure ? h('p', { className: 'dwb-ch-line', 'data-tone': 'error', role: 'alert' },
+      t('scard.error.invalid-options', { field: t(`scard.field.${missing}`) })) : null,
     failure === undefined ? null : h(ChoiceFailure, { app, text: ask ? failure : t('scard.failed', { reason: failure }), onRetry: retryLast }),
     noteLine),
   confirming !== undefined ? h(FullAccessConfirm, { app, onCancel: () => setConfirming(undefined), onConfirm: confirmFullAccess }) : null)
@@ -660,7 +692,7 @@ function SessionCards(props) {
   const rest = cards.length - 1
   const shown = open ? cards : [leadCardOf(cards)]
   return h('div', { className: 'dwb-scards', 'data-stack': rest > 0 ? '' : undefined },
-    shown.map(card => h(SessionCard, { key: card.id, app, card, sessionId, latestTurn: view.lastTurn, useSessionStatus, useSessions })),
+    shown.map(card => h(SessionCard, { key: card.id, app, card, sessionId, latestTurn: view.lastTurn, useSessionStatus, useSessions, useProjection })),
     rest > 0
       ? h('button', { key: 'rest', type: 'button', className: 'dwb-scards-rest', 'aria-expanded': open, onClick: () => { setOpen(!open) } },
         h('span', null, open ? app.t('choice.collapse') : app.t('scard.rest', { n: rest })),

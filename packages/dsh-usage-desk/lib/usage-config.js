@@ -5,6 +5,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { GENERATED_CAPABILITIES } from './model-settings/capabilities-generated.js'
+import { USAGE_BASELINE_MIN_DAYS } from './usage-stats.js'
 import { DEFAULT_USAGE_PEAK, DEFAULT_USAGE_PRICES, createPeakChecker, createUsagePricer, usageCalendar } from './usage-api-cost.js'
 
 export { usageCalendar as calendar, resolveUsagePrice as priceFor } from './usage-api-cost.js'
@@ -18,7 +19,7 @@ function price(value) { return Array.isArray(value) && (value.length === 3 || va
 /** 校验配置并补默认字段。@param {unknown} value JSON 对象。@returns {object} 可序列化的配置。 */
 export function parseUsageConfig(value = {}) {
   object(value, 'object')
-  const defaults = { baselineDays: 14, zThreshold: 3, anomalyMinShare: .05, minRequestsPerDay: 5, missHitBelow: .5, missPromptAbove: 2000, recentDays: 30, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, prices: DEFAULT_USAGE_PRICES, peak: DEFAULT_USAGE_PEAK, groups: [{ id: 'whale', preset: '^whale' }], wakeGroup: 'whale' }
+  const defaults = { baselineDays: 14, baselineMinDays: USAGE_BASELINE_MIN_DAYS, zThreshold: 3, anomalyMinShare: .05, minRequestsPerDay: 5, missHitBelow: .5, missPromptAbove: 2000, recentDays: 30, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, prices: DEFAULT_USAGE_PRICES, peak: DEFAULT_USAGE_PEAK, groups: [{ id: 'whale', preset: '^whale' }], wakeGroup: 'whale' }
   // 已经不起作用的字段：老配置里还写着也不报错，值是什么都不看，也不留在配置里。usdCny 是美元折人民币的固定汇率；现在金额一律是所用价格自己币种的数。
   const retired = new Set(['usdCny'])
   for (const key of Object.keys(value)) if (!Object.hasOwn(defaults, key) && !retired.has(key)) fail(key)
@@ -27,7 +28,10 @@ export function parseUsageConfig(value = {}) {
     EXPLICIT_USAGE_PRICES.add(c)
     Object.defineProperty(c, EXPLICIT_USAGE_PRICES_MARKER, { value: true })
   }
-  for (const key of ['baselineDays', 'minRequestsPerDay', 'recentDays']) if (!Number.isSafeInteger(c[key]) || c[key] < 1) fail(key)
+  for (const key of ['baselineDays', 'baselineMinDays', 'minRequestsPerDay', 'recentDays']) if (!Number.isSafeInteger(c[key]) || c[key] < 1) fail(key)
+  // 旧配置可能只设置了不足 5 天的窗口。
+  if (!Object.hasOwn(value, 'baselineMinDays')) c.baselineMinDays = Math.min(c.baselineMinDays, c.baselineDays)
+  if (c.baselineMinDays > c.baselineDays) fail('baselineMinDays')
   if (!Number.isFinite(c.zThreshold) || c.zThreshold <= 0) fail('zThreshold')
   if (!Number.isFinite(c.missPromptAbove) || c.missPromptAbove < 0) fail('missPromptAbove')
   if (!Number.isFinite(c.missHitBelow) || c.missHitBelow < 0 || c.missHitBelow > 1) fail('missHitBelow')

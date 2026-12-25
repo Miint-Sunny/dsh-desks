@@ -155,17 +155,67 @@ test('四个台的 package.json、导出、补丁、宿主端和网页只认自�
   }
 })
 
-test('有配置页的行都在会话台，单装和装合集都找得到：两个包名各登记一次', t => {
+test('有配置页的行在单装和装合集时都能找到，两个包名各登记一次', t => {
   const products = generate(t)
-  const configured = { 'dsh-session-desk': ['ask', 'checkpoints', 'notify', 'rerun', 'session-cards', 'turn-nav'] }
+  const configured = {
+    'dsh-session-desk': ['ask', 'checkpoints', 'notify', 'rerun', 'session-cards', 'turn-nav'],
+    'dsh-guard-desk': ['approval-rules'],
+  }
   for (const name of deskNames) {
     const client = loadClient(pathToFileURL(join(products.get(name), 'lib/client.js')))
     const rows = [...readIn(products.get(name), 'lib/client.js').matchAll(/registerRowConfig\(ctx, '([\w-]+)'/g)].map(match => match[1])
     assert.deepEqual(rows.sort(), configured[name] ?? [], name)
-    const keys = []
-    client.get('registerRowConfig')({ slots: { inject: (_slot, run) => run(), register: entry => { keys.push(entry.key) } } }, 'ask', () => null)
-    assert.deepEqual(keys, [`${name}#dsh-workbench-ask`, `${collection}#dsh-workbench-ask`])
+    for (const row of rows) {
+      const keys = []
+      client.get('registerRowConfig')({ slots: { inject: (_slot, run) => run(), register: entry => { keys.push(entry.key) } } }, row, () => null)
+      assert.deepEqual(keys, [`${name}#dsh-workbench-${row}`, `${collection}#dsh-workbench-${row}`])
+    }
   }
+})
+
+test('单装权限台和安装合集都能从审批规则行修改同一份预设名单', async t => {
+  const products = generate(t)
+  const dir = products.get('dsh-guard-desk')
+  let settings = { excludedPresets: ['whale', 'whale-*'] }
+  const client = loadClient(pathToFileURL(join(dir, 'lib/client.js')), {
+    async fetch(url, init) {
+      assert.equal(url, '/api/dsh-workbench.approval-rules.presets')
+      if (init.method === 'POST') settings = JSON.parse(init.body)
+      return Response.json(settings)
+    },
+  })
+  const { react } = client
+  const rows = new Map()
+  const ctx = {
+    // 单装时部分服务可能不可用。宿主只在依赖齐全时调用挂载函数。
+    inject(names, mount) {
+      if (names.every(name => Object.hasOwn(ctx, name))) mount(ctx)
+      return { dispose() {} }
+    },
+    slots: {
+      inject: (name, run) => name === 'plugins.row.config' ? run() : () => {},
+      register({ key }, render) { rows.set(key, render); return () => rows.delete(key) },
+    },
+    sidebarRightTabs: { register: () => () => {} },
+  }
+  const dispose = client.get('applyApprovalRules')({ ctx, t: key => key })
+  for (const [name, text, next] of [['dsh-guard-desk', 'whale\nwhale-*', ''], [collection, '', 'demo\nteam-*']]) {
+    const entry = rows.get(name + '#dsh-workbench-approval-rules')
+    assert.equal(typeof entry, 'function', name)
+    react.mount(react.React.createElement(entry, { view: 'page' }))
+    await react.settle()
+    const field = react.one(n => n.type === 'textarea')
+    assert.equal(field.props.value, text)
+    assert.equal(react.one(n => n.type === 'label').props.htmlFor, field.props.id)
+    react.fire(field, 'onChange', { target: { value: next } })
+    await react.settle()
+    react.one(n => n.type === 'ui.SettingsForm').props.onSave()
+    await react.settle()
+    assert.deepEqual(settings, { excludedPresets: next ? next.split('\n') : [] })
+    react.unmount()
+  }
+  dispose()
+  assert.equal(rows.size, 0)
 })
 
 test('每个台用到的界面文字都在自己的词典里：漏了只有单装时才看得出来，界面上会显示词典的键', t => {

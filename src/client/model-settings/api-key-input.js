@@ -12,7 +12,7 @@
  * @param {object} props
  * @param {object} props.app 插件的共享对象。
  * @param {string} props.id 输入框 id。
- * @param {{ state: 'saved' | 'env' | 'unset', masked?: string, canClear: boolean, envHint?: string, ref?: string }} props.view keyViewOf 的结果。
+ * @param {{ state: 'saved' | 'env' | 'unset' | 'unknown', masked?: string, canClear: boolean, envHint?: string, ref?: string }} props.view keyViewOf 的结果。
  * @param {undefined | string | { remove: true, committed?: true }} props.draft 草稿。
  * @param {(next: undefined | string | { remove: true }) => void} props.onDraft 改草稿。
  * @param {boolean} props.disabled 禁用。
@@ -32,9 +32,9 @@ function ApiKeyInput({ app, id, view, draft, onDraft, disabled, hint, hintTone =
   const committed = removing && draft.committed === true
   const saved = view.state === 'saved' && draft === undefined
   const canReveal = !saved && !removing && typed.length > 0 && !disabled
-  const badge = view.state === 'saved' ? app.t('keyConfigured') : view.state === 'env' ? app.t('keyFromEnv') : app.t('keyUnset')
+  const badge = view.state === 'unknown' ? app.t('statusUnknown') : view.state === 'saved' ? app.t('keyConfigured') : view.state === 'env' ? app.t('keyFromEnv') : app.t('keyUnset')
   const placeholder = removing ? app.t('keyRemovedPlaceholder')
-    : saved ? view.masked ?? ''
+    : saved || view.state === 'unknown' ? view.masked ?? ''
       : view.state === 'env' ? app.t('keyPlaceholderEnv', { name: view.ref }) : app.t('keyPlaceholder')
   const clear = () => {
     setRevealed(false)

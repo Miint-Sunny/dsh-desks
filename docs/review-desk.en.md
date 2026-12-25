@@ -11,6 +11,9 @@ The **Review** tab in the right sidebar shows unstaged, staged, uncommitted, bra
 ![The Review tab in the right sidebar with a file diff and a line comment](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-review-desk/screenshots/review-1.en.webp)
 
 - Stage and unstage a scope, a file or a single change, also while the session runs.
+- For files with Git content filters, stage, unstage or roll back the whole file. The working tree preview skips filters, so its text can differ from what Git stages. Check the converted content under **Staged** before committing.
+- The parent repository’s review omits uncommitted changes inside nested repositories. Submodules set to `ignore=all` are excluded from diffs and bulk actions. Open the nested repository to review its changes.
+- If the panel can’t read the current repository, it keeps your selection and shows the reason. Check the repository and select **Retry**, or switch to another available repository from the menu.
 - If you lose the connection, the commit dialog keeps your draft. On reconnect, the panel checks the repository, branch and staging area again. It never resubmits a commit automatically.
 - Commits run the repository’s commit hooks. If a commit fails, the dialog shows up to 20 lines of Git output when available. Some staging operations and whole-file rollbacks run configured content filters. These programs can access the network.
 - The panel pushes the current branch to the target shown in the commit box. It never force-pushes and skips the `pre-push` hook. If your repository uses Git LFS or relies on pre-push checks, run `git push` from the command line. You can create a branch first if HEAD is detached.
@@ -23,11 +26,43 @@ The **Review** tab in the right sidebar shows unstaged, staged, uncommitted, bra
 
 **Git scopes.** In the uncommitted scope, a deletion or rename is read-only if a local file at the original path is missing from the diff. If the repository or the changes differ when you confirm **Roll back all**, review and confirm again. Rolling back an untracked file moves it to the Trash on macOS or to `Trash/files` in the user data directory on other systems. On Windows it skips the Recycle Bin. You can undo only in the current window, before reloading the page. Undo multiple rollbacks of a file in reverse order. If the file has changed, the undo button stays available. You can retry once the file matches its state after the rollback.
 
-**Per-turn rollback.** Rolling back a whole file created in that turn removes it from the workspace and keeps the original in `$DSH_HOME/dsh-workbench/review/.review-originals/`. It skips the Trash. Rollback records last 30 days by default. Later edits can prevent undo. If the panel loses the turn summary after a DSH restart, the undo button disappears. Undo before restarting.
+Before rollback and undo, the plugin checks the working directory and the file’s parent directory. If either has been replaced or points to another project, return to the original project and review the diff again.
+
+If Git would change line endings or `$Id$` on other lines, the plugin stops before writing the file. Review the other changes before deciding whether to roll back the whole file.
+
+**Per-turn rollback.** If the panel cannot load a turn’s changes or a file’s diff, select **Refresh changes**. In narrow panels, open **More view options** to find it.
+
+You can roll back individual changes in any order and undo them in any order, even when the same block appears more than once. The plugin uses the original line numbers to account for earlier rollbacks and checks the entire file byte for byte.
+
+If you or a later turn edited the file, even just its line endings, use the turn diff to edit it manually. You can retry after removing the later edits. Manual editing is also required for older turns without a record, expired records and files the plugin could not read at the end of the turn.
+
+Rollback and undo preserve the workspace file’s line endings when it consistently uses LF or CRLF. If the file or diff contains mixed line endings or a lone carriage return, or if Git performs other content conversions, check the file in your editor and make the changes manually. The same applies if this turn changed a `.gitattributes` file that covers the path and the plugin cannot read the Git snapshot from the start of the turn.
+
+If a turn deleted a directory, you can restore its files one at a time. The plugin recreates missing directories. It stops if an existing parent was replaced or a recreated directory is a symbolic link or a separate Git repository.
+
+**Restoring files deleted in a turn.** Uncommitted changes and untracked files can stay in your workspace. The plugin first checks the Git snapshot from the start of the turn. If the repository cannot read that snapshot, the following rules apply.
+
+- If a regular file at the same path in the index or current commit (`HEAD`) matches the original text in the diff, the plugin uses that version’s bytes and executable bit.
+- Without a match, the plugin can restore empty files and text with at least two lines from the diff. Restored text ends with a newline. A single line could be a symbolic link target, so restore single-line files from version control or a backup.
+- If the index or current commit lists a symbolic link at that path, check its target and restore the link manually. If the diff contains a replacement character (�) and the original bytes cannot be verified, restore the file from a backup.
+
+The plugin applies line endings specified by Git attributes. Git does not record full permissions. The plugin grants read and write access only to the owner and adds owner execute permission when it can verify the executable bit. Check permissions and line endings before use.
+
+Git may list a previously ignored file as new. If this turn removed Git ignore rules, if the changed rules contain exceptions that start with `!`, or if the plugin cannot verify that the turn created the file, both individual and whole-file rollbacks leave the file intact. Review the diff and make any changes manually.
+
+Rolling back a whole file created in that turn removes it from the workspace and keeps the original in `$DSH_HOME/dsh-workbench/review/.review-originals/`. It skips the Trash. The plugin keeps end-of-turn checks and rollback records for 30 days by default. If the panel loses the turn summary after a DSH restart, the undo button disappears. Undo before restarting.
 
 **Originals on another volume.** If the workspace and plugin data are on different volumes, per-turn rollback keeps the original and a record of its absolute path in a `.dwb-recovery-*` folder beside the file. The panel shows the location. Exclude these folders before staging everything to avoid committing file contents and local paths. The plugin does not clean them up automatically. Close editors that still have the original open and remove the folders manually once you no longer need the originals.
 
 **What cannot be restored.** Files over the backup size limit cannot be rolled back; file metadata such as extended attributes is not backed up. Rollback does not replace version control or backups.
+
+### Known rollback limitations
+
+- If a per-turn or Git rollback recreated a directory and you later replaced it, check for a file with the same name and identical contents. Undoing the rollback may remove that file. Before you undo, make sure you are still working in the directory that the plugin restored.
+- If a regular file replaced a symbolic link and the original snapshot is unavailable, per-turn rollback may write the link target as plain text. Check the original file type and recreate the link manually if needed.
+- If an editor saves the same file during rollback or undo, the new edits may be lost even after undo. Save and close the file first, then reopen it when the operation finishes.
+- If the app exits during per-turn rollback or undo, the file may be missing from its original path and the panel may show an outdated status. Show hidden files in the same directory, then back up and check `.dwb-held-<UUID>` before restoring its original name.
+- After an interrupted Git rollback or undo, back up and check the hidden `.dwb-gr-<UUID>` files in the same directory to identify the original before restoring it. If Git reports a locked index, remove `index.lock` from the Git directory only after confirming that no Git operation is running and the interrupted operation left the lock behind.
 
 ### Other limits
 

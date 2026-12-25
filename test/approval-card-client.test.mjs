@@ -39,12 +39,13 @@ const chatNode = root => ({ kind: 'tool-call', data: { root } })
 async function mountCard(route, globals = {}, requestFields = {}) {
   const calls = []
   const chatNodes = globals.chatNodes ?? [chatNode(started(IDS.callId, 'bash', { command: 'git push origin main' }))]
-  const chatRequestFields = new Set(['chatNodes', 'renderSlot'])
+  const chatRequestFields = new Set(['chatNodes', 'renderSlot', 'shortWait'])
   const clientGlobals = Object.fromEntries(Object.entries(globals).filter(([key]) => !chatRequestFields.has(key)))
   const client = loadClient(CLIENT, {
     ...clientGlobals,
-    // 等待上限缩到 20 毫秒；页面的 fetch 不一定响应中止，超时要靠计时器。
-    setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 20)),
+    // 页面的 fetch 不一定响应中止，超时要靠计时器。核对超时的用例用 shortWait 把上限缩到 20 毫秒，
+    // 其余保留原来的上限，否则电脑繁忙时会先超时。
+    setTimeout: (fn, ms) => globals.shortWait ? setTimeout(fn, Math.min(ms, 20)) : setTimeout(fn, ms).unref(),
     fetch: async (url, init = {}) => {
       const path = String(url).replace(/^\/api\/dsh-workbench\.approval-rules\./, '').replace(/\?.*$/, '')
       calls.push({ path, body: init.body === undefined ? undefined : JSON.parse(init.body) })
@@ -136,6 +137,57 @@ test('读卡成功后可接管，并渲染官方审批详情槽', async () => {
   assert.equal(card.react.all(node => node.props?.className === 'dwb-ap-official-detail').length, 1)
   assert.equal(card.react.all(node => node.props?.className === 'dwb-ap-command-fallback').length, 1)
   assert.equal(card.official.some(item => item.name === 'conversation.approval.detail'), false, '普通 slot 不经 factory 渲染')
+})
+
+test('同一命令区分工作目录，官方详情显示时仍能核对原始目录和实际目录', async () => {
+  for (const dir of ['ui', 'api']) {
+    const data = cardData({ workdir: dir })
+    data.sessionAllow.scope.cwd = '/work/' + dir
+    const card = await mountCard(() => json(data))
+    const box = card.react.one(n => n.props.className === 'dwb-ap-cmd')
+    assert.match(textOf(box), /git push origin main/)
+    const paths = card.react.all(n => n.type === 'code' && inside(n, 'dwb-ap-cmd'))
+    assert.deepEqual(paths.map(textOf), [dir, '/work/' + dir])
+    assert.ok(paths.every(n => !inside(n, 'dwb-ap-command-fallback')))
+  }
+  const card = await mountCard(() => json(cardData()))
+  assert.match(textOf(card.react.one(n => n.props.className === 'dwb-ap-cmd')), /工作目录.*\/w/)
+})
+
+test('无法授予会话许可时，审批卡仍显示相对工作目录和实际目录', async () => {
+  for (const [toolName, reason] of [['bash', 'elevated-command'], ['pwsh', 'unsupported-call'], ['bash', 'review-denied']]) {
+    const data = cardData({
+      toolName, command: 'npm test', workdir: 'src', resolvedWorkdir: '/work/src',
+      sessionAllow: { eligible: false, reason, scope: null },
+    })
+    const card = await mountCard(() => json(data), { chatNodes: [] }, { toolName })
+    assert.deepEqual(card.react.all(n => n.props.className === 'dwb-ap-workdir').map(textOf),
+      ['工作目录 src', '实际目录 /work/src'])
+  }
+})
+
+test('读卡期间、读取失败和逐次应答的审批卡保留本次命令明确指定的目录', async () => {
+  for (const toolName of ['bash', 'pwsh']) {
+    const workdir = 'build path/' + 'x'.repeat(120)
+    const request = started(IDS.callId, toolName, { command: 'npm test', workdir })
+    const chatNodes = [chatNode(started('root', 'run_code', { code: 'example', workdir: 'outer' }, [request]))]
+    const delayed = Promise.withResolvers()
+    const card = await mountCard(() => delayed.promise, { chatNodes, renderSlot: null }, { toolName })
+    const text = () => textOf(card.react.one(n => n.props.className === 'dwb-ap-cmd'))
+    assert.ok(text().includes(workdir))
+    assert.ok(!text().includes('outer'))
+    delayed.resolve(json({}, 409))
+    await card.react.settle()
+    assert.ok(text().includes(workdir))
+    const boundary = card.client.get('apBoundaryCard')
+    card.react.mount(boundary({ app: { t: card.t }, chatRequest: { command: 'npm test', workdir } }, card.pending, card.t))
+    await card.react.settle()
+    assert.ok(text().includes(workdir))
+    const once = await mountCard(() => json(cardData({
+      toolName, workdir, sessionAllow: { eligible: false, reason: 'review-denied', scope: null },
+    })), { chatNodes: [] }, { toolName })
+    assert.ok(textOf(once.react.one(n => n.props.className === 'dwb-ap-cmd')).includes(workdir))
+  }
 })
 
 test('审批 composer 不重复声明 approval.detail 子 slot，由宿主链提供 renderSlot', () => {
@@ -293,7 +345,7 @@ for (const [handler, targetName] of [
 }
 
 test('读卡接口一直不返回（不响应中止）：保留工作台卡逐次操作', async () => {
-  const card = await mountCard(() => new Promise(() => {}))
+  const card = await mountCard(() => new Promise(() => {}), { shortWait: true })
   assert.equal(card.react.all(node => node.props?.className === 'dwb-ap-card').length, 1)
   await new Promise(resolve => setTimeout(resolve, 60))
   await card.react.settle()
@@ -304,7 +356,7 @@ test('读卡接口一直不返回（不响应中止）：保留工作台卡逐�
 })
 
 test('登记意图一直不返回：到上限后写明未应答，按钮恢复', async () => {
-  const card = await mountCard(path => path === 'card' ? json(cardData()) : new Promise(() => {}))
+  const card = await mountCard(path => path === 'card' ? json(cardData()) : new Promise(() => {}), { shortWait: true })
   card.react.fire(card.button(card.t('apcard.allowSession')), 'onClick')
   await new Promise(resolve => setTimeout(resolve, 60))
   await card.react.settle()
@@ -549,7 +601,7 @@ for (const [label, choice, outcome] of [['允许一次', 'official.allowOnce', '
   test(`登记超时、卡片卸载再挂载后选“${label}”：先用更大的序号登记 allowSession: false 成功，才应答`, async () => {
     let intents = 0
     const card = await mountCard(path => path === 'card' ? json(cardData())
-      : ++intents === 1 ? new Promise(() => {}) : json({ registered: true }))
+      : ++intents === 1 ? new Promise(() => {}) : json({ registered: true }), { shortWait: true })
     card.react.fire(card.button(card.t('apcard.allowSession')), 'onClick')
     await wait(60)
     await card.react.settle()
@@ -575,7 +627,7 @@ test('迟到的旧回包不触发应答', async () => {
   const first = Promise.withResolvers()
   let intents = 0
   const card = await mountCard(path => path === 'card' ? json(cardData())
-    : ++intents === 1 ? first.promise : json({ error: { code: 'request-changed' } }, 409))
+    : ++intents === 1 ? first.promise : json({ error: { code: 'request-changed' } }, 409), { shortWait: true })
   card.react.fire(card.button(card.t('apcard.allowSession')), 'onClick')
   await card.react.settle()
   await card.remount()

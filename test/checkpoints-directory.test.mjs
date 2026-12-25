@@ -159,6 +159,76 @@ test('文件增量只追溯同目录，切换后再开始一轮也不串路径',
   assert.equal(await read(a), 'a0')
 })
 
+for (const visit of [false, true]) {
+  test('按实际工作目录判断中间一轮是否缺失（' + (visit ? '切回时未能保存' : '整轮在其他目录') + '）', async t => {
+    const { a, b, read, change, start, end, edit, service, store } = await directoryScene(t)
+    await start()
+    await edit(a, 'first', 'added')
+    end()
+    change(b)
+    await start(2)
+    await edit(b, 'b1')
+    if (visit) {
+      const append = fs.appendFile
+      const hook = t.mock.method(fs, 'appendFile', (path, line, ...args) => {
+        if (JSON.parse(line).cwd === a) throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+        return append(path, line, ...args)
+      })
+      syncBuiltinESMExports()
+      try { change(a); await edit(a, 'a1') }
+      finally { hook.mock.restore(); syncBuiltinESMExports() }
+    }
+    end(2)
+    change(a)
+    await start(3)
+    await edit(a, 'a2')
+    end(3)
+    const p = await (await service.preview('s', 1)).json()
+    assert.deepEqual((await store.readEntries('s')).map(item => item.cwd), [a, b, a])
+    const result = await (await service.restore('s', 1, p.version, p.cwd, p.manifest)).json()
+    assert.deepEqual(result.skipped, visit ? [{ path: 'note', reason: 'missing-turn' }] : [])
+    assert.equal(await read(a), visit ? 'a2' : 'a0')
+    assert.equal(await read(b), 'b1')
+    await assert.rejects(read(a, 'added'), { code: 'ENOENT' })
+  })
+}
+
+for (const where of ['父目录', '子目录', '同名前缀的相邻目录']) {
+  test('恢复文件副本时核对中间一轮的目录范围（' + where + '）', async t => {
+    const { a, put, read, change, start, end, edit, service } = await directoryScene(t)
+    const child = join(a, 'child')
+    await fs.mkdir(child)
+    await put(child, 'A')
+    const first = where === '父目录' ? child : a
+    const middle = where === '父目录' ? a : where === '子目录' ? child : a + '-other'
+    const overlaps = middle === a || middle === child
+    if (!overlaps) await fs.mkdir(middle)
+    change(first)
+    await start()
+    await edit(first, 'first', 'added')
+    end()
+    change(middle)
+    await start(2)
+    await edit(overlaps ? child : middle, 'B')
+    end(2)
+    change(first)
+    await start(3)
+    await edit(child, 'C')
+    end(3)
+
+    const p = await (await service.preview('s', 1)).json()
+    const issues = overlaps ? [{ path: first === a ? 'child/note' : 'note', reason: 'missing-turn' }] : []
+    assert.deepEqual(p.files.filter(row => row.action === 'skip').map(({ path, reason }) => ({ path, reason })), issues)
+    const result = await (await service.restore('s', 1, p.version, p.cwd, p.manifest)).json()
+    assert.deepEqual(result.skipped, issues)
+    assert.equal(await read(child), overlaps ? 'C' : 'A')
+    await assert.rejects(read(first, 'added'), { code: 'ENOENT' })
+    assert.equal((await service.undo('s', result.undoId)).status, 200)
+    assert.equal(await read(child), 'C')
+    assert.equal(await read(first, 'added'), 'first')
+  })
+}
+
 test('目录移走、被同名目录或符号链接替换后拒绝恢复和撤销，不重建目录', async t => {
   const { a, b, read, put, start, end, edit, service } = await directoryScene(t)
   await start()

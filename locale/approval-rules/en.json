@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Approval rules",
-    "description": "Commands that match a rule are automatically allowed. Official automatic review still runs, and the sandbox setting is unchanged. Requires macOS or Linux."
+    "description": "By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. Those requests cannot be saved as permanent rules. Session permissions apply to one session. If another plugin requests manual approval for a simple bash command, you can save a verified permission as a permanent rule across sessions in the same project and directory. Requires macOS or Linux."
   }
 }

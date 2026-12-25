@@ -5,13 +5,16 @@ import{workbenchDataDir}from'./data-dir.js'
 import{parseMcpConfig,mcpServer,mcpFail}from'./mcp-state.js'
 import{createMcpVisibilityStore}from'./mcp-store.js'
 import{createMcpManager}from'./mcp-manager.js'
+import { guardPresetSettings } from './guard-presets.js'
 export const name='@miint-sunny/dsh-workbench/mcp'
 export function apply(ctx,input){
  const config=parseMcpConfig(input)
   ctx.inject(['tools','agents','agentPresets','workingDirectory','pluginInventory','loader','connection','systemPrompt','sessions','sessionPersistence'],async scope=>{
-  const store=createMcpVisibilityStore(join(workbenchDataDir(),'mcp-visibility.json'),config)
+  const dir = workbenchDataDir()
+  const store=createMcpVisibilityStore(join(dir,'mcp-visibility.json'),config)
+  const presets = guardPresetSettings(scope, dir, () => manager.refreshExclusions())
   const readServers=()=>[...scope.loader.entries()].filter(entry=>entry.options.name==='@deepseek-ai/dsh-mcp-client').map(entry=>({entry,server:mcpServer({entryId:String(entry.id),moduleName:entry.options.name,enabled:!entry.disabled},entry.options.config)}))
-  const manager=createMcpManager({ctx:scope,config,store,readServers})
+  const manager=createMcpManager({ctx:scope,config,store,readServers,presets})
   scope.effect(()=>()=>manager.dispose(),'MCP visibility cleanup')
   scope.on('agent/created',({agent})=>manager.attach(agent))
   scope.on('agent/disposed',({agent})=>manager.counters.endSession(agent.id))

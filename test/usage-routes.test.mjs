@@ -54,13 +54,14 @@ test('范围切换和余额对账过滤提供方及起点，改价格不改摘�
   assert.equal(overview.buildCost([a],config,{providers:['opencode-go'],since:0}).n,3)
   assert.deepEqual(overview.buildCost([a],config,{providers:['opencode-go'],since:now+1}),{money:{},n:0})
 })
-test('MAD 为零时增长的计数标异常，未达请求下限的比例不造基线',()=>{
+test('MAD 为零时 Token 增加也不标异常，未达请求下限的比例不造基线',()=>{
   assert.equal(typeof overview.buildOverview,'function')
   const d={...digestSession(fixture()),deleted:false}
-  const prior={...d.rows[0],t:now-86400e3,input:0,rd:0,out:0,wr:0,prompt:0}
-  d.rows.unshift(prior)
+  const prior={...d.rows.find(r=>r.kind==='main'),input:0,rd:0,out:0,wr:0,prompt:0}
+  for(let day=1;day<=5;day++)d.rows.push({...prior,t:now-day*86400e3})
   const out=overview.buildOverview([d],config,{now})
-  assert.equal(out.vitals.find(v=>v.key==='token').anomaly,true)
+  const token=out.vitals.find(v=>v.key==='token')
+  assert.deepEqual([token.n,token.m,token.s,token.z,token.anomaly],[5,0,0,null,false])
   assert.equal(out.vitals.find(v=>v.key==='hit').n,0)
 })
 test('路由参数错误为 400 代码；不读数据；正确路由响应字段可用',async()=>{

@@ -14,7 +14,7 @@ In the DSH desktop app, open **Plugins → Add plugin**, enter `dsh-guard-desk`,
 
 Each feature has its own row on the Plugins page and can be turned on or off separately.
 
-- **Approval rules**: saves confirmed rules for simple bash commands and allows matches; the approval card gains “allow in this session”, a note and approval explanations.
+- **Approval rules**. By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. **Allow in this session** applies only to this session. If an additional manual check asks about a simple bash command, you can save a verified permission as a permanent rule for the same project and directory across sessions. Old rules for destructive commands now require approval each time.
 
   ![The Approval rules page listing saved rules](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-3.en.webp)
 - **DSH data and workspace protection**: asks before DSH data is changed or a workspace folder is moved or deleted; blocks under Full access and in subagents.
@@ -26,6 +26,8 @@ Each feature has its own row on the Plugins page and can be turned on or off sep
 - **Project memory**: the model reads and consolidates verified facts about the project.
 - **Code mode and Full mode**: adds two presets. Shared MCP and code navigation (LSP) are configured in the profile's `cordis.patch.yml`; the LSP packages can only be installed from the command line, see [configuration](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/configuration.en.md#lsp).
 - **On-demand tool loading**: Code mode starts with common tools and the model searches for the rest.
+
+Select **Configure** on the **Approval rules** row to edit the list of presets excluded from Approval rules, MCP tool management and Project memory. The defaults are `whale` and `whale-*`. Clearing this list keeps each feature’s own exclusions.
 
 ## Network and files
 

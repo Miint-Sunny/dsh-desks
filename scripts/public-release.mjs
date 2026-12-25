@@ -52,6 +52,26 @@ function trackedFiles(root) {
   return result.stdout.split('\0').filter(Boolean)
 }
 
+/** Paths of staged, unstaged and untracked non-ignored changes in the worktree. */
+function uncommittedFiles(root) {
+  const result = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])
+  if (result.status !== 0) throw new Error(`Public export requires a git checkout: ${result.error?.message ?? result.stderr.trim()}`)
+  const fields = result.stdout.split('\0'), files = []
+  for (let index = 0; index < fields.length; index++) {
+    const entry = fields[index]
+    if (!entry) continue
+    files.push(entry.slice(3))
+    if (/[RC]/.test(entry.slice(0, 2))) index++
+  }
+  return files
+}
+
+function headCommit(root) {
+  const result = git(root, ['rev-parse', 'HEAD'])
+  if (result.status !== 0) throw new Error(`Public export requires a git checkout with a commit: ${result.stderr.trim()}`)
+  return result.stdout.trim()
+}
+
 /** Select tracked files under declared entries and reject symlinks, including symlinked parent directories. */
 export function publicFiles(root, manifest = readPublicManifest(root)) {
   const tracked = trackedFiles(root), files = new Set()
@@ -161,9 +181,17 @@ export function verifyPackages(root = scriptRoot) {
   }
 }
 
-/** Copy a privacy-checked selection into a new directory; existing exports are preserved. */
-export function exportPublic({ root = scriptRoot, destination } = {}) {
+/**
+ * Copy a clean, privacy-checked selection into a new directory; existing exports are preserved.
+ * allowUncommitted skips only the worktree cleanliness check for debug exports; commit still records HEAD.
+ */
+export function exportPublic({ root = scriptRoot, destination, allowUncommitted = false } = {}) {
   root = resolve(root)
+  if (!allowUncommitted) {
+    const dirty = uncommittedFiles(root)
+    if (dirty.length) throw new Error(`Source working tree has uncommitted changes; commit them first (or pass allowUncommitted / --allow-uncommitted for a debug export):\n${dirty.join('\n')}`)
+  }
+  const commit = headCommit(root)
   const manifest = readPublicManifest(root)
   destination = resolve(destination ?? join(homedir(), 'code/dsh-plugins/.public', manifest.directory))
   if (destination === root || relative(root, destination).split(/[\\/]/)[0] !== '..') throw new Error('Export must be outside the source directory')
@@ -192,14 +220,20 @@ export function exportPublic({ root = scriptRoot, destination } = {}) {
     rmSync(staged, { recursive: true, force: true })
     throw error
   }
-  return { destination, files: files.length, generated: generated.length, findings: 0, notices }
+  return { destination, commit, files: files.length, generated: generated.length, findings: 0, notices }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const USAGE = 'Usage: public-release.mjs export [destination] [--allow-uncommitted] | check [source] | privacy [source] | verify-packages [source] | sync'
+
+if (import.meta.main) {
   try {
-    const [command = 'export', target] = process.argv.slice(2)
+    const [command = 'export', ...rest] = process.argv.slice(2)
+    const target = rest[0]
     if (command === 'export') {
-      const { notices, ...result } = exportPublic({ destination: target })
+      const allowUncommitted = rest.includes('--allow-uncommitted')
+      const positional = rest.filter(arg => arg !== '--allow-uncommitted')
+      if (positional.some(arg => arg.startsWith('--')) || positional.length > 1 || rest.length !== positional.length + (allowUncommitted ? 1 : 0)) throw new Error(USAGE)
+      const { notices, ...result } = exportPublic({ destination: positional[0], allowUncommitted })
       for (const notice of notices) console.error(notice)
       console.log(JSON.stringify(result))
     } else if (command === 'verify-packages') {
@@ -215,7 +249,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       for (const item of findings) console.error(`${item.file}:${item.line}: ${item.rule}`)
       console.log(JSON.stringify({ files: files.length, findings: findings.length }))
       if (findings.length) process.exitCode = 1
-    } else throw new Error('Usage: public-release.mjs export [destination] | check [source] | privacy [source] | verify-packages [source] | sync')
+    } else throw new Error(USAGE)
   } catch (error) {
     console.error(error.message)
     process.exitCode = 1

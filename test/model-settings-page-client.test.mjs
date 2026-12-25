@@ -45,7 +45,7 @@ function open(t0, component, props, ops = {}) {
     ops: {
       async writeSettings(ns, written) {
         calls.push(['write', written.map(op => `${op.op} ${op.path.join('.')}`)])
-        const answer = ops.write?.()
+        const answer = ops.write?.(written)
         if (answer) return answer
         const before = props.snapshot.namespaces.get(ns)
         const view = { ...before, revision: before.revision + 1 }
@@ -403,4 +403,39 @@ test('清空自定义地址后使用同一有效地址发现并显示来源', as
   const result = await react.instancesOf(client.get('ModelsEditor'))[0].props.discover()
   assert.equal(calls.find(([op]) => op === 'discover')[1].baseURL, baseURL)
   assert.match(result.source, /relay\.example/)
+})
+
+for (const action of ['保存', '添加', '取消']) test('DeepSeek 恢复默认后按上级模型列表继续操作 ' + action, async t => {
+  const row = { entry: { provider: 'deepseek-official', settingsNs: 'llm-deepseek', settingsPath: [], active: true }, configured: true }
+  const user = { models: [{ id: 'legacy' }], baseURL: 'https://relay.example/v1' }
+  const base = { models: [{ id: 'default-a', name: 'A' }, { id: 'default-b' }] }
+  const namespace = { ns: 'llm-deepseek', revision: 3, schema: {}, value: user, user, base }
+  const snapshot = { ...snapshotOf([row], {}), namespaces: new Map([[namespace.ns, namespace]]) }
+  const writes = []
+  const { react, client } = open(t, 'ProviderDetail', { snapshot, row, namespace }, {
+    write: ops => { writes.push(...ops); return { kind: 'written', view: { ...namespace, revision: 4, user: { baseURL: user.baseURL } } } },
+  })
+  const editor = () => react.instancesOf(client.get('ModelsEditor'))[0].props
+  const click = async key => { react.fire(button(react, key), 'onClick'); await react.settle() }
+  await react.settle()
+  assert.deepEqual(editor().rows, user.models)
+  await click('resetModels')
+  assert.deepEqual(editor().rows, base.models)
+  assert.equal(editor().inherited, true)
+  assert.deepEqual([...editor().savedIds], ['legacy'])
+  if (action === '取消') {
+    await click('cancel')
+    assert.deepEqual(editor().rows, user.models)
+    assert.deepEqual(writes, [])
+    return
+  }
+  if (action === '添加') {
+    await click('addModel')
+    react.fire(react.one(n => n.props.id === 'dms-model-2-id'), 'onChange', { target: { value: 'extra' } })
+    await react.settle()
+  }
+  await click('save')
+  assert.deepEqual(writes, action === '添加'
+    ? [{ op: 'set', path: ['models'], value: [...base.models, { id: 'extra' }] }]
+    : [{ op: 'unset', path: ['models'] }])
 })

@@ -1,0 +1,33 @@
+# 发起 PR 时运行整套测试。推送分支不运行：推送前在本机完成，打标签发布时由 release.yml 再运行一次。
+name: ci
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      # 指向不存在的位置：依赖本机 App 的测试带原因跳过，自托管 runner 上也不会启动本机正式 App。DSH_APP_ASAR 不设，相关测试同样跳过。
+      DSH_APP: /nonexistent/dsh-app
+      DSH_PROTOCOL_APP: /nonexistent/dsh-app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: 安装依赖
+        run: npm ci --legacy-peer-deps --ignore-scripts
+      - name: 检查
+        run: |
+          node scripts/build-client.mjs
+          node --test --test-concurrency=4 test/*.test.mjs

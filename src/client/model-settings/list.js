@@ -345,11 +345,7 @@ function ListPage({ app, snapshot, go, saved, notice }) {
         })
         : null,
       h(ModelSwitchToggle, { app })))
-  if (snapshot.status === 'error') {
-    return h(Fragment, null, title,
-      h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('loadFailed', { message: snapshot.error ?? '' })),
-      h('div', null, h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void app.store.load() } }, app.t('retry'))))
-  }
+  if (snapshot.status === 'error') return h(Fragment, null, title, h(ModelReadFailure, { app, snapshot }))
   if (snapshot.status !== 'ready') {
     return h(Fragment, null, title,
       h('div', { className: 'dms-rows', 'aria-busy': 'true' }, h('div', { className: 'dms-skel' }), h('div', { className: 'dms-skel' }), h('div', { className: 'dms-skel' })))
@@ -399,9 +395,7 @@ function ListPage({ app, snapshot, go, saved, notice }) {
   return h(Fragment, null,
     title,
     snapshot.writable ? null : h('p', { className: 'dms-note dms-warn' }, app.t('readOnly')),
-    snapshot.providerReadError ? h('div', { className: 'dms-row' },
-      h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t('providerReadFailed')),
-      h('button', { type: 'button', className: 'dms-link', onClick: () => { void app.store.load() } }, app.t('retry'))) : null,
+    h(ModelReadFailure, { app, snapshot }),
     savedRow === undefined ? null : h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, app.t('saved', { provider: metaOf(app, savedRow).name })),
     capNotice === undefined ? null : h('p', { className: `dms-note ${capNotice.ok ? 'dms-ok' : 'dms-err'}`, role: capNotice.ok ? 'status' : 'alert', 'aria-live': 'polite' }, capNotice.text),
     notice === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, notice),

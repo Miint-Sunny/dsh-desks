@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "System notifications",
-    "description": "Sends a system notification when a session completes or waits for approval, an answer, or a plan review, while DSH is not in the foreground."
+    "description": "Notifies you when a session completes, fails or waits for approval, an answer or a plan review. By default, notifications appear while DSH is in the background. Stopping a turn yourself sends no notification."
   }
 }

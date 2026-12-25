@@ -2,7 +2,7 @@
 
 [English](https://github.com/Miint-Sunny/dsh-desks/blob/main/packages/dsh-session-desk/README.en.md)
 
-在 DSH 桌面端整理、查找会话，恢复到某条消息之前，重新生成回复，完成时发送通知。
+在 DSH 桌面端整理、查找会话，恢复到某条消息之前，重新生成回复，在会话完成或出错时接收通知。
 
 ![一轮对话结束时，对话末尾依次显示任务清单、文件改动、新会话提议和下一步选项](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-session-desk/screenshots/session-1.zh.webp)
 
@@ -31,7 +31,7 @@
 
   ![检查点的恢复预览，列出将要改动的文件](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-session-desk/screenshots/session-3.zh.webp)
 - **重新生成和编辑消息**：从某条消息之前分叉出新会话并重发，原会话不变。
-- **系统通知**：会话完成或等待处理且 DSH 不在前台时发送通知。
+- **系统通知**默认在 DSH 处于后台时提醒你会话已完成、出错或需要处理。手动停止时不发通知。
 - **运行时防止休眠**：智能体或后台任务运行时阻止系统休眠，仅支持 macOS。
 - **插件任务退出确认**：其他插件登记的任务运行时，退出或更新 DSH 前先确认。
 

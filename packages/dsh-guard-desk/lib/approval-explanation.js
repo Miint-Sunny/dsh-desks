@@ -1,7 +1,10 @@
 /** 审批卡上的文字和事实。模型提供的说明只在展示时使用。 */
+import { realpath } from 'node:fs/promises'
+import { isAbsolute, resolve } from 'node:path'
 import { readJsonConfig, writeJsonConfig } from './data-dir.js'
 import { rulesFail } from './approval-rules-state.js'
-import { approvalCommandOf, fileChanges } from './approval-call.js'
+import { approvalCommandOf, approvalWorkdirOf, fileChanges } from './approval-call.js'
+import { commandWorkdir } from './approval-session-scope.js'
 import { isWorkspaceGuardReason } from './workspace-guard-copy.js'
 
 const file = 'approval-explanation.json'
@@ -58,7 +61,19 @@ export function reviewDenied(reason) {
   return typeof reason === 'string' && reason.startsWith('Auto review denied tool ')
 }
 
-export function cardDetails({ req, call }, level) {
+/** 仅供审批卡显示。没有许可范围时也按工具执行时的规则解析目录。 */
+export async function resolveCardWorkdir(ctx, { req, call, scope, candidate }) {
+  const workdir = approvalWorkdirOf(call)
+  if (!workdir) return null
+  if (scope || candidate) return scope?.cwd ?? candidate.cwd
+  const base = ctx.workingDirectory.get(req.agent.session)
+  if (!isAbsolute(base)) return null
+  // PowerShell 先合并相对路径中的 ..，bash 交给文件系统按原顺序解析。
+  const path = call.name === 'pwsh' && !isAbsolute(workdir) ? resolve(base, workdir) : commandWorkdir(base, workdir)
+  return realpath(path).catch(() => path)
+}
+
+export function cardDetails({ req, call, resolvedWorkdir }, level, directory) {
   const { args } = call
   const command = approvalCommandOf(call)
   const files = fileChanges(call)
@@ -67,7 +82,7 @@ export function cardDetails({ req, call }, level) {
   const officialTitle = req.displayReason ?? req.reason ?? null
   return {
     title: guard || reviewDenied(req.reason) ? officialTitle : explanation?.description ?? officialTitle,
-    command, files, guard, level, explanation,
+    command, workdir: approvalWorkdirOf(call, directory), resolvedWorkdir, files, guard, level, explanation,
     sandboxPermissions: args.sandbox_permissions ?? null,
   }
 }

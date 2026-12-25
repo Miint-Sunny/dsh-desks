@@ -391,21 +391,12 @@ window.__ModuleLoader__.load({
   .dwb-notify-info{background:var(--dsw-alias-interactive-bg-hover);border-radius:var(--dsw-radius-lg);padding:10px 12px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
   `
 
-  /**
-   * 回答和提问下方的图标排（官方 ui-chat 的 MessageIconActions，排是带 data-clock 的 div）：官方按钮之间隔 8px，这里收到 2px；回答排最后的时间那一格（用量和时间）离前面的按钮 4px，格内间隔 6px。
-   * 工作台加进这一排的按钮组（rerun 的 .dwb-rr）用同一个 --dwb-icon-gap，排里每个按钮之间都一样宽。选择器带元素名，比官方的单个类名优先。
-   */
-  const ICON_ROW_CSS = `
-  div[data-clock]{--dwb-icon-gap:2px;gap:var(--dwb-icon-gap)}
-  div[data-clock='end'] > span:last-child{margin-left:4px;gap:6px}
-  `
-
   /** 把样式挂到文档上；返回移除函数。 */
   function mountStyle(ctx) {
     ctx.effect(() => {
       const style = document.createElement('style')
       style.dataset.plugin = PACKAGE_ID + '-shared'
-      style.textContent = CSS + ICON_ROW_CSS
+      style.textContent = CSS
       document.head.appendChild(style)
       return () => { style.remove() }
     }, 'dsh-workbench: styles')
@@ -4151,6 +4142,116 @@ window.__ModuleLoader__.load({
     return Math.max(0, ...Object.entries(money).map(([cur, amount]) => totals?.[cur] > 0 ? amount / totals[cur] : amount))
   }
 
+  // ---- lib/usage-stats.js ----
+  /** 用量统计的纯数值函数；缺少样本的统计量返回 null。 */
+
+  const USAGE_BASELINE_MIN_DAYS = 5
+
+  /** 按统计日回溯固定窗口。重试保留日历日，累计用量只比较当天有主请求的日期。 */
+  function usageBaselineWindow(end, { baselineDays }, requestCount, first = '') {
+    const calendar = Array.from({ length: baselineDays }, (_, i) => shiftDay(end, -i - 1))
+      .filter(day => day >= (first ?? end))
+    return { calendar, active: calendar.filter(day => requestCount(day) > 0) }
+  }
+
+  /** 同一天累计到各个本地小时末。费用只在取样时舍入，按币种保留明确的零价。 */
+  function usageDailyCurve(hours, lastHour = 23) {
+    let tokens = 0, n = 0
+    const totals = {}, correction = {}
+    return Array.from({ length: lastHour + 1 }, (_, hour) => {
+      const use = hours?.[hour]
+      if (use) {
+        tokens += use.tokens
+        n += use.n
+        for (const [cur, amount] of Object.entries(use.money ?? {})) moneyAdd(totals, cur, amount, correction)
+      }
+      const money = {}
+      for (const cur of Object.keys(totals)) money[cur] = moneySample(totals[cur])
+      return { tokens, n, money }
+    })
+  }
+
+  /** 监控、明细和图表按各自实际可比的天数判断，费用只计截至该时刻已有价格的日期。 */
+  function usageBaselineReady(samples, { baselineMinDays = USAGE_BASELINE_MIN_DAYS }) {
+    return samples.length >= baselineMinDays
+  }
+
+  const usageIsVolume = key => key === 'token' || key === 'req' || key === 'c'
+
+  /** 监控和明细共用偏离判断。样本不足时保留样本量和描述统计，不给出 z 值。 */
+  function usageDeviation(key, value, samples, config) {
+    const median = quantile(samples, .5)
+    const m = key === 'c' ? moneySample(median) : median
+    const s = mad(samples, m)
+    const enough = !usageIsVolume(key) || usageBaselineReady(samples, config)
+    const z = enough ? robustZ(value, samples, m, s) : null
+    const anomaly = z != null ? Math.abs(z) >= config.zThreshold : key === 'retry' && s === 0 && value > m
+    return { m, s, n: samples.length, z, anomaly, ...(!enough && { baselineReady: false }) }
+  }
+
+  /** 插值分位数。@param {number[]} values 样本。@param {number} p 分位点。@returns {number|null} 分位数。 */
+  function quantile(values, p) {
+    if (!values.length) return null
+    const sorted = [...values].sort((a, b) => a - b)
+    const i = (sorted.length - 1) * p
+    return sorted[Math.floor(i)] + (sorted[Math.ceil(i)] - sorted[Math.floor(i)]) * (i - Math.floor(i))
+  }
+
+  /** 正态一致性缩放的 MAD。可传入已经按费用精度归一的中位数。 */
+  function mad(values, median = quantile(values, .5)) {
+    if (!values.length) return null
+    return quantile(values.map(x => Math.abs(x - median)), .5) * 1.4826
+  }
+
+  /** 鲁棒标准分。可复用监控展示的中位数和 MAD，MAD 为零且偏离时返回 null。 */
+  function robustZ(value, baseline, m = quantile(baseline, .5), s = mad(baseline, m)) {
+    if (value == null || !baseline.length) return null
+    return s > 0 ? (value - m) / s : value === m ? 0 : null
+  }
+
+  /** 含并列和连续性修正的双尾 Mann–Whitney 正态近似。@param {number[]} a 第一组。@param {number[]} b 第二组。@returns {object|null} p 值与样本量，每组至少八个。 */
+  function mannWhitney(a, b) {
+    if (a.length < 8 || b.length < 8) return null
+    const all = [...a.map(v => [v, 0]), ...b.map(v => [v, 1])].sort((x, y) => x[0] - y[0])
+    let ranks = 0, tie = 0
+    for (let i = 0; i < all.length;) {
+      let j = i
+      while (j + 1 < all.length && all[j + 1][0] === all[i][0]) j++
+      for (let k = i; k <= j; k++) if (all[k][1] === 0) ranks += (i + j) / 2 + 1
+      tie += (j - i + 1) ** 3 - (j - i + 1)
+      i = j + 1
+    }
+    const n1 = a.length, n2 = b.length, n = n1 + n2
+    const u = ranks - n1 * (n1 + 1) / 2, mean = n1 * n2 / 2
+    const variance = n1 * n2 / 12 * (n + 1 - tie / (n * (n - 1)))
+    const delta = Math.max(0, Math.abs(u - mean) - .5)
+    if (variance <= 0 || delta === 0) return { p: 1, n1, n2 }
+    const x = delta / Math.sqrt(variance * 2), t = 1 / (1 + .5 * x)
+    const p = t * Math.exp(-x * x - 1.26551223 + t * (1.00002368 + t * (.37409196 + t * (.09678418 + t * (-.18628806 + t * (.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-.82215223 + t * .17087277)))))))))
+    return { p: Math.min(1, Math.max(0, p)), n1, n2 }
+  }
+
+  /** 非负样本的基尼系数。@param {number[]} values 样本。@returns {number} 空集或总量零为零。 */
+  function gini(values) {
+    const sorted = [...values].sort((a, b) => a - b)
+    const total = sorted.reduce((a, x) => a + x, 0)
+    return total ? sorted.reduce((a, x, i) => a + (2 * (i + 1) - sorted.length - 1) * x, 0) / (sorted.length * total) : 0
+  }
+
+  /** 日历日期加天数，不受夏令时影响。@param {string} day YYYY-MM-DD。@param {number} offset 天数。@returns {string} 日期。 */
+  function shiftDay(day, offset) {
+    return new Date(Date.parse(`${day}T00:00:00Z`) + offset * 86400e3).toISOString().slice(0, 10)
+  }
+
+  /** 活跃日期的当前和最长连续天数。@param {string[]} days 活跃日期。@param {string} today 当前日。@returns {object} 连续天数。 */
+  function streaks(days, today) {
+    const sorted = [...new Set(days)].filter(d => d <= today).sort(), set = new Set(sorted)
+    let longest = 0, run = 0, prev = null, streak = 0
+    for (const day of sorted) { run = prev && shiftDay(prev, 1) === day ? run + 1 : 1; longest = Math.max(longest, run); prev = day }
+    for (let day = set.has(today) ? today : shiftDay(today, -1); set.has(day); day = shiftDay(day, -1)) streak++
+    return { streak, longest }
+  }
+
   // ---- src/client/usage-model.js ----
   /**
    * 用量主页的纯计算：数字格式、监控排序和结论、热力图的网格和分级、额度窗口、余额块。
@@ -4286,16 +4387,17 @@ window.__ModuleLoader__.load({
    * 有汇率时页面把各币种的数折成人民币画一条，中位线是宿主给的人民币中位数。
    * @param {string} key 监控项的名字。
    * @param {number[] | Record<string, number[]>} values 接口的 `series[key]`。
-   * @param {{x?: number | Record<string, number> | null, m?: number | null, by?: Record<string, {m?: number | null}>}} vital 这一项。
+   * @param {{x?: number | Record<string, number> | null, m?: number | null, baselineReady?: boolean, by?: Record<string, {m?: number | null}>}} vital 这一项。
    * @param {number | null} [rate] 汇率。
    * @returns {Array<{key: string, values: number[], median: number | null}>} 每条柱子的数和中位线。
    */
   function usageMonitorSeries(key, values, vital, rate) {
-    if (key !== 'c') return [{ key, values, median: vital.m ?? null }]
+    const median = vital.baselineReady === false ? null : vital.m ?? null
+    if (key !== 'c') return [{ key, values, median }]
     if (typeof vital.x === 'number') {
       const length = Math.max(values.USD?.length ?? 0, values.CNY?.length ?? 0)
       const merged = Array.from({ length }, (_, i) => (values.CNY?.[i] ?? 0) + (values.USD?.[i] ?? 0) * rate)
-      return [{ key, values: merged, median: vital.m ?? null }]
+      return [{ key, values: merged, median }]
     }
     return Object.keys(values).sort(usageMoneyCompare).map(cur => ({ key: `c:${cur}`, values: values[cur], median: null }))
   }
@@ -4439,30 +4541,19 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 顶栏的结论。`anomaly` 由宿主按 |z| ≥ 3 算好，这里只数。
-   * @param {Array<{key: string, anomaly: boolean}>} vitals 接口的 `vitals`。
+   * 顶栏和侧边栏共用宿主的异常标记。累计用量没有 z 值时不计入正常。
+   * @param {Array<{key: string, anomaly: boolean, z?: number | null}>} vitals 接口的 `vitals`。
    * @returns {{bad: number, ok: number, serious: boolean}} 异常数、正常数，以及重试是否异常（用橙色）。
    */
   function usageVerdict(vitals) {
     const bad = vitals.filter(vital => vital.anomaly)
     const present = value => value != null && (typeof value === 'number' || Object.keys(value).length > 0)
-    const ok = vitals.filter(vital => !vital.anomaly && vital.observed !== false && vital.n > 0 && present(vital.x) && present(vital.m)).length
+    const ok = vitals.filter(vital => !vital.anomaly && vital.observed !== false && vital.n > 0 &&
+      present(vital.x) && present(vital.m) && (!usageIsVolume(vital.key) || vital.z != null)).length
     return { bad: bad.length, ok, serious: bad.some(vital => vital.key === 'retry') }
   }
 
-  /**
-   * 线性插值的分位数。
-   * @param {number[]} values 数值，可以无序，至少一个。
-   * @param {number} p 0–1。
-   * @returns {number} 分位数。
-   */
-  function usageQuantile(values, p) {
-    const sorted = [...values].sort((a, b) => a - b)
-    const at = (sorted.length - 1) * p
-    const low = Math.floor(at)
-    const high = Math.ceil(at)
-    return sorted[low] + (sorted[high] - sorted[low]) * (at - low)
-  }
+  const usageQuantile = quantile
 
   /**
    * 一天落在第几级。
@@ -4884,15 +4975,7 @@ window.__ModuleLoader__.load({
     return metric === 'c' ? moneyToCny(use.money, rate) : (use.money?.[metric.slice(2)] ?? 0)
   }
 
-  /**
-   * 日期加减。
-   * @param {string} day `YYYY-MM-DD`。
-   * @param {number} offset 天数，可以是负数。
-   * @returns {string} `YYYY-MM-DD`。
-   */
-  function usageShiftDay(day, offset) {
-    return new Date(usageNoon(day) + offset * USAGE_CHART_DAY_MS).toISOString().slice(0, 10)
-  }
+  const usageShiftDay = shiftDay
 
   /**
    * 上面的轴：每个月占哪几列。只占一列的月放不下字，只留最后一个，靠右写。
@@ -5161,44 +5244,29 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 基线：前几天里每天取同样窗口的累计，每个小时取中位数和 p25、p75。第一次使用之前的日子不算。
+   * 每个本地小时末与监控比较同一批日期。24 小时图从当日零点开始比较，避免把前一晚计入当日基线。
    * @param {object} data 用量接口的回答。
    * @param {'today' | '24h' | 'day'} kind 窗口。
    * @param {string} end 窗口结束那天。
    * @param {string} metric 指标（见 usageUseValue）。
    * @param {number} [rate] 汇率，金额折成人民币的指标要。
-   * @returns {Array<{m: number|null, lo: number|null, hi: number|null, n: number}> | null} 每小时一个点；截至当前时段没有可比的日子时是 null。
+   * @returns {Array<{m: number|null, lo: number|null, hi: number|null, n: number}> | null} 截至当前时段可比天数不足时返回 null。
    */
   function usageBaseline(data, kind, end, metric, rate) {
     const target = usageBarSlots(data, kind, end)
-    const curves = []
-    for (let back = 1; back <= data.baselineDays; back++) {
-      const day = usageShiftDay(end, -back)
-      const slots = usageBarSlots(data, kind, day)
-      if (slots[0].day < (data.life.first ?? data.today)) break
-      if (![...new Set(slots.map(slot => slot.day))].every(d => usageHasHours(data, d))) continue
-      let sum = 0
-      let next = 0
-      // 与监控共用计价口径。累计到该小时末有过所选币种的记录才入样，明确零价也算。
-      let eligible = metric === 'tokens' || metric === 'n'
-      const add = use => {
-        eligible ||= usageHasMetric(use, metric)
-        sum += usageUseValue(use, metric, rate)
-      }
-      // 滚动窗口按经过的小时比较，日历日按本地时钟的同一小时末比较。
-      curves.push(target.map((slot, index) => {
-        if (kind === '24h') add(slots[index].use)
-        else while (next < slots.length && slots[next].hour <= slot.hour) add(slots[next++].use)
-        return eligible ? usageMetricSample(sum, metric) : null
-      }))
-    }
-    const last = target.findLastIndex(slot => !slot.future)
-    if (!curves.some(curve => curve[last] != null)) return null
-    return target.map((_, index) => {
-      const column = curves.map(curve => curve[index]).filter(value => value != null)
-      const quantile = p => column.length ? usageMetricSample(usageQuantile(column, p), metric) : null
+    const { active } = usageBaselineWindow(end, data, day => data.year[day]?.n, data.life.first)
+    const days = active.filter(day => data.recentHours?.[day] && usageHasHours(data, day))
+    if (!usageBaselineReady(days, data)) return null
+    const curves = days.map(day => usageDailyCurve(data.recentHours[day]))
+    const points = target.map(({ day, hour }) => {
+      const column = day !== end ? [] : curves.map(curve => curve[hour])
+        .filter(use => usageHasMetric(use, metric))
+        .map(use => usageMetricSample(usageUseValue(use, metric, rate), metric))
+      if (!usageBaselineReady(column, data)) return { n: column.length, m: null, lo: null, hi: null }
+      const quantile = p => usageMetricSample(usageQuantile(column, p), metric)
       return { n: column.length, m: quantile(.5), lo: quantile(.25), hi: quantile(.75) }
     })
+    return points[target.findLastIndex(slot => !slot.future)]?.m == null ? null : points
   }
 
   /**
@@ -5252,14 +5320,19 @@ window.__ModuleLoader__.load({
       return run
     })
     const base = lines ? usageBaseline(data, kind, end, metric, rate) : null
+    // 跨午夜时，柱子、选中小时的累计和占比仍覆盖整个窗口。与基线比较的曲线只取当日。
+    const daily = kind === '24h' && base ? usageDailyCurve(data.recentHours?.[end]) : null
+    const plotted = daily ? slots.map(slot => slot.day === end ? valueOf(daily[slot.hour]) : null) : cum
+    const reading = daily ? daily[slots.at(-1).hour] : total
+    const current = usageHasMetric(reading, metric) ? usageMetricSample(plotted[done.length - 1], metric) : null
     const peak = Math.max(
       0,
       ...done.map(slot => valueOf(slot.use)),
-      ...(lines ? cum.filter(value => value !== null) : []),
-      ...(base === null ? [] : base.filter(point => point.n).map(point => point.hi)),
+      ...(lines ? plotted.filter(value => value !== null) : []),
+      ...(base === null ? [] : base.filter(point => point.m != null).map(point => point.hi)),
     )
     const hitAny = done.some(slot => usageHitRate(slot.use) !== null)
-    return { kind, end, metric, rate, slots: usageHourReadings(slots, total.money, rate), lines, total, cum, base, hitAny, top: usageNiceMax(peak), empty: peak === 0, last: done.length - 1 }
+    return { kind, end, metric, rate, slots: usageHourReadings(slots, total.money, rate), lines, total, cum, plotted, current, base, hitAny, top: usageNiceMax(peak), empty: peak === 0, last: done.length - 1 }
   }
 
   /**
@@ -5326,21 +5399,21 @@ window.__ModuleLoader__.load({
     const points = values => values.flatMap((value, index) => value == null ? [] : [`${x(index + 1)} ${y(value)}`])
     const line = values => (values[0] == null ? 'M' : 'M0 100L') + points(values).join('L')
     // 累计费用从首个有价小时起才有样本。只有末点时不补线，分位上下界重合时不画带。
-    const valid = view.base?.filter(point => point.n > 0) ?? []
+    const valid = view.base?.filter(point => point.m != null) ?? []
     const base = valid.length > 1 ? view.base : null
     const spread = valid.some(point => y(point.hi) !== y(point.lo))
     const single = valid.length === 1 ? valid[0] : null
     return {
       heights,
       hit,
-      band: base === null || !spread ? null : `${line(base.map(point => point.hi))}L${points(base.map(point => point.lo)).reverse().join('L')}${base[0].n ? 'L0 100' : ''}Z`,
+      band: base === null || !spread ? null : `${line(base.map(point => point.hi))}L${points(base.map(point => point.lo)).reverse().join('L')}${base[0].m != null ? 'L0 100' : ''}Z`,
       median: base === null ? null : line(base.map(point => point.m)),
       medianPoint: single && {
         top: y(single.m),
         interval: spread ? { top: y(single.hi), bottom: (single.lo / view.top * 100).toFixed(2) } : null,
       },
-      cum: line(view.cum),
-      dot: { left: x(view.last + 1), top: y(view.cum[view.last]) },
+      cum: line(view.plotted),
+      dot: { left: x(view.last + 1), top: y(view.plotted[view.last]) },
     }
   }
 
@@ -5377,7 +5450,7 @@ window.__ModuleLoader__.load({
       }
     }
     const baseline = view.base?.[view.last]?.m
-    const current = usageHasMetric(view.total, view.metric) ? usageMetricSample(view.cum[view.last], view.metric) : null
+    const current = view.current
     return { ...common, lines: true, vsMedian: current != null && baseline > 0 ? current / baseline - 1 : null }
   }
 
@@ -6809,7 +6882,7 @@ window.__ModuleLoader__.load({
         }, label.kind === 'date' ? usageMonthDay(label.day) : usageClockLabel(t, view.slots[label.index]))))),
       view.lines || view.hitAny || hasBars ? h('div', { className: 'dwb-us-hfoot' },
         h('span', { className: 'dwb-us-lg' },
-          view.lines ? h('span', null, h('i', { className: 'ln', style: { background: lineColor } }), t(view.end === today && view.kind !== '24h' ? 'usage.chart.today' : 'usage.chart.cumulative')) : null,
+          view.lines ? h('span', null, h('i', { className: 'ln', style: { background: lineColor } }), t(view.end === today && (view.kind !== '24h' || view.base) ? 'usage.chart.today' : 'usage.chart.cumulative')) : null,
           geometry.median ? h('span', null, h('i', { className: 'ln dash' }), t('usage.chart.median'),
             geometry.band ? null : ` · ${t('usage.life.days', { n: baseline.n })}`) : null,
           geometry.band ? h('span', null, h('i', { className: 'ar' }), t('usage.chart.band', { n: baseline.n })) : null,
@@ -10027,7 +10100,7 @@ window.__ModuleLoader__.load({
   /**
    * 卡片和详情页头部的状态。按顺序取第一个成立的：已停用、检查失败、已登录、目录出错、密钥。
    * @param {object} row 拼好的行。
-   * @param {{ check?: { ok: boolean, reason?: string, status?: number, message?: string }, catalogFailure?: string, credentialError?: string | null }} [extra] 这次打开设置后的检查结果和模型目录的错误。
+   * @param {{ check?: { ok: boolean, reason?: string, status?: number, message?: string }, catalogFailure?: string, credentialError?: boolean }} [extra] 这次打开设置后的检查结果和模型目录的错误。
    * @returns {{ tone: 'ok' | 'warn' | 'err' | 'idle', key: string, vars?: Record<string, string> }} 颜色和文案键。
    */
   function rowStatus(row, extra = {}) {
@@ -10040,6 +10113,7 @@ window.__ModuleLoader__.load({
     }
     if (row.entry.error !== undefined) return { tone: 'err', key: 'statusCatalogError', vars: { message: row.entry.error } }
     if (extra.catalogFailure !== undefined) return { tone: 'err', key: 'statusCatalogError', vars: { message: extra.catalogFailure } }
+    if (extra.credentialError) return { tone: 'idle', key: 'statusUnknown' }
     const named = row.apiKeyEnv !== undefined
     const info = named ? row.credential : row.derivedCredential
     if (info?.configured === true) {
@@ -10113,6 +10187,9 @@ window.__ModuleLoader__.load({
     catalogLang: 'zh',
     modelSwitchPrompt: '切换模型时提示',
     back: '模型',
+    loadFailedSettings: '无法读取最新设置，请重试',
+    loadFailedCredentials: '无法读取 API 密钥状态，请重试',
+    loadFailedCatalog: '无法读取当前模型目录。请重试后再保存模型列表或切换提供商状态。',
     loadFailed: '加载提供商目录失败：{message}', retry: '重试', readOnly: '当前部署的设置文档为只读。',
     saved: '已保存 {provider}。',
     emptyTitle: '暂无可用模型', emptyBody: '添加模型提供商并填写 API 密钥后即可开始对话。',
@@ -10144,6 +10221,9 @@ window.__ModuleLoader__.load({
     keySharers: '{provider} 等 {count} 个提供商',
     keyShareNotice: '凭据名 {ref} 已被 {provider} 使用。', keyShareNoticeId: '凭据名 {ref} 已被 {provider} 使用。也可以改用其他 ID。',
     keyShareOption: '与 {provider} 共用 API 密钥', keySeparateOption: '使用单独的 API 密钥',
+    keyReuseChoose: '凭据名已被占用，请选择此线路要使用的 API 密钥',
+    keyReuseOption: '使用已有的 API 密钥',
+    keyReuseNote: '此 API 地址将使用已有的密钥。本次输入的密钥不会保存。',
     keyShareSaved: '使用 {provider} 已保存的 API 密钥（{masked}）。之后在任一处替换，两处均使用新密钥。',
     keyShareSavedPlain: '使用 {provider} 已保存的 API 密钥。之后在任一处替换，两处均使用新密钥。',
     keyShareEnv: '使用环境变量 {ref} 中的 API 密钥，与 {provider} 共用。之后在任一处填写 API 密钥，两处均使用该密钥。',
@@ -10193,13 +10273,14 @@ window.__ModuleLoader__.load({
     modelValueDisabled: '关闭',
     fixedModelsCount: '模型列表已固定，App 目录中有 {count} 个模型未显示。恢复时也会恢复此前删除的模型。',
     modelSelectionConflict: '上级设置中的模型覆盖与固定模型列表冲突，无法保存。请先由上级设置的维护者解除冲突。',
-    modelLastRequired: '无法删除最后一个模型，App 会将空列表解释为使用全部目录。请保留模型或使用“恢复跟随 App”。',
+    modelLastRequired: '模型列表未更改，请至少保留一个模型',
     modelOverridesMissing: 'App 目录中没有 {models}，已保留这些模型的原字段覆盖。',
     followCatalogEmpty: 'App 模型目录为空，当前没有可恢复的模型。',
     resetLocalOverrides: '恢复默认',
     followCatalogOverrides: '将保留的字段覆盖',
     followCatalogOutside: '将移到“目录外的模型”',
-    followCatalogUnavailable: '无法读取 App 模型目录，暂时不能恢复跟随。',
+    catalogLoading: '正在读取 App 模型目录…',
+    followCatalogUnavailable: '无法读取 App 模型目录。请重试后再编辑模型列表。',
     modelConfigConflict: '模型列表和模型覆盖不能同时配置。请恢复跟随 App，或编辑固定模型列表。',
     modelOverrideInvalid: '模型字段覆盖无效。请恢复跟随 App 后重试。',
     followField: '{model}：{field} {value}', followCustomValues: '含 {count} 项自定义值', modelCompat: '兼容设置',
@@ -10239,7 +10320,7 @@ window.__ModuleLoader__.load({
     providerDirty: '请先保存或取消修改，再切换启用状态。',
     providerDisableTitle: '停用 {provider}？', providerDisable: '停用',
     providerDisableDescription: '默认模型 {model} 属于此提供商。停用后，新建会话需要重新选择模型。',
-    providerReadFailed: '无法读取已停用的提供商。请重试。',
+    providerReadFailed: '无法读取已停用的提供商。请重试后再修改 API 密钥或切换提供商状态。',
     providerWriteFailed: '无法更改提供商设置。请重试。',
     providerChanged: '提供商设置已更改。请确认当前设置后重试。',
     providerCleanupFailed: '提供商已启用，但未能清除停用时保存的副本。',
@@ -10247,6 +10328,7 @@ window.__ModuleLoader__.load({
     deleteDescription: '删除 {provider} 会移除其配置；其使用的凭证（如有）由其他位置管理，将会保留。',
     deleteDescriptionWithCredential: '删除 {provider} 会移除其配置和存储的 API 密钥。', deleting: '正在删除 {provider}…',
     save: '保存', saving: '正在保存…', saveFailed: '保存失败：{message}',
+    reloadFailed: '已保留本页的修改。重新加载成功后，这些修改将被替换。',
     conflict: '打开此页期间，这些设置已被其他位置修改。点击「重新加载」在当前值上编辑，本页的修改将被放弃。', reload: '重新加载',
     accountNote: '模型来自账号的模型列表；模型覆盖写在 cordis.patch.yml 中。',
     statusNotRunning: '未运行', statusNotRunningWhy: '未运行：{message}',
@@ -10254,6 +10336,11 @@ window.__ModuleLoader__.load({
     keyReveal: '显示密钥', keyHide: '隐藏密钥', keyClear: '清除', keyUndo: '撤销',
     keyReplacePending: '保存后替换已保存的 API 密钥。', keyRemovePending: '保存后清除已保存的 API 密钥。',
     keyRemovePendingEnv: '保存后清除已保存的 API 密钥，之后使用环境认证（{name}）。',
+    keyChanged: 'API 密钥版本已更改，本次未修改密钥。重新加载会放弃本页的修改。',
+    keyChangedAdd: '提供商已添加，但 API 密钥版本已更改。请在提供商详情页核对密钥。',
+    keyChangedAfterSave: '设置已保存。API 密钥版本已更改，本次未修改密钥。请重新加载。',
+    keyChangedDelete: 'API 密钥已在其他位置更改。请关闭对话框，核对后再删除提供商。',
+    keyChangedKept: 'API 密钥已在其他位置更改',
     keyRemoveChanged: '配置已保存，无法确认 API 密钥的使用情况，已保留密钥。请重新加载配置。',
     keyRemoveApplied: '配置已保存，API 密钥未清除。请点击「保存」重试。{message}',
     keyTakenNoClear: '此 API 密钥与 {provider} 共用，无法在此清除。',
@@ -10348,6 +10435,9 @@ window.__ModuleLoader__.load({
     catalogLang: 'en',
     modelSwitchPrompt: 'Prompt when switching models',
     back: 'Models',
+    loadFailedSettings: 'Could not load the latest settings. Try again.',
+    loadFailedCredentials: 'Could not check API key status. Try again.',
+    loadFailedCatalog: 'Could not load the current model catalog. Retry before saving the model list or changing provider status.',
     loadFailed: 'Failed to load the provider directory: {message}', retry: 'Retry', readOnly: 'The settings document of this deployment is read-only.',
     saved: 'Saved {provider}.',
     emptyTitle: 'No model is available yet', emptyBody: 'Add a model provider and enter its API key to start chatting.',
@@ -10379,6 +10469,9 @@ window.__ModuleLoader__.load({
     keySharers: '{provider} and {more} more',
     keyShareNotice: 'The credential name {ref} is already used by {provider}.', keyShareNoticeId: 'The credential name {ref} is already used by {provider}. You can also choose a different provider ID.',
     keyShareOption: 'Share the API key with {provider}', keySeparateOption: 'Use a separate API key',
+    keyReuseChoose: 'This credential name is in use. Choose an API key for this route.',
+    keyReuseOption: 'Use the existing API key',
+    keyReuseNote: 'Requests to this API address will use the existing key. Any new key you entered here will be discarded.',
     keyShareSaved: 'Uses the API key saved for {provider} ({masked}). Replacing it in either place updates both.',
     keyShareSavedPlain: 'Uses the API key saved for {provider}. Replacing it in either place updates both.',
     keyShareEnv: 'Uses the API key in environment variable {ref}, like {provider}. An API key entered in either place is used by both.',
@@ -10428,13 +10521,14 @@ window.__ModuleLoader__.load({
     modelValueDisabled: 'Off',
     fixedModelsCount: 'The model list is fixed. {count} models in the App catalog are missing. Restoring the catalog also restores models previously removed.',
     modelSelectionConflict: 'Inherited model overrides conflict with the fixed model list. Ask the inherited settings owner to resolve the conflict before saving.',
-    modelLastRequired: 'Keep at least one model. The App treats an empty list as the entire catalog. Use Restore App catalog to follow the catalog.',
+    modelLastRequired: 'The model list is unchanged. Keep at least one model.',
     modelOverridesMissing: 'The App catalog no longer contains {models}. Their saved field overrides have been kept.',
     followCatalogEmpty: 'The App model catalog is empty. There are no models to restore.',
     resetLocalOverrides: 'Restore defaults',
     followCatalogOverrides: 'Field overrides to keep',
     followCatalogOutside: 'Models to move to Models outside the catalog',
-    followCatalogUnavailable: 'The App model catalog could not be read. Restoring it is unavailable.',
+    catalogLoading: 'Loading the App model catalog…',
+    followCatalogUnavailable: 'Could not load the App model catalog. Retry before editing the model list.',
     modelConfigConflict: 'Models and model overrides cannot be configured together. Restore the App catalog or edit the fixed model list.',
     modelOverrideInvalid: 'Model field overrides are invalid. Restore the App catalog and try again.',
     followField: '{model}: {field} {value}', followCustomValues: '{count} custom values', modelCompat: 'Compatibility settings',
@@ -10474,7 +10568,7 @@ window.__ModuleLoader__.load({
     providerDirty: 'Save or cancel your changes before switching this provider on or off.',
     providerDisableTitle: 'Disable {provider}?', providerDisable: 'Disable provider',
     providerDisableDescription: 'The default model, {model}, uses this provider. You’ll need to choose another model for new sessions.',
-    providerReadFailed: 'Unable to load disabled providers. Try again.',
+    providerReadFailed: 'Could not load disabled providers. Retry before changing API keys or enabling or disabling a provider.',
     providerWriteFailed: 'Unable to change provider settings. Try again.',
     providerChanged: 'Provider settings changed. Review the current settings and try again.',
     providerCleanupFailed: 'The provider is enabled, but the saved copy of its settings could not be removed.',
@@ -10482,6 +10576,7 @@ window.__ModuleLoader__.load({
     deleteDescription: 'Deleting {provider} removes its configuration; credentials it uses (if any) are managed elsewhere and are kept.',
     deleteDescriptionWithCredential: 'Deleting {provider} removes its configuration and its stored API key.', deleting: 'Deleting {provider}…',
     save: 'Save', saving: 'Saving…', saveFailed: 'Save failed: {message}',
+    reloadFailed: 'Your edits are still here. Reloading will replace them once the latest settings are available.',
     conflict: 'These settings changed elsewhere while this page was open. Reload to edit the current values; your changes on this page are discarded.', reload: 'Reload',
     accountNote: 'Models come from the account model list; model overrides live in cordis.patch.yml.',
     statusNotRunning: 'Not running', statusNotRunningWhy: 'Not running: {message}',
@@ -10489,6 +10584,11 @@ window.__ModuleLoader__.load({
     keyReveal: 'Show key', keyHide: 'Hide key', keyClear: 'Clear', keyUndo: 'Undo',
     keyReplacePending: 'Saving replaces the saved API key.', keyRemovePending: 'Saving clears the saved API key.',
     keyRemovePendingEnv: 'Saving clears the saved API key; environment authentication ({name}) is used afterwards.',
+    keyChanged: 'The API key version changed. The key was left untouched. Reloading discards your edits on this page.',
+    keyChangedAdd: 'Provider added. The API key version changed. Check the key on the provider page.',
+    keyChangedAfterSave: 'Settings saved. The API key version changed, so the key was left untouched. Reload to continue.',
+    keyChangedDelete: 'The API key changed elsewhere. Close this dialog and check the key before deleting the provider.',
+    keyChangedKept: 'The API key changed elsewhere',
     keyRemoveChanged: 'Settings saved. The API key was kept because its use could not be verified. Reload the settings.',
     keyRemoveApplied: 'Settings saved. The API key could not be cleared. Select Save to retry. {message}',
     keyTakenNoClear: 'This API key is shared with {provider}, so it cannot be cleared here.',
@@ -10903,6 +11003,29 @@ window.__ModuleLoader__.load({
     return { entries, profiles, groups }
   }
 
+  // 只保留描述和变更序号。一次编辑沿用首次输入或点清除时看到的版本。
+  const keyChanged = Symbol('credential changed')
+  const keyUseChanged = Symbol('credential users changed')
+
+  function credentialVersionOf(snapshot, ref) {
+    const info = snapshot.verifiedKey?.ref === ref ? snapshot.verifiedKey.info : credentialInfoOf(snapshot.rows, ref)
+    const changes = snapshot.credentialChanges
+    return {
+      ref, clock: snapshot.credentialClock, configured: info?.configured,
+      push: Math.max(changes?.get(ref) ?? 0, changes?.get(undefined) ?? 0),
+      description: JSON.stringify([info?.configured, info?.source, info?.writable, info?.masked, info?.revision]),
+    }
+  }
+
+  function credentialChanged(snapshot, before) {
+    const current = credentialVersionOf(snapshot, before.ref)
+    const clock = current.clock
+    if (current.push !== before.push || current.description !== before.description) return true
+    // 旧宿主不提供序号。两次读取都没有序号时，仍按凭据描述和收到的通知复核。
+    if (!clock || !before.clock) return clock !== before.clock
+    return clock.session !== before.clock.session || clock.ref !== before.ref || clock.lastChange > before.clock.sequence
+  }
+
   /**
    * 建一份页面数据。停用的线路由宿主按 profile 单独保存。
    * @param {object} ctx 客户端上下文（需要 remote、configForms、settingsSchema）。
@@ -10911,7 +11034,7 @@ window.__ModuleLoader__.load({
   function createModelsStore(ctx) {
     const schema = ctx.settingsSchema
     const describe = ctx.configForms.describe()
-    let state = { status: 'idle', error: null, credentialError: null, writable: false, rows: [], namespaces: new Map(), catalog: undefined, checks: new Map(), capabilities: undefined }
+    let state = { status: 'idle', error: null, credentialError: false, catalogError: false, writable: false, rows: [], namespaces: new Map(), catalog: undefined, checks: new Map(), capabilities: undefined }
     const listeners = new Set()
     const publish = (patch) => {
       state = { ...state, ...patch }
@@ -10920,10 +11043,13 @@ window.__ModuleLoader__.load({
     let generation = 0
     let dirty = false
     let credentialVersion = 0
+    const credentialChanges = new Map()
     let capabilityVersion = 0
     let pending = []
+    let disabledDirectory = {}
+    let lastCredentials = {}
 
-    const fail = message => publish({ status: 'error', error: message })
+    const fail = (message, settingsError = false) => publish({ status: 'error', error: message, settingsError })
     const settle = (current, finish) => {
       if (current !== generation) return
       const waiting = pending
@@ -10931,20 +11057,24 @@ window.__ModuleLoader__.load({
       for (const load of waiting) finish(load)
     }
 
-    async function read(current) {
+    async function read(current, refreshSettings, credentialRef) {
       if (state.status !== 'ready') publish({ status: 'loading', error: null })
+      // 镜像刷新失败时仍保留上次的视图，ensure 不会主动重读。
+      const refresh = describe.load && (refreshSettings || describe.getSnapshot().error != null)
       const [registered, declared, stored] = await Promise.all([
         ctx.remote.llm.listProviders(), ctx.remote.llm.listConfigurableProviders(),
-        post('providers', { action: 'list' }), describe.ensure(),
+        post('providers', { action: 'list', credentialRef }), refresh ? describe.load() : describe.ensure(),
       ])
       if (current !== generation) return
       if (!registered.ok) return fail(registered.error.message)
       if (!declared.ok) return fail(declared.error.message)
       const mirrored = describe.getSnapshot()
-      if (mirrored.view === undefined) return fail(mirrored.error ?? 'settings unavailable')
+      if (mirrored.error != null || !mirrored.view) return fail(mirrored.error, true)
       const namespaces = new Map(mirrored.view.namespaces.map(view => [view.ns, view]))
       const piAi = namespaces.get('llm-pi-ai')
-      const { entries, profiles, groups } = withDisabledProviders(declared.value, piAi, stored.ok ? stored : {})
+      const providerReadError = stored.ok !== true || !Array.isArray(stored.saved)
+      const directory = providerReadError ? disabledDirectory : stored
+      const { entries, profiles, groups } = withDisabledProviders(declared.value, piAi, directory)
       let rows = joinDirectory(registered.value, entries).map((entry) => {
         const namespace = namespaces.get(entry.settingsNs)
         const disabled = profiles.has(entry.provider)
@@ -10966,31 +11096,44 @@ window.__ModuleLoader__.load({
       })
       // 协议混合的提供商的伴随条目：列表上并进原提供商，凭据名的判断视同原提供商。
       rows = markCompanions(rows, route => profiles.get(route) ?? (piAi && schema.getPath(piAi.value, ['providers', route])))
-      const catalogAnswer = await ctx.remote.models.catalog()
+      let catalog = state.catalog
+      let catalogError = false
+      try {
+        const answer = await ctx.remote.models.catalog()
+        if (answer.ok && Array.isArray(answer.value?.groups)) catalog = answer.value
+        else catalogError = true
+      } catch { catalogError = true }
       if (current !== generation) return
-      const catalog = catalogAnswer.ok ? catalogAnswer.value : undefined
       const accountAvailable = catalog !== undefined && catalog.groups.some(group => group.id === 'deepseek-account' && group.models.length > 0)
       rows = rows.map(row => row.entry.provider === 'deepseek-account' ? { ...row, accountAvailable } : row)
       const refs = [...new Set(rows.filter(row => row.entry.provider !== 'deepseek-account').flatMap(row =>
         row.apiKeyEnv === undefined ? [deriveKeyRef(row.entry.provider), ...row.entry.nativeAuth?.env ?? []] : [row.apiKeyEnv]))]
+      // 删除提供商后，原凭据名可能已不在任何一行中。
+      if (credentialRef && !refs.includes(credentialRef)) refs.push(credentialRef)
       const credentials = {}
-      let credentialError = null
+      let credentialError = false
       for (let index = 0; index < refs.length; index += 64) {
-        const response = await ctx.remote.credentials.describe(refs.slice(index, index + 64))
-        if (response.ok) Object.assign(credentials, response.value)
-        else { credentialError = response.error.message; break }
+        const batch = refs.slice(index, index + 64)
+        const response = await operations.describeCredentials(batch)
+        if (current !== generation) return
+        if (!response.ok || batch.some(ref => typeof response.value?.[ref]?.configured !== 'boolean')) {
+          credentialError = true
+          break
+        }
+        Object.assign(credentials, response.value)
       }
-      if (current !== generation) return
+      // 分批读取时有一批失败，旧预览只供显示，不能用于判断能否写入。
+      const known = credentialError ? lastCredentials : credentials
       rows = rows.filter(row => row.entry.provider !== 'deepseek-account' || row.accountAvailable === true).map((row) => {
         if (row.entry.provider === 'deepseek-account') return row
-        const named = row.apiKeyEnv === undefined ? undefined : credentials[row.apiKeyEnv]
-        const derived = row.apiKeyEnv !== undefined ? undefined : credentials[deriveKeyRef(row.entry.provider)]
+        const named = row.apiKeyEnv === undefined ? undefined : known[row.apiKeyEnv]
+        const derived = row.apiKeyEnv !== undefined ? undefined : known[deriveKeyRef(row.entry.provider)]
         const checked = row.apiKeyEnv === undefined ? row.entry.nativeAuth?.env ?? [] : [row.apiKeyEnv]
         return {
           ...row,
           ...named === undefined ? {} : { credential: named },
           ...derived === undefined ? {} : { derivedCredential: derived },
-          ...credentialError === null ? { credentialChecks: Object.fromEntries(checked.flatMap(ref => credentials[ref] === undefined ? [] : [[ref, credentials[ref]]])) } : {},
+          ...!credentialError ? { credentialChecks: Object.fromEntries(checked.flatMap(ref => credentials[ref] === undefined ? [] : [[ref, credentials[ref]]])) } : {},
         }
       })
       // 只比对检查所用的配置与凭据描述。密钥变更推送不一定能从打码预览看出。
@@ -11007,18 +11150,25 @@ window.__ModuleLoader__.load({
           credentialVersion, row.credential, row.derivedCredential, row.credentialChecks,
         ])
         const previous = state.checks.get(provider)
-        if (previous && previous.input === row.checkInput && !credentialError) checks.set(provider, previous)
+        if (previous && previous.input === row.checkInput && !credentialError && !catalogError) checks.set(provider, previous)
       }
-      publish({ status: 'ready', error: null, credentialError, providerReadError: !stored.ok, writable: mirrored.view.writable, rows, namespaces, catalog, checks })
+      disabledDirectory = directory
+      if (!credentialError) lastCredentials = credentials
+      const credentialClock = stored.credentialClock ? { ...stored.credentialClock, ref: credentialRef }
+        : providerReadError ? state.credentialClock : undefined
+      const verifiedKey = credentialRef && { ref: credentialRef, info: known[credentialRef] }
+      publish({ status: 'ready', error: null, settingsError: false, credentialError, catalogError, providerReadError,
+        writable: mirrored.view.writable, rows, namespaces, catalog, checks, verifiedKey, credentialClock, credentialChanges: new Map(credentialChanges) })
     }
 
     /** 刷新一次；同时在等的调用都在最新一次读完后结束。 */
-    function load() {
+    function load({ refreshSettings = true, credentialRef } = {}) {
       dirty = false
       const current = ++generation
       return new Promise((resolve, reject) => {
-        pending.push({ resolve, reject })
-        read(current).then(() => settle(current, load => load.resolve()), error => {
+        credentialRef ??= pending.at(-1)?.credentialRef
+        pending.push({ resolve, reject, credentialRef })
+        read(current, refreshSettings, credentialRef).then(() => settle(current, load => load.resolve()), error => {
           if (current === generation) fail(error instanceof Error ? error.message : String(error))
           settle(current, load => load.resolve())
         })
@@ -11066,18 +11216,22 @@ window.__ModuleLoader__.load({
         const write = async () => {
           if (createOnly) {
             const answer = await operations.describeCredentials([ref])
-            if (!answer.ok || answer.value?.[ref]?.configured !== false) return unavailable
+            if (!answer.ok || answer.value?.[ref]?.configured !== false) {
+              return binding && !locked && answer.value?.[ref]?.configured === true ? keyChanged : unavailable
+            }
           }
           // 等锁、发布设置、迁移默认模型期间，其他入口都可能改过引用。
           if (binding) {
-            await load()
+            await load({ credentialRef: ref })
             const ns = state.namespaces.get(binding.ns)
             const row = state.rows.find(item => item.entry.provider === binding.provider)
-            if (!state.writable || state.status !== 'ready' || state.credentialError || !ns || !row?.configured
+            if (locked && createOnly && state.verifiedKey?.ref === ref && state.verifiedKey.info?.configured === true) return unavailable
+            if (!credentialSnapshotReady(state) || !ns || !row?.configured
               || ns.revision !== revision || row.entry.settingsNs !== ns.ns || keyRefOf(row) !== ref
               || JSON.stringify(row.entry.settingsPath) !== JSON.stringify(binding.path)
               || JSON.stringify(binding.usersOf(state.rows, row, ns).sort()) !== binding.users
               || (createOnly && credentialInfoOf(state.rows, ref)?.configured !== false)) return binding.changed
+            if (binding.version && (binding.version.ref !== ref || credentialChanged(state, binding.version))) return keyChanged
           }
           const response = await ctx.remote.credentials.set(ref, value)
           return response.ok ? undefined : response.error.message
@@ -11086,8 +11240,9 @@ window.__ModuleLoader__.load({
           return await (locked ? write() : withCredentialLock(ref, write))
         } catch (error) { return message(error) }
       },
-      async removeCredential(ref) {
+      async removeCredential(ref, version) {
         try {
+          if (!version || version.ref !== ref || credentialChanged(state, version)) return keyChanged
           const response = await ctx.remote.credentials.unset(ref)
           return response.ok ? undefined : response.error.message
         } catch (error) { return message(error) }
@@ -11127,7 +11282,7 @@ window.__ModuleLoader__.load({
       getSnapshot: () => state,
       subscribe(listener) {
         listeners.add(listener)
-        if (dirty) void load()
+        if (dirty) void load({ refreshSettings: false })
         return () => { listeners.delete(listener) }
       },
       load,
@@ -11142,11 +11297,11 @@ window.__ModuleLoader__.load({
       /** 现抓成功后换成新数据。 */
       setCapabilities(capabilities) { capabilityVersion++; publish({ capabilities }) },
       /** 模型页关闭时只记变化。合并同批推送，写入前后的主动读取始终立即执行。 */
-      refreshIfLoaded(credentialsChanged = false) {
-        if (credentialsChanged) credentialVersion++
+      refreshIfLoaded(credentialsChanged = false, ref) {
+        if (credentialsChanged) credentialChanges.set(typeof ref === 'string' ? ref : undefined, ++credentialVersion)
         if (dirty || state.status === 'idle') return
         dirty = true
-        if (listeners.size) queueMicrotask(() => { if (dirty && listeners.size) void load() })
+        if (listeners.size) queueMicrotask(() => { if (dirty && listeners.size) void load({ refreshSettings: false }) })
       },
       setCheck(provider, result) {
         const checks = new Map(state.checks)
@@ -11157,23 +11312,53 @@ window.__ModuleLoader__.load({
     }
   }
 
+  // 停用的线路仍可能引用同一把密钥。缺少任何一份清单都无法核对共用者。
+  function credentialSnapshotReady(snapshot) {
+    return snapshot.status === 'ready' && snapshot.writable && !snapshot.credentialError && !snapshot.providerReadError
+  }
+
   function withCredentialLock(ref, write) {
     const locks = globalThis.navigator?.locks
     return locks ? locks.request('dsh-workbench.credential.' + ref, write) : write()
   }
 
-  /** 单独存密钥时，在同一把锁下核对新名字、发布引用、再查一次并保存。 */
-  async function writeProviderSettings(app, namespace, ops, revision, separate) {
+  // 清除和替换同名凭据共用一把锁。排队后重新检查版本和使用者，包括已删除的提供商。
+  async function removeCheckedCredential(app, version, allowed) {
+    const { ref } = version
+    try {
+      return await withCredentialLock(ref, async () => {
+        await app.store.load({ credentialRef: ref })
+        const latest = app.store.getSnapshot()
+        if (!credentialSnapshotReady(latest) || !allowed(latest)) return keyUseChanged
+        return app.ops.removeCredential(ref, version)
+      })
+    } catch (error) { return error instanceof Error ? error.message : String(error) }
+  }
+
+  /** 在同一把锁下核对凭据名、写入配置，并在保存新密钥前再次核对。 */
+  async function writeProviderSettings(app, namespace, ops, revision, key) {
     const write = () => app.ops.writeSettings(namespace.ns, ops, revision)
-    if (!separate) return write()
-    const { ref, value, refresh } = separate
+    if (!key) return write()
+    const { ref, value, refresh } = key
+    const unavailableName = () => ({ kind: 'refused', message: app.t('keyProbeFailed') })
+    // 删除线路后，保留的密钥可能已不在提供商列表中。复用时只接受用户确认过的版本。
+    const checkExisting = async () => {
+      await app.store.load({ credentialRef: ref })
+      const latest = app.store.getSnapshot()
+      if (!credentialSnapshotReady(latest) || latest.verifiedKey?.ref !== ref || latest.verifiedKey.info?.configured !== true) return unavailableName()
+      if (key.reuse && !credentialChanged(latest, key.reuse)) return write()
+      return { kind: 'occupied', version: credentialVersionOf(latest, ref) }
+    }
     try {
       return await withCredentialLock(ref, async () => {
         const available = await app.ops.describeCredentials([ref])
-        if (!available.ok || available.value?.[ref]?.configured !== false) {
+        const configured = available.ok ? available.value?.[ref]?.configured : undefined
+        if (key.offerReuse && configured === true) return checkExisting()
+        if (configured !== false || key.reuse) {
           refresh()
-          return { kind: 'refused', message: app.t('keyProbeFailed') }
+          return unavailableName()
         }
+        if (value === undefined) return write()
         // 仅在本次写入的版本上撤回改动，其他窗口写过以后不能覆盖。
         const undo = ops.map(({ path }) => {
           const old = app.schema.getPath(namespace.user, path)
@@ -11183,13 +11368,14 @@ window.__ModuleLoader__.load({
         if (written.kind !== 'written') return written
         const unavailable = Symbol()
         const keyError = await app.ops.storeCredential(ref, value, { createOnly: true, unavailable, locked: true,
-          binding: separate.binding, revision: written.view.revision })
+          binding: key.binding, revision: written.view.revision })
         if (keyError !== unavailable) return { ...written, keyError }
         const restored = await app.ops.writeSettings(namespace.ns, undo, written.view.revision)
         if (restored.kind !== 'written') return { kind: 'refused', message: app.t('keyRollbackFailed', { ref }) }
         refresh(restored.view.revision)
+        if (key.offerReuse) return checkExisting()
         await app.store.load()
-        return { kind: 'refused', message: app.t('keyProbeFailed') }
+        return unavailableName()
       })
     } catch (error) {
       return { kind: 'refused', message: error instanceof Error ? error.message : String(error) }
@@ -11454,6 +11640,26 @@ window.__ModuleLoader__.load({
     useSyncExternalStore(useCallback(listener => locale.subscribe(listener), [locale]), () => locale.getSnapshot().revision)
   }
 
+  function useCredentialDraft(snapshot, ref, empty) {
+    const [edit, setEdit] = useState(undefined)
+    const update = draft => setEdit(previous => draft === empty ? undefined : {
+      draft, version: previous?.version ?? credentialVersionOf(snapshot, ref),
+    })
+    return [edit?.draft ?? empty, update, edit?.version]
+  }
+
+  function ModelReadFailure({ app, snapshot, catalog = true, providers = true }) {
+    const messages = snapshot.status === 'error' ? [snapshot.settingsError ? app.t('loadFailedSettings') : app.t('loadFailed', { message: snapshot.error ?? '' })] : [
+      providers && snapshot.providerReadError && app.t('providerReadFailed'),
+      snapshot.credentialError && app.t('loadFailedCredentials'),
+      catalog && snapshot.catalogError && app.t('loadFailedCatalog'),
+    ].filter(Boolean)
+    if (!messages.length) return null
+    return h('div', { className: 'dms-row' },
+      messages.map(text => h('p', { key: text, className: 'dms-note dms-err', role: 'alert' }, text)),
+      h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void app.store.load() } }, app.t('retry')))
+  }
+
   /** 列表行右侧的箭头，用 DSH 自己的图标。 */
   function Chevron() {
     return h(ui.IconChevronRightOutlineRegular, { size: 16, className: 'dms-chev' })
@@ -11521,7 +11727,7 @@ window.__ModuleLoader__.load({
   function statusOf(app, snapshot, row) {
     const check = snapshot.checks.get(row.entry.provider)
     const facts = catalogFactsOf(row.entry.provider, snapshot.catalog)
-    const status = rowStatus(row, { check, catalogFailure: facts.failure })
+    const status = rowStatus(row, { check, catalogFailure: facts.failure, credentialError: snapshot.credentialError })
     const text = status.key === 'statusCheckFailed'
       ? app.t('statusCheckFailed', { reason: reasonText(app, check, metaOf(app, row), true) })
       : app.t(status.key, status.vars)
@@ -12339,7 +12545,7 @@ window.__ModuleLoader__.load({
    * @param {object} props
    * @param {object} props.app 插件的共享对象。
    * @param {string} props.id 输入框 id。
-   * @param {{ state: 'saved' | 'env' | 'unset', masked?: string, canClear: boolean, envHint?: string, ref?: string }} props.view keyViewOf 的结果。
+   * @param {{ state: 'saved' | 'env' | 'unset' | 'unknown', masked?: string, canClear: boolean, envHint?: string, ref?: string }} props.view keyViewOf 的结果。
    * @param {undefined | string | { remove: true, committed?: true }} props.draft 草稿。
    * @param {(next: undefined | string | { remove: true }) => void} props.onDraft 改草稿。
    * @param {boolean} props.disabled 禁用。
@@ -12359,9 +12565,9 @@ window.__ModuleLoader__.load({
     const committed = removing && draft.committed === true
     const saved = view.state === 'saved' && draft === undefined
     const canReveal = !saved && !removing && typed.length > 0 && !disabled
-    const badge = view.state === 'saved' ? app.t('keyConfigured') : view.state === 'env' ? app.t('keyFromEnv') : app.t('keyUnset')
+    const badge = view.state === 'unknown' ? app.t('statusUnknown') : view.state === 'saved' ? app.t('keyConfigured') : view.state === 'env' ? app.t('keyFromEnv') : app.t('keyUnset')
     const placeholder = removing ? app.t('keyRemovedPlaceholder')
-      : saved ? view.masked ?? ''
+      : saved || view.state === 'unknown' ? view.masked ?? ''
         : view.state === 'env' ? app.t('keyPlaceholderEnv', { name: view.ref }) : app.t('keyPlaceholder')
     const clear = () => {
       setRevealed(false)
@@ -12904,11 +13110,7 @@ window.__ModuleLoader__.load({
           })
           : null,
         h(ModelSwitchToggle, { app })))
-    if (snapshot.status === 'error') {
-      return h(Fragment, null, title,
-        h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('loadFailed', { message: snapshot.error ?? '' })),
-        h('div', null, h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void app.store.load() } }, app.t('retry'))))
-    }
+    if (snapshot.status === 'error') return h(Fragment, null, title, h(ModelReadFailure, { app, snapshot }))
     if (snapshot.status !== 'ready') {
       return h(Fragment, null, title,
         h('div', { className: 'dms-rows', 'aria-busy': 'true' }, h('div', { className: 'dms-skel' }), h('div', { className: 'dms-skel' }), h('div', { className: 'dms-skel' })))
@@ -12958,9 +13160,7 @@ window.__ModuleLoader__.load({
     return h(Fragment, null,
       title,
       snapshot.writable ? null : h('p', { className: 'dms-note dms-warn' }, app.t('readOnly')),
-      snapshot.providerReadError ? h('div', { className: 'dms-row' },
-        h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t('providerReadFailed')),
-        h('button', { type: 'button', className: 'dms-link', onClick: () => { void app.store.load() } }, app.t('retry'))) : null,
+      h(ModelReadFailure, { app, snapshot }),
       savedRow === undefined ? null : h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, app.t('saved', { provider: metaOf(app, savedRow).name })),
       capNotice === undefined ? null : h('p', { className: `dms-note ${capNotice.ok ? 'dms-ok' : 'dms-err'}`, role: capNotice.ok ? 'status' : 'alert', 'aria-live': 'polite' }, capNotice.text),
       notice === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, notice),
@@ -12988,24 +13188,17 @@ window.__ModuleLoader__.load({
   // ---- src/client/model-settings/add.js ----
   /** 添加模型提供商的填写页：在模型页（list.js）点开没添加的线路就到这里。目录里的提供商只要填 API 密钥；目录外的和火山方舟的预设走「自定义模型 API」。 */
 
-  /** 选择只对当时的引用和共用者生效。 */
-  function useKeySharing(ref, sharers) {
+  /** 选择只对当时的引用、共用者和密钥状态生效。 */
+  function useKeySharing(ref, sharers, configured) {
     const [selection, setSelection] = useState(undefined)
-    const key = JSON.stringify([ref, ...sharers])
+    const key = JSON.stringify([ref, configured, ...sharers])
     return [selection?.key === key ? selection.value : undefined, value => setSelection({ key, value })]
   }
 
   /** 旧快照保留输入用，首次写入前还要核对当前读取结果。 */
-  function addSnapshotReady(snapshot) {
-    return snapshot.status === 'ready' && snapshot.writable && !snapshot.credentialError
-  }
-
-  function AddReadFailure({ app, snapshot }) {
-    const message = snapshot.status === 'error' ? snapshot.error : snapshot.credentialError
-    if (snapshot.status !== 'error' && !message) return null
-    return h('div', { className: 'dms-note dms-err', role: 'alert' },
-      app.t('loadFailed', { message: message ?? '' }),
-      h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void app.store.load() } }, app.t('retry')))
+  function addSnapshotReady(snapshot, committed, writesKey) {
+    if (writesKey && snapshot.providerReadError) return false
+    return committed || (snapshot.status === 'ready' && snapshot.writable && !snapshot.credentialError)
   }
 
   /** 配置已经写成。重读后只允许单独改凭据名，保留同一提供商的其他配置。 */
@@ -13015,7 +13208,7 @@ window.__ModuleLoader__.load({
     if (latest.status !== 'ready') return { kind: 'refused', message: latest.error ?? app.t('conflict') }
     const row = latest.rows.find(item => item.entry.provider === route && item.configured)
     const ns = latest.namespaces.get('llm-pi-ai')
-    if (!latest.writable || latest.credentialError || !ns || !row || keyRefOf(row) !== ref
+    if (!credentialSnapshotReady(latest) || !ns || !row || keyRefOf(row) !== ref
       || JSON.stringify(usersOf(latest.rows, ref, route)) !== JSON.stringify(sharers)) return { kind: 'conflict' }
     if (target === ref) {
       if (!sharers.length && row.credential?.configured) return { kind: 'occupied' }
@@ -13024,11 +13217,19 @@ window.__ModuleLoader__.load({
     return writeProviderSettings(app, ns, [{ op: 'set', path: [...row.entry.settingsPath, 'apiKeyEnv'], value: target }], ns.revision, newKey)
   }
 
+  /** 只有填写前已经读到的同名密钥才能替换。新名称和补存重试都只能写空位。 */
+  async function saveAddedKey(app, target, value, binding, newKey, written) {
+    const stored = newKey ? written.keyError : await app.ops.storeCredential(target, value, {
+      binding, revision: written.view.revision, createOnly: !binding.version, unavailable: app.t('keyProbeFailed'),
+    })
+    if (stored === keyChanged) return app.t('keyChangedAdd')
+    if (stored !== undefined) return app.t('saveFailed', { message: stored })
+  }
+
   /** 目录里的提供商：选好点开的那条线路（已添加的不能选），填密钥。 */
   function FillStep({ app, snapshot, entry, route: opened, go }) {
     const firstFree = entry.variants.find(variant => variant.route === opened && !variant.added) ?? entry.variants.find(variant => !variant.added) ?? entry.variants[0]
     const [route, setRoute] = useState(firstFree.route)
-    const [keyDraft, setKeyDraft] = useState('')
     const [busy, setBusy] = useState(false)
     const [failure, setFailure] = useState(undefined)
     const [committed, setCommitted] = useState(false)
@@ -13041,6 +13242,7 @@ window.__ModuleLoader__.load({
     const keyed = row === undefined || needsKey(row)
     // 别的提供商在配置里点名了这个派生凭据名：直接存会盖掉它的密钥，先让人选共用还是单独存一把。
     const ref = committedRef ?? deriveKeyRef(route)
+    const [keyDraft, setKeyDraft, draftVersion] = useCredentialDraft(snapshot, ref, '')
     const sharers = keyed ? credentialNamedBy(snapshot.rows, ref, route) : []
     const [share, setShare] = useKeySharing(ref, sharers)
     const separate = useKeyDestination(app, snapshot.rows, ref, sharers.length > 0, committed)
@@ -13050,7 +13252,7 @@ window.__ModuleLoader__.load({
     const keyValue = keyDraft.trim()
     // 目录里要密钥的提供商，出了密钥框就得填（共用而对方还没存时，填的这把两边都用）。
     const keyMissing = showKey && keyValue.length === 0
-    const ready = (committed || addSnapshotReady(snapshot)) && !occupied && row !== undefined && namespace !== undefined && snapshot.writable && keyFailure === undefined && (choice === undefined || share !== undefined)
+    const ready = addSnapshotReady(snapshot, committed, showKey && keyValue) && !occupied && row !== undefined && namespace !== undefined && snapshot.writable && keyFailure === undefined && (choice === undefined || share !== undefined)
       && !separate.blocked && !(choice !== undefined && share === 'separate' && separate.pending) && !keyMissing && !busy
     const gate = occupied ? app.t('conflict') : !snapshot.writable ? app.t('readOnly') : choice !== undefined && share === undefined ? spaced(app.t('keyShareChoose', { provider: choice.provider })) : undefined
     const keyBox = !showKey ? null : h(Fragment, null,
@@ -13070,12 +13272,13 @@ window.__ModuleLoader__.load({
       return () => { live = false }
     }, [route])
     const add = async () => {
-      if (!ready || (!committed && !addSnapshotReady(app.store?.getSnapshot?.() ?? snapshot))) return
+      if (!ready || !addSnapshotReady(app.store?.getSnapshot?.() ?? snapshot, committed, showKey && keyValue)) return
       setBusy(true)
       setFailure(undefined)
       try {
         const target = separate.replacement ?? choice?.target ?? ref
         const binding = {
+          version: !committed && !share && draftVersion?.ref === target && draftVersion.configured ? draftVersion : undefined,
           provider: route, ns: namespace.ns, path: row.entry.settingsPath, changed: app.t('keyWriteChanged'),
           users: JSON.stringify(target === ref ? sharers.slice().sort() : []),
           usersOf: rows => credentialNamedBy(rows, target, route),
@@ -13099,8 +13302,8 @@ window.__ModuleLoader__.load({
         setCommitted(true)
         setCommittedRef(target)
         if (showKey && keyValue.length > 0) {
-          const stored = newKey ? written.keyError : await app.ops.storeCredential(target, keyValue, { binding, revision: written.view.revision, createOnly: share !== undefined || committed, unavailable: app.t('keyProbeFailed') })
-          if (stored !== undefined) { setFailure(app.t('saveFailed', { message: stored })); return }
+          const error = await saveAddedKey(app, target, keyValue, binding, newKey, written)
+          if (error) { setFailure(error); return }
         }
         await app.store.load()
         go({ page: 'detail', provider: route, saved: route })
@@ -13132,7 +13335,7 @@ window.__ModuleLoader__.load({
               onChange: (next) => { setShare(next); if (!committed) setKeyDraft(''); setFailure(undefined) },
             })),
       h('p', { className: 'dms-hint' }, catalogCount === undefined ? app.t('modelsFromCatalogPlain') : app.t('modelsFromCatalog', { count: catalogCount })),
-      !committed ? h(AddReadFailure, { app, snapshot }) : null,
+      h(ModelReadFailure, { app, snapshot, catalog: false }),
       separate.control(busy || !snapshot.writable),
       share === 'separate' ? h(SeparateKeyRetry, { app, retry: separate.retry }) : null,
       h('div', { className: 'dms-foot' },
@@ -13163,7 +13366,6 @@ window.__ModuleLoader__.load({
     const [protocolMode, setProtocolMode] = useState('auto')
     const [chosen, setChosen] = useState(undefined)
     const [detected, setDetected] = useState(undefined)
-    const [keyDraft, setKeyDraft] = useState('')
     // 预设的模型行是共用的常量：拷一份再编辑。
     const [models, setModels] = useState(() => structuredClone(preset?.models ?? []))
     const [busy, setBusy] = useState(false)
@@ -13178,10 +13380,20 @@ window.__ModuleLoader__.load({
     const routeError = routeFailure === undefined ? undefined : app.t(routeFailure)
     // 这个 ID 派生出的凭据名已经有别的提供商在读：直接存会盖掉它的密钥，先让人选共用还是单独存一把，也可以换个 ID。
     const ref = committedRef ?? deriveKeyRef(routeId)
+    const [keyDraft, setKeyDraft] = useState('')
+    const [existing, setExisting] = useState()
     const sharers = routeId.length === 0 || routeFailure !== undefined ? [] : credentialUsers(snapshot.rows, ref, routeId)
-    const [share, setShare] = useKeySharing(ref, sharers)
-    const separate = useKeyDestination(app, snapshot.rows, ref, sharers.length > 0, committed)
-    const choice = sharers.length === 0 ? undefined : shareChoiceOf(app, snapshot, ref, sharers, share, separate.ref)
+    const retained = !committed && !sharers.length && existing?.ref === ref
+    const [share, setShare] = useKeySharing(ref, sharers, credentialInfoOf(snapshot.rows, ref)?.configured)
+    const separate = useKeyDestination(app, snapshot.rows, ref, retained || sharers.length > 0, committed)
+    const choice = retained ? {
+      options: [
+        { value: 'share', label: app.t('keyReuseOption'), note: share === 'share' ? app.t('keyReuseNote') : undefined },
+        { value: 'separate', label: app.t('keySeparateOption'), note: share === 'separate' ? app.t('keyRetryTarget', { ref: separate.ref }) : undefined },
+      ],
+      target: share === 'separate' ? separate.ref : ref,
+      showKey: share !== 'share', keyRequired: share === 'separate',
+    } : sharers.length === 0 ? undefined : shareChoiceOf(app, snapshot, ref, sharers, share, separate.ref)
     const showKey = choice === undefined || choice.showKey
     // Gemini API 没有密钥不能用：DSH 照样会建，第一次请求才失败，所以这里先拦下（官方 rc.2 同样做法）。共用已经存好的那把时不用再填。
     const geminiNeedsKey = showKey && protocolNeedsKey(protocol)
@@ -13191,30 +13403,35 @@ window.__ModuleLoader__.load({
     const keyFailure = showKey ? apiKeyFailure(keyDraft) : undefined
     const keyValue = keyDraft.trim()
     const modelFailure = validateModels(models) ?? validateReasoningEfforts(models, reasoning.levelsOnly ? reasoning.levels : undefined)
-    const ready = (committed || addSnapshotReady(snapshot)) && namespace !== undefined && snapshot.writable && !busy && routeId.length > 0 && routeError === undefined && (choice === undefined || share !== undefined)
+    const ready = addSnapshotReady(snapshot, committed, showKey && keyValue) && namespace !== undefined && snapshot.writable && !busy && routeId.length > 0 && routeError === undefined && (choice === undefined || share !== undefined)
       && !separate.blocked && !(choice !== undefined && share === 'separate' && separate.pending)
       && url.length > 0 && !urlInvalid && models.length > 0 && modelFailure === undefined && keyFailure === undefined && protocols.includes(protocol)
       && (!keyRequired || keyValue.length > 0)
     const gate = ready || routeId.length === 0 || routeError !== undefined || urlInvalid || keyFailure !== undefined ? undefined
       : !snapshot.writable ? app.t('readOnly')
-        : choice !== undefined && share === undefined ? spaced(app.t('keyShareChoose', { provider: choice.provider }))
+        : choice !== undefined && share === undefined ? retained ? app.t('keyReuseChoose') : spaced(app.t('keyShareChoose', { provider: choice.provider }))
           : url.length === 0 ? app.t('customNeedsBaseUrl')
             : modelFailure !== undefined ? app.t('modelRowFailure', { index: modelFailure.index + 1, message: app.t(modelFailure.key) })
               : models.length === 0 ? app.t('customNeedsModels') : undefined
     const discoveryInput = useMemo(() => ({}), [url, protocolMode, chosen, showKey, keyValue])
     const preview = requestUrlPreview(url, protocol)
     const keyBox = !showKey ? null : h(ApiKeyInput, {
-      app, id: 'dms-custom-key', bare: choice !== undefined, view: { state: 'unset', canClear: false }, draft: keyDraft === '' ? undefined : keyDraft, disabled: busy, invalid: keyFailure !== undefined,
+      app, id: 'dms-custom-key', bare: true, view: { state: 'unset', canClear: false }, draft: keyDraft === '' ? undefined : keyDraft, disabled: busy, invalid: keyFailure !== undefined,
       hint: keyFailure !== undefined ? app.t(keyFailure) : geminiNeedsKey && keyValue.length === 0 ? app.t('protocolNeedsKey') : app.t('keyHintNew'),
       hintTone: keyFailure === undefined ? 'hint' : 'err',
       onDraft: next => setKeyDraft(typeof next === 'string' ? next : ''),
     })
+    const editRoute = (next) => {
+      setRouteId(next)
+      setShare(undefined)
+      setFailure(undefined)
+    }
     const editName = (text) => {
       setName(text)
-      if (!routeTouched) { setRouteId(routeIdFromName(text)); setShare(undefined) }
+      if (!routeTouched) editRoute(routeIdFromName(text))
     }
     const create = async () => {
-      if (!ready || (!committed && !addSnapshotReady(app.store?.getSnapshot?.() ?? snapshot))) return
+      if (!ready || !addSnapshotReady(app.store?.getSnapshot?.() ?? snapshot, committed, showKey && keyValue)) return
       setBusy(true)
       setFailure(undefined)
       try {
@@ -13225,10 +13442,13 @@ window.__ModuleLoader__.load({
           users: JSON.stringify(target === ref ? sharers.slice().sort() : []),
           usersOf: rows => credentialUsers(rows, target, routeId),
         }
-        const newKey = target !== ref || (!committed && share === 'share' && showKey && keyValue) ? {
-          ref: target, value: keyValue, binding,
+        const offerReuse = !committed && !sharers.length && target === ref
+        const newKey = offerReuse || target !== ref || (!committed && showKey) ? {
+          ref: target, value: typed ? keyValue : undefined, binding,
+          offerReuse, reuse: retained && share === 'share' ? existing : undefined,
           refresh: revision => {
             if (!committed && revision !== undefined) setOpenedAt(revision)
+            if (offerReuse) { setExisting(undefined); setShare(undefined) }
             separate.refresh?.()
           },
         } : undefined
@@ -13243,13 +13463,19 @@ window.__ModuleLoader__.load({
           }
           written = await writeProviderSettings(app, namespace, [{ op: 'set', path: ['providers', routeId], value: profile }], openedAt, newKey)
         }
+        if (written.kind === 'occupied' && written.version) {
+          setExisting(written.version)
+          setShare(undefined)
+          setFailure(app.t('keyReuseChoose'))
+          return
+        }
         if (written.kind === 'occupied') { separate.markTaken(); setFailure(app.t('keyProbeFailed')); return }
         if (written.kind !== 'written') { setFailure(written.kind === 'conflict' ? app.t('conflict') : app.t('saveFailed', { message: written.message })); return }
         setCommitted(true)
         setCommittedRef(target)
         if (typed) {
-          const stored = newKey ? written.keyError : await app.ops.storeCredential(target, keyValue, { binding, revision: written.view.revision, createOnly: share !== undefined || committed, unavailable: app.t('keyProbeFailed') })
-          if (stored !== undefined) { setFailure(app.t('saveFailed', { message: stored })); return }
+          const error = await saveAddedKey(app, target, keyValue, binding, newKey, written)
+          if (error) { setFailure(error); return }
         }
         await app.store.load()
         go({ page: 'detail', provider: routeId, saved: routeId })
@@ -13269,13 +13495,13 @@ window.__ModuleLoader__.load({
       h(Field, { id: 'dms-custom-name', label: app.t('displayName') },
         h(TextInput, { id: 'dms-custom-name', value: name, placeholder: 'MOSS Pro', disabled: locked, onChange: editName, autoFocus: true })),
       h(Field, { id: 'dms-custom-route', label: app.t('routeId'), error: routeError,
-        hint: routeId.length > 0 && routeError === undefined ? app.t('routeIdHint', { ref }) : app.t('routeIdHintEmpty') },
+        hint: routeId.length > 0 && routeError === undefined ? app.t('routeIdHint', { ref: choice?.target ?? ref }) : app.t('routeIdHintEmpty') },
       h(TextInput, { id: 'dms-custom-route', mono: true, value: routeId, placeholder: 'moss', disabled: locked, invalid: routeError !== undefined,
-        onChange: (text) => { setRouteTouched(true); setRouteId(text.trim()); setShare(undefined) } })),
+        onChange: (text) => { setRouteTouched(true); editRoute(text.trim()) } })),
       h(Field, { id: 'dms-custom-url', label: app.t('baseUrl'), error: urlInvalid ? app.t('customBaseUrlInvalid') : undefined,
         hint: preview === undefined ? undefined : app.t('requestPreview', { url: preview }) },
       h(TextInput, { id: 'dms-custom-url', value: baseURL, placeholder: 'https://gateway.example/v1', disabled: locked, invalid: urlInvalid,
-        onChange: (text) => { setBaseURL(text); setDetected(undefined) } })),
+        onChange: (text) => { setBaseURL(text); setDetected(undefined); if (share === 'share') setShare(undefined) } })),
       protocolMode === 'auto'
         ? h('div', { className: 'dms-row' },
           h('span', { className: 'dms-hint' }, detected === undefined
@@ -13290,14 +13516,15 @@ window.__ModuleLoader__.load({
             id: 'dms-custom-protocol', className: 'dms-select dms-select-wide', value: protocol, disabled: locked, 'aria-label': app.t('protocol'),
             onChange: event => setChosen(event.target.value),
           }, protocols.map(api => h('option', { key: api, value: api }, protocolLabel(app, api))))),
-      choice === undefined ? h('div', { className: 'dms-field' }, keyBox, presetKeyNote, presetKeyLink)
+      choice === undefined ? h(Field, { id: 'dms-custom-key', label: app.t('keyField') }, keyBox, presetKeyNote, presetKeyLink)
         : h('div', { className: 'dms-field' },
           h('div', { className: 'dms-label' }, app.t('keyField')),
-          h('p', { id: 'dms-custom-key-choice-notice', className: 'dms-hint' }, spaced(app.t('keyShareNoticeId', { ref, provider: choice.provider }))),
+          h('p', { id: 'dms-custom-key-choice-notice', className: 'dms-hint' }, retained ? app.t('keyRetryOccupied', { ref }) : spaced(app.t('keyShareNoticeId', { ref, provider: choice.provider }))),
           h(KeyChoice, {
             id: 'dms-custom-key-choice', label: app.t('keyField'), describedBy: 'dms-custom-key-choice-notice', value: share, options: choice.options, detail: keyBox, disabled: busy || !snapshot.writable,
-            onChange: (next) => { setShare(next); if (!committed) setKeyDraft(''); setFailure(undefined) },
+            onChange: (next) => { setShare(next); if (!committed && !retained) setKeyDraft(''); setFailure(undefined) },
           }),
+          retained && !share ? keyBox : null,
           presetKeyNote, presetKeyLink),
       h(ModelsEditor, {
         app, family: 'pi-ai', rows: models, inherited: false, showSource: false, onChange: setModels, reasoningLevels: reasoning.levels, levelsOnly: reasoning.levelsOnly, disabled: locked, endpoint: url,
@@ -13308,7 +13535,7 @@ window.__ModuleLoader__.load({
         // 没填地址时说明要先填；Gemini API 缺密钥时密钥框下已经说了，这里只禁用不再重复。
         discoverBlocked: url.length === 0 || urlInvalid ? app.t('fetchNeedsBaseUrl') : geminiNeedsKey && keyValue.length === 0 ? '' : undefined,
       }),
-      !committed ? h(AddReadFailure, { app, snapshot }) : null,
+      h(ModelReadFailure, { app, snapshot, catalog: false }),
       separate.control(busy || !snapshot.writable),
       share === 'separate' ? h(SeparateKeyRetry, { app, retry: separate.retry }) : null,
       h('div', { className: 'dms-foot' },
@@ -13456,15 +13683,16 @@ window.__ModuleLoader__.load({
       footer: h(ui.Button, { variant: 'primary', onClick: onClose }, app.t('done')),
     },
     h('div', { className: 'dms-pbody' },
-      h(TextInput, { id: 'dms-candidate-search', value: picker.query, onChange: query => setPicker({ ...picker, query }), placeholder: app.t('fetchSearch'), label: app.t('fetchSearch') }),
+      h(TextInput, { id: 'dms-candidate-search', value: picker.query, onChange: query => setPicker({ ...picker, query, error: undefined }), placeholder: app.t('fetchSearch'), label: app.t('fetchSearch') }),
       h('div', { className: 'dms-pbar' },
         h(ui.SegmentedControl, {
-          label: app.t('fetchTitle'), value: picker.tab, onChange: tab => setPicker({ ...picker, tab }),
+          label: app.t('fetchTitle'), value: picker.tab, onChange: tab => setPicker({ ...picker, tab, error: undefined }),
           options: [['all', 'pickAll'], ['added', 'pickAdded'], ['notAdded', 'pickNotAdded']].map(([value, key]) => ({ value, label: app.t(key, { count: counts[value] }) })),
         }),
         h('div', { className: 'dms-row' },
           canAdd ? h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => onAddAll(visible.filter(addable)) }, app.t('pickAddAll')) : null,
           canRemove ? h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => onRemoveAll(visible) }, app.t('pickRemoveAll')) : null)),
+      picker.error ? h('p', { className: 'dms-note dms-err', role: 'alert' }, picker.error) : null,
       visible.length === 0 ? h('p', { className: 'dms-note' }, app.t(picker.query.trim().length > 0 ? 'fetchNoMatches' : picker.tab === 'added' ? 'pickEmptyAdded' : 'pickEmptyNotAdded'))
         : h('ul', { className: 'dms-plist' }, visible.map((entry) => {
           const note = originNote(entry)
@@ -13494,7 +13722,7 @@ window.__ModuleLoader__.load({
   function ModelsEditor(props) {
     const { app, family, rows, inherited, overridePending = false, onChange, onReset, reasoningLevels = [], levelsOnly = false, reasoningOf, inputDefaults, reasoningIds, defaultModel,
       discover, discoverBlocked, catalogIds, savedIds, onSetDefault, isDefault: isDefaultOf, defaultPendingFor, disabled, title = true, showSource = true,
-      heading, headingMeta, hideAdd = false, newRow, protocolOptions, protocolBlocked, extraRows = [], onAddCompanion, onRemoveExtra, endpoint, capabilities,
+      heading, headingMeta, hideAdd = false, newRow, protocolOptions, protocolBlocked, extraRows = [], onPick, adoptExtra, endpoint, capabilities,
       catalogFollowStatus, onFollowCatalog } = props
     const [expanded, setExpanded] = useState(() => new Set())
     const [buffers, setBuffers] = useState(() => new Map())
@@ -13594,30 +13822,32 @@ window.__ModuleLoader__.load({
         if (current()) setBusy(false)
       }
     }
-    // 选择器里「已添加」也算上目录外的模型（伴随条目里的）；要走伴随条目的行交给 onAddCompanion。
+    // 选择器一次提交两份结果。确认前保留展开状态、输入缓冲和行键，成功后按 ID 对齐。
     const pickerRows = [...rows, ...extraRows]
-    const addPicked = (entries) => {
-      const usable = entries.filter(entry => entry.candidate?.blocked !== true)
-      const companions = usable.filter(entry => entry.candidate?.companionApi !== undefined)
-      if (companions.length > 0) onAddCompanion?.(companions)
-      const own = usable.filter(entry => entry.candidate?.companionApi === undefined)
-      if (own.length > 0) emit(addPickedModels(rows, own, family, endpoint, capabilities))
+    const applyPicked = (models, extras) => {
+      if (disabled) return
+      if (!onPick) { onChange(models); return }
+      const result = onPick(models, extras)
+      if (result?.pending) setPicker(undefined)
+      else setPicker({ ...picker, error: result?.error })
     }
-    const removeById = (id) => {
+    const addPicked = entries => {
+      const usable = entries.filter(entry => !entry.added && entry.candidate?.blocked !== true)
+      const own = usable.filter(entry => entry.candidate.companionApi === undefined)
+      const companions = usable.filter(entry => entry.candidate.companionApi !== undefined)
+      applyPicked(addPickedModels(rows, own, family, endpoint, capabilities),
+        companions.length ? [...extraRows, ...companions.map(({ candidate }) => adoptExtra(candidate))] : extraRows)
+    }
+    const removeOne = id => {
       const index = rows.findIndex(row => row.id === id)
-      if (index >= 0) removeRow(index)
-      else onRemoveExtra?.(id)
+      if (index >= 0) applyPicked(rows.filter((_, at) => at !== index), extraRows)
+      else applyPicked(rows, extraRows.filter(row => row.id !== id))
     }
-    const removePicked = (ids) => {
-      setBuffers(new Map())
-      setExpanded(new Set())
-      // 只有确实要删这份目录里的行时才改它：只选中目录外的模型时调 onChange 会把继承的目录整份写进用户层（不再跟随安装包）。
-      const own = new Set([...ids].filter(id => rows.some(row => row.id === id)))
-      if (own.size > 0) {
-        keys.current = keys.current.filter((_, at) => !own.has(rows[at]?.id))
-        emit(removeModelsById(rows, own))
-      }
-      for (const id of ids) if (!rows.some(row => row.id === id)) onRemoveExtra?.(id)
+    const removePicked = ids => {
+      // 同名行在选择器里只出现一次，优先移除主目录中的行。
+      const own = new Set(rows.map(row => row.id).filter(id => ids.has(id)))
+      const extra = new Set([...ids].filter(id => !own.has(id)))
+      applyPicked(own.size ? removeModelsById(rows, own) : rows, extra.size ? removeModelsById(extraRows, extra) : extraRows)
     }
 
     const menuItems = (index) => {
@@ -13722,10 +13952,11 @@ window.__ModuleLoader__.load({
     return h(Fragment, null,
       heading !== undefined ? h('div', { className: 'dms-sec' }, h('span', null, heading, ' ', h('span', { className: 'dms-meta' }, headingMeta ?? '')))
         : title ? h('div', { className: 'dms-sec' }, h('span', null, app.t('models'), ' ',
-          h('span', { className: 'dms-meta' }, [app.t('modelsCount', { count: rows.length }), ...showSource ? [sourceText] : []].join(' · ')))) : null,
+          props.waitingForCatalog ? null : h('span', { className: 'dms-meta' }, [app.t('modelsCount', { count: rows.length }), ...showSource ? [sourceText] : []].join(' · ')))) : null,
       catalogFollowStatus?.fixed === true ? h('div', { className: 'dms-fixed-models' },
         h('p', { className: 'dms-note' }, catalogFollowStatus.messageKey === undefined
           ? app.t('fixedModelsCount', { count: catalogFollowStatus.missing }) : app.t(catalogFollowStatus.messageKey)),
+        catalogFollowStatus.retry,
         h(ui.Button, { variant: 'outline', size: 'sm', disabled: disabled || catalogFollowStatus.available !== true || onFollowCatalog === undefined, onClick: onFollowCatalog }, app.t('followCatalog')))
         : null,
       rows.length === 0 && !inherited && showSource ? h('p', { className: 'dms-hint' }, app.t('modelsEmpty')) : null,
@@ -13810,7 +14041,7 @@ window.__ModuleLoader__.load({
       }),
       picker === undefined ? null : h(ModelPicker, {
         app, picker, setPicker, rows: pickerRows, disabled, onClose: () => setPicker(undefined),
-        onAdd: entry => addPicked([entry]), onAddAll: addPicked, onRemove: removeById,
+        onAdd: entry => addPicked([entry]), onAddAll: addPicked, onRemove: removeOne,
         onRemoveAll: entries => removePicked(new Set(entries.filter(entry => entry.added).map(entry => entry.id))),
       }),
       h('div', { className: 'dms-row' },
@@ -13830,7 +14061,8 @@ window.__ModuleLoader__.load({
   function DetailHeader({ app, snapshot, row, go, saved, notice, action }) {
     const meta = metaOf(app, row)
     const status = statusOf(app, snapshot, row)
-    const headerStatus = HEADER_STATUS.has(status.key) ? status : undefined
+    const keyStatusInField = snapshot.credentialError && status.key === 'statusUnknown'
+    const headerStatus = HEADER_STATUS.has(status.key) && !keyStatusInField ? status : undefined
     return h(Fragment, null,
       h(Crumb, { label: app.t('back'), onClick: () => go({ page: 'list' }) }),
       h(HeadRow, { meta, name: meta.name, tags: [meta.tag, row.entry.declared === true ? app.t('customTag') : undefined].filter(Boolean), domain: meta.domain, side: action },
@@ -13845,7 +14077,7 @@ window.__ModuleLoader__.load({
     const group = snapshot.catalog?.groups.find(candidate => candidate.id === row.entry.provider)
     const defaultModel = snapshot.catalog?.default?.provider === row.entry.provider ? snapshot.catalog.default.model : undefined
     return h(Fragment, null,
-      h(DetailHeader, { app, snapshot, row, go }),
+      h(DetailHeader, { app, snapshot, row, go }), h(ModelReadFailure, { app, snapshot }),
       h('p', { className: 'dms-hint' }, app.t('accountNote')),
       h('div', { className: 'dms-sec' }, h('span', null, app.t('models'), ' ', h('span', { className: 'dms-meta' }, app.t('modelsCount', { count: group?.models.length ?? 0 })))),
       (group?.models ?? []).map(model => h('div', { key: model.id, className: 'dms-model', style: { cursor: 'default' } },
@@ -14027,7 +14259,8 @@ window.__ModuleLoader__.load({
     const family = namespace.ns === 'llm-deepseek' ? 'deepseek' : 'pi-ai'
     const declared = row.entry.declared === true
     const meta = metaOf(app, row)
-    const readOnly = !snapshot.writable
+    const stale = snapshot.status !== 'ready'
+    const readOnly = stale || !snapshot.writable
     const userOf = (view) => {
       const value = schema.getPath(view.user, path)
       return isRecordValue(value) ? value : undefined
@@ -14041,7 +14274,7 @@ window.__ModuleLoader__.load({
       if (pendingModelEdit !== undefined) pendingModelEditRef.current?.scrollIntoView?.({ block: 'nearest' })
     }, [pendingModelEdit])
     // 密钥的草稿：undefined 没动；字符串是新输入的；清除时记下当时所见的凭据名和修订号。
-    const [keyDraft, setKeyDraft] = useState(undefined)
+    const [keyDraft, setKeyDraft, draftVersion] = useCredentialDraft(snapshot, keyRefOf(row))
     const keyDirty = keyDraft !== undefined
     // 换密钥时别的提供商也在用这个凭据名：选 both 两边一起换，only 只给这一家另起凭据名。
     const [replacement, setReplacement] = useState(undefined)
@@ -14087,37 +14320,43 @@ window.__ModuleLoader__.load({
 
     const [savedHere, setSavedHere] = useState(saved === provider)
     const [notice, setNotice] = useState(undefined)
-    const [inherited, setInherited] = useState(undefined)
-    const [catalogFailed, setCatalogFailed] = useState(false)
+    const catalogProvider = family === 'pi-ai' && !declared
+    const [catalogAttempt, setCatalogAttempt] = useState(0)
+    const [catalogResult, setCatalogResult] = useState(undefined)
+    const catalogFailed = catalogResult === null
+    const inherited = catalogResult ?? undefined
     const installedCatalogRows = (inherited ?? []).map(candidate => adoptCandidate(candidate, family, urlNow))
     const catalogBaseRows = catalogRowsWithOverrides(installedCatalogRows, catalogOverrides)
-    // 打开详情时读一次安装包目录，只为拿每个模型默认的输入类型和「数据不全」的判断：DSH 本机回答，不发请求（官方页同样这样做）。
+    // 空目录是有效结果。读取中或失败时还不知道原有模型，不能用空列表代替。
     useEffect(() => {
-      if (row.disabled || family !== 'pi-ai' || declared) return undefined
+      if (row.disabled || !catalogProvider) return undefined
       let live = true
+      setCatalogResult(undefined)
       void app.ops.discoverModels(namespace.ns, { provider }).then(answer => {
-        if (!live) return
-        setCatalogFailed(answer.kind !== 'found')
-        setInherited(answer.kind === 'found' ? answer.models : [])
-      }).catch(() => { if (live) setCatalogFailed(true) })
+        if (live) setCatalogResult(answer.kind === 'found' && Array.isArray(answer.models) ? answer.models : null)
+      }).catch(() => { if (live) setCatalogResult(null) })
       return () => { live = false }
-    }, [provider, row.disabled])
+    }, [provider, row.disabled, catalogProvider, catalogAttempt])
     // 协议混合的提供商要知道目录里每个模型的协议、每种协议的地址和兼容开关：宿主端只读安装包目录，不发请求。
     // 读不到也记下来（{ ok: false }）：有伴随条目时要在页面上说，并且不让保存，免得沿用旧地址。
+    const [protocolAttempt, setProtocolAttempt] = useState(0)
     const [catalogInfo, setCatalogInfo] = useState(undefined)
     useEffect(() => {
-      if (row.disabled || family !== 'pi-ai' || declared || app.ops.catalogProtocols === undefined) return undefined
+      if (row.disabled || !catalogProvider || app.ops.catalogProtocols === undefined) return undefined
+      setCatalogInfo(undefined)
       let live = true
       void app.ops.catalogProtocols(provider)
         .then((answer) => { if (live) setCatalogInfo(answer?.ok === true ? answer : { ok: false }) })
         .catch(() => { if (live) setCatalogInfo({ ok: false }) })
       return () => { live = false }
-    }, [provider, row.disabled])
+    }, [provider, row.disabled, catalogProvider, protocolAttempt])
     const effectiveProfile = effectiveModelProfile(inheritedProfile, draft)
     const ownModels = hasFixedModels(draft) ? modelDrafts(draft.models) : undefined
     const fixedModels = hasFixedModels(effectiveProfile)
-    const rowsNow = family === 'deepseek' || declared ? modelDrafts(draft.models ?? fallback.models)
-      : fixedModels ? modelDrafts(effectiveProfile.models) : catalogRowsWithOverrides(catalogBaseRows, draft.modelOverrides)
+    const waitingForCatalog = catalogProvider && !fixedModels && inherited === undefined
+    // 恢复默认后，已保存的 value 仍含旧列表。按上级配置和当前草稿计算显示与编辑所用的行。
+    const rowsNow = declared ? modelDrafts(draft.models ?? fallback.models)
+      : family === 'deepseek' || fixedModels ? modelDrafts(effectiveProfile.models) : catalogRowsWithOverrides(catalogBaseRows, draft.modelOverrides)
     const missingOverrideIds = Object.keys(draft.modelOverrides ?? {}).filter(id => inherited !== undefined && !inherited.some(model => model.id === id))
     const catalogEmpty = !catalogFailed && inherited !== undefined && inherited.length === 0
     const inputDefaults = useMemo(() => new Map((inherited ?? []).map(candidate => [candidate.id, candidate.inputModalities])), [inherited])
@@ -14171,6 +14410,8 @@ window.__ModuleLoader__.load({
     const configuredRows = snapshot.rows.filter(candidate => candidate.configured === true)
     const otherUsers = ref => credentialUsers(configuredRows, ref, provider).filter(notOwnCompanion)
     const keyView = keyViewOf(row, otherUsers(keyRef))
+    if (snapshot.credentialError) keyView.state = 'unknown'
+    if (snapshot.providerReadError || snapshot.credentialError || stale) keyView.canClear = false
     const keyRequired = protocolNeedsKey(protocol) || row.apiKeyEnv !== undefined || (row.entry.nativeAuth?.env?.length ?? 0) > 0
     const showKey = needsKey(row) || keyRequired
     const keyText = typeof keyDraft === 'string' ? keyDraft : ''
@@ -14198,7 +14439,7 @@ window.__ModuleLoader__.load({
       ? keyRefTakenText(app, snapshot, keyRef, otherUsers(keyRef), 'keyTakenNoClear') : undefined
     const geminiKeyMissing = protocolNeedsKey(protocol) && keyView.state === 'unset' && keyValue.length === 0
 
-    const protocolBlocked = declared && protocol !== base.original?.api && geminiKeyMissing
+    const protocolBlocked = declared && protocol !== base.original?.api && (geminiKeyMissing || (protocolNeedsKey(protocol) && !!snapshot.credentialError))
     // ---- 检查连接 ----
     const check = snapshot.checks.get(provider)
     const [checking, setChecking] = useState(false)
@@ -14209,9 +14450,9 @@ window.__ModuleLoader__.load({
     const checkModel = pickCheckModel(knownIds, defaultModel)
     const checkVersion = useRef(0)
     useEffect(() => () => { checkVersion.current++ }, [provider, namespace.revision, checkModel, row.checkInput])
-    const checkChanged = draft.baseURL !== base.original?.baseURL || draft.api !== base.original?.api
-      || JSON.stringify(draft.models) !== JSON.stringify(base.original?.models)
+    const modelsChanged = JSON.stringify(draft.models) !== JSON.stringify(base.original?.models)
       || JSON.stringify(draft.modelOverrides) !== JSON.stringify(base.original?.modelOverrides)
+    const checkChanged = draft.baseURL !== base.original?.baseURL || draft.api !== base.original?.api || modelsChanged
     const runCheck = async () => {
       if (checkBlocked !== undefined) return
       const version = ++checkVersion.current
@@ -14225,7 +14466,9 @@ window.__ModuleLoader__.load({
         setChecking(false)
       }
     }
-    const checkBlocked = keyDirty ? app.t('keyCheckPending') : checkChanged ? app.t('checkNeedsSave') : keyRequired && keyView.state === 'unset' ? app.t('checkNeedsKey') : undefined
+    const checkBlocked = stale || snapshot.catalogError || snapshot.credentialError ? ''
+      : keyDirty ? app.t('keyCheckPending') : checkChanged ? app.t('checkNeedsSave')
+        : keyRequired && keyView.state === 'unset' ? app.t('checkNeedsKey') : undefined
 
     // ---- 自定义设置、协议、重试策略 ----
     const [customizedOpen, setCustomizedOpen] = useState(false)
@@ -14255,7 +14498,7 @@ window.__ModuleLoader__.load({
     // 自定义的提供商：要清除密钥时不能拿它去问；Gemini API 没有密钥时问也是被拒。
     // 目录里的提供商由宿主端用已保存的密钥和地址去问：密钥或 API 地址有没保存的改动时，问出来的和页面上的对不上，先保存再问（和检查连接一样）。
     const savedUrlChanged = (draft.baseURL ?? '') !== (base.original?.baseURL ?? '')
-    const discoverBlocked = keyDraft !== undefined && typeof keyDraft === 'object' ? app.t('keyRemovePending')
+    const discoverBlocked = stale || (snapshot.credentialError && !keyValue) ? '' : keyDraft !== undefined && typeof keyDraft === 'object' ? app.t('keyRemovePending')
       : declared && !isHttpUrl(urlNow) ? app.t('customBaseUrlInvalid')
         : !declared && (keyValue.length > 0 || savedUrlChanged) ? app.t('fetchNeedsSave')
         : geminiKeyMissing && declared ? '' : undefined
@@ -14301,7 +14544,8 @@ window.__ModuleLoader__.load({
     const compatStale = api => catalogProtocols?.[api] !== undefined && companionBase[companionRoute(provider, api)] !== undefined
       && sortedJson(companionBase[companionRoute(provider, api)].compat) !== sortedJson(catalogProtocols[api].compat)
     const compatText = compat => (Object.keys(compat).length === 0 ? app.t('compatNone') : Object.entries(compat).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(', '))
-    const companionDirty = addressChanged || companionApis.some(compatStale) || sortedJson(companionWanted) !== sortedJson(modelsByApi(companionRowsOf(companionBase)))
+    const companionModelsChanged = sortedJson(companionWanted) !== sortedJson(modelsByApi(companionRowsOf(companionBase)))
+    const companionDirty = addressChanged || companionApis.some(compatStale) || companionModelsChanged
     const dirty = JSON.stringify(draft) !== JSON.stringify(base.original ?? {}) || keyDirty || companionDirty
     const companionsInvolved = Object.keys(companionBase).length > 0 || companionDraft.length > 0
     // 有伴随条目时，目录读不到（或还在读）就不让保存：凭据名、地址都要按目录核对，不能只改一半。
@@ -14312,8 +14556,8 @@ window.__ModuleLoader__.load({
             ?? companionApis.filter(api => addressFor(api, draft) === undefined).map(api => app.t('companionNoAddress', { protocol: protocolLabel(app, api) }))[0]
     // 伴随条目可以使用不同协议，推理等级需要逐行校验。
     const companionReasoning = model => protocolReasoningLevels(model.__api, schemaLevels)
-    const companionFailure = companionDraft.length === 0 ? undefined
-      : validateModels(companionDraft.map(companionModelOf)) ?? validateReasoningByRow(companionDraft, companionReasoning)
+    const validateCompanions = rows => validateModels(rows.map(companionModelOf)) ?? validateReasoningByRow(rows, companionReasoning)
+    const companionFailure = validateCompanions(companionDraft)
     const catalogModelIds = new Set(mixedCatalog ? (catalogInfo.models ?? []).map(model => model.id) : [])
     // 新加的一行先用获取列表时用的协议（LISTING_API），它不能用或被别的条目占着时用第一个能用的；一种都没有时不给加。
     const addableApis = Object.keys(catalogProtocols ?? {}).filter(api => occupied[api] === undefined).sort()
@@ -14363,8 +14607,9 @@ window.__ModuleLoader__.load({
 
     // ---- 保存 ----
     const [saveState, setSaveState] = useState({ busy: false })
-    const modelFailure = validateModels(rowsNow) ?? (catalogIds !== undefined ? validateReasoningByRow(rowsNow, ownReasoning)
-      : allLevels.length > 0 ? validateReasoningEfforts(rowsNow, reasoning.levelsOnly ? reasoning.levels : undefined) : undefined)
+    const validateOwn = rows => validateModels(rows) ?? (catalogIds !== undefined ? validateReasoningByRow(rows, ownReasoning)
+      : allLevels.length > 0 ? validateReasoningEfforts(rows, reasoning.levelsOnly ? reasoning.levels : undefined) : undefined)
+    const modelFailure = validateOwn(rowsNow)
     /** 区分混合目录无法推断协议与自定义线路未指定协议，其他错误保留原文。 */
     const saveFailedText = (message) => {
       const mixed = /cannot serve model "([^"]+)"; .*?models use more than one API protocol/.exec(message)
@@ -14375,7 +14620,7 @@ window.__ModuleLoader__.load({
     const canClearKey = (ref, revision) => {
       const latest = app.store.getSnapshot()
       const fresh = latest.namespaces.get(namespace.ns)
-      if (latest.status !== 'ready' || latest.credentialError || !latest.writable || fresh?.revision !== revision) return false
+      if (!credentialSnapshotReady(latest) || fresh?.revision !== revision) return false
       const target = latest.rows.find(item => item.entry.provider === provider && item.configured)
       if (!target) return false
       const companions = companionsOf(fresh)
@@ -14384,8 +14629,9 @@ window.__ModuleLoader__.load({
       const view = keyViewOf(target, users)
       return view.canClear && view.ref === ref
     }
+    const keyConflict = applied => setSaveState({ conflict: true, error: app.t(applied ? 'keyChangedAfterSave' : 'keyChanged') })
     const save = async () => {
-      if (replacePending || protocolBlocked) return
+      if (readOnly || replacePending || protocolBlocked || keyReadBlocked || modelWriteBlocked) return
       if (modelFailure !== undefined) { setSaveState({ error: app.t('modelRowFailure', { index: modelFailure.index + 1, message: app.t(modelFailure.key) }) }); return }
       if (strayFailure !== undefined) { setSaveState({ error: strayFailure }); return }
       if (companionFailure !== undefined) { setSaveState({ error: app.t('modelRowFailure', { index: companionFailure.index + 1, message: app.t(companionFailure.key) }) }); return }
@@ -14410,15 +14656,24 @@ window.__ModuleLoader__.load({
       }
       setSaveState({ busy: true })
       let writeView = namespace, writeRevision = base.revision
+      const version = removing || (keyValue && !committedKeyRef && keyTarget === effectiveKeyRef) ? draftVersion : undefined
+      if (keyValue || removing) {
+        await app.store.load({ credentialRef: version?.ref })
+        const read = app.store.getSnapshot()
+        if (read.providerReadError || read.credentialError || read.status !== 'ready' || (read.catalogError && writingModels)) {
+          setSaveState({ busy: false })
+          return
+        }
+        if (version && (version.ref !== keyTarget || credentialChanged(read, version))) return keyConflict(keyDraft?.committed)
+      }
       if (keyValue) {
-        await app.store.load()
         const latest = app.store.getSnapshot()
         const fresh = latest.namespaces.get(namespace.ns)
         const target = latest.rows.find(item => item.entry.provider === provider)
         const companions = fresh && companionsOf(fresh)
         const users = target && companions && credentialReplaceSharers(latest.rows, effectiveKeyRef, target)
           .filter(route => !Object.hasOwn(companions, route)).sort()
-        if (!latest.writable || latest.status !== 'ready' || latest.credentialError || !users
+        if (!credentialSnapshotReady(latest) || !users
           || keyRefOf(target) !== effectiveKeyRef || target.entry.settingsNs !== namespace.ns
           || JSON.stringify(target.entry.settingsPath) !== JSON.stringify(path)
           || effectiveKeyRef !== (base.original?.apiKeyEnv ?? inheritedProfile.apiKeyEnv ?? deriveKeyRef(provider))
@@ -14448,7 +14703,6 @@ window.__ModuleLoader__.load({
         }
       }
       if (removing) {
-        await app.store.load()
         if (base.revision !== keyDraft.revision || !canClearKey(keyDraft.ref, keyDraft.revision)) {
           setSaveState({ conflict: true })
           return
@@ -14473,7 +14727,7 @@ window.__ModuleLoader__.load({
       const ownOps = family === 'pi-ai' && !declared ? modelProfileOps(path, base.original, next, pathOps) : pathOps(path, base.original, next)
       const ops = [...ownOps, ...companionOps]
       const binding = {
-        provider, ns: namespace.ns, path, changed: app.t(ops.length ? 'keyWriteChanged' : 'conflict'),
+        provider, ns: namespace.ns, path, version, changed: app.t(ops.length ? 'keyWriteChanged' : 'conflict'),
         users: JSON.stringify(keyTarget === effectiveKeyRef ? replaceSharers.slice().sort() : []),
         usersOf: (rows, current, view) => {
           const companions = companionsOf(view)
@@ -14523,23 +14777,23 @@ window.__ModuleLoader__.load({
         }
       }
       if (removing) {
-        // 写设置和迁移默认模型期间，其他窗口可能已经改了引用。
-        if (ops.length > 0) {
-          await app.store.load()
-          if (!canClearKey(keyDraft.ref, savedRevision)) {
-            setSaveState({ conflict: true, error: app.t('keyRemoveChanged') })
-            return
-          }
+        const committed = ops.length > 0 || keyDraft.committed
+        const removed = await removeCheckedCredential(app, version, () => canClearKey(keyDraft.ref, savedRevision))
+        if (removed === keyChanged) return keyConflict(committed)
+        if (removed === keyUseChanged) {
+          if (!credentialSnapshotReady(app.store.getSnapshot())) {
+            setSaveState({ error: committed ? app.t('keyRemoveApplied', { message: '' }).trim() : undefined })
+          } else setSaveState({ conflict: true, error: app.t(committed ? 'keyRemoveChanged' : 'conflict') })
+          return
         }
-        const removed = await app.ops.removeCredential(keyDraft.ref)
         if (removed !== undefined) {
-          const committed = ops.length > 0 || keyDraft.committed
           setSaveState({ error: app.t(committed ? 'keyRemoveApplied' : 'saveFailed', { message: removed }) })
           return
         }
       }
       if (keyValue.length > 0) {
         const stored = newKey ? keyError : await app.ops.storeCredential(keyTarget, keyValue, { binding, revision: savedRevision, createOnly: replaceMode === 'only' || committedKeyRef !== undefined, unavailable: app.t('keyProbeFailed') })
+        if (stored === keyChanged) return keyConflict(ops.length > 0)
         if (stored !== undefined) { setSaveState({ error: app.t('saveFailed', { message: stored }) }); return }
       }
       if (keyDirty && !checkChanged) {
@@ -14553,40 +14807,39 @@ window.__ModuleLoader__.load({
       setSavedHere(true)
       await app.store.load()
     }
-    const reload = async () => {
-      // 这一页的草稿换成了刚读到的值：说明草稿改动的提示不再属实。
-      setNotice(undefined)
-      await app.store.load()
-      const fresh = app.store.getSnapshot().namespaces.get(namespace.ns) ?? namespace
-      const original = userOf(fresh)
-      setBase({ original, revision: fresh.revision })
-      setDraft(structuredClone(original ?? {}))
-      setKeyDraft(undefined)
-      setReplaceMode(undefined)
-      setCommittedKeyRef(undefined)
-      setCompanionBase(companionsOf(fresh))
-      setCompanionDraft(companionRowsOf(companionsOf(fresh)))
-      setCompanionUrlChoice({})
-      setSaveState({ busy: false })
-    }
-    const cancel = () => {
-      // 草稿丢了：页头那条说明草稿改动的提示也不再属实。
-      setNotice(undefined)
-      if (keyDraft?.committed) void app.store.load()
-      const newer = namespace.revision > base.revision
-      const original = newer ? userOf(namespace) : base.original
-      const companions = newer ? companionsOf(namespace) : companionBase
-      if (newer) {
-        setBase({ original, revision: namespace.revision })
+    const resetDraft = (fresh) => {
+      const original = fresh ? userOf(fresh) : base.original
+      const companions = fresh ? companionsOf(fresh) : companionBase
+      if (fresh) {
+        setBase({ original, revision: fresh.revision })
         setCompanionBase(companions)
       }
+      setNotice(undefined)
       setDraft(structuredClone(original ?? {}))
       setKeyDraft(undefined)
       setReplaceMode(undefined)
       setCommittedKeyRef(undefined)
       setCompanionDraft(companionRowsOf(companions))
       setCompanionUrlChoice({})
+      setPendingModelEdit(undefined)
+      setFollowCatalogPlan(undefined)
       setSaveState({ busy: false })
+    }
+    const reload = async () => {
+      if (busy) return
+      setSaveState({ conflict: true, reloading: true })
+      await app.store.load()
+      const latest = app.store.getSnapshot()
+      const fresh = latest.namespaces.get(namespace.ns)
+      if (latest.status !== 'ready' || !fresh || latest.providerReadError || latest.credentialError || latest.catalogError) {
+        setSaveState({ conflict: true, error: app.t('reloadFailed') })
+        return
+      }
+      resetDraft(fresh)
+    }
+    const cancel = () => {
+      if (keyDraft?.committed) void app.store.load()
+      resetDraft(namespace.revision > base.revision ? namespace : undefined)
     }
 
     // ---- 删除 ----
@@ -14597,13 +14850,14 @@ window.__ModuleLoader__.load({
       const sharers = credentialUsers(rows.filter(candidate => candidate.configured === true), targetRow.apiKeyEnv, provider).filter(notOwnCompanion)
       return sharers.length === 0 ? targetRow.apiKeyEnv : undefined
     }
-    const credentialRef = snapshot.providerReadError ? undefined : removableCredentialRefOf(snapshot.rows, row)
+    const credentialRef = credentialSnapshotReady(snapshot) ? removableCredentialRefOf(snapshot.rows, row) : undefined
     const deleteTarget = (view, candidate) => JSON.stringify([
       candidate.entry.settingsNs, candidate.entry.settingsPath, candidate.apiKeyEnv, candidate.disabled, candidate.savedGroup?.stamp,
       userOf(view), schema.getPath(view.value, path), companionsOf(view),
     ])
     const [deletePlan, setDeletePlan] = useState()
-    const confirmed = deletePlan ?? { credentialRef, ownRoutes, target: deleteTarget(namespace, row) }
+    const confirmed = deletePlan ?? { credentialRef, ownRoutes, target: deleteTarget(namespace, row),
+      version: credentialRef && credentialVersionOf(snapshot, credentialRef) }
     const [deleting, setDeleting] = useState(false)
     const [deleteError, setDeleteError] = useState(undefined)
     const confirmDelete = async () => {
@@ -14611,7 +14865,7 @@ window.__ModuleLoader__.load({
       setDeleteError(undefined)
       try {
         // 连同伴随条目一起删，同一次写入。按最新的配置找（这一页有未保存的修改时，页面上的那份不随别处的修改刷新），带上它的 revision。
-        await app.store.load()
+        await app.store.load({ credentialRef: confirmed.credentialRef })
         const latest = app.store.getSnapshot()
         const fresh = latest.namespaces.get(namespace.ns)
         if (latest.status !== 'ready' || !latest.writable || !fresh) { setDeleteError(app.t('conflict')); return }
@@ -14621,8 +14875,9 @@ window.__ModuleLoader__.load({
         if (!freshRow?.removable || confirmed.target !== deleteTarget(fresh, freshRow)) { setDeleteError(app.t('conflict')); return }
         const companions = freshRow.disabled ? [...ownRoutes] : Object.keys(companionsOf(fresh))
         const sameCompanions = companions.length === confirmed.ownRoutes.size && companions.every(route => confirmed.ownRoutes.has(route))
-        const freshCredentialRef = sameCompanions && !latest.credentialError && !latest.providerReadError &&
+        const freshCredentialRef = sameCompanions && credentialSnapshotReady(latest) &&
           confirmed.credentialRef === removableCredentialRefOf(freshRows, freshRow) ? confirmed.credentialRef : undefined
+        if (freshCredentialRef && credentialChanged(latest, confirmed.version)) { setDeleteError(app.t('keyChangedDelete')); return }
         // 先写配置，成功后才删凭据：写配置冲突或失败时，凭据原样留着。
         // 两边同时有值时先清理副本，否则删除生效配置后提供商会重新出现在停用列表。
         if (freshRow.savedGroup) {
@@ -14635,12 +14890,10 @@ window.__ModuleLoader__.load({
         if (written.kind === 'conflict') { setDeleteError(app.t('conflict')); return }
         if (written.kind !== 'written') { setDeleteError(written.message); return }
         if (freshCredentialRef !== undefined) {
-          await app.store.load()
-          const after = app.store.getSnapshot()
-          const unused = after.status === 'ready' && after.writable && !after.credentialError && !after.providerReadError
-            && after.namespaces.get(namespace.ns)?.revision === written.view.revision
-            && credentialUsers(after.rows.filter(r => r.configured), freshCredentialRef).length === 0
-          const removed = unused ? await app.ops.removeCredential(freshCredentialRef) : app.t('conflict')
+          const result = await removeCheckedCredential(app, confirmed.version, after =>
+            after.namespaces.get(namespace.ns)?.revision === written.view.revision
+            && credentialUsers(after.rows.filter(r => r.configured), freshCredentialRef).length === 0)
+          const removed = result === keyChanged ? app.t('keyChangedKept') : result === keyUseChanged ? app.t('conflict') : result
           // 配置已经删了，这一页的提供商可能已经不在（自定义的提供商）：回到列表页，带着这条提示，写明留下的凭据名。
           if (removed !== undefined) {
             app.store.setCheck(provider, undefined)
@@ -14658,8 +14911,11 @@ window.__ModuleLoader__.load({
     }
 
     const [switching, setSwitching] = useState(false)
-    const busy = saveState.busy === true || deleting || switching
-    const blockedSave = busy || readOnly || protocolBlocked || saveState.conflict === true || urlInvalid || keyFailure !== undefined || keyTaken !== undefined || replacePending
+    const busy = saveState.busy === true || saveState.reloading === true || deleting || switching
+    const keyReadBlocked = keyDirty && !credentialSnapshotReady(snapshot)
+    const writingModels = companionModelsChanged || modelsChanged
+    const modelWriteBlocked = (waitingForCatalog || !!snapshot.catalogError) && writingModels
+    const blockedSave = busy || readOnly || modelWriteBlocked || keyReadBlocked || protocolBlocked || saveState.conflict === true || urlInvalid || keyFailure !== undefined || keyTaken !== undefined || replacePending
       || retryFailure !== undefined || modelFailure !== undefined || strayFailure !== undefined || companionFailure !== undefined || companionBlock !== undefined
     // 输入新密钥时，选项已经说了谁也在用这个凭据名，不再挂「不能在这里清除」。
     const keyError = keyFailure !== undefined ? app.t(keyFailure) : keyTaken ?? (replaceChoice === undefined ? clearBlocked : undefined)
@@ -14679,6 +14935,7 @@ window.__ModuleLoader__.load({
       unreadable: [],
     })
     const applyCapabilityPlan = (plan) => {
+      if (waitingForCatalog) return { conflict: true }
       for (const { target, changes } of plan.groups) {
         const current = target.own ? rowsNow : companionDraft
         const endpointChanged = target.own ? target.endpoint !== urlNow : JSON.stringify(target.endpoints) !== JSON.stringify(companionEndpoints)
@@ -14695,8 +14952,22 @@ window.__ModuleLoader__.load({
       }
       return { models: plan.models, changes: plan.changes }
     }
-    const editModels = models => {
-      if (!models.length) { setNotice({ ok: false, text: app.t('modelLastRequired') }); return }
+    const applyModelEdit = (profile, models, extras) => {
+      const next = family === 'pi-ai' && !declared
+        ? modelProfileForRows(profile, models, catalogBaseRows, fixedModels, rowsNow) : { ...profile, models }
+      const problem = family === 'pi-ai' ? modelProfileProblem(next, inheritedProfile) : undefined
+      if (problem) return { error: app.t(problem) }
+      setDraft(next)
+      if (extras) setCompanionDraft(extras)
+    }
+    const editModels = (models, extras) => {
+      if (waitingForCatalog) return { error: app.t(catalogFailed ? 'followCatalogUnavailable' : 'catalogLoading') }
+      if (extras) {
+        const failure = validateOwn(models) ?? validateCompanions(extras)
+        if (failure) return { error: app.t('modelRowFailure', { index: failure.index + 1, message: app.t(failure.key) }) }
+        if (models === rowsNow) { setCompanionDraft(extras); return }
+      }
+      if (!models.length) return { error: app.t('modelLastRequired') }
       const identityChanged = models.length !== rowsNow.length || models.some((model, index) => model.id !== rowsNow[index]?.id)
       const targetIds = new Set(models.map(model => model.id))
       const overrides = isRecordValue(draft.modelOverrides) ? draft.modelOverrides : {}
@@ -14711,21 +14982,17 @@ window.__ModuleLoader__.load({
             ? [{ key: JSON.stringify([id, field]), model: id, field, rowValue: model[field], savedValue }]
             : []
         }))
-        setPendingModelEdit({ models, invalid, mergeIds, conflicts, choices: {}, revision: base.revision, modelState: JSON.stringify([draft.models, draft.modelOverrides]) })
-        return
+        setPendingModelEdit({ models, extras, invalid, mergeIds, conflicts, choices: {}, revision: base.revision, modelState: modelState() })
+        return { pending: true }
       }
-      const next = family === 'pi-ai' && !declared
-        ? modelProfileForRows(draft, models, catalogBaseRows, fixedModels, rowsNow) : { ...draft, models }
-      const problem = family === 'pi-ai' ? modelProfileProblem(next, inheritedProfile) : undefined
-      if (problem) { setNotice({ ok: false, text: app.t(problem) }); return }
-      setDraft(next)
+      return applyModelEdit(draft, models, extras)
     }
     const setPendingModelEditChoice = (key, choice) => setPendingModelEdit(current => ({ ...current, choices: { ...current.choices, [key]: choice } }))
     const continueModelEditAfterResolvingOverrides = () => {
       const pending = pendingModelEdit
-      if (!pending) return
+      if (!pending || waitingForCatalog) return
       const latest = app.store.getSnapshot().namespaces?.get(namespace.ns)
-      if (latest?.revision !== pending.revision || pending.modelState !== JSON.stringify([draft.models, draft.modelOverrides])) {
+      if (latest?.revision !== pending.revision || pending.modelState !== modelState()) {
         setPendingModelEdit(undefined)
         setNotice({ ok: false, text: app.t('followCatalogChanged') })
         return
@@ -14744,20 +15011,17 @@ window.__ModuleLoader__.load({
       })
       for (const id of pending.invalid) delete profile.modelOverrides[id]
       if (Object.keys(profile.modelOverrides).length === 0) delete profile.modelOverrides
-      const next = family === 'pi-ai' && !declared
-        ? modelProfileForRows(profile, models, catalogBaseRows, fixedModels, rowsNow)
-        : { ...profile, models }
-      const problem = family === 'pi-ai' ? modelProfileProblem(next, inheritedProfile) : undefined
-      if (problem) { setNotice({ ok: false, text: app.t(problem) }); setPendingModelEdit(undefined); return }
-      setDraft(next)
+      const result = applyModelEdit(profile, models, pending.extras)
+      if (result?.error) setNotice({ ok: false, text: result.error })
       setPendingModelEdit(undefined)
     }
     const cancelPendingModelEdit = () => setPendingModelEdit(undefined)
     const resetModelDefaults = () => {
+      if (waitingForCatalog) return
       setDraft(current => {
         const next = { ...current }
-        delete next.modelOverrides
-        if (family !== 'pi-ai') delete next.models
+        if (family === 'pi-ai') delete next.modelOverrides
+        else delete next.models
         return next
       })
     }
@@ -14798,16 +15062,21 @@ window.__ModuleLoader__.load({
       if (plan.moved.length) setCompanionDraft(current => [...current, ...plan.moved])
       setFollowCatalogPlan(undefined)
     }
-    // 还在读安装包目录时（这一家的模型行还没到）入口先不亮，免得列出空的清单。
+    const retryProtocols = companionsInvolved && catalogInfo?.ok === false
+    const retryCatalog = () => {
+      if (catalogFailed) setCatalogAttempt(n => n + 1)
+      if (retryProtocols) setProtocolAttempt(n => n + 1)
+    }
+    const catalogRetry = h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: retryCatalog }, app.t('retry'))
     const capabilityAction = readOnly ? null : h(CapabilitiesUpdate, {
       app, targets: capabilityTargets, onApply: applyCapabilityPlan,
       capabilities: snapshot.capabilities, comparisonKey: JSON.stringify([provider, namespace.revision, protocol, schemaLevels, urlNow, rowsNow, companionDraft, companionEndpoints]),
       onDone: result => setNotice(result.conflict ? { ok: false, text: app.t('conflict') } : { ok: true, text: app.t('capDoneDraft', result) }),
-      disabled: busy || (family === 'pi-ai' && !declared && inherited === undefined && !catalogFailed),
+      disabled: busy || waitingForCatalog,
     })
     const selection = snapshot.catalog?.default
     const toggle = row.removable && !readOnly ? h(ProviderToggle, {
-      app, row, namespace, meta, busy, setSwitching, readError: snapshot.providerReadError,
+      app, row, namespace, meta, busy: busy || !!snapshot.catalogError, setSwitching, readError: snapshot.providerReadError,
       dirty: !row.disabled && (dirty || !!pendingModelEdit || !!saveState.conflict),
       selection: selection?.provider === provider || ownRoutes.has(selection?.provider) ? selection : undefined,
     }) : null
@@ -14816,18 +15085,22 @@ window.__ModuleLoader__.load({
     const deleteModal = h(ProviderDetailDeleteModal, {
       app, open: deletePlan !== undefined, deleting, onClose: () => setDeletePlan(undefined), meta, ...confirmed, companionNameFor, confirmDelete, deleteError,
     })
+    const readFailure = h(ModelReadFailure, { app, snapshot, providers: !toggle })
     if (row.disabled) return h(Fragment, null,
-      h(DetailHeader, { app, snapshot, row, go }), toggle, deleteButton, deleteModal)
+      h(DetailHeader, { app, snapshot, row, go }), readFailure, toggle, deleteButton, deleteModal)
     return h(Fragment, null,
       h(DetailHeader, { app, snapshot, row, go, saved: savedHere && !dirty, notice, action: capabilityAction }),
       toggle,
+      readFailure,
       row.entry.error === undefined || row.entry.active === false ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, row.entry.error),
-      catalogFailed ? h('p', { className: 'dms-note' }, app.t('followCatalogUnavailable')) : null,
+      waitingForCatalog && !catalogFailed ? h('p', { className: 'dms-note', role: 'status' }, app.t('catalogLoading')) : null,
+      catalogFailed && !fixedModels ? h('div', { className: 'dms-row' },
+        h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('followCatalogUnavailable')), catalogRetry) : null,
       catalogEmpty ? h('p', { className: 'dms-note' }, app.t('followCatalogEmpty')) : null,
       missingOverrideIds.length === 0 ? null : h('p', { className: 'dms-note' }, app.t('modelOverridesMissing', { models: missingOverrideIds.join(punctuation(app).list) })),
       showKey ? h('div', { className: 'dms-field' },
         h(ApiKeyInput, {
-          app, id: `dms-key-${provider}`, view: keyView, draft: keyDraft, disabled: readOnly || busy, invalid: keyFailure !== undefined,
+          app, id: `dms-key-${provider}`, view: keyView, draft: keyDraft, disabled: readOnly || busy || !!snapshot.credentialError, invalid: keyFailure !== undefined,
           hint: shownHint?.text, hintTone: shownHint?.tone,
           onDraft: (next) => { setKeyDraft(next?.remove ? { ...next, ref: keyView.ref, revision: namespace.revision } : next); setSaveState({ busy: false }); if (typeof next !== 'string' || next.trim().length === 0) setReplaceMode(undefined) },
         }),
@@ -14840,7 +15113,7 @@ window.__ModuleLoader__.load({
         : h('p', { className: 'dms-hint' }, app.t('keyNotNeeded')),
       h('div', { className: 'dms-row' },
         h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy || checking || checkBlocked !== undefined, onClick: () => { void runCheck() } }, checking ? app.t('checking') : app.t('check')),
-        checkBlocked !== undefined ? h('span', { className: 'dms-hint' }, checkBlocked)
+        checkBlocked !== undefined ? (checkBlocked && h('span', { className: 'dms-hint' }, checkBlocked))
           : check === undefined || !check.ok ? null
             : h(State, { status: { tone: 'ok', text: app.t('checkOk', { model: check.model, seconds: (check.ms / 1000).toFixed(1), time: formatClock(app, check.at) }) } })),
       checkBlocked === undefined && check !== undefined && !check.ok
@@ -14853,15 +15126,19 @@ window.__ModuleLoader__.load({
       }),
       h(ModelsEditor, {
         app, family, rows: rowsNow, inherited: ownModels === undefined && !declared, overridePending: ownModels !== undefined && base.original?.models === undefined,
-        disabled: readOnly || busy || (family === 'pi-ai' && !declared && catalogFailed && !hasFixedModels(draft) && Object.keys(draft.modelOverrides ?? {}).length > 0),
-        onChange: editModels,
+        disabled: readOnly || busy || waitingForCatalog, waitingForCatalog,
+        onChange: models => {
+          const result = editModels(models)
+          if (result?.error) setNotice({ ok: false, text: result.error })
+        },
+        onPick: editModels,
         onReset: declared ? undefined : family === 'pi-ai' ? (resetAvailable ? resetModelDefaults : undefined) : resetModelDefaults,
         resetLabel: family === 'pi-ai' ? 'resetLocalOverrides' : undefined,
         reasoningLevels: reasoning.levels, levelsOnly: reasoning.levelsOnly, reasoningOf: catalogIds === undefined ? undefined : ownReasoning, inputDefaults, reasoningIds, defaultModel, catalogIds, savedIds, endpoint: urlNow,
         capabilities: snapshot.capabilities,
         catalogFollowStatus: family === 'pi-ai' && !declared && fixedModels
           ? {
-              fixed: true,
+              fixed: true, retry: catalogFailed ? catalogRetry : null,
               available: inherited?.length > 0 && !hasFixedModels(inheritedProfile),
               messageKey: catalogFailed ? 'fixedModelsDirectoryFailed' : inherited === undefined ? 'fixedModelsDirectoryLoading' : hasFixedModels(inheritedProfile) ? 'fixedModelsInherited' : undefined,
               missing: catalogBaseRows.filter(model => !rowsNow.some(current => current.id === model.id)).length,
@@ -14869,20 +15146,17 @@ window.__ModuleLoader__.load({
           : undefined,
         onFollowCatalog: openFollowCatalog,
         resetAvailable,
-        onSetDefault: readOnly ? undefined : (model) => { void setDefault(model) },
+        onSetDefault: readOnly || snapshot.catalogError ? undefined : (model) => { void setDefault(model) },
         discover, discoverBlocked, discoveryInput,
         hideAdd: needsCompanion,
         extraRows: companionDraft,
-        onAddCompanion: entries => setCompanionDraft(current => [...current, ...entries
-          .filter(entry => !current.some(model => model.id === entry.id))
-          .map(({ candidate }) => ({ ...adoptCandidate(candidate, 'pi-ai', companionEndpoint(candidate.companionApi), snapshot.capabilities), __api: candidate.companionApi }))]),
-        onRemoveExtra: id => setCompanionDraft(current => current.filter(model => model.id !== id)),
+        adoptExtra: candidate => ({ ...adoptCandidate(candidate, 'pi-ai', companionEndpoint(candidate.companionApi), snapshot.capabilities), __api: candidate.companionApi }),
       }),
       followCatalogPlan === undefined ? null : h(FollowCatalogDialog, { app, plan: followCatalogPlan, onCancel: () => setFollowCatalogPlan(undefined), onConfirm: confirmFollowCatalog }),
       strayFailure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, strayFailure),
       // 为整条线路指定协议后，仍可编辑之前保存的伴随条目。
       companionDraft.length === 0 && !needsCompanion ? null : h(ModelsEditor, {
-        app, family: 'pi-ai', rows: companionDraft, inherited: false, showSource: false, disabled: readOnly || busy, endpoint: urlNow, capabilities: snapshot.capabilities,
+        app, family: 'pi-ai', rows: companionDraft, inherited: false, showSource: false, disabled: readOnly || busy || waitingForCatalog, endpoint: urlNow, capabilities: snapshot.capabilities,
         hideAdd: !needsCompanion || newCompanionApi === undefined,
         newRow: newCompanionApi === undefined ? undefined : () => ({ id: '', __api: newCompanionApi }),
         heading: app.t('companionModels'),
@@ -14892,12 +15166,12 @@ window.__ModuleLoader__.load({
         protocolBlocked: api => (occupied[api] === undefined ? undefined : app.t('protocolOccupied', { protocol: protocolLabel(app, api), name: occupied[api] })),
         isDefault: isCompanionDefault, defaultPendingFor: companionDefaultPending,
         savedIds: new Set(companionRowsOf(companionBase).map(model => model.id)),
-        onChange: setCompanionDraft,
-        onSetDefault: readOnly ? undefined : (id, model) => { if (model?.__from !== undefined) void setDefault(id, model.__from) },
+        onChange: models => { if (!waitingForCatalog) setCompanionDraft(models) },
+        onSetDefault: readOnly || snapshot.catalogError ? undefined : (id, model) => { if (model?.__from !== undefined) void setDefault(id, model.__from) },
       }),
       needsCompanion && newCompanionApi === undefined ? h('p', { className: 'dms-hint' }, app.t('companionAddBlocked')) : null,
       catalogDuplicate === undefined ? null : h('p', { className: 'dms-hint' }, app.t('modelInCatalog', { id: catalogDuplicate.id })),
-      danglingDefault === undefined || readOnly ? null : h('div', { className: 'dms-row' },
+      danglingDefault === undefined || readOnly || snapshot.catalogError ? null : h('div', { className: 'dms-row' },
         h('p', { className: 'dms-note dms-warn' }, app.t('defaultDangling', { model: danglingDefault.id, name: companionNameFor(danglingDefault.__api) })),
         h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: () => { void moveDefault(danglingDefault.id, danglingDefault.__from) } }, app.t('defaultRepair'))),
       companionsInvolved && companionBlock !== undefined && companionBlock !== '' && catalogInfo?.ok === true ? h('p', { className: 'dms-note dms-err', role: 'alert' }, companionBlock) : null,
@@ -14907,6 +15181,7 @@ window.__ModuleLoader__.load({
         compatNoteFor: api => (compatStale(api) ? app.t('companionCompatStale', { protocol: protocolLabel(app, api), compat: compatText(catalogProtocols[api].compat) }) : undefined),
         disabled: readOnly || busy, onChoose: (api, url) => setCompanionUrlChoice(current => ({ ...current, [api]: url })),
       }) : null,
+      retryProtocols && !catalogFailed ? catalogRetry : null,
       h('button', { type: 'button', className: 'dms-disc', 'aria-expanded': customizedOpen ? 'true' : 'false', onClick: () => setCustomizedOpen(!customizedOpen) },
         h(customizedOpen ? ui.IconChevronDownOutlineRegular : ui.IconChevronRightOutlineRegular, { size: 14, className: 'dms-disc-ico' }), app.t('customized'),
         customizedOpen ? null : h('span', { className: 'dms-meta' }, app.t('customizedSummary'))),
@@ -14966,7 +15241,7 @@ window.__ModuleLoader__.load({
     return h('div', { className: 'dms-foot' },
       saveState.conflict ? h('div', { className: 'dms-banner', style: { marginRight: 'auto' } },
         h('p', { className: 'dms-note dms-warn', role: 'alert' }, saveState.error ?? app.t('conflict')),
-        h(ui.Button, { variant: 'outline', size: 'sm', onClick: () => { void reload() } }, app.t('reload')))
+        h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: () => { void reload() } }, app.t('reload')))
         : saveState.error !== undefined ? h('p', { className: 'dms-note dms-err', role: 'alert' }, saveState.error)
           : replaceChoice !== undefined && replaceMode === undefined ? h('p', { className: 'dms-note' }, spaced(app.t('keyReplaceChoose', { provider: replaceWith }))) : null,
       h(ui.Button, { variant: 'outline', disabled: busy, onClick: cancel }, keyDraft?.committed ? app.t('close') : app.t('cancel')),
@@ -14993,12 +15268,13 @@ window.__ModuleLoader__.load({
     if (row === undefined) {
       return h(Fragment, null,
         h(Crumb, { label: app.t('back'), onClick: () => go({ page: 'list' }) }),
-        snapshot.status === 'ready' ? h('p', { className: 'dms-note' }, app.t('gone')) : h('div', { className: 'dms-skel', 'aria-busy': 'true' }))
+        snapshot.status === 'error' || snapshot.providerReadError || snapshot.catalogError ? h(ModelReadFailure, { app, snapshot })
+          : snapshot.status === 'ready' ? h('p', { className: 'dms-note' }, app.t('gone')) : h('div', { className: 'dms-skel', 'aria-busy': 'true' }))
     }
     if (row.entry.provider === 'deepseek-account') return h(AccountDetail, { app, snapshot, row, go })
     const namespace = snapshot.namespaces.get(row.entry.settingsNs)
     if (namespace === undefined) {
-      return h(Fragment, null, h(DetailHeader, { app, snapshot, row, go }), h('p', { className: 'dms-hint' }, app.t('advancedHint')))
+      return h(Fragment, null, h(DetailHeader, { app, snapshot, row, go }), h(ModelReadFailure, { app, snapshot }), h('p', { className: 'dms-hint' }, app.t('advancedHint')))
     }
     return h(ProviderDetail, { key: provider, app, snapshot, row, namespace, go, saved })
   }
@@ -15088,14 +15364,14 @@ window.__ModuleLoader__.load({
     // 别处改了设置、凭据或提供商时自动刷新，不轮询。
     ctx.effect(() => {
       const refresh = () => { store.refreshIfLoaded() }
-      const refreshCredentials = () => { store.refreshIfLoaded(true) }
+      const refreshCredentials = ref => { store.refreshIfLoaded(true, ref) }
       const disposers = [
         ctx.remote.$on('settings/document-updated', refresh),
         ctx.remote.$on('credentials/record-updated', refreshCredentials),
         ctx.remote.$on('credentials/reference-updated', refreshCredentials),
         ctx.remote.$on('llm/adapters-updated', refresh),
         ctx.remote.$on('llm/models-updated', refresh),
-        ctx.on('connection/reset', refresh),
+        ctx.on('connection/reset', () => store.refreshIfLoaded(true)),
       ]
       return () => { for (const dispose of disposers) dispose() }
     }, 'dsh-model-settings: pushed invalidations')

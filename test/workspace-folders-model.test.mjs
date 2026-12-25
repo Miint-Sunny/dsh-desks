@@ -110,6 +110,33 @@ test('要登记的可写目录：多层子文件夹各按自己的那一对设�
   assert.deepEqual(writableRootsFor({ cwd: '/work/main/sub', workspaces, settings }), ['/ext/s'])
 })
 
+test('中间工作区列出覆盖主文件夹的其他授权，保留本层开关的值', () => {
+  const settings = {
+    'w-main': { writableSubfolders: ['w-deep'] },
+    'w-deep': { externals: ['/work', '/work/main/s', '/work/main/sub/inner'] },
+  }
+  const row = (options = {}) => folderList({
+    workspace: workspaces[1], workspaces, settings, exists: () => true, ...options,
+  }).subfolders[0]
+  assert.equal(row().writable, false)
+  assert.deepEqual(row().writableFrom, ['/work', '/work/main'])
+  settings['w-sub'] = { writableSubfolders: ['w-deep'] }
+  assert.equal(row().writable, true)
+  assert.deepEqual(row({ refuse: () => 'too-broad' }).writableFrom, ['/work/main'])
+  assert.equal(row({ exists: dir => dir !== '/work/main', refuse: () => 'too-broad' }).writableFrom, undefined)
+  settings['w-main'].writableSubfolders = []
+  assert.equal(row({ refuse: () => 'too-broad' }).writableFrom, undefined)
+})
+
+test('Windows 上层授权按完整路径匹配，忽略盘符和文件夹的大小写', () => {
+  const nested = [
+    { id: 'a', path: 'C:\\WORK' }, { id: 'b', path: 'c:\\work\\B' }, { id: 'c', path: 'C:\\work\\b\\C' },
+  ]
+  const settings = { a: { writableSubfolders: ['c'] } }
+  const list = folderList({ workspace: nested[1], workspaces: nested, settings, exists: () => true, pathApi: path.win32 })
+  assert.deepEqual(list.subfolders[0].writableFrom, [nested[0].path])
+})
+
 test('要登记的可写目录：不是已登记工作区的目录、已删的工作区、不在主文件夹里的「子文件夹」都不算', () => {
   const settings = {
     'w-main': { externals: ['/ext/a'], writableSubfolders: ['w-other', 'w-gone'] },

@@ -374,12 +374,17 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
       }))
     }
     for (const row of data.subfolders) {
+      const inherited = row.writableFrom?.length > 0
+      const note = inherited ? t('folders.writableFrom', { paths: row.writableFrom.join(' · ') }) : t('folders.subfolder')
       rows.push(folderRow({
-        key: `sub-${row.id}`, child: true, display: row.display, note: row.missing ? t('folders.notFound') : t('folders.subfolder'), warn: row.missing,
+        key: `sub-${row.id}`, child: true, display: row.display, note: row.missing ? t('folders.notFound') : note, warn: row.missing,
         side: h(ui.SegmentedControl, {
-          id: `dwb-wf-${row.id}`, className: 'dwb-wf-seg', label: t('folders.writeAccess', { name: row.title }), disabled: busy,
+          id: `dwb-wf-${row.id}`, className: 'dwb-wf-seg', label: t(inherited ? 'folders.grantHere' : 'folders.writeAccess', { name: row.title }), disabled: busy,
           value: row.writable ? 'writable' : 'read-only',
-          options: [{ value: 'read-only', label: t('folders.readOnly') }, { value: 'writable', label: t('folders.writable') }],
+          options: [
+            { value: 'read-only', label: t(inherited ? 'folders.inherit' : 'folders.readOnly') },
+            { value: 'writable', label: t(inherited ? 'folders.grant' : 'folders.writable') },
+          ],
           onChange: value => { void setWritable(row, value) },
         }),
         remove: { name: row.title, onClick: () => { setConfirming(row) } },
@@ -479,7 +484,7 @@ const WORKSPACE_FOLDERS_STYLE = `
 .dwb-wf-glyph svg { display: block; }
 .dwb-wf-text { display: grid; gap: 2px; min-width: 0; }
 .dwb-wf-dir { font-family: var(--dsw-alias-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
-.dwb-wf-note { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+.dwb-wf-note { font-size: 12px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
 .dwb-wf-warn { color: var(--dsw-alias-state-warn-label); }
 .dwb-wf-tag { font-size: 12px; color: var(--dsw-alias-label-tertiary); white-space: nowrap; }
 .dwb-wf-spacer { width: 24px; }
@@ -501,6 +506,7 @@ const WORKSPACE_FOLDERS_STYLE = `
   .dwb-wf { padding: 16px; }
   .dwb-wf-row { grid-template-columns: 16px minmax(0, 1fr) 24px; }
   .dwb-wf-row > .dwb-wf-tag, .dwb-wf-row > .dwb-wf-seg, .dwb-wf-row > .dwb-mv-side { grid-column: 2; grid-row: 2; justify-self: start; }
+  .dwb-wf-row > .dwb-wf-seg { grid-column-end: -1; }
   .dwb-wf-row > .dwb-wf-iconbtn, .dwb-wf-row > .dwb-wf-spacer { grid-column: 3; grid-row: 1; }
 }
 `

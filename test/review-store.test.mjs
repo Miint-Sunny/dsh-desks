@@ -13,7 +13,7 @@ const HUNK = { oldStart: 1, oldLines: 3, newStart: 1, newLines: 3, lines: [' l1'
 const record = (over) => ({
   kind: 'revert', sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 1,
   path: '/tmp/x/a.ts', display: 'a.ts', description: '第 1–3 行这一处',
-  hunk: HUNK, appliedAt: 0,
+  hunk: HUNK,
   before: { kind: 'file', text: '旧\n' }, after: { kind: 'file', text: '新\n' },
   ...over,
 })
@@ -27,7 +27,7 @@ test('存了就能按坐标读回；整文件和各改动处的坐标互不干�
   const root = await tempDir('dsh-workbench-store-')
   const store = createRevertStore(root)
   await store.save(record({}))
-  await store.save(record({ fileIndex: 1, hunkIndex: null, description: '整个文件', after: { kind: 'absent' }, hunk: undefined, appliedAt: undefined }))
+  await store.save(record({ fileIndex: 1, hunkIndex: null, description: '整个文件', after: { kind: 'absent' }, hunk: undefined }))
   assert.equal((await store.load({ sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 1 })).description, '第 1–3 行这一处')
   assert.equal((await store.load({ sessionId: 's1', seq: 3, fileIndex: 1, hunkIndex: null })).after.kind, 'absent')
   assert.equal(await store.load({ sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 0 }), undefined)
@@ -41,9 +41,9 @@ test('save 盖时间戳（用注入的假时钟），读回带上', async () => 
   assert.equal(loaded.savedAt, NOW)
 })
 
-test('一处的记录缺了改动处按没有这条记录处理（撤销靠它正向应用，不能缺）', async () => {
+test('一处的记录缺了改动处按没有这条记录处理（撤销时需要重算其他回退的内容，不能缺）', async () => {
   const root = await tempDir('dsh-workbench-store-')
-  await createRevertStore(root).save(record({ hunk: undefined, appliedAt: undefined }))
+  await createRevertStore(root).save(record({ hunk: undefined }))
   assert.equal(await createRevertStore(root).load({ sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 1 }), undefined)
 })
 
@@ -82,7 +82,7 @@ test('list：列一轮已回退的坐标，按文件下标排好（整文件在�
   const root = await tempDir('dsh-workbench-store-')
   const store = createRevertStore(root)
   await store.save(record({ fileIndex: 1, hunkIndex: 0, description: '第 1–3 行这一处', display: 'b.ts' }))
-  await store.save(record({ fileIndex: 1, hunkIndex: null, description: '整个文件', display: 'b.ts', hunk: undefined, appliedAt: undefined }))
+  await store.save(record({ fileIndex: 1, hunkIndex: null, description: '整个文件', display: 'b.ts', hunk: undefined }))
   await store.save(record({ fileIndex: 0, hunkIndex: 2, description: '第 6–8 行这一处', display: 'a.ts' }))
   await store.save(record({ seq: 7, fileIndex: 0, hunkIndex: 0, description: '别的轮次', display: 'a.ts' }))
   await writeFile(join(root, 's1', '3.2.9.json'), '{oops', 'utf8')
@@ -99,7 +99,7 @@ test('prune：按存下的时间删旧记录，新留下的不动；解析不了
   const root = await tempDir('dsh-workbench-store-')
   // 两个时间点各存一条：31 天前的旧记录和现在的新记录。
   await createRevertStore(root, { clock: () => NOW }).save(record({ fileIndex: 0, hunkIndex: 0 }))
-  await createRevertStore(root, { clock: () => LATER }).save(record({ fileIndex: 1, hunkIndex: null, hunk: undefined, appliedAt: undefined }))
+  await createRevertStore(root, { clock: () => LATER }).save(record({ fileIndex: 1, hunkIndex: null, hunk: undefined }))
   await createRevertStore(root, { clock: () => LATER }).save(record({ sessionId: 's2', fileIndex: 0, hunkIndex: 0, path: '/tmp/x/b.ts', display: 'b.ts' }))
   // 手工放两条不能证明过期的：缺时间戳的、JSON 坏的。
   await writeFile(join(root, 's1', '3.2.0.json'), JSON.stringify(record({ fileIndex: 2, hunkIndex: 0 })), 'utf8')
@@ -112,6 +112,18 @@ test('prune：按存下的时间删旧记录，新留下的不动；解析不了
   assert.equal(await createRevertStore(root).load({ sessionId: 's1', seq: 3, fileIndex: 0, hunkIndex: 0 }), undefined)
   assert.notEqual(await createRevertStore(root).load({ sessionId: 's1', seq: 3, fileIndex: 1, hunkIndex: null }), undefined)
   assert.notEqual(await createRevertStore(root).load({ sessionId: 's2', seq: 3, fileIndex: 0, hunkIndex: 0 }), undefined)
+})
+
+test('轮末记录与回退记录按相同期限清理，不出现在撤销列表中', async () => {
+  const root = await tempDir('dwb-turn-end-')
+  const store = createRevertStore(root, { clock: () => NOW })
+  const coord = { sessionId: 's1', seq: 3 }
+  await store.saveTurn({ ...coord, files: [{ path: '/tmp/file', created: false }], turn: 2 })
+  assert.deepEqual(await store.list('s1', 3), [])
+  await store.prune(NOW)
+  assert.equal((await store.loadTurn(coord)).files[0].created, false)
+  await store.prune(LATER - 30 * DAY_MS)
+  assert.equal(await store.loadTurn(coord), undefined)
 })
 
 test('prune：记录目录还不存在（从空状态起步）也不报错', async () => {

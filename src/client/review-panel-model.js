@@ -93,7 +93,7 @@ export function turnEntriesOf(turns) {
  */
 export function scopeMenuEntries({ repo, base, turns, turnFiles }) {
   const git = repo?.kind === 'git'
-  const disabled = git ? { disabled: false } : { disabled: true, reason: 'not-git' }
+  const disabled = git ? { disabled: false } : { disabled: true, reason: repo?.kind === 'unavailable' ? 'unavailable' : 'not-git' }
   const entries = GIT_SCOPES.map(id => (id === 'branch'
     ? { id, scope: { kind: 'branch' }, base: git ? base : null, ...disabled }
     : { id, scope: { kind: id }, count: git ? repo.counts[id] : undefined, ...disabled }))
@@ -164,7 +164,7 @@ export function fileActions({ scope, file, running }) {
  * @returns {{stage?: object, unstage?: object, revert?: object}} 操作和是否可用。
  */
 export function hunkActions({ scope, file, running }) {
-  if (file.typeChanged || file.unavailable || file.readOnlyReason || file.status === 'conflict') return {}
+  if (file.contentFilter || file.typeChanged || file.unavailable || file.readOnlyReason || file.status === 'conflict') return {}
   const revert = running ? rpBlocked('running') : RP_ENABLED
   if (scope.kind === 'unstaged') return { stage: RP_ENABLED, revert }
   if (scope.kind === 'staged') return { unstage: RP_ENABLED }
@@ -201,6 +201,7 @@ const RP_ERROR_KEYS = {
   'invalid-branch-name': 'rp.err.invalidBranch',
   'not-found': 'rp.err.notFound',
   'too-large': 'rp.err.tooLarge',
+  'whole-file-only': 'rp.err.wholeFileOnly',
   'bad-path': 'rp.err.badPath',
   'bad-request': 'rp.err.badRequest',
   'git-unavailable': 'rp.err.gitUnavailable',
@@ -233,10 +234,9 @@ export function reviewErrorKey(code, action, detail) {
  */
 export function turnFailureText(t, { code, params = {} }) {
   if (code === 'network') return t('review.disconnected')
-  const one = code === 'conflict-lines' && params.start === params.end
-  const key = `rp.turn.${one ? 'conflict-line' : code}`
+  const key = `rp.turn.${code}`
   if (!Object.hasOwn(REVIEW_PANEL_ZH, key)) return t('rp.err.unknown', { code })
-  return t(key, one ? { ...params, line: params.start } : params)
+  return t(key, params)
 }
 
 /**

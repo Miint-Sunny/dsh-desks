@@ -685,12 +685,18 @@ test('页面：原提供商写了自定义地址时，伴随条目的地址能�
 test('页面：读不到安装包目录时写明，不沿用旧地址，有伴随条目时不让保存', async (t0) => {
   const providers = { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' }, 'opencode-go--openai': companionProfile('openai-completions', [{ id: 'kimi-k3.1-pro' }]) }
   const snapshot = snapshotOf(providers, [companionRow('openai-completions', [{ id: 'kimi-k3.1-pro' }])])
-  const { react } = open(t0, snapshot, { ops: { async catalogProtocols() { return { ok: false, reason: 'noCatalog' } } } })
+  let available = false
+  const { react } = open(t0, snapshot, { ops: { async catalogProtocols() { return available ? PROTOCOLS : { ok: false, reason: 'noCatalog' } } } })
   await react.settle()
   assert.match(pageText(react), /companionCatalogMissing/)
   react.fire(react.one(node => node.type === 'button' && textOf(node) === 'keyClear', '清除'), 'onClick')
   await react.settle()
   assert.equal(button(react, 'save').props.disabled, true)
+  available = true
+  react.fire(button(react, 'retry'), 'onClick')
+  await react.settle()
+  assert.equal(button(react, 'save').props.disabled, false)
+  assert.doesNotMatch(pageText(react), /companionCatalogMissing/)
 })
 
 test('页面：目录外模型的行有错时「保存」不可点', async (t0) => {
@@ -1101,4 +1107,72 @@ for (const add of [true, false]) test('W263-2 再补 删除弹框打开后伴随
   await react.settle()
   assert.deepEqual(calls.find(([op]) => op === 'write')[1].map(op => op.path[1]),
     add ? ['opencode-go', 'opencode-go--anthropic'] : ['opencode-go'])
+})
+
+for (const tab of ['all', 'added']) test('选择器拒绝删除全部时保留两份草稿，并在对话框内说明原因 ' + tab, async t => {
+  const extra = [{ id: 'outside' }]
+  const snapshot = snapshotOf({
+    'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+    'opencode-go--openai': companionProfile('openai-completions', extra),
+  }, [companionRow('openai-completions', extra)])
+  const { react, client, calls } = open(t, snapshot)
+  await react.settle()
+  const drafts = () => react.instancesOf(client.get('ModelsEditor')).map(editor => editor.props.rows)
+  const before = drafts()
+  react.fire(button(react, 'fetchModels'), 'onClick')
+  await react.settle()
+  react.one(n => n.type === 'ui.SegmentedControl' && n.props.label === 'fetchTitle').props.onChange(tab)
+  await react.settle()
+  react.fire(button(react, 'pickRemoveAll'), 'onClick')
+  await react.settle()
+  assert.deepEqual(drafts(), before)
+  const modal = () => react.one(n => n.type === 'ui.Modal' && n.props.open)
+  assert.match(textOf(modal()), /modelLastRequired/)
+  react.fire(react.one(n => n.props.id === 'dms-candidate-search'), 'onChange', { target: { value: 'outside' } })
+  await react.settle()
+  assert.doesNotMatch(textOf(modal()), /modelLastRequired/)
+  modal().props.onClose()
+  await react.settle()
+  react.fire(react.one(n => n.props.className === 'dms-keyinput'), 'onChange', { target: { value: 'fixture' } })
+  await react.settle()
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.deepEqual(calls.filter(([op]) => op === 'write' || op === 'store'), [['store', 'OPENCODE_GO_API_KEY']])
+})
+
+for (const confirm of [false, true]) test('选择器批量添加时目录外模型与覆盖清理一起确认或取消 ' + confirm, async t => {
+  const snapshot = snapshotOf({ 'opencode-go': { modelOverrides: { retired: { name: 'Keep' } } } })
+  let first = true
+  const { react, client } = open(t, snapshot, { ops: {
+    async discoverModels() {
+      const list = first ? GO.slice(0, 1) : GO
+      first = false
+      return { kind: 'found', models: list }
+    },
+  } })
+  await react.settle()
+  const counts = () => react.instancesOf(client.get('ModelsEditor')).map(editor => editor.props.rows.length)
+  react.fire(button(react, 'fetchModels'), 'onClick')
+  await react.settle()
+  react.fire(button(react, 'pickAddAll'), 'onClick')
+  await react.settle()
+  assert.deepEqual(counts(), [1, 0])
+  assert.equal(react.all(n => n.type === 'ui.Modal' && n.props.open).length, 0)
+  react.fire(button(react, confirm ? 'invalidOverridesRemove' : 'cancel'), 'onClick')
+  await react.settle()
+  assert.deepEqual(counts(), confirm ? [GO.length, 2] : [1, 0])
+})
+
+test('在选择器中删除单行时只移除首个同名模型', async t => {
+  const models = [{ id: GO[0].id, name: 'First' }, { id: GO[0].id, name: 'Second' }, { id: GO[1].id }]
+  const snapshot = snapshotOf({ 'opencode-go': { models } })
+  const { react, client } = open(t, snapshot)
+  await react.settle()
+  react.fire(button(react, 'fetchModels'), 'onClick')
+  await react.settle()
+  react.one(n => n.type === 'ui.SegmentedControl' && n.props.label === 'fetchTitle').props.onChange('added')
+  await react.settle()
+  react.fire(react.one(n => n.props['aria-label'] === 'removeModel ' + GO[0].id && n.parent?.type === 'li'), 'onClick')
+  await react.settle()
+  assert.deepEqual(react.instancesOf(client.get('ModelsEditor'))[0].props.rows, models.slice(1))
 })

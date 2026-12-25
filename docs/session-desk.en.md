@@ -8,14 +8,18 @@ Each feature of Session Desk (`dsh-session-desk`) has its own row on the Plugins
 
 ## Changes to your files: restoring a checkpoint
 
-The plugin tries to save a checkpoint at the start of each turn and the first time you switch to another working directory during that turn. If the local working directory disappears and DSH switches back to the original project, the plugin tries to save a checkpoint there before the tool runs. **Back to before this turn** under a reply restores files, forks the session, or both. You preview the affected files first.
+The plugin tries to save a checkpoint at the start of each turn and the first time you switch to another working directory during that turn. If the local working directory disappears and DSH switches back to the original project, the plugin tries to save a checkpoint there before the tool runs. **Back to before this turn** under a reply restores files, forks the session, or both. The preview shows 50 entries per page and a separate deletion count. You can review every path and action before confirming.
 
 ![A checkpoint restore preview listing the files that will change](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-session-desk/screenshots/session-3.en.webp)
 
 ### Scope
 
 - **Git snapshots** cover the entire working tree, including untracked files that Git does not ignore. Restoring rewrites files and deletes files created after the snapshot. It leaves ignored files alone and skips submodules, nested repositories and files outside a sparse checkout.
-- **File tool changes only.** Outside Git, in repositories with content filters such as Git LFS, or when Git is unavailable, the plugin backs up files before a file tool changes them. For new checkpoints, the restore list includes only writes and deletions the tool confirms. It excludes patches that never took effect and operations with an unknown outcome. Edits by other programs and shell commands are not recorded separately. Git ignore rules do not apply. Even an ignored file can be overwritten or, if a file tool created it, deleted. Check the preview and back up important files separately.
+- **File tool changes only.** Outside Git, in repositories with content filters such as Git LFS, or when Git is unavailable, the plugin backs up files before a file tool changes them. Only writes and deletions the tool confirms can be restored. Edits by other programs and shell commands are not recorded separately. An empty preview means only that none of the recorded files need to be restored.
+
+File tool backups do not follow Git ignore rules. Even an ignored file can be overwritten or, if a file tool created it, deleted. Check the preview and back up important files separately. The list excludes paths that were only checked before a patch and verified as unchanged at the end of the turn. Older records without write confirmations can still restore saved originals. If a file didn’t exist at the time and the record doesn’t confirm that a file tool created it, the preview explains why and the restore keeps the file.
+
+If the same directory switches to Git snapshots in the same session, the plugin continues tracking file tool changes for earlier file backups. If older checkpoints lack these records, choose a checkpoint after the switch.
 
 Subagent sessions, side chats and sessions without a working directory get no checkpoints. The plugin checks the selected preset at the start of the turn. Excluding a preset leaves existing checkpoints available. If the checkpoint data directory is inside a repository, checkpoints are disabled for the whole repository.
 
@@ -23,34 +27,51 @@ Subagent sessions, side chats and sessions without a working directory get no ch
 
 The plugin cleans up a session’s checkpoints together. By default it removes them when all checkpoints and their storage directory have gone more than 14 days without an update, the session has stayed archived for 14 days, or the plugin confirms the session was deleted. If a session disappears from the list, the plugin checks it individually. Cleanup skips sessions still in use and those involved in an unfinished workspace move or undo.
 
+If the settings are unreadable or invalid, the plugin pauses age-based cleanup. Check `$DSH_HOME/dsh-workbench/checkpoints.json` and select **Retry** in checkpoint settings. A broken link to older sessions doesn’t count as proof that a session was deleted. If the plugin can’t verify a session’s checkpoint records or the storage directory’s modification time, it keeps the checkpoints and undo backups until the next cleanup check.
+
 Before saving a new checkpoint, the plugin checks how much space the session already uses. By default it stops saving new checkpoints above 2048 MB. A single write can exceed this threshold. The plugin removes temporary Git objects used for comparisons after previewing or confirming a restore.
 
-If the plugin can’t save a file tool’s confirmation, it keeps it in memory and tries again with the next entry for that directory in the same turn or at the end of the turn. Until the save succeeds, you can’t restore that checkpoint or earlier ones that depend on it. Quitting DSH or reloading the plugin before the save succeeds discards the pending confirmation. If you later restore this checkpoint or an earlier one, the plugin may miss a file or restore an intermediate version.
+If the plugin can’t save a file tool’s confirmation, it keeps it in memory and tries again with the next entry for that directory in the same turn or at the end of the turn. Until the save succeeds, you can’t restore that checkpoint or earlier ones that depend on it. If you quit DSH or reload the plugin before then, restore skips files whose changes it can’t verify. The preview and results explain why.
 
-By default, the first tool waits up to 5 seconds. If the Git snapshot is still pending when the tool starts, the plugin discards the late snapshot. For file tools, if the first backup of a path times out, the plugin skips that path for the rest of the turn. Check that the turn you need has a checkpoint.
+If a whole turn is missing from a directory’s file tool history, you can still restore files backed up before the gap. A turn that used a parent directory or subdirectory also counts as a gap if the current directory has no checkpoint for that turn. Files first backed up after the gap stay as they are. To restore those files, choose a checkpoint after the gap.
+
+If a log entry is cut short, you can’t restore files from turns that depend on it. Later turns with complete records still support restore and undo.
+
+By default, the first tool waits up to 5 seconds. If the Git snapshot is still pending when the tool starts, the plugin discards the late snapshot. In directories with existing file backups, it continues to record file tool changes.
+
+If the first backup times out and a file tool changes the file, the plugin records the missing backup for that turn. Restores that include the turn skip the file and explain why in the preview and results. You can still restore later turns separately. Check that the turn you need has a checkpoint.
 
 ### Undo
 
-Files are backed up before each write. When a file replaces a directory or vice versa, the plugin performs confirmed deletions first. If a deletion fails, the plugin skips writes that depend on it. Undo touches only files that were written and whose content, type and permissions have not changed since. Only the latest restore can be undone, and not after the session has a newer checkpoint.
+Files are backed up before each write. When a file replaces a directory or vice versa, the plugin performs confirmed deletions first. For file tool backups, the preview flags paths blocked by other files or folders. Restore and undo skip the related deletions and writes. If an empty directory occupies the original file’s path, the restore replaces it with the file.
+
+For file tool backups on a case-insensitive disk, the plugin checks the actual filename when the old and new names differ only in case or Unicode composition. It restores the original name and contents together. If the plugin can’t verify the filename or skips either name, it leaves the current name and contents unchanged.
+
+Undo touches only files that were written and whose content, type and permissions have not changed since. Only the latest restore can be undone, and not after the session has a newer checkpoint.
 
 If files were skipped because of ignore rules or sparse checkout, you can retry after changing them; items already undone are not written again.
 
 ### What cannot be restored
 
-- Extended attributes, macOS resource forks, hard link relationships, some empty directory structures and case-only renames.
+- Extended attributes, macOS resource forks, hard link relationships, some empty directory structures and filename changes that Git didn’t record.
 - Git records only whether a file is executable. Other permissions of existing files are kept; new files follow the process umask.
-- Line endings and encoding in Git objects can differ from the working tree; check the result if you use `eol=crlf` or `working-tree-encoding`.
+- New Git checkpoints preserve the working tree’s original encoding and line endings. If an older checkpoint or a repository rule prevents verification of the original bytes, the preview and restore result explain why the file is skipped. Starting with 0.4.2, checkpoints record which files Git skipped reading because of the `skip-worktree` flag. Restoring those checkpoints leaves these files unchanged even if you later clear the flag.
+- New Git checkpoints record rules from `.gitignore`, `.git/info/exclude` and the global ignore file. Files ignored at the time stay protected even after you remove the rule. Incomplete rules prevent deletion of files they might cover. If Git skipped the working tree’s `.gitignore` when saving the checkpoint or the plugin can’t verify its original bytes, restore skips deletions in that directory and its subdirectories.
+- Before deleting a file, the plugin also checks its status change time (`ctime`) and keeps it if that time predates the turn. If an older checkpoint lacks the turn’s start time, the plugin keeps files whose `ctime` predates the checkpoint.
 - Files over the per-file limit (2 MB by default) when only file tool changes are recorded.
 
 Checkpoints are not a backup.
 
 ### Other limits
 
+- Git checkpoints saved in 0.4.0 and 0.4.1 don’t record which files had the `skip-worktree` flag. If you clear the flag after saving one of these checkpoints, restoring it may overwrite the current file with the version in the Git index at the time of the checkpoint. Back up those files separately and check the restore preview first.
 - Checkpoints and undo records stay with the original folder, so switch back to that folder under its original name before you restore files or undo a restore. If an older checkpoint’s directory conflicts with the session after a move, you may need to undo the move first.
 - If a Git content filter applies to files in the working tree or the snapshot, you can’t preview or restore files from that snapshot. This includes rules in global settings and ignored `.gitattributes` files. You can still fork the session or undo an earlier restore with per-file backups.
 - Restore and undo are unavailable while the session is running. Two restores or undo operations cannot run at the same time in the same directory or in nested directories. Check the file list first, as a restore can also affect changes you or other sessions made.
 - If the directory changed during a turn, or a fork would return to a different directory, restore files and fork separately. When the original directory cannot be verified, only forking is offered and files stay unchanged.
-- Restore and undo on a local disk; rename semantics differ on network drives. A file edited by another program during the operation can be overwritten.
+- Restore and undo on a local disk because network drives can handle renames differently. Pause saves and autosaves in other programs during the operation to avoid losing edits that undo can’t recover.
+- If DSH quits unexpectedly during another restore, the previous undo record may be lost. Undo the previous restore first if you need to reverse it.
+- If the parent repository tracks files in a nested repository, restoring the parent after moving the nested repository’s `.git` can overwrite or delete files there. Keep the nested `.git` in place, back up your files and check that directory in the preview.
 - If the process exits during a write, `.dwb-restore-*` files may remain; check them before removing.
 - Undo points created after a downgrade may be invisible to a newer version.
 
@@ -66,14 +87,18 @@ PTC mode also shows wrap-up cards and new session proposals. Reopening a convers
 
 The model can propose a new session for a task. The model selected for the new session receives the task brief. Review the title and brief on the card. Open **Options** to change the workspace, worktree, agent preset, model, reasoning effort or permissions.
 
-- A regular proposal uses the specified model first. If none is specified, it prefers the last model used to start a session from a regular proposal. It uses the current model if that choice is unavailable or there is no previous choice. A different provider may therefore receive the brief.
+- When the same session is open in multiple panes, Cmd+Enter (Ctrl+Enter on Windows) runs the recommended action in the focused pane. If the pane is unclear and the choices differ, select the button in the pane you want to use.
+- A regular proposal uses the specified model first. If none is specified, it prefers the last model used to start a session from a regular proposal. It uses the current model if that choice is unavailable or there is no previous choice. A different provider may therefore receive the brief. The selection for a new session leaves the DSH default model and provider unchanged.
 - When models share a name, the card summary and **Options** show the provider. If a short name matches several models, specify the model as `provider/model`.
-- By default you choose **New session** to start. If you explicitly ask for a separate session in this turn, it can start automatically. Before sending the brief, the plugin checks again that the workspace is the same and permissions have not increased. If it cannot confirm both, you can decide on the card. If only certain providers may receive the task, check the target model first or turn off **New session proposals** on the Plugins page.
+- By default you choose **New session** to start. A session can start automatically only if you send a single message in this turn and explicitly ask for a separate session. If you send more than one message, give a negative instruction, request a delay or confirmation, or ask for advice, you decide on the card. Before sending the brief, the plugin checks again that the workspace is the same and permissions have not increased. If it cannot confirm both, you can decide on the card. If only certain providers may receive the task, check the target model first or turn off **New session proposals** on the Plugins page.
+- If the workspace or agent preset specified in a proposal has been removed, the card keeps the original selection. Choose a replacement in **Options** before starting the session.
 - Starting with Full access from a session without it asks for confirmation first.
-- The model can also ask whether to start a new session. The question card inherits the current session settings by default and ignores the last model choice. Change the settings in **Options** or save a preference in **Don’t ask again**. If the options fail to load, you can retry loading them separately.
+- The model can also ask whether to start a new session. The question card inherits the current session settings by default and ignores the last model choice. Change the settings in **Options** or save a preference in **Don’t ask again**. If the settings differ from the summary when you start, the card updates the options and waits for you to confirm again. While options are loading or if they fail to load, **New session** and **Always create a new session** are unavailable. You can still handle the task in the current session or retry a failed load.
+- Before automatically creating a session and again before sending the brief, the plugin checks the original session for pending messages you sent to steer the current turn. If it finds one, it stops, archives any empty session it created and leaves the card for you to decide. This also applies to **Always create a new session**.
+- If a proposal expires or is withdrawn before sending, the plugin cancels the task and archives any empty session it created. Once sending begins, the proposal can no longer be withdrawn.
 - Turning off **New session proposals** cancels a new session if its first message has yet to be sent. Tasks already sent continue running.
 - At most three cards per turn, no repeats for the same task, and sessions started from a card cannot propose more.
-- When the new session finishes, needs action, fails or stops, it reports its status to the original session. The report includes up to the first 300 characters of the latest nonempty assistant reply. The model in the original session receives that excerpt.
+- When the new session finishes, needs action, fails or stops, it reports its status to the original session. The report includes up to the first 300 characters of the latest nonempty assistant reply. The model in the original session receives that excerpt. If the report file is busy, the plugin retries while it is running. You can open the new session to check progress if the report is delayed.
 - A report can wake the original session when it is idle with no queued messages or pending input and related sessions have finished or are waiting for input. This uses tokens. By default, the limit is 10 consecutive automatic wake-ups.
 
 Preference and API details are in the [configuration guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/configuration.en.md).
@@ -122,9 +147,11 @@ When regenerating a message with attachments, the plugin resends only the select
 
 You can choose to archive the original session after a successful resend. If the settings can’t be read, you can retry on the settings page. The original session stays unarchived in the meantime.
 
+Session Desk reduces the spacing between icons below messages when **Regenerate and edit message** or **Checkpoints** is on. Turn both off to restore DSH’s default spacing.
+
 ## Notifications and running state
 
-- **System notifications** alert you when a session finishes or waits for approval, an answer or a plan review. By default, alerts appear when DSH is in the background. You can exclude presets or show the first line of the reply. If the initial settings request fails, notifications pause until the settings load successfully on reconnect or when you retry in Settings.
+- **System notifications** appear when DSH is in the background by default. **Completed or failed** shows **Completed** or **Turn failed** for the current turn, or **Ended** if the result is unavailable. You won’t get an alert when you stop a turn yourself. You can set separate alerts for approvals, questions and plan reviews, exclude presets or show the first line of the reply. If the initial settings request fails, notifications pause until the settings load successfully on reconnect or when you retry in Settings.
 - **Prevent sleep while running**: keeps the system awake while agents or background jobs run; macOS only, on AC power by default.
 - **Quit confirmation for plugin tasks**: when another plugin registers work through the `workbenchBusy` service, an item shows under Background jobs and DSH asks before quitting or updating. Stopping the item does not end the work early. Marker files are in `$DSH_HOME/dsh-workbench/busy/`.
 

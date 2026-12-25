@@ -211,6 +211,7 @@ test('A26 小额和单个 Token 的顶部与半高刻度可区分', async () => 
 test('A58 C2 按图例实际绘制的系列和可比较天数标注', async () => {
   const short = structuredClone(data)
   short.life.first = '2026-11-08'
+  short.baselineMinDays = 2
   const { react } = await mountUsagePage(short, { store: { [RANGE_KEY]: 'today' } })
   const legend = () => byClass(react, 'dwb-us-lg')[0]?.children.map(textOf) ?? []
   assert.ok(legend().includes(t('usage.chart.band', { n: 2 })))

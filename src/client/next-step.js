@@ -137,52 +137,77 @@ export function offerNextStep(sessionId, key, step) {
   }
 }
 
-/**
- * 这个会话 ⌘↵ 会执行的推荐项。
- * @param {string | undefined} sessionId 会话。
- * @returns {string | undefined} 推荐项的 key。
- */
-export function nextStepOf(sessionId) {
-  const entries = sessionId === undefined ? undefined : nextSteps.get(sessionId)
-  return entries === undefined ? undefined : pickNextStep([...entries.values()].map(list => list.at(-1)))
+function conversationOf(node) {
+  return node?.closest?.('[data-conversation-session]') ?? undefined
 }
 
-/**
- * 执行这个会话的推荐项（⌘↵ 落到这里）：同一个推荐项开着几份时，交给最后登记、还在的那份。
- * @param {string | undefined} sessionId 会话。
- * @returns {boolean} 有推荐项并执行了。
- */
-export function runNextStep(sessionId) {
-  const key = nextStepOf(sessionId)
-  const entry = key === undefined ? undefined : nextSteps.get(sessionId)?.get(key)?.at(-1)
-  if (entry === undefined) return false
-  entry.run()
+/** 先在焦点所在的对话容器内选推荐项，避免其他窗格的收尾框或卡片抢走快捷键。 */
+function recommendedSteps(sessionId, pane) {
+  const entries = nextSteps.get(sessionId)
+  if (!entries) return []
+  const groups = new Map()
+  for (const list of entries.values()) {
+    for (const item of list) {
+      const owner = conversationOf(item.root?.current)
+      if (!groups.has(owner)) groups.set(owner, [])
+      groups.get(owner).push(item)
+    }
+  }
+  // 焦点不在对话中时，先算出每个窗格的推荐项，再核对它们是否相同。
+  const hasOwners = [...groups.keys()].some(Boolean)
+  const panes = pane && hasOwners ? [groups.get(pane) ?? []] : [...groups.values()]
+  return panes.flatMap(candidates => {
+    const key = pickNextStep(candidates)
+    return candidates.filter(item => item.key === key)
+  })
+}
+
+export function nextStepOf(sessionId, pane) {
+  return recommendedSteps(sessionId, pane)[0]?.key
+}
+
+export function runNextStep(sessionId, pane) {
+  const entries = recommendedSteps(sessionId, pane)
+  const first = entries[0]
+  if (!first) return false
+  const choice = first.selection?.()
+  if (entries.length > 1 && (choice === undefined || entries.some(item => item.key !== first.key || item.selection?.() !== choice))) {
+    for (const item of entries) item.ambiguous?.()
+    return false
+  }
+  first.run()
   return true
 }
 
-/** 组件里登记推荐项：step 是 undefined 时不登记（按钮不能点）。run 总是调最新一次渲染给的。 */
+/** 每份组件单独登记，按键时再读它所在的窗格和最新的选择。 */
 export function useOfferNextStep(sessionId, key, step) {
-  const runRef = useRef(undefined)
-  runRef.current = step?.run
-  const live = step !== undefined
-  const kind = step?.kind
-  const order = step?.order
+  const ref = useRef(undefined)
+  ref.current = step
+  const { kind, order, root } = step ?? {}
   useEffect(() => {
-    if (!live || sessionId === undefined) return undefined
-    return offerNextStep(sessionId, key, { kind, order, run: () => { runRef.current?.() } })
-  }, [sessionId, key, live, kind, order])
+    if (kind === undefined || sessionId === undefined) return undefined
+    return offerNextStep(sessionId, key, {
+      kind, order, root, selection: () => ref.current?.selection,
+      run: () => ref.current?.run(),
+      ambiguous: () => ref.current?.ambiguous(),
+    })
+  }, [sessionId, key, kind, order, root])
 }
 
-/** 组件里看：⌘↵ 现在会不会执行这个 key（会就在按钮上标出键位）。 */
-export function useIsNextStep(sessionId, key) {
-  const [current, setCurrent] = useState(() => nextStepOf(sessionId))
+/** 只在快捷键能确定选中的那一份上显示键位。多份候选时返回 null，保留手动选择提示。 */
+export function useIsNextStep(sessionId, key, root) {
+  const [current, setCurrent] = useState(false)
   useEffect(() => {
-    const update = () => { setCurrent(nextStepOf(sessionId)) }
+    const update = () => {
+      const pane = typeof document === 'undefined' ? undefined : conversationOf(document.activeElement)
+      const steps = recommendedSteps(sessionId, pane)
+      setCurrent(steps.length > 1 ? null : steps[0]?.key === key && steps[0]?.root === root)
+    }
     update()
     nextStepWatchers.add(update)
     return () => { nextStepWatchers.delete(update) }
-  }, [sessionId])
-  return current === key
+  }, [sessionId, key, root])
+  return current
 }
 
 /** ⌘↵ 在这台设备上的写法（DSH 的 describeBinding）；拿不到就按苹果的写。 */
@@ -261,8 +286,9 @@ function installNextStepKeys(app) {
   const onKeyDown = (event) => {
     if (!isNextStepChord(event)) return
     const element = keyTargetOf(event)
-    const sessionId = element?.closest?.('[data-conversation-session]')?.getAttribute('data-conversation-session') ?? mainViewSession(ctx)
-    const key = nextStepOf(sessionId)
+    const pane = conversationOf(element)
+    const sessionId = pane?.getAttribute('data-conversation-session') ?? mainViewSession(ctx)
+    const key = nextStepOf(sessionId, pane)
     if (key === undefined) return
     const binding = ctx.sessions?.binding(sessionId)
     const running = binding?.session?.getSnapshot?.()?.running === true
@@ -277,7 +303,11 @@ function installNextStepKeys(app) {
     if (!shouldRunNextStep({ chord: true, focus, modal: topModal(), overlay: overlayOpen(), pending, running, hasTarget: true })) return
     event.preventDefault()
     event.stopPropagation()
-    runNextStep(sessionId)
+    runNextStep(sessionId, pane)
+  }
+  for (const type of ['focusin', 'focusout']) {
+    window.addEventListener(type, announceNextSteps, true)
+    disposers.push(() => window.removeEventListener(type, announceNextSteps, true))
   }
   window.addEventListener('keydown', onKeyDown, true)
   disposers.push(() => { window.removeEventListener('keydown', onKeyDown, true) })

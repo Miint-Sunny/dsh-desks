@@ -20,7 +20,7 @@
  * prompt 一被接受就返回 ok；模型那边出错不会让 prompt 返回不 ok，而是子会话里出现一
  * 个失败的轮次，那不算发送失败。
  */
-import { defineFeature } from './features.js'
+import { defineFeature, mountSequence } from './features.js'
 import { PACKAGE_NAME, registerRowConfig } from './package.js'
 import { composerIsEmpty } from './next-step.js'
 import { mountModuleStyle } from './style.js'
@@ -729,11 +729,24 @@ function RerunConfigEntry(props) {
 
 // ---------- 挂载 ----------
 
-/**
- * 本功能自己的样式（style.js 是共用文件，别的分支同时在改，不往里加）。
- * 两个按钮照 DSH 回答图标排（ui-chat 的 MessageIconActions）的尺寸：按钮 28px、图标 17px，随 --dsh-content-font-delta 放大。
- * 两个按钮之间用根行给整排定的间隔 --dwb-icon-gap（style.js 的 ICON_ROW_CSS），和排里其他按钮之间一样；没有这个变量时照官方 8px。
- */
+/** 重新生成和检查点共用官方的 MessageIconActions。两项都停用时，恢复官方的图标和时间间距。 */
+const ICON_ROW_CSS = `
+div[data-clock]{--dwb-icon-gap:2px;gap:var(--dwb-icon-gap)}
+div[data-clock='end'] > span:last-child{margin-left:4px;gap:6px}
+`
+
+export function mountIconRowStyle(app) {
+  const style = app.iconRowStyle ??= { users: 0, remove: mountModuleStyle('dsh-workbench-icon-row', ICON_ROW_CSS) }
+  style.users++
+  return () => {
+    if (--style.users === 0) {
+      delete app.iconRowStyle
+      style.remove()
+    }
+  }
+}
+
+/** 按钮和图标沿用 DSH 的尺寸，按钮间距与同一行的其他图标一致。 */
 const RERUN_CSS = `
 .dwb-rr{display:inline-flex;gap:var(--dwb-icon-gap, 8px);align-items:center}
 .dwb-rr-act{display:inline-flex;align-items:center;justify-content:center;width:calc(28px + var(--dsh-content-font-delta, 0px));height:calc(28px + var(--dsh-content-font-delta, 0px));padding:6px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
@@ -824,4 +837,4 @@ export function applyRerun(app) {
   }
 }
 
-defineFeature('rerun', { inject: RERUN_INJECT, zh: RERUN_ZH, en: RERUN_EN, mount: applyRerun })
+defineFeature('rerun', { inject: RERUN_INJECT, zh: RERUN_ZH, en: RERUN_EN, mount: app => mountSequence(app, mountIconRowStyle, applyRerun) })

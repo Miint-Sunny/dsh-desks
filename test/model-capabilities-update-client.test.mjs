@@ -796,7 +796,7 @@ test('初始读取迟到或已取消的更新不能发布旧能力', async t => 
   await pending
   assert.deepEqual(store.getSnapshot().capabilities, LIVE)
   const delayed = Promise.withResolvers()
-  const page = openDetail(t, { refresh: delayed.promise })
+  const page = openDetail(t, { discover: { kind: 'found', models: [{ id: 'one' }] }, refresh: delayed.promise })
   await page.react.settle()
   await page.open()
   page.modal().props.onClose()

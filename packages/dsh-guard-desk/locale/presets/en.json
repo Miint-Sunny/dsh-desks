@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Code mode and Full mode",
-    "description": "Adds two agent presets with the current DSH Standard mode tools. By default, Code mode loads less-used tools on demand and Full mode loads all tool definitions from the start."
+    "description": "Adds two agent presets with the current DSH Standard mode tools. By default, Code mode loads less-used tools on demand and Full mode loads all tool definitions from the start. If either is your default, disabling this feature alone temporarily switches new sessions to Standard mode."
   }
 }

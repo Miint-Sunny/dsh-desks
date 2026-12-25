@@ -3,7 +3,10 @@ import assert from 'node:assert/strict'
 import { pageOverview } from './fixtures/usage/page-data.mjs'
 import { mountUsagePage, USAGE_EN, USAGE_ZH } from './usage-page-harness.mjs'
 import { textOf } from './react-harness.mjs'
-import { usageVerdict } from '../src/client/usage-model.js'
+import { usageCardToday, usageVerdict } from '../src/client/usage-model.js'
+import { usageBarView } from '../src/client/usage-charts.js'
+import { buildOverview } from '../lib/usage-overview.js'
+import { parseUsageConfig } from '../lib/usage-config.js'
 
 const cls = (react, name) => react.all(node => node.props.className?.split(' ').includes(name))
 const page = async (t, data, options = {}) => {
@@ -15,6 +18,116 @@ const empty = () => pageOverview({ idleDays: 70 })
 const quota = { queriedAt: new Date(2020, 10, 11, 10, 5).getTime(), providers: [{ id: 'plan', name: 'Plan', state: 'ok', windows: [{ key: '5h', percent: 44 }] }] }
 const content = react => textOf(cls(react, 'dwb-us-page')[0])
 const verdict = react => cls(react, 'dwb-us-verdict').map(textOf).join('')
+
+const now = Date.parse('2026-12-24T10:30:00+08:00')
+const at = (daysAgo, hour = 9) => now - daysAgo * 86400e3 + (hour - 10.5) * 36e5
+const sixDays = { 1: 15, 3: 17, 5: 19, 8: 21, 11: 23, 14: 25 }
+const daily = Object.fromEntries(Array.from({ length: 14 }, (_, i) => [i + 1, 10 + i % 7]))
+const volume = ['token', 'c', 'req']
+const volumes = data => data.vitals.filter(v => volume.includes(v.key))
+function requests(plan, s = 'a', hour = 9) {
+  return Object.entries(plan).flatMap(([back, count]) => Array.from({ length: count }, (_, i) => ({
+    s, m: 'model', p: 'provider', kind: 'main', t: at(back, hour) + i, turn: i, input: 1000, prompt: 1000, rd: 0, wr: 0, out: 0, hit: 0,
+  })))
+}
+function overview(rows, { config, ...extra } = {}) {
+  const options = parseUsageConfig({ timeZone: 'Asia/Shanghai', prices: [{ pattern: '^model', cur: 'CNY', off: [1, 0, 0] }], ...config })
+  return buildOverview([{ session: { s: 'a', preset: 'whale' }, rows, tools: [], retryLog: [], turnEnds: [], ...extra },
+    { session: { s: 'b', preset: 'other' }, rows: requests(daily, 'b'), tools: [], retryLog: [], turnEnds: [] },
+  ], options, { now, group: 'whale' })
+}
+
+for (const [name, history, count, anomalies] of [
+  ['第二天使用，昨天 10 次，今天 11 次', { 1: 10 }, 11, []],
+  ['两周内用过 3 天，每天 20 次，今天 1 次', { 3: 20, 7: 20, 14: 20 }, 1, []],
+  ['两周内用过 6 天，每天 15–25 次，今天 20 次', sixDays, 20, []],
+  ['两周内用过 6 天，每天 15–25 次，今天 200 次', sixDays, 200, volume],
+  ['每天使用 10–16 次，今天 15 次', daily, 15, []],
+  ['每天使用 10–16 次，今天 80 次', daily, 80, volume],
+]) {
+  test('用量基线 · ' + name, () => {
+    const data = overview(requests({ ...history, 0: count }))
+    const n = Object.keys(history).length
+    const card = usageCardToday(data)
+    assert.deepEqual(data.vitals.filter(v => v.anomaly).map(v => v.key), anomalies)
+    assert.deepEqual(card.anomalies, anomalies)
+    assert.equal(card.bad, anomalies.length)
+    assert.equal(usageVerdict(volumes(data)).ok, n < 5 ? 0 : 3 - anomalies.length)
+    for (const v of volumes(data)) {
+      assert.equal(v.n, n)
+      assert.equal(v.z == null, n < 5)
+      const metric = { token: 'tokens', c: 'c:CNY', req: 'n' }[v.key]
+      for (const kind of ['today', 'day', '24h']) {
+        const chart = usageBarView(data, kind, data.today, metric)
+        if (n < 5) assert.equal(chart.base, null)
+        else {
+          const point = chart.base[chart.last]
+          assert.deepEqual([point.n, point.m], [n, v.key === 'c' ? v.m.CNY : v.m], kind)
+        }
+      }
+    }
+  })
+}
+
+test('用量基线 · 平时只在晚上使用，今天上午发出 1 次请求不标异常', () => {
+  const data = overview([...requests(daily, 'a', 21), ...requests({ 0: 1 })])
+  assert.equal(usageVerdict(data.vitals).bad, 0)
+  assert.deepEqual(volumes(data).map(v => v.z), [null, null, null])
+  for (const kind of ['today', '24h']) {
+    const chart = usageBarView(data, kind, data.today, 'n')
+    assert.deepEqual([chart.base[chart.last].n, chart.base[chart.last].m], [14, 0])
+  }
+})
+
+test('用量基线 · 历史没有重试，今天重试 1 次仍标异常', () => {
+  const data = overview(requests({ 1: 10, 0: 11 }), { retryLog: [{ s: 'a', p: 'provider', t: at(0) }] })
+  assert.deepEqual(usageCardToday(data).anomalies, ['retry'])
+  const retry = data.vitals.find(v => v.key === 'retry')
+  assert.deepEqual([retry.z, retry.anomaly], [null, true])
+})
+
+test('用量基线 · 首次使用的模型占今日用量的一半，历史按零计，不标异常', () => {
+  const data = overview([...requests({ ...sixDays, 0: 10 }), ...requests({ 0: 10 }).map(r => ({ ...r, m: 'model-new' }))])
+  const model = data.breakdown.models.find(r => r.name === 'model-new')
+  assert.equal(model.todayTokens, data.ranges.today.tokens / 2)
+  assert.deepEqual([model.baselineN, model.median, model.z, model.anomaly], [6, 0, null, false])
+})
+
+test('用量基线 · 自定义门槛只统计范围内的主请求日，明细缺项按零计', () => {
+  const rows = requests({ 0: 20, 1: 3, 4: 4, 6: 6, 15: 200 })
+  rows.push({ ...rows[0], kind: 'compaction', t: at(5) }, { ...rows[0], kind: 'attempt', t: at(7) })
+  const tools = [0, 1, 4, 5].map(day => ({ s: 'a', name: 'read', t: at(day), tok: day ? 10 : 200, ms: 1 }))
+  for (const baselineMinDays of [3, 4]) {
+    const data = overview(rows, { tools, config: { baselineMinDays } })
+    const enough = baselineMinDays === 3
+    assert.equal(data.baselineMinDays, baselineMinDays)
+    for (const v of volumes(data)) assert.deepEqual([v.n, v.anomaly, v.z != null], [3, enough, enough])
+    for (const dimension of Object.values(data.breakdown)) assert.equal(dimension[0].baselineN, 3)
+    assert.equal(data.breakdown.models[0].anomaly, enough)
+    assert.equal(data.breakdown.tools[0].anomaly, false, '工具的 MAD 为零')
+    assert.equal(usageBarView(data, 'today', data.today, 'n').base != null, enough)
+  }
+})
+
+test('用量基线 · 顶栏、监控和侧边栏提示只列可判断的指标', async t => {
+  for (const [plan, summary, names, medianLines] of [
+    [{ 0: 1 }, '暂无可比指标', [], 0],
+    [{ 1: 10, 0: 11 }, '3 项指标正常', [], 0],
+    [{ ...sixDays, 0: 20 }, '6 项指标正常', [], 1],
+    [{ ...sixDays, 0: 200 }, '3 项异常 · 3 项指标正常', ['Token', '估算费用', '模型请求'], 1],
+  ]) {
+    const data = overview(requests(plan))
+    const { react, client } = await mountUsagePage(data, { store: { 'dsh-workbench.usage.range': 'today' } })
+    t.after(() => react.unmount())
+    assert.equal(verdict(react), summary)
+    const monitor = cls(react, 'dwb-us-mr')
+    assert.equal(monitor.filter(row => row.props.className.includes('hot')).length, names.length)
+    const token = monitor.find(row => textOf(row).startsWith('Token'))
+    assert.equal(react.all(node => node.type === 'line' && token.contains(node)).length, medianLines)
+    const notice = client.get('usageCardRows')({ today: usageCardToday(data) }).find(row => row.key === 'bad')
+    assert.equal(notice?.tip.split('\n')[0] ?? '', names.join('、'))
+  }
+})
 
 test('A16 工具和重试记录不依赖 Token 合计，空态也保留余额和故障说明', async t => {
   const data = empty()

@@ -1,6 +1,6 @@
 /** Runtime inputs contain user-owned configuration, never a generated preset snapshot. */
 import { readFileSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, win32 } from 'node:path'
 
 const presetPlugin = '@deepseek-ai/dsh-agent-preset'
 const mcpPlugin = '@deepseek-ai/dsh-mcp-client'
@@ -52,6 +52,25 @@ function mcpRows(servers) {
     return { id: 'dsh-workbench-preset-mcp-' + name, name: mcpPlugin, config: structuredClone(config),
       ...(row.disabled === undefined ? {} : { disabled: row.disabled }) }
   })
+}
+
+/** 预设查看器会把整行转成 YAML。只选取可公开的字段，解析失败时不回显原值。 */
+export function mcpSummary({ serverName, transport, command, args, url, env, headers }) {
+  const summary = { serverName, transport }
+  if (transport === 'stdio') {
+    const name = typeof command === 'string' && win32.basename(command)
+    if (name && !/\s/.test(name)) summary.command = name
+    summary.argsCount = Array.isArray(args) ? args.length : 0
+  } else {
+    const address = typeof url === 'string' && URL.parse(url)
+    // 有的托管服务把密钥放在路径里，只公开协议、主机和端口。
+    if (address && ['http:', 'https:'].includes(address.protocol)) summary.url = address.origin
+  }
+  for (const [key, values] of Object.entries({ env, headers })) {
+    if (values && typeof values === 'object' && !Array.isArray(values))
+      summary[key] = Object.fromEntries(Object.keys(values).map(name => [name, '***']))
+  }
+  return summary
 }
 
 /** Only explicitly configured files are read; optional failures never remove the base modes. */

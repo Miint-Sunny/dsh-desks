@@ -30,7 +30,7 @@ export const WORKSPACE_TRUST_ZH = {
   'trust.settings.empty': '没有已信任的工作区。',
   'trust.settings.trustedAt': '信任于 {time}',
   'trust.settings.revoke': '撤销信任',
-  'trust.settings.loadFailed': '无法读取已信任的工作区。',
+  'trust.settings.loadFailed': '无法读取或更新已信任的工作区。请重新打开此页面后重试。',
 }
 
 export const WORKSPACE_TRUST_EN = {
@@ -64,5 +64,5 @@ export const WORKSPACE_TRUST_EN = {
   'trust.settings.empty': 'No trusted workspaces.',
   'trust.settings.trustedAt': 'Trusted {time}',
   'trust.settings.revoke': 'Revoke trust',
-  'trust.settings.loadFailed': 'Could not read the trusted workspaces.',
+  'trust.settings.loadFailed': 'Could not read or update the trusted workspaces. Reopen this page and try again.',
 }

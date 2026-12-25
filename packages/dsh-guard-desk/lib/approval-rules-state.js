@@ -24,7 +24,11 @@ export function approvalPattern(argv){
  return{fixed:args,required:[],offered:[]}
 }
 export function patternMatches(pattern,args){return args.length>=pattern.fixed.length&&pattern.fixed.every((a,i)=>args[i]===a)&&args.slice(pattern.fixed.length).every(a=>pattern.optional.includes(a))&&new Set(args.slice(pattern.fixed.length)).size===args.length-pattern.fixed.length}
-export function ruleMatches(rule,candidate){return rule.enabled&&rule.projectKey===candidate.project.key&&rule.cwd===candidate.cwd&&rule.identity===candidate.identity&&patternMatches(rule.pattern,candidate.argv.slice(1))}
+export function sameRuleTarget(rule, candidate) {
+  return rule.projectKey === candidate.project.key && rule.cwd === candidate.cwd &&
+    rule.executable === candidate.executable && rule.identity === candidate.identity
+}
+export function ruleMatches(rule,candidate){return rule.enabled&&sameRuleTarget(rule,candidate)&&patternMatches(rule.pattern,candidate.argv.slice(1))}
 export function choosePattern(proposal,options){
  if(!Array.isArray(options)||options.length>proposal.offered.length||options.some(v=>!proposal.offered.includes(v))||new Set(options).size!==options.length||proposal.required.some(v=>!options.includes(v)))rulesFail('invalid-options')
  return{fixed:proposal.fixed,optional:[...options].sort()}

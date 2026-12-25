@@ -117,12 +117,19 @@ function git(root, ...args) {
   return result.stdout
 }
 
-/** A git checkout with every fixture file added to the index. */
+function commitAll(root, message = 'fixture') {
+  git(root, 'add', '-A')
+  git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-q', '--allow-empty', '-m', message)
+  return git(root, 'rev-parse', 'HEAD').trim()
+}
+
+/** A git checkout with a clean initial commit of every fixture file. */
 function fixture(t) {
   const parent = mkdtempSync(join(tmpdir(), 'release-check-'))
   t.after(() => rmSync(parent, { recursive: true, force: true }))
   const root = join(parent, 'source'), destination = join(parent, 'public')
   mkdirSync(join(root, 'lib'), { recursive: true }); mkdirSync(join(root, 'test')); mkdirSync(join(root, 'docs'))
+  writeFileSync(join(root, '.gitignore'), 'lib/client.js\ndist/\n')
   writeFileSync(join(root, 'lib/index.js'), 'export const name = "example"\n')
   writeFileSync(join(root, 'test/example.test.mjs'), '/* Synthetic fixture. */\n')
   writeFileSync(join(root, 'docs/private.md'), 'excluded development notes\n')
@@ -131,7 +138,7 @@ function fixture(t) {
   writeFileSync(join(root, 'public-files.json'), JSON.stringify(manifest))
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'example', version: '1.0.0', files: manifest.packageFiles['.'] }))
   git(root, 'init', '-q')
-  git(root, 'add', '-A')
+  commitAll(root)
   return { root, destination, manifest }
 }
 
@@ -143,36 +150,37 @@ function declare(root, manifest) {
 
 const fixtureFiles = ['README.md', 'lib/index.js', 'package.json', 'public-files.json', 'test/example.test.mjs']
 
-test('exports only files git tracks, leaving built and stray files out', t => {
+test('exports only files git tracks, leaving ignored build outputs out on a clean worktree', t => {
   const { root, destination, manifest } = fixture(t)
-  // Built files that .gitignore excludes, inside a tracked directory and as a whole npm `files` entry, and a file nobody added.
-  writeFileSync(join(root, '.gitignore'), 'lib/client.js\ndist/\n')
+  // Built files that .gitignore excludes, inside a tracked directory and as a whole npm `files` entry.
   mkdirSync(join(root, 'dist'))
   writeFileSync(join(root, 'dist/index.js'), 'export const built = true\n')
   writeFileSync(join(root, 'lib/client.js'), 'export const built = true\n')
-  writeFileSync(join(root, 'test/notes.txt'), 'not added to git\n')
   manifest.packageFiles['.'].push('dist')
   declare(root, manifest)
-  assert.deepEqual(publicFiles(root), fixtureFiles)
-  assert.equal(exportPublic({ root, destination }).files, fixtureFiles.length)
-  for (const path of ['dist', 'lib/client.js', 'test/notes.txt']) assert.equal(existsSync(join(destination, path)), false, path)
+  commitAll(root)
+  const commit = git(root, 'rev-parse', 'HEAD').trim()
+  const result = exportPublic({ root, destination })
+  assert.equal(result.files, fixtureFiles.length)
+  assert.equal(result.commit, commit)
+  for (const path of ['dist', 'lib/client.js']) assert.equal(existsSync(join(destination, path)), false, path)
 })
 
 test('a declared entry without tracked files fails unless npm files name an ignored build output', t => {
-  const { root, destination, manifest } = fixture(t)
+  const { root, manifest } = fixture(t)
   // A clean clone has no dist/ until npm pack builds it.
-  writeFileSync(join(root, '.gitignore'), 'dist/\n')
   manifest.packageFiles['.'].push('dist')
   declare(root, manifest)
+  commitAll(root)
   assert.deepEqual(publicFiles(root), fixtureFiles)
-  writeFileSync(join(root, '.gitignore'), '')
+  writeFileSync(join(root, '.gitignore'), 'lib/client.js\n')
+  commitAll(root)
   assert.throws(() => publicFiles(root), /not an ignored build output: dist$/)
   manifest.packageFiles['.'].pop()
   manifest.sourceFiles.push('docs/new.md')
   declare(root, manifest)
   writeFileSync(join(root, 'docs/new.md'), 'not added to git\n')
-  assert.throws(() => exportPublic({ root, destination }), /no file tracked by git: docs\/new\.md$/)
-  assert.equal(existsSync(destination), false)
+  assert.throws(() => publicFiles(root, manifest), /no file tracked by git: docs\/new\.md$/)
 })
 
 test('a directory that is not a git checkout is neither exported nor checked', t => {
@@ -183,18 +191,72 @@ test('a directory that is not a git checkout is neither exported nor checked', t
   assert.equal(existsSync(destination), false)
 })
 
-test('exports only declared source and npm files, without Git history', t => {
+test('exports only declared source and npm files, without Git history, and records HEAD', t => {
   const { root, destination } = fixture(t)
-  const result = exportPublic({ root, destination })
-  assert.equal(result.files, 5)
+  const first = exportPublic({ root, destination })
+  assert.equal(first.files, 5)
+  assert.equal(first.commit, git(root, 'rev-parse', 'HEAD').trim())
   assert.equal(readFileSync(join(destination, 'lib/index.js'), 'utf8'), 'export const name = "example"\n')
   assert.equal(existsSync(join(destination, 'docs')), false)
   assert.equal(existsSync(join(destination, '.git')), false)
+
+  writeFileSync(join(root, 'lib/index.js'), 'export const name = "next"\n')
+  const secondCommit = commitAll(root, 'second')
+  const second = exportPublic({ root, destination: join(root, '..', 'public-second') })
+  assert.equal(second.commit, secondCommit)
+  assert.notEqual(second.commit, first.commit)
+})
+
+test('a dirty worktree blocks export and lists modified, staged, deleted and untracked files', t => {
+  const { root, destination } = fixture(t)
+  writeFileSync(join(root, 'lib/index.js'), 'export const name = "dirty"\n')
+  writeFileSync(join(root, 'test/untracked.test.mjs'), '// untracked\n')
+  writeFileSync(join(root, 'staged.txt'), 'staged\n')
+  git(root, 'add', 'staged.txt')
+  rmSync(join(root, 'README.md'))
+  writeFileSync(join(root, 'docs/private.md'), 'modified outside export selection\n')
+  assert.throws(() => exportPublic({ root, destination }), error => {
+    for (const path of ['lib/index.js', 'test/untracked.test.mjs', 'staged.txt', 'README.md', 'docs/private.md']) {
+      assert.ok(error.message.includes(path), `${path} missing in ${error.message}`)
+    }
+    return true
+  })
+  assert.equal(existsSync(destination), false)
+})
+
+test('uncommitted changes block both npm run export and CLI export unless the explicit debug flag is given', t => {
+  const { root, destination } = fixture(t)
+  mkdirSync(join(root, 'scripts'))
+  for (const file of ['public-release.mjs', 'build-packs.mjs', 'client-bundle.mjs', 'privacy.mjs']) {
+    writeFileSync(join(root, 'scripts', file), readFileSync(new URL(`../scripts/${file}`, import.meta.url)))
+  }
+  commitAll(root)
+  writeFileSync(join(root, 'lib/index.js'), 'export const name = "debug"\n')
+  const cli = args => spawnSync(process.execPath, [join(root, 'scripts/public-release.mjs'), 'export', ...args], {
+    cwd: root, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' },
+  })
+  const defaultRun = cli([join(root, '..', 'cli-default')])
+  assert.equal(defaultRun.status, 1)
+  assert.match(defaultRun.stderr, /lib\/index\.js/)
+
+  const allowed = exportPublic({ root, destination, allowUncommitted: true })
+  assert.equal(allowed.commit, git(root, 'rev-parse', 'HEAD').trim())
+  assert.equal(readFileSync(join(destination, 'lib/index.js'), 'utf8'), 'export const name = "debug"\n')
+
+  const flagFirst = join(root, '..', 'cli-flag-first'), flagLast = join(root, '..', 'cli-flag-last')
+  for (const [args, target] of [[['--allow-uncommitted', flagFirst], flagFirst], [[flagLast, '--allow-uncommitted'], flagLast]]) {
+    const run = cli(args)
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(JSON.parse(run.stdout).commit, git(root, 'rev-parse', 'HEAD').trim())
+  }
+  const unknownFlag = cli(['--unknown-option', join(root, '..', 'cli-bad-flag')])
+  assert.equal(unknownFlag.status, 1)
 })
 
 test('rejects a package file list that diverges from the public manifest', t => {
   const { root, destination } = fixture(t)
   writeFileSync(join(root, 'package.json'), JSON.stringify({ files: ['README.md'] }))
+  commitAll(root)
   assert.throws(() => exportPublic({ root, destination }), /files.*manifest/i)
   assert.equal(existsSync(destination), false)
 })
@@ -202,6 +264,7 @@ test('rejects a package file list that diverges from the public manifest', t => 
 test('privacy failure leaves no public export and reports the source line', t => {
   const { root, destination } = fixture(t)
   writeFileSync(join(root, 'README.md'), '# Example\n' + userInfo().username + '\n')
+  commitAll(root)
   assert.throws(() => exportPublic({ root, destination }), /README\.md:2/)
   assert.equal(existsSync(destination), false)
 })
@@ -216,7 +279,7 @@ test('refuses to overwrite an existing export', t => {
 test('rejects tracked symlinks rather than copying outside the selected tree', t => {
   const { root, destination } = fixture(t)
   symlinkSync(join(root, 'docs/private.md'), join(root, 'test/link'))
-  git(root, 'add', 'test/link')
+  commitAll(root)
   assert.throws(() => exportPublic({ root, destination }), /symlink/i)
   assert.equal(existsSync(destination), false)
 })
@@ -341,7 +404,7 @@ test('导出结果带四个台和合集的包目录与截图，只改了源码�
   t.after(() => rmSync(temp, { recursive: true, force: true }))
   // 从本检出导出一份源码，给一个台放上截图后提交，再从它导出：截图的有无不依赖仓库里现有的文件。
   const source = join(temp, 'source'), destination = join(temp, 'public')
-  exportPublic({ destination: source })
+  exportPublic({ destination: source, allowUncommitted: true })
   rmSync(join(source, 'packages'), { recursive: true, force: true })
   rmSync(join(source, 'packs/dsh-session-desk/screenshots'), { recursive: true, force: true })
   rmSync(join(source, 'packs/dsh-session-desk/screenshots.json'), { force: true })
@@ -349,7 +412,7 @@ test('导出结果带四个台和合集的包目录与截图，只改了源码�
   writeFileSync(join(source, 'packs/dsh-guard-desk/screenshots/guard-1.zh.webp'), 'picture')
   writeFileSync(join(source, 'packs/dsh-guard-desk/screenshots.json'), '[]\n')
   git(source, 'init', '-q')
-  git(source, 'add', '-A')
+  commitAll(source)
 
   const result = exportPublic({ root: source, destination })
   const names = ['dsh-desks', 'dsh-guard-desk', 'dsh-review-desk', 'dsh-session-desk', 'dsh-usage-desk']
@@ -374,6 +437,31 @@ test('导出结果带四个台和合集的包目录与截图，只改了源码�
     'packages/dsh-usage-desk/README.md',
     'packages/dsh-usage-desk/extra.txt',
   ])
+})
+
+test('公开仓库提供中英文开发测试说明，写明不启动本机 App 的测试命令并从 README 链接', () => {
+  const root = join(import.meta.dirname, '..')
+  const published = new Set(publicFiles(root))
+  const engines = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).engines.node
+  const command = 'DSH_APP=/nonexistent/dsh-app DSH_PROTOCOL_APP=/nonexistent/dsh-app'
+  for (const file of ['CONTRIBUTING.md', 'CONTRIBUTING.en.md']) {
+    assert.ok(published.has(file), `${file} 未进公开导出`)
+    const text = readFileSync(join(root, file), 'utf8')
+    for (const expected of ['npm ci --legacy-peer-deps', 'npm run build', 'node --test', engines, command, '/Applications/DeepSeek Harness.app']) {
+      assert.ok(text.includes(expected), `${file} 缺少 ${expected}`)
+    }
+  }
+  assert.match(readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8'), /不会启动本机的 DSH 应用/)
+  assert.match(readFileSync(join(root, 'CONTRIBUTING.en.md'), 'utf8'), /do(?:es)? not launch the DSH app on your machine/i)
+  assert.ok(readFileSync(join(root, 'README.md'), 'utf8').includes('](CONTRIBUTING.md)'))
+  assert.ok(readFileSync(join(root, 'README.en.md'), 'utf8').includes('](CONTRIBUTING.en.md)'))
+})
+
+test('ui-guard.json 的 copyExclusions 只引用公开导出里的文件', () => {
+  const root = join(import.meta.dirname, '..')
+  const config = JSON.parse(readFileSync(join(root, 'ui-guard.json'), 'utf8'))
+  const published = new Set(publicFiles(root))
+  assert.deepEqual(Object.keys(config.copyExclusions ?? {}).filter(file => !published.has(file)), [])
 })
 
 test('更新说明进了仓库就要登记进公开清单，发版流程读它', t => {

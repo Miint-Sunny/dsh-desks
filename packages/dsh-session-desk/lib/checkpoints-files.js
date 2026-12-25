@@ -8,7 +8,7 @@
  * 的不写回（changed-after）。本模块不 import 任何 @deepseek-ai 包，`node --test` 直接可跑。
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, lstat, mkdir, open, readdir, readlink, rename, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { batchBlobs, blobBytes, canonicalPath, codedError } from './checkpoints-git.js'
@@ -117,18 +117,31 @@ export async function saveBytes(directory, bytes) {
 
 /**
  * 恢复到第 N 轮开始前要写回的目标：第 N 轮及以后碰过的每个路径，取最早碰过它的那一轮
- * 的「改动前」捕获（纯函数）。
+ * 的「改动前」捕获（纯函数）。最早那一轮缺少原件，或旧记录无法确认是新建的，返回跳过的原因。
  * @param {{ turn: number, kind: string, captures?: Record<string, object> }[]} entries 检查点记录（按 turn 升序）。
  * @param {number} turn 第 N 轮。
+ * @param {Set<number>} [elsewhere] 确认未使用此目录的轮次。
  * @returns {Map<string, object>} 路径 → 捕获。
  */
-export function restoreTargets(entries, turn) {
+export function restoreTargets(entries, turn, elsewhere = new Set()) {
   const targets = new Map()
+  let next = turn
   for (const entry of entries) {
-    if (entry.turn < turn || entry.kind !== 'files') continue
-    for (const [path, capture] of Object.entries(entry.captures ?? {})) {
-      if (!targets.has(path) && safeRelative(path)) targets.set(path, capture)
+    if (entry.turn < turn || !entry.captures) continue
+    while (next < entry.turn && elsewhere.has(next)) next++
+    const missing = next < entry.turn
+    if (!missing) next = entry.turn + 1
+    const record = (path, capture) => {
+      if (!targets.has(path) && safeRelative(path)) targets.set(path, missing ? { kind: 'missing-turn' } : capture)
     }
+    for (const path of entry.gaps ?? []) record(path, { kind: 'missing-original' })
+    for (const [path, capture] of Object.entries(entry.captures)) {
+      // 旧记录没有写入确认。已保存的原件仍可写回；当时不存在的文件可能是用户后来新建的，不列入删除。
+      const unsure = capture.kind === 'absent' && entry.unconfirmed?.has(path)
+      record(path, unsure ? { kind: 'unconfirmed' } : capture)
+    }
+    // 没有写入确认，也没有轮末核对结果。后续副本不能证明此前的文件状态。
+    for (const path of entry.pending?.keys() ?? []) record(path, { kind: 'pending-write' })
   }
   return targets
 }
@@ -159,9 +172,100 @@ export function lineCounts(now, target) {
   return { added: endAfter - start, deleted: endBefore - start, binary: false }
 }
 
+// 文件与目录互换时，父路径和相关子路径共用一次检查。相邻的独立文件不受影响。
+export function fileSwaps(items) {
+  const paths = new Map(items.map(item => [item.path, item]))
+  const groups = new Map()
+  for (const item of items) {
+    for (let i = item.path.indexOf('/'); i >= 0; i = item.path.indexOf('/', i + 1)) {
+      const parent = paths.get(item.path.slice(0, i))
+      if (!parent) continue
+      if (!groups.has(parent)) groups.set(parent, [parent])
+      groups.get(parent).push(item)
+      break
+    }
+  }
+  return groups.values()
+}
+
+// 删除文件只会顺带移除它的空父目录。不能指望其他文件、链接或无关的空目录消失。
+export async function directoryClears(root, path, deletes) {
+  const parents = new Set()
+  for (const file of deletes) {
+    if (!file.startsWith(path + '/')) continue
+    for (let i = file.lastIndexOf('/'); i >= path.length; i = file.lastIndexOf('/', i - 1)) {
+      parents.add(file.slice(0, i))
+    }
+  }
+  const inspect = async dir => {
+    if (dir !== path && !parents.has(dir)) return false
+    const absolute = join(root, dir)
+    if (!(await lstat(absolute)).isDirectory()) return false
+    const children = await readdir(absolute, { withFileTypes: true })
+    if (!children.length) return dir === path
+    for (const child of children) {
+      const name = dir + '/' + child.name
+      if (child.isDirectory()) {
+        if (!await inspect(name)) return false
+      } else if (!child.isFile() || !deletes.has(name)) return false
+    }
+    return true
+  }
+  try {
+    return !await parentBoundary(root, path) && await inspect(path)
+  } catch {
+    return false
+  }
+}
+
+// 先核对文件实体，再核对目录项。硬链接可以共享同一个实体，但各有独立名称。
+async function fileSpellings(root, targets) {
+  const groups = new Map(), names = new Map()
+  if (targets.size < 2) return names
+  for (const path of targets.keys()) {
+    if (await parentBoundary(root, path)) continue
+    const absolute = join(root, path)
+    let info
+    try {
+      info = await lstat(absolute, { bigint: true })
+    } catch (error) {
+      if (!missing(error)) throw error
+      continue
+    }
+    if (!info.isFile()) continue
+    const id = identity(info)
+    if (!groups.has(id)) groups.set(id, { paths: [], links: info.nlink })
+    groups.get(id).paths.push(path)
+  }
+  for (const { paths, links } of groups.values()) {
+    if (paths.length < 2) continue
+    const entries = new Set()
+    for (const path of paths) {
+      try {
+        entries.add(relativeInside(root, await realpath(join(root, path))))
+      } catch {
+        entries.clear()
+        break
+      }
+    }
+    if (links >= paths.length && paths.every(path => entries.has(path))) continue
+    const [actual] = entries
+    const originals = paths.filter(path => targets.get(path).kind !== 'absent')
+    const keep = originals[0] ?? actual
+    const blocked = entries.size !== 1 || !paths.includes(actual) || originals.length > 1 ||
+      paths.some(path => dirname(path) !== dirname(actual))
+    for (const path of paths) {
+      if (blocked) names.set(path, { blocked: true })
+      else if (path !== keep) names.set(path, { omit: true })
+      else if (path !== actual) names.set(path, { from: actual })
+    }
+  }
+  return names
+}
+
 /**
  * files 种类的恢复计划（预览和恢复共用同一个）：逐个路径定 action。
- * 三种不碰：父目录经符号链接解析出了工作区（unsafe-path，跟着链接写会改到外面的文件）；
+ * 跳过无法确认的文件和受阻的互换。父目录经符号链接解析出了工作区（unsafe-path，跟着链接写会改到外面的文件）；
  * 现在的文件超过上限（oversized，改了或删了都存不进「恢复前」检查点，找不回）；副本内容
  * 和记录的 SHA-1 对不上（changed-after，被截断的副本写回只会毁文件）。和现在一样的路径
  * 不列（内容连权限位都相同才一样）。
@@ -175,11 +279,22 @@ export async function planFilesRestore(root, capturesDir, targets, maxBytes) {
   const plan = []
   // root 先按符号链接解析成规范拼法再比（macOS 的临时目录就在 /var → /private/var 上）。
   const base = await canonicalPath(root)
+  const names = await fileSpellings(base, targets)
   // 只把本次能删除的普通文件视作可让出的父路径。发布时还会重新核对它是否真的已让出。
   const deletes = new Set()
   const ordered = [...targets].sort(([, x], [, y]) => Number(y.kind === 'absent') - Number(x.kind === 'absent'))
   for (const [path, target] of ordered) {
     const absolute = join(base, path)
+    const name = names.get(path)
+    if (name?.omit) continue
+    if (['missing-original', 'unconfirmed', 'pending-write', 'missing-turn'].includes(target.kind)) {
+      plan.push({ path, target, action: 'skip', reason: target.kind })
+      continue
+    }
+    if (name?.blocked) {
+      plan.push({ path, target, action: 'skip', reason: 'name-unverified' })
+      continue
+    }
     const boundary = await parentBoundary(base, path, deletes, target.kind === 'absent')
     if (boundary && boundary !== 'absent') {
       plan.push({ path, target, action: 'skip', reason: boundary })
@@ -204,6 +319,10 @@ export async function planFilesRestore(root, capturesDir, targets, maxBytes) {
       plan.push({ path, target, action: 'delete', current })
       continue
     }
+    if (current === undefined && !await directoryClears(base, path, deletes)) {
+      plan.push({ path, target, action: 'skip', reason: 'path-blocked' })
+      continue
+    }
     const copy = join(capturesDir, target.sha1)
     const saved = await readBounded(copy, maxBytes).catch(() => undefined)
     if (saved?.kind === 'oversized') {
@@ -215,8 +334,20 @@ export async function planFilesRestore(root, capturesDir, targets, maxBytes) {
       plan.push({ path, target, action: 'skip', reason: 'changed-after' })
       continue
     }
-    if (current?.kind === 'file' && sha1Of(current.bytes) === target.sha1 && current.mode === target.mode) continue
-    plan.push({ path, target, action: 'restore', current, wanted })
+    if (name?.from) {
+      if (current?.kind !== 'file') {
+        plan.push({ path, target, action: 'skip', reason: 'name-unverified' })
+        continue
+      }
+      current.spelling = name.from
+    } else if (current?.kind === 'file' && sha1Of(current.bytes) === target.sha1 && current.mode === target.mode) continue
+    plan.push({ path, target, action: 'restore', current: current ?? { kind: 'directory' }, wanted })
+  }
+  for (const group of fileSwaps(plan)) {
+    if (!group.some(item => item.action === 'skip')) continue
+    for (const item of group) {
+      if (item.action !== 'skip') Object.assign(item, { action: 'skip', reason: 'path-blocked' })
+    }
   }
   const order = { delete: 0, restore: 1, skip: 2 }
   return plan.sort((a, b) => order[a.action] - order[b.action] || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
@@ -234,7 +365,8 @@ export async function previewFiles(root, capturesDir, targets, maxBytes, prepare
   const plan = prepared ?? await planFilesRestore(root, capturesDir, targets, maxBytes)
   return plan.map(({ path, action, reason, current, wanted }) => {
     if (action === 'skip') return { path, action, added: 0, deleted: 0, binary: false, reason }
-    return { path, action, ...lineCounts(current?.kind === 'file' ? current.bytes : null, wanted ?? null) }
+    return { path, action, ...(current?.spelling && { from: current.spelling }),
+      ...lineCounts(current?.kind === 'file' ? current.bytes : null, wanted ?? null) }
   })
 }
 
@@ -242,11 +374,12 @@ export async function previewFiles(root, capturesDir, targets, maxBytes, prepare
 export function describe(read) {
   if (!read) return { kind: 'absent' }
   if (!read.bytes) return { kind: read.kind }
-  return { kind: read.kind, sha1: sha1Of(read.bytes), mode: read.mode }
+  return { kind: read.kind, sha1: sha1Of(read.bytes), mode: read.mode, ...(read.spelling && { spelling: read.spelling }) }
 }
 
 export function matches(left, right) {
   return !!left && !!right && left.kind === right.kind && left.sha1 === right.sha1 && left.mode === right.mode
+    && left.spelling === right.spelling
 }
 
 const conflict = () => Object.assign(codedError('file-changed', '文件已变化'), { code: 'checkpoint-changed' })
@@ -263,7 +396,8 @@ async function parentBoundary(root, path, deletes, wantAbsent = false) {
       // 普通文件下不可能还有子路径，删除目标已满足。链接不能作此推断。
       if (wantAbsent && info.isFile()) return 'absent'
       if (!info.isDirectory()) {
-        return deletes?.has(relativeInside(root, parent)) ? 'absent' : 'unsafe-path'
+        if (deletes?.has(relativeInside(root, parent))) return 'absent'
+        return info.isFile() ? 'path-blocked' : 'unsafe-path'
       }
     } catch (error) {
       if (missing(error)) return 'absent'
@@ -281,7 +415,7 @@ async function parentBoundary(root, path, deletes, wantAbsent = false) {
 /** 不缓存上级目录的检查结果，预览与实际发布之间可能出现新工作树。 */
 export async function diskFile(root, path, maxBytes = Infinity, deletes) {
   const boundary = await parentBoundary(root, path, deletes)
-  if (boundary === 'unsafe-path') throw conflict()
+  if (boundary === 'unsafe-path' || boundary === 'path-blocked') throw conflict()
   if (boundary) return { kind: boundary }
   const absolute = join(root, path)
   const read = await readBounded(absolute, maxBytes)
@@ -311,6 +445,24 @@ export async function gitTarget(git, workspace, oid, mode, current, batch) {
 /** Git 负责找候选项。当前内容按磁盘读取，绝不把索引里的旧对象当成备份。 */
 export async function gitFiles(git, workspace, plan) {
   const rows = new Map(plan.raw.map(row => [row.path, row]))
+  // 原件无法核对或当前文件必须保留时，依赖它的文件与目录互换也要跳过。
+  const protectedReasons = new Set(['unverified-bytes', 'sparse', 'sparse-before', 'ignored-before', 'ignore-unverified', 'predates-checkpoint'])
+  const uncertain = new Set(plan.skipped.filter(item => protectedReasons.has(item.reason)).map(item => item.path))
+  if (uncertain.size) {
+    const blocked = new Set()
+    const omitted = plan.skipped.filter(item => uncertain.has(item.path) && !rows.has(item.path))
+    for (const group of fileSwaps([...plan.raw, ...omitted])) {
+      if (!group.some(item => uncertain.has(item.path))) continue
+      for (const item of group) blocked.add(item.path)
+    }
+    const keep = path => {
+      if (!blocked.has(path)) return true
+      plan.skipped.push({ path, reason: 'path-blocked' })
+      return false
+    }
+    plan.deletes = plan.deletes.filter(keep)
+    plan.writes = plan.writes.filter(keep)
+  }
   const deletes = new Set(plan.deletes)
   const items = []
   const removed = new Map()
@@ -368,9 +520,18 @@ export async function publishFile(item, { root, keep, maxBytes = Infinity, captu
   const { path, before, after } = item
   const absolute = join(root, path), parent = dirname(absolute)
   const removing = after.kind === 'absent'
+  const spelling = before.spelling ?? after.spelling
+  if (spelling !== undefined && (!safeRelative(spelling) || dirname(spelling) !== dirname(path) || (before.spelling && after.spelling) ||
+    before.kind !== 'file' || after.kind !== 'file')) throw conflict()
+  const source = join(root, before.spelling ?? path), destination = join(root, after.spelling ?? path)
   const verify = async () => {
     const current = await diskFile(root, path, maxBytes)
     if (current.kind === 'nested-repo') throw Object.assign(codedError('nested-repo', '路径属于另一个仓库'), { code: 'nested-repo' })
+    if (spelling) {
+      if (current.kind !== 'file' || !(await lstat(destination)).isFile() ||
+        await realpath(source) !== source || await realpath(destination) !== source) throw conflict()
+      current.spelling = before.spelling
+    }
     if (!matches(before, describe(current)) && !(before.kind === 'directory' && current.kind === 'absent')) throw conflict()
     return current
   }
@@ -404,12 +565,29 @@ export async function publishFile(item, { root, keep, maxBytes = Infinity, captu
     await check?.()
     const now = await verify()
     if (now.kind === 'directory') {
-      if (removing || maxBytes !== Infinity) throw conflict()
-      await emptyDirectory(absolute, keep)
+      if (removing || keep?.has(absolute)) throw conflict()
+      if (maxBytes === Infinity) await emptyDirectory(absolute, keep)
+      else {
+        // 文件副本只替换预览中已核对的空目录。期间出现任何子项时，rmdir 会保留整个目录。
+        try { await rmdir(absolute) } catch (error) {
+          if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') throw conflict()
+          throw error
+        }
+      }
     }
     await check?.()
     if (removing) await rename(absolute, temp)
-    else await rename(temp, absolute)
+    else if (spelling) {
+      // 直接覆盖会保留现有拼法。先给原件改名，正文已在临时文件中准备好，写回失败仍可改回原名。
+      await rename(source, destination)
+      try {
+        if (await realpath(destination) !== destination) throw conflict()
+        await rename(temp, destination)
+      } catch (error) {
+        await rename(destination, source)
+        throw error
+      }
+    } else await rename(temp, absolute)
     staged = false
     await commit?.(path)
     if (removing) {

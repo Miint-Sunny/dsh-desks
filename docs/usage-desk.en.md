@@ -13,6 +13,7 @@ Replaces **Settings → Models**: categories on the left, providers on the right
 ### Providers and models
 
 - Ready-made cards for Volcengine Ark (Agent Plan, Coding Plan, API); a custom provider with the same address counts as added.
+- If a custom route’s credential name already has an API key, Usage Desk keeps your draft and waits for your choice before saving the route. Select **Use the existing API key** to use that key for the new address, or **Use a separate API key** to save a new key under a different credential name.
 - A MiniMax M Plan subscription key goes on the China or International line of the MiniMax card. It is not interchangeable with a pay-as-you-go key, and each line takes one of them.
 - On a provider’s details page, you can replace or clear keys, edit the model list or disable the provider. Disabling it hides its models and stops balance and quota checks. DSH keeps the API key and settings. **Check connection** sends a short test message to the model and uses tokens.
 - **Fetch available models** detects the protocol automatically on custom routes. After certain request errors or an unexpected list format, the plugin tries other protocols. Each attempt sends the configured key. Select a protocol manually to avoid these retries.
@@ -52,6 +53,10 @@ To stop adding the ID, turn off **OpenCode session header** on the Plugins page.
 Usage overview shows token counts, request status, cache hits and estimated costs from session logs. You can select a time range, view trends and explore breakdowns. The plugin reads data when you open or refresh the page, without polling. If you switch presets, usage follows the active preset.
 
 ![The Usage overview with token usage, estimated cost and a trend chart](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-usage-desk/screenshots/usage-1.en.webp)
+
+The monitor and the Today sidebar card use the same anomaly flags. By default, token counts, model requests and estimated costs need at least 5 comparable days with model requests in the selected scope over the preceding 14 days. Both the daily and 24-hour charts compare totals from midnight through the same hour on those days. With fewer samples, the charts omit the median and percentile band, and the metrics do not count toward the normal total.
+
+Session, model, tool and provider breakdowns use the same dates. A model you did not use on a day you used DSH contributes zero for that day. Usage totals and breakdowns with no z-score do not trigger alerts. A retry today still triggers a warning if there are normally none. See [Usage statistics](configuration.en.md#usage-statistics) for the thresholds.
 
 For each model ID, the plugin checks your configured prices, default rules, saved vendor prices for that day and the current vendor price list, in that order. Vendor unit prices are kept per UTC date in `$DSH_HOME/dsh-workbench/usage-prices.json`, and capability updates do not rewrite them. Unpriced usage is left out of totals. Estimates can differ from subscription or relay billing.
 

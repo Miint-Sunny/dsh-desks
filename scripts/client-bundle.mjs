@@ -74,6 +74,7 @@ export const CLIENT_ORDER = [
   'lib/model-settings/capabilities-generated.js',
   'lib/model-settings/capabilities.js',
   'lib/usage-money.js',
+  'lib/usage-stats.js',
   'src/client/usage-model.js',
   'src/client/usage-charts.js',
   'src/client/usage-copy.js',

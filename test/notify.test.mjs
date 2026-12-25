@@ -141,7 +141,7 @@ test('notify routes: GET serves stored config, POST validates and saves, bad bod
 // ---------- 网页端：配置页保存后，正在跑的监听马上用新配置（替身 React 里跑构建好的 lib/client.js） ----------
 
 /** 挂上通知功能、打开配置页；change 在配置页上改设置，之后保存，再让会话 s1 跑完一轮。 */
-async function notifyAfterSaving(t, change, lang) {
+async function notifyAfterSaving(t, change, lang, reason = { kind: 'completed' }) {
   const { loadClient } = await import('./react-harness.mjs')
   let stored = { ...defaultNotifyConfig(), excludedPresets: [], notifyForeground: true, showFirstLine: true }
   const fetch = async (url, init = {}) => {
@@ -173,7 +173,7 @@ async function notifyAfterSaving(t, change, lang) {
           binding: { eventSource: { getSnapshot: () => ({ entries: [
             { type: 'event', event: { type: 'turn/start', data: { turn: 1 } } },
             { type: 'event', event: { type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: '改好了。' }] } } } },
-            { type: 'event', event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
+            { type: 'event', event: { type: 'turn/end', data: { turn: 1, reason } } },
           ] }) } },
         }),
       },
@@ -215,6 +215,21 @@ test('TC-005 关掉「完成」事件并保存后，会话跑完不再通知', a
   const { shown, stored } = await notifyAfterSaving(t, toggle => toggle('notify.page.event.completed'))
   assert.equal(stored.events.completed, false)
   assert.deepEqual(shown, [])
+})
+
+test('完成和出错共用原开关，通知正文显示本轮结果', async t => {
+  for (const [lang, label, error, ended] of [
+    ['zh', '完成或出错', '出错：改好了。', '已结束：改好了。'],
+    ['en', 'Completed or failed', 'Turn failed: 改好了。', 'Ended: 改好了。'],
+  ]) {
+    for (const [reason, body] of [[{ kind: 'error' }, error], [{ kind: 'interrupted' }, ended]]) {
+      const on = await notifyAfterSaving(t, () => {}, lang, reason)
+      assert.deepEqual(on.shown, [{ title: '会话一', body }])
+      const off = await notifyAfterSaving(t, toggle => toggle(label), lang, reason)
+      assert.deepEqual(off.stored.events, { ...defaultNotifyConfig().events, completed: false })
+      assert.deepEqual(off.shown, [])
+    }
+  }
 })
 
 // ---------- 网页端：配置页里写到操作系统的三句按平台显示。平台是注入的 navigator 替身，不读本机 ----------
@@ -310,7 +325,7 @@ test('读取失败时配置页只给重试，成功后才允许保存', async t 
   assert.deepEqual(app.notifyConfig.get(), config)
 })
 
-test('通知预设补读晚到时不关闭较新的完成提醒', async () => {
+test('通知预设补读晚到时不关闭较新的结束提醒，无法读取会话时只报已结束', async () => {
   const { loadClient } = await import('./react-harness.mjs')
   const shown = [], pending = Promise.withResolvers()
   let status = new Map(), change, preset
@@ -333,15 +348,16 @@ test('通知预设补读晚到时不关闭较新的完成提醒', async () => {
   pending.resolve()
   await client.react.settle()
   stop()
-  assert.deepEqual(shown, ['notify.state.completed'])
+  assert.deepEqual(shown, ['notify.state.ended'])
 })
 
-async function watchNotifications(t, { online = true, showFirstLine = false } = {}) {
+async function watchNotifications(t, { online = true, showFirstLine = false, defer = showFirstLine } = {}) {
   const { loadClient } = await import('./react-harness.mjs')
   const shown = []
   let status = new Map([[s1, statusOf(true)]])
   let change, reset, released = 0
   const reply = Promise.withResolvers()
+  if (!defer) reply.resolve()
   const state = { online, front: false, preset: 'standard' }
   const config = configOf({ showFirstLine })
   const client = loadClient(new URL('../lib/client.js', import.meta.url), {
@@ -361,7 +377,7 @@ async function watchNotifications(t, { online = true, showFirstLine = false } = 
     effect: fn => fn(), slots: { inject: () => () => {} },
     uiSession: { sessionStatus: { getSnapshot: () => status, subscribe(fn) { change = fn; return () => { change = undefined } } } },
     sessions: {
-      list: { getSnapshot: () => ({ byId: { [s1]: { projectionValues: { agentPreset: state.preset } } } }) },
+      list: { getSnapshot: () => ({ byId: { [s1]: { projectionValues: { agentPreset: state.preset, sessionListMetadata: state.metadata } } } }) },
       retain: () => ({ ready: reply.promise, release: () => released++, binding: { eventSource: { getSnapshot: () => ({ entries }) } } }),
     },
   }
@@ -372,8 +388,69 @@ async function watchNotifications(t, { online = true, showFirstLine = false } = 
   await settle()
   const emit = async value => { status = new Map([[s1, value]]); change?.(); await settle() }
   return { app, state, shown, entries, config, emit, reset: async () => { reset?.(); await settle() },
-    finish: async () => { reply.resolve(); await settle(); assert.equal(released, 1) } }
+    finish: async error => {
+      if (error) reply.reject(error)
+      else reply.resolve()
+      await settle()
+      return released
+    } }
 }
+
+for (const [name, reason, expected] of [
+  ['正常完成', { kind: 'completed' }, ['notify.state.completed']],
+  ['出错', { kind: 'error' }, ['notify.state.error']],
+  ['用户停止', { kind: 'aborted', reason: { kind: 'user' } }, []],
+  ['宿主中断', { kind: 'aborted', reason: { kind: 'disposed' } }, ['notify.state.ended']],
+  ['结束原因缺失', undefined, ['notify.state.ended']],
+]) {
+  test('关闭回复预览时按本轮结束原因通知，未读标记晚到也只判断一次：' + name, async t => {
+    const { emit, entries, shown, finish } = await watchNotifications(t, { defer: true })
+    entries.at(-1).event.data.reason = reason
+    await emit(statusOf(false))
+    await emit({ ...statusOf(false), completionUnread: true, completionFailed: true })
+    const released = await finish()
+    assert.deepEqual(shown, expected)
+    assert.equal(released, 1)
+  })
+}
+
+test('本轮没有结束记录或轮次不符时，不沿用上轮结果和回复', async t => {
+  for (const mismatch of [false, true]) {
+    const { emit, entries, shown, finish } = await watchNotifications(t, { showFirstLine: true })
+    entries.splice(3)
+    const older = { type: 'event', event: { type: 'turn/end', data: { turn: 1, reason: { kind: 'error' } } } }
+    entries.splice(1, 0, older)
+    if (mismatch) entries.push(older)
+    await emit(statusOf(false))
+    assert.equal(await finish(), 1)
+    assert.deepEqual(shown, ['notify.state.ended'])
+  }
+})
+
+test('列表已有新消息但会话记录仍停在上一轮时，不复用上轮的结果和预览', async t => {
+  const { state, entries, emit, finish, shown } = await watchNotifications(t, { showFirstLine: true })
+  entries.at(-1).event.time = 100
+  state.metadata = { blank: false, lastPromptAt: 200 }
+  await emit(statusOf(false))
+  assert.equal(await finish(), 1)
+  assert.deepEqual(shown, ['notify.state.ended'])
+})
+
+test('读取结束原因失败时仍释放会话并通知已结束', async t => {
+  const { emit, shown, finish } = await watchNotifications(t, { showFirstLine: true })
+  await emit(statusOf(false))
+  assert.equal(await finish(new Error('unavailable')), 1)
+  assert.deepEqual(shown, ['notify.state.ended'])
+})
+
+test('等待结束原因时新一轮已经开始，不再发送旧通知', async t => {
+  const { emit, shown, finish } = await watchNotifications(t, { defer: true })
+  await emit(statusOf(false))
+  await emit(statusOf(true))
+  const released = await finish()
+  assert.deepEqual(shown, [])
+  assert.equal(released, 1)
+})
 
 test('订阅时已运行，首次变更为等待或完成时不漏发', async t => {
   for (const kind of ['approval', 'question', 'completed']) {
@@ -406,7 +483,7 @@ for (const during of ['前台', '事件关闭', '排除预设', '关闭正文', 
     if (during === '关闭正文') config.showFirstLine = false
     if (during === '无本轮回复') entries.splice(3, 1)
     app.notifyConfig.set(config)
-    await finish()
+    assert.equal(await finish(), 1)
     assert.deepEqual(shown, during === '正常' ? ['本轮']
       : ['关闭正文', '无本轮回复'].includes(during) ? ['notify.state.completed'] : [])
   })

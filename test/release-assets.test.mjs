@@ -162,3 +162,26 @@ test('发版流程遇到别的发布错误就停下，不发合集；一直查�
   assert.notEqual(stuck.status, 0)
   assert.ok(!stuck.state.log.some(call => call.name === 'dsh-desks'))
 })
+
+test('发版和 PR 工作流都跑整套测试，推送分支时不重复跑，并且不拿本机 App 跑测试', () => {
+  const release = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
+  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
+  const check = workflowStep('检查')
+  assert.match(check, /scripts\/build-client\.mjs/)
+  assert.match(check, /test\/\*\.test\.mjs/)
+  assert.doesNotMatch(check, /test\/\{/)
+  assert.ok(release.indexOf('- name: 检查') < release.indexOf('- name: 发到 npm'))
+  assert.doesNotMatch(ci, /\n {2}push:/)
+  assert.match(ci, /\n {2}pull_request:/)
+  assert.match(ci, /scripts\/build-client\.mjs/)
+  assert.match(ci, /test\/\*\.test\.mjs/)
+  assert.doesNotMatch(ci, /npm publish/)
+  for (const workflow of [release, ci]) {
+    assert.match(workflow, /DSH_APP:/)
+    assert.match(workflow, /DSH_PROTOCOL_APP:/)
+    assert.match(workflow, /runs-on: macos-26/)
+    assert.match(workflow, /timeout-minutes:/)
+    // job 级 env 不能使用 runner 上下文，GitHub 会判定整个工作流无效。
+    assert.doesNotMatch(workflow.slice(0, workflow.indexOf('\n    steps:')), /\$\{\{[^}]*\brunner\./)
+  }
+})

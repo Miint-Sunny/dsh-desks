@@ -11,10 +11,11 @@ const root = await realpath(directory), path = join(root, 'target')
 const coord = { sessionId: 'fixture', seq: 1, fileIndex: 0, hunkIndex: null }
 const store = createRevertStore(join(root, 'records'))
 const service = createReviewService({ store, isRunning: () => false, changes: {
-  summary: () => ({ cwd: root, files: [{ path: 'target', display: 'target' }] }),
+  summary: () => ({ turn: 1, cwd: root, files: [{ path: 'target', display: 'target' }] }),
   diff: async () => ({ kind: 'text', before: true, after: true, hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-before', '+after'] }] }),
 } })
 await writeFile(path, 'after\n')
+await service.onSessionEvent({ id: coord.sessionId }, { type: 'workspace/changes', seq: 1, time: Date.now(), data: { turn: 1 } })
 if (operation === 'undo') assert.equal((await service.revert(coord)).ok, true)
 await rm(path)
 if (kind === 'fifo') execFileSync('mkfifo', [path])

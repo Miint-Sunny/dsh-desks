@@ -160,7 +160,7 @@ function useAskEsc(sessionId, offered, run) {
 }
 
 /** 卡片 A 右上角的「不再询问」菜单；选了哪一项交给 onPick。 */
-function AskMenu({ app, disabled, onPick }) {
+function AskMenu({ app, disabled, startDisabled, onPick }) {
   const t = app.t
   const [menuOpen, setMenuOpen] = useState(false)
   const open = menuOpen && !disabled
@@ -168,7 +168,7 @@ function AskMenu({ app, disabled, onPick }) {
     open,
     onClose: () => setMenuOpen(false),
     items: [
-      { id: 'always-new', label: t('ask.alwaysNew') },
+      { id: 'always-new', label: t('ask.alwaysNew'), disabled: startDisabled },
       { id: 'always-here', label: t('ask.alwaysHere') },
       { id: 'settings', label: t('ask.settings'), separatorBefore: true },
     ],

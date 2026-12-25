@@ -6,7 +6,12 @@ Each feature of Guard Desk (`dsh-guard-desk`) has its own row on the Plugins pag
 
 ## Approval rules
 
-Saves confirmed rules (project, directory, executable and arguments) for simple bash commands and allows matching commands. Official automatic review still runs and the sandbox setting is unchanged. Manage rules in **Settings → Approval rules**.
+By default, the DSH desktop app runs commands in a sandbox without asking and requests approval only to widen permissions, so you’ll rarely see a request you can save as a permanent rule. You can’t save rules for requests for broader sandbox permissions, workspace protection prompts or requests that automatic review denied. Automatic review is an experimental DSH feature that you turn on yourself.
+
+- **Allow in this session** covers matching operations in the current session only. Some session permissions can’t be saved as permanent rules.
+- **Permanent rules** can apply across sessions in the same project and working directory. If an extra plugin or hook requests ordinary manual approval for a simple local bash command, choose **Allow in this session**. While the original session is active, verified commands offer **Save as approval rule** in **Settings → Approval rules**. A saved rule allows a command only when the program, environment, sandbox and arguments match. If automatic review is on, it still runs.
+
+Commands that delete data or overwrite previous work, such as `git commit --amend`, require approval each time. Older rules stay in the list with an explanation of why they no longer allow these commands automatically. Right-click a rule to turn it off or remove it.
 
 ![The Approval rules page listing saved rules](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-3.en.webp)
 
@@ -14,17 +19,21 @@ Saves confirmed rules (project, directory, executable and arguments) for simple 
 
 When you save an approval rule, the plugin rejects arguments that start with `Authorization:` and those that start with `-` or `--` and contain `password`, `secret`, `token` or `credential`. These checks ignore case. Sensitive information in other forms may be saved with the rule.
 
-The approval card shows the command or files under review. For DSH’s `run_code`, the card shows the code when the whole program needs approval, or just the individual operation when a tool inside the program needs approval. Scroll within the card to read a long command. With the card body focused, press Enter to allow once or Esc to reject. Use **Allow in this session** to grant a session permission.
+The approval card shows the command or files under review. Check the working directory before approving a bash or PowerShell command. If the path is relative or differs from the resolved directory, the card shows both, even when **Allow in this session** is unavailable. If the system can’t resolve the directory, the card shows the absolute path the tool uses.
+
+For DSH’s `run_code`, the card shows the code when the whole program needs approval, or just the individual operation when a tool inside the program needs approval. Scroll within the card to read a long command. With the card body focused, press Enter to allow once or Esc to reject. Use **Allow in this session** to grant a session permission.
 
 The model receives your **Note** as a user message when you reject a request or when the approved tool succeeds. Keep secrets out of notes. A tool error or cancellation can prevent delivery.
 
 **Approval explanations** is off by default. It asks the model to explain the operation and why it needs approval. When automatic review denies an operation and asks you to decide, the card shows the reviewer’s reason separately from the model’s explanation. Turning off explanations does not affect notes.
 
-On the **Approval rules** page, check the working directory, sandbox mode and file operations for each session permission. When you select **Save as approval rule**, review the directory, sandbox mode and arguments in the dialog before saving.
+Before saving, check the working directory, sandbox mode and arguments in the confirmation dialog. While the rule is being saved, Cancel is unavailable and Esc keeps the dialog open.
 
 ![An approval card with allow, reject and allow-in-this-session buttons and a note field](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-1.en.webp)
 
-Saving rules requires local bash on macOS or Linux. You cannot save rules for commands with pipes, redirections or expansions. Windows uses standard approval.
+Saving rules requires local bash on macOS or Linux. Permanent rules check the actual working directory, the program path and the name used to invoke it. If a check is inconclusive, DSH asks for approval. You cannot save rules for commands with pipes, redirections or expansions. Windows uses standard approval.
+
+In **Settings → Approval rules**, newly saved permanent rules show the name used to invoke the program and its resolved path. You can search by either one. Older rules without a recorded name still show the program path and match commands as before.
 
 ## DSH data and workspace protection
 
@@ -38,7 +47,9 @@ This guards against mistakes; **it cannot stop a deliberate bypass**. Abbreviate
 
 ## Workspace folders and permissions
 
-**Workspace settings…** in the sidebar workspace menu renames a workspace and adds subfolders and external folders. A subfolder becomes its own workspace whose sessions cannot write the main folder unless set to writable. Under Workspace Write, external folders are writable like the main folder. The filesystem root, your home directory and its parents, and the DSH data directory cannot be added.
+**Workspace settings…** in the sidebar workspace menu renames a workspace and adds subfolders and external folders. A subfolder becomes its own workspace. By default, its sessions can’t write to the main folder. Under Workspace Write, external folders are writable like the main folder. The filesystem root, your home directory and its parents, and the DSH data directory cannot be added.
+
+Suppose `/A`, `/A/B` and `/A/B/C` are workspaces. If A lets sessions in C write to A, they can also write to B. In B’s settings, the row for C shows that the main folder is writable via `/A/`. **Grant here** gives C separate access to B. Switching back to **Inherit** revokes only B’s grant. To revoke A’s grant, change it in A’s settings.
 
 Removing a subfolder’s workspace immediately revokes the extra write permissions the plugin granted to its sessions. Reading is unrestricted. Background jobs started before a folder was made read-only or removed can still write to it until they exit. A shell command can modify a file in the main folder through an existing hard link in the subfolder. Settings are in `$DSH_HOME/dsh-workbench/workspace-folders.json`. Programs that can run commands on this computer can call DSH’s local API directly. The plugin’s token does not prevent those calls.
 
@@ -60,6 +71,12 @@ When the plugin uses the desktop app’s modules to verify sessions, it reads th
 
 Off by default. Works only with a patched dsh-better-sidebar 0.34.0; the patch and instructions are in [docs/workspace-trust.en.md](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/workspace-trust.en.md).
 
+## Excluded Agent presets
+
+On the **Plugins** page, open Guard Desk or the collection and select **Approval rules → Configure**. Enter one preset ID per line. A trailing `*` matches a prefix. The defaults exclude `whale` and `whale-*`, which covers IDs such as `whale-dream`. Clear the list and save to remove all shared exclusions.
+
+Changes take effect when you save. For excluded presets, Guard Desk leaves approvals to DSH, skips new session permissions, ignores MCP visibility rules, skips new MCP calls in statistics and leaves out project memory tools. Explicit `skipPresets` entries still apply. See [configuration](configuration.en.md#excluded-agent-presets) for details. Workspace protection, notifications, checkpoints and usage groups are unaffected.
+
 ## MCP tool management
 
 Hide MCP tools per project or session without changing server configuration. You can hide tools as a group only when the plugin can verify their server from a directly configured MCP client. DSH-managed tools and tools loaded by a shared preset may have an unverified source. Manage them by their full tool names. Tools registered directly in the session are read-only.
@@ -76,7 +93,11 @@ The model uses `memory_view` and `memory_write` to read and consolidate verified
 
 Both presets use the current DSH Standard mode tools. Their names follow the interface language. By default, Code mode loads less-used tools on demand and Full mode loads all tool definitions from the start. The **On-demand tool loading** switch and its `presets` setting determine which modes load tools on demand.
 
-Sessions that used either mode cannot be opened after Guard Desk is uninstalled, until you install it again. If either is your default preset, switch to Standard mode first.
+If Code mode or Full mode is your default, keep **Approval rules** enabled when you turn off **Code mode and Full mode** on the Plugins page. This lets new sessions use Standard mode temporarily and shows a notice above the input that your default mode is unavailable. If you turn off **Approval rules** too, the notice disappears and you may be unable to start a new session after restarting DSH.
+
+Re-enable **Code mode and Full mode** to use your saved default for new sessions again. Once a conversation has started, the session keeps its recorded mode. If DSH reuses a blank session while the presets are off, that session switches to Standard mode and keeps it after you re-enable the presets.
+
+You may need to re-enable the feature to reopen sessions that used either mode. Before uninstalling Guard Desk, switch your default to Standard mode. After uninstalling, reinstall Guard Desk to reopen those sessions.
 
 ### Configuring shared MCP and LSP
 
@@ -135,6 +156,8 @@ All three are optional. Paths must be absolute; `~` and environment variables ar
 
 `failOnStartupError` is always `false`. The file may contain credentials; do not commit it or attach it to issues.
 
+In Code mode and Full mode, the preset viewer and copied YAML show each shared MCP server’s name, transport and command name or address, with the address cut to host and port. They show the number of arguments and the keys in `env` and `headers`, with values shown as `***`. This also applies to disabled servers. Enabled servers still start with the full configuration from the file.
+
 **What “Shared MCP not loaded” means**
 
 - The plugin skips the whole file if the path is relative, the file is unreadable, the JSON is invalid, or the version, target, server list, names, transports or disabled flags fail the checks above.
@@ -183,6 +206,7 @@ Applies to Code mode by default. The first request offers the common tools and `
 | Feature | Default |
 | --- | --- |
 | Project memory | `maxBytes: 16384` |
+| Excluded Agent presets | `whale`, `whale-*` |
 | Undo period for moving a workspace | `moveUndoDays: 30` |
 | On-demand tool loading | `presets: ["dsh-workbench-coding"]`, `subagents: true` |
 | Approval explanations | Off |
@@ -193,3 +217,5 @@ Applies to Code mode by default. The first request offers the common tools and `
 When you open the plugin’s details page, DSH loads the images from `raw.githubusercontent.com`. MCP servers and language servers you configure can access the network. Project memory, approval explanations and the two presets add tools or prompt text for the model. [Approval card notes](#approval-rules) enter the conversation.
 
 Rules, session permissions, memory and settings stay in `$DSH_HOME/dsh-workbench/`. `approval-rules.json` stores approval rules. `approval-session-allows.json` stores session permissions and can include commands in plain text.
+
+Guard Desk writes audit records for permanent rules to `approval-rules-audit.jsonl` in the same directory. The default limit is 16 MiB per file (`maxAuditBytes`). Before a record would exceed that limit, Guard Desk renames the current file to `approval-rules-audit.jsonl.1`, replacing the previous archive, and writes the record to a new file. It keeps the current file and one archive, up to 32 MiB in total by default. If you still see an audit error, check the free disk space and write permissions for this directory.

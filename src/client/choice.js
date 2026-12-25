@@ -11,6 +11,7 @@ export const CHOICE_ZH = {
   'choice.none': '{n} 个选项，没有选',
   'choice.sendFailed': '发送失败：{reason}',
   'choice.retry': '重试',
+  'choice.choosePane': '无法确定要使用哪个窗格的选项，请直接点击该窗格中的按钮',
   'choice.expand': '展开',
   'choice.collapse': '收起',
 }
@@ -20,6 +21,7 @@ export const CHOICE_EN = {
   'choice.none': '{n} options, none chosen',
   'choice.sendFailed': 'Send failed: {reason}',
   'choice.retry': 'Retry',
+  'choice.choosePane': 'Select the button in the pane you want to use.',
   'choice.expand': 'Show more',
   'choice.collapse': 'Show less',
 }
@@ -61,6 +63,7 @@ const CHOICE_CSS = `
 .dwb-ch-opt-label,.dwb-ch-opt-detail{overflow-wrap:anywhere}
 .dwb-ch-opt-detail{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .dwb-ch-opt-end{display:flex;flex:none;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary);font-size:12px}
+.dwb-ch-opt-end[aria-hidden=true]{visibility:hidden}
 .dwb-ch-opts .dwb-ch-opt:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-ch-opts .dwb-ch-opt[data-emph],.dwb-ch-opts .dwb-ch-opt[data-emph]:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-ch-opt:disabled{cursor:default}
@@ -162,8 +165,10 @@ function optionEnd(app, row, { phase, isNext, hint }) {
 }
 
 /** 一行选项。 */
-function ChoiceOption({ app, row, phase, isNext, hint, button = false, onChoose }) {
-  const end = optionEnd(app, row, { phase, isNext, hint })
+function ChoiceOption({ app, row, phase, isNext, hint, button = false, reserveKeys, onChoose }) {
+  // 按下鼠标时焦点会先换到这个窗格。给键位留出宽度，避免松开时按钮已经移走。
+  const reserved = reserveKeys && row.index === 0 && !isNext
+  const end = optionEnd(app, row, { phase, isNext: isNext || reserved, hint })
   return h('button', {
     type: 'button',
     className: 'dwb-ch-opt',
@@ -177,7 +182,7 @@ function ChoiceOption({ app, row, phase, isNext, hint, button = false, onChoose 
   h('span', { className: 'dwb-ch-opt-body' },
     h('span', { className: 'dwb-ch-opt-label' }, row.label),
     row.detail === undefined ? null : h('span', { className: 'dwb-ch-opt-detail' }, row.detail)),
-  end === undefined ? null : h('span', { className: 'dwb-ch-opt-end' }, end))
+  end === undefined ? null : h('span', { className: 'dwb-ch-opt-end', 'aria-hidden': reserved || undefined }, end))
 }
 
 /**
@@ -217,21 +222,29 @@ export function ChoiceQuestion(props) {
   const shown = keep ? rows : rows.filter(row => !row.rest)
   const rest = keep ? [] : rows.filter(row => row.rest)
   useEffect(() => { setExpanded(false) }, [stepKey, phase])
+  const root = useRef(null)
+  const [ambiguous, setAmbiguous] = useState(false)
   const choose = index => {
+    setAmbiguous(false)
     if (rows[index]?.disabled === false) onAnswer(index)
   }
   const offered = offer && rows[0]?.disabled === false
-  useOfferNextStep(sessionId, stepKey, offered ? { kind: stepKind, order: stepOrder, run: () => choose(0) } : undefined)
-  const isNext = useIsNextStep(sessionId, stepKey)
+  useOfferNextStep(sessionId, stepKey, offered ? {
+    kind: stepKind, order: stepOrder, root, selection: JSON.stringify(props.stepOptions ?? options[0]),
+    run: () => choose(0), ambiguous: () => setAmbiguous(true),
+  } : undefined)
+  const isNext = useIsNextStep(sessionId, stepKey, root)
+  useEffect(() => { if (isNext !== null || !offered) setAmbiguous(false) }, [isNext, offered])
   const buttons = props.layout === 'buttons' && (phase === 'pending' || phase === 'sending')
-  const option = row => h(ChoiceOption, { key: `${row.index}`, app, row, phase, isNext, hint: hints?.[row.index], button: buttons, onChoose: choose })
-  return h('div', { className: 'dwb-ch-q', 'data-testid': 'dwb-ch-question', 'data-done': phase === 'answered' || phase === 'none' ? '' : undefined },
+  const option = row => h(ChoiceOption, { key: `${row.index}`, app, row, phase, isNext, hint: hints?.[row.index], button: buttons, reserveKeys: buttons && offer && phase === 'pending', onChoose: choose })
+  return h('div', { ref: root, className: 'dwb-ch-q', 'data-testid': 'dwb-ch-question', 'data-done': phase === 'answered' || phase === 'none' ? '' : undefined },
     ask === undefined && tag === undefined ? null : h('div', { className: 'dwb-ch-q-head' },
       tag === undefined ? null : h('span', { className: 'dwb-ch-tag' }, tag),
       ask === undefined ? null : h('p', { className: 'dwb-ch-ask' }, ask)),
     h('div', { className: 'dwb-ch-opts', 'data-layout': buttons ? 'buttons' : undefined, role: buttons ? 'group' : 'radiogroup', 'aria-label': ask === undefined || ask === '' ? label : ask },
       buttons ? [option(shown[0]), props.afterFirst, ...shown.slice(1).map(option)] : shown.map(option)),
     props.children,
+    ambiguous && offered ? h('p', { className: 'dwb-ch-line', role: 'alert' }, app.t('choice.choosePane')) : null,
     more === undefined ? null : h('button', {
       type: 'button',
       className: 'dwb-ch-more',

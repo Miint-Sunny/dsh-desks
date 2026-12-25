@@ -14,7 +14,7 @@ import { createCheckpointsStore } from '../lib/checkpoints-store.js'
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, lstatSync, mkdtempSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, realpathSync, statSync } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -33,7 +33,8 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
  * @returns 情景。
  */
 async function restoreScenario(options = {}) {
-  const work = mkdtempSync(join(tmpdir(), 'dwb-rst-'))
+  // 故障按路径注入，要和插件解析后的路径一致。macOS 的默认临时目录是符号链接，先取真实路径。
+  const work = mkdtempSync(join(realpathSync(tmpdir()), 'dwb-rst-'))
   const cwd = options.cwd ?? join(work, 'repo')
   if (options.initGit !== false) {
     const made = await runGit(work, ['init', cwd])
@@ -190,7 +191,7 @@ test('恢复：files 种类超过 maxFileMB 的当前文件不改不删，预览
 })
 
 test('恢复：files 用每条检查点自己的 root，不被后来的轮次改写（e1）', async () => {
-  const work = mkdtempSync(join(tmpdir(), 'dwb-rst-'))
+  const work = mkdtempSync(join(realpathSync(tmpdir()), 'dwb-rst-'))
   try {
     const repo = join(work, 'repo')
     const sub = join(repo, 'sub')
@@ -366,7 +367,7 @@ test('恢复：恢复开始后再查一次运行中，新的一轮让恢复放�
 })
 
 test('恢复：不清会话工作目录和它的祖先（e3）', async () => {
-  const work = mkdtempSync(join(tmpdir(), 'dwb-rst-'))
+  const work = mkdtempSync(join(realpathSync(tmpdir()), 'dwb-rst-'))
   try {
     const repo = join(work, 'repo')
     await runGit(work, ['init', repo])
@@ -413,13 +414,14 @@ test('恢复：预览和恢复用同一个计划（.gitignore 改过，e16）', 
     const actions = preview.files.map(file => [file.path, file.action, file.reason ?? ''])
     assert.deepEqual(actions, [
       ['.gitignore', 'restore', ''],
+      ['b/keep.log', 'skip', 'ignored-before'],
       ['b', 'skip', 'ignored-inside'],
     ])
-    assert.deepEqual(preview.counts, { restore: 1, delete: 0, skip: 1 })
-    // 预览说 b/keep.log 不会动：不在列表里，恢复也不动它。
+    assert.deepEqual(preview.counts, { restore: 1, delete: 0, skip: 2 })
+    // 预览列出原先忽略的文件和不能替换的目录，恢复时两者都保留。
     const restored = await (await scene.service.restore('s1', 1)).json()
     assert.equal(restored.restored, 1)
-    assert.deepEqual(restored.skipped, [{ path: 'b', reason: 'ignored-inside' }])
+    assert.deepEqual(restored.skipped, [{ path: 'b/keep.log', reason: 'ignored-before' }, { path: 'b', reason: 'ignored-inside' }])
     assert.equal(await readFile(join(scene.cwd, '.gitignore'), 'utf8'), 'keep.log\n')
     assert.equal(await readFile(join(scene.cwd, 'b', 'keep.log'), 'utf8'), 'user log\n', '被忽略的文件保留')
     assert.equal(existsSync(join(scene.cwd, 'x.txt')), true)
@@ -925,6 +927,290 @@ test('部分撤销后只保留尚未成功的路径及其预期内容', { skip: 
   assert.equal((await scene.service.undo('s1')).status, 200)
   assert.equal(await readIn(scene, 'a.txt'), '外部编辑')
   assert.equal(await readFile(join(locked, 'b.txt'), 'utf8'), 'b2\n')
+})
+
+test('Git 恢复按字面匹配以冒号开头的文件名，保留原先忽略的文件并删除新增文件', async t => {
+  const scene = await restoreScenario()
+  t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const names = [':!log', ':(glob)log', ':x']
+  const rules = names.join('\n') + '\n'
+  await write(join(scene.cwd, '.gitignore'), rules)
+  for (const name of names) await write(join(scene.cwd, name), 'private')
+  await write(join(scene.cwd, 'other'), 'original')
+  await startTurn(scene.service, 's1', 1, scene.cwd)
+  await write(join(scene.cwd, '.gitignore'), '')
+  await write(join(scene.cwd, 'other'), 'latest')
+  await write(join(scene.cwd, ':(glob)new'), 'new')
+  const preview = await (await scene.service.preview('s1', 1)).json()
+  assert.equal(preview.ok, true, scene.warnLog.join('\n'))
+  assert.deepEqual(preview.counts, { restore: 2, delete: 1, skip: 3 })
+  assert.deepEqual(preview.files.filter(file => file.reason === 'ignored-before').map(file => file.path), names)
+  const restored = await (await scene.service.restore('s1', 1)).json()
+  assert.equal(restored.ok, true)
+  assert.deepEqual(restored.skipped, names.map(path => ({ path, reason: 'ignored-before' })))
+  for (const name of names) assert.equal(await readIn(scene, name), 'private')
+  assert.equal(await readIn(scene, 'other'), 'original')
+  assert.equal(existsSync(join(scene.cwd, ':(glob)new')), false)
+  assert.equal((await (await scene.service.undo('s1')).json()).ok, true)
+  assert.equal(await readIn(scene, ':(glob)new'), 'new')
+  assert.equal(await readIn(scene, 'other'), 'latest')
+})
+
+test('Git 保存时跳过的路径在取消 skip-worktree 后仍保留，文件与目录互换也不删除关联项', async t => {
+  const scene = await restoreScenario()
+  t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const git = async (...args) => {
+    const result = await runGit(scene.cwd, args)
+    assert.equal(result.exitCode, 0, result.stderr)
+  }
+  const file = name => join(scene.cwd, name)
+  const skipped = ['edited', 'missing', 'folder', 'parent/child']
+  const all = [...skipped, 'still', 'regular', 'assumed']
+  await mkdir(file('parent'))
+  for (const name of all) await write(file(name), 'INDEX')
+  await git('add', '-A')
+  await git('update-index', '--skip-worktree', ...skipped, 'still')
+  await git('update-index', '--assume-unchanged', 'assumed')
+  for (const name of all) await write(file(name), 'ORIGINAL')
+  await rm(file('missing'))
+  const index = await readFile(file('.git/index'))
+  await startTurn(scene.service, 's1', 1, scene.cwd)
+  assert.deepEqual(await readFile(file('.git/index')), index)
+  await git('update-index', '--no-skip-worktree', ...skipped)
+  await rm(file('folder'))
+  await mkdir(file('folder'))
+  await rm(file('parent'), { recursive: true })
+  const keep = ['edited', 'missing', 'still', 'folder/new', 'parent']
+  for (const name of [...keep, 'regular', 'assumed', 'added']) await write(file(name), 'LATEST')
+  const updated = await readFile(file('.git/index'))
+  const preview = await (await scene.service.preview('s1', 1)).json()
+  for (const path of skipped) assert.equal(preview.files.find(row => row.path === path)?.reason, 'sparse-before', path)
+  assert.deepEqual(preview.files.filter(row => row.action === 'delete').map(row => row.path), ['added'])
+  const restored = await (await scene.service.restore('s1', 1)).json()
+  assert.equal(restored.ok, true)
+  for (const path of skipped) assert.ok(restored.skipped.some(row => row.path === path && row.reason === 'sparse-before'))
+  for (const path of keep) assert.equal(await readIn(scene, path), 'LATEST')
+  for (const path of ['regular', 'assumed']) assert.equal(await readIn(scene, path), 'ORIGINAL')
+  assert.equal(await readIn(scene, 'added'), null)
+  assert.equal((await (await scene.service.undo('s1')).json()).ok, true)
+  for (const path of [...keep, 'regular', 'assumed', 'added']) assert.equal(await readIn(scene, path), 'LATEST')
+  assert.deepEqual(await readFile(file('.git/index')), updated)
+})
+
+for (const configured of [false, true]) test(`Git 恢复沿用保存时的仓库排除规则、全局规则和未入树的 .gitignore（自定义全局路径：${configured}）`, async t => {
+  const scene = await restoreScenario()
+  t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const home = join(scene.work, 'git-home')
+  const file = name => join(scene.cwd, name)
+  const global = join(home, configured ? 'custom rules' : '.config/git/ignore')
+  const local = file('.git/info/exclude')
+  await mkdir(join(home, '.config/git'), { recursive: true })
+  if (configured) assert.equal((await runGit(scene.cwd, ['config', '--global', 'core.excludesFile', global], { home })).exitCode, 0)
+  await write(global, 'global.log\n*.tmp\n')
+  await write(local, 'local.log\n!allowed.tmp\nsub/.gitignore\n')
+  await write(file('.gitignore'), '.gitignore\nself.log\n')
+  await mkdir(file('sub'))
+  await write(file('sub/.gitignore'), 'hidden.log\n')
+  const keep = ['global.log', 'local.log', 'self.log', 'sub/hidden.log']
+  for (const path of keep) await write(file(path), 'original')
+  await write(file('other'), 'original')
+  await startTurn(scene.service, 's1', 1, scene.cwd)
+  await write(local, 'tracked\n')
+  await write(global, '')
+  await write(file('.gitignore'), '.gitignore\n')
+  await write(file('sub/.gitignore'), '')
+  for (const path of [...keep, 'other', 'allowed.tmp', 'tracked']) await write(file(path), 'latest')
+  assert.equal((await runGit(scene.cwd, ['add', '-f', 'tracked'], { home })).exitCode, 0)
+  const preview = await (await scene.service.preview('s1', 1)).json()
+  for (const path of keep) assert.equal(preview.files.find(row => row.path === path)?.reason, 'ignored-before', path)
+  assert.deepEqual(preview.files.filter(row => row.action === 'delete').map(row => row.path), ['allowed.tmp', 'tracked'])
+  const restored = await (await scene.service.restore('s1', 1)).json()
+  assert.equal(restored.ok, true)
+  for (const path of keep) assert.equal(await readIn(scene, path), 'latest')
+  assert.equal(await readIn(scene, 'other'), 'original')
+  assert.equal(await readIn(scene, 'allowed.tmp'), null)
+  assert.equal(await readIn(scene, 'tracked'), null)
+  assert.equal(await readFile(global, 'utf8'), '')
+  assert.equal(await readFile(local, 'utf8'), 'tracked\n')
+  assert.equal((await (await scene.service.undo('s1')).json()).ok, true)
+  for (const path of [...keep, 'other', 'allowed.tmp', 'tracked']) assert.equal(await readIn(scene, path), 'latest')
+})
+
+test('Git 恢复保留状态改变时间早于轮初的文件，新增文件的旧修改时间不影响删除', async t => {
+  const scene = await restoreScenario()
+  t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const other = join(scene.work, 'other')
+  await mkdir(other)
+  await write(join(other, 'old'), 'original')
+  await mkdir(join(scene.cwd, 'moved/old'), { recursive: true })
+  await write(join(scene.cwd, 'moved/old/child'), 'child')
+  const before = (await fs.lstat(join(other, 'old'))).ctimeMs
+  await sleep(5)
+  await startTurn(scene.service, 's1', 1, scene.cwd)
+  await fs.rename(join(scene.cwd, 'moved'), join(scene.work, 'previous'))
+  await fs.rename(other, join(scene.cwd, 'moved'))
+  const added = join(scene.cwd, 'added')
+  await write(added, 'new')
+  await fs.utimes(added, 1, 1)
+  assert.equal((await fs.lstat(join(scene.cwd, 'moved/old'))).ctimeMs, before)
+  const preview = await (await scene.service.preview('s1', 1)).json()
+  assert.equal(preview.files.find(row => row.path === 'moved/old')?.reason, 'predates-checkpoint')
+  const restored = await (await scene.service.restore('s1', 1)).json()
+  assert.deepEqual(restored.skipped, [
+    { path: 'moved/old', reason: 'predates-checkpoint' },
+    { path: 'moved/old/child', reason: 'path-blocked' },
+  ])
+  assert.equal(await readIn(scene, 'moved/old'), 'original')
+  assert.equal(await readIn(scene, 'added'), null)
+  assert.equal((await (await scene.service.undo('s1')).json()).ok, true)
+  assert.equal(await readIn(scene, 'added'), 'new')
+})
+
+test('旧 Git 检查点按保存时间保留原有文件，仍可恢复普通文件和删除新增文件', async t => {
+  const scene = await restoreScenario()
+  t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const file = name => join(scene.cwd, name)
+  await write(file('.git/info/exclude'), 'local\n')
+  await write(file('local'), 'private')
+  await write(file('other'), 'original')
+  await startTurn(scene.service, 's1', 1, scene.cwd)
+  const log = join(scene.dataRoot, 's1', 'checkpoints-v2.jsonl')
+  const entry = JSON.parse(await readFile(log, 'utf8'))
+  delete entry.startedAt
+  delete entry.ignoreRules
+  await write(log, JSON.stringify(entry) + '\n')
+  await write(file('.git/info/exclude'), '')
+  await write(file('other'), 'latest')
+  await write(file('added'), 'new')
+  assert.ok(statSync(file('local')).ctimeMs < entry.time)
+  assert.ok(statSync(file('added')).ctimeMs >= entry.time)
+
+  const preview = await (await scene.service.preview('s1', 1)).json()
+  assert.equal(preview.files.find(row => row.path === 'local')?.reason, 'predates-checkpoint')
+  assert.deepEqual(preview.counts, { restore: 1, delete: 1, skip: 1 })
+  const restored = await (await scene.service.restore('s1', 1, preview.version, preview.cwd, preview.manifest)).json()
+  assert.deepEqual(restored.skipped, [{ path: 'local', reason: 'predates-checkpoint' }])
+  assert.equal(await readIn(scene, 'local'), 'private')
+  assert.equal(await readIn(scene, 'other'), 'original')
+  assert.equal(await readIn(scene, 'added'), null)
+})
+
+test('保存 Git 忽略规则失败时保留可能新增的文件，其他文件仍可恢复', async t => {
+  const scene = await restoreScenario({ fault: argv => argv.includes('hash-object')
+    ? { exitCode: 1, stderr: 'cannot write object' } : undefined })
+  t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  await write(join(scene.cwd, '.git/info/exclude'), 'local\n')
+  await write(join(scene.cwd, 'local'), 'original')
+  await write(join(scene.cwd, 'other'), 'original')
+  await startTurn(scene.service, 's1', 1, scene.cwd)
+  await write(join(scene.cwd, '.git/info/exclude'), '')
+  await write(join(scene.cwd, 'local'), 'latest')
+  await write(join(scene.cwd, 'other'), 'latest')
+  const preview = await (await scene.service.preview('s1', 1)).json()
+  assert.equal(preview.files.find(row => row.path === 'local')?.reason, 'ignore-unverified')
+  const restored = await (await scene.service.restore('s1', 1)).json()
+  assert.deepEqual(restored.skipped, [{ path: 'local', reason: 'ignore-unverified' }])
+  assert.equal(await readIn(scene, 'local'), 'latest')
+  assert.equal(await readIn(scene, 'other'), 'original')
+})
+
+test('Git 树内和树外超过 8 MiB 的忽略规则仍按完整内容判断，其他新增文件仍可删除', async t => {
+  const scene = await restoreScenario()
+  t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const file = name => join(scene.cwd, name)
+  const padding = ('#' + '-'.repeat(1022) + '\n').repeat(8192)
+  const rules = padding + 'from-tree\n'
+  await write(file('.gitignore'), rules)
+  await write(file('.git/info/exclude'), padding + 'from-info\n')
+  const keep = ['from-tree', 'from-info']
+  for (const path of keep) await write(file(path), 'original')
+  await startTurn(scene.service, 's1', 1, scene.cwd)
+  await write(file('.gitignore'), '')
+  await write(file('.git/info/exclude'), '')
+  for (const path of [...keep, 'new']) await write(file(path), 'latest')
+  const preview = await (await scene.service.preview('s1', 1)).json()
+  for (const path of keep) assert.equal(preview.files.find(row => row.path === path)?.reason, 'ignored-before', path)
+  const restored = await (await scene.service.restore('s1', 1)).json()
+  assert.equal(restored.ok, true)
+  for (const path of keep) assert.equal(await readIn(scene, path), 'latest')
+  assert.equal(await readIn(scene, '.gitignore') === rules, true)
+  assert.equal(await readIn(scene, 'new'), null)
+  assert.equal((await (await scene.service.undo('s1')).json()).ok, true)
+  assert.equal(await readIn(scene, 'new'), 'latest')
+})
+
+for (const mode of ['skip-worktree', '原始字节无法核实', '正常读取']) {
+  test('Git 恢复按保存时工作区的 .gitignore 核对删除范围（' + mode + '）', async t => {
+    const scene = await restoreScenario()
+    t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+    const file = name => join(scene.cwd, name)
+    const rule = 'sub/.gitignore'
+    await mkdir(file('sub/child'), { recursive: true })
+    await mkdir(file('sub-other'))
+    await write(file(rule), '# shared\n')
+    assert.equal((await runGit(scene.cwd, ['add', rule])).exitCode, 0)
+    if (mode === 'skip-worktree') assert.equal((await runGit(scene.cwd, ['update-index', '--skip-worktree', rule])).exitCode, 0)
+    if (mode === '原始字节无法核实') await write(file('.git/info/attributes'), rule + ' text\n')
+    await write(file(rule), 'notes.local\n')
+    await write(file('sub/notes.local'), 'v1')
+    await write(file('sub/other'), 'original')
+    assert.equal((await runGit(scene.cwd, ['check-ignore', '--', 'sub/notes.local'])).exitCode, 0)
+    await startTurn(scene.service, 's1', 1, scene.cwd)
+    await write(file(rule), '# shared\n')
+    await write(file('.git/info/attributes'), '')
+    for (const path of ['sub/notes.local', 'sub/child/new', 'sub/other', 'sub-other/new']) await write(file(path), 'v2')
+
+    const normal = mode === '正常读取'
+    const p = await (await scene.service.preview('s1', 1)).json()
+    const reason = normal ? 'ignored-before' : 'ignore-unverified'
+    assert.equal(p.files.find(row => row.path === 'sub/notes.local')?.reason, reason)
+    assert.deepEqual(p.files.filter(row => row.action === 'delete').map(row => row.path),
+      normal ? ['sub-other/new', 'sub/child/new'] : ['sub-other/new'])
+    const result = await (await scene.service.restore('s1', 1, p.version, p.cwd, p.manifest)).json()
+    assert.ok(result.skipped.some(row => row.path === 'sub/notes.local' && row.reason === reason))
+    assert.equal(await readIn(scene, 'sub/notes.local'), 'v2')
+    assert.equal(await readIn(scene, 'sub/child/new'), normal ? null : 'v2')
+    assert.equal(await readIn(scene, 'sub/other'), 'original')
+    assert.equal(await readIn(scene, 'sub-other/new'), null)
+  })
+}
+
+for (const omitted of [false, true]) test(`子目录的忽略规则无法核实时只暂停该目录的删除（规则未入树：${omitted}）`, async t => {
+  const scene = await restoreScenario()
+  t.after(async () => { await scene.service.dispose(); await rm(scene.work, { recursive: true, force: true }) })
+  const file = name => join(scene.cwd, name)
+  const rule = 'sub/.gitignore'
+  await mkdir(file('sub'))
+  if (omitted) await write(file('.git/info/exclude'), rule + '\n')
+  await write(file(rule), 'local.log\n')
+  await write(file('sub/local.log'), 'original')
+  await write(file('other'), 'original')
+  const oid = (await runGit(scene.cwd, ['hash-object', '--no-filters', '--', rule])).stdout.trim()
+  await startTurn(scene.service, 's1', 1, scene.cwd)
+  await write(file('sub/local.log'), 'latest')
+  assert.equal((await runGit(scene.cwd, ['add', '-f', 'sub/local.log'])).exitCode, 0)
+  await write(file('new'), 'new')
+  await write(file('other'), 'latest')
+  const object = join(scene.dataRoot, 's1', 'objects', oid.slice(0, 2), oid.slice(2))
+  const original = fs.readFile
+  fs.readFile = async (path, ...args) => {
+    if (path !== object) return original(path, ...args)
+    if (omitted) throw Object.assign(new Error('I/O error'), { code: 'EIO' })
+    return (await original(path)).subarray(0, 4)
+  }
+  syncBuiltinESMExports()
+  try {
+    const preview = await (await scene.service.preview('s1', 1)).json()
+    assert.equal(preview.files.find(row => row.path === 'sub/local.log')?.reason, 'ignore-unverified')
+    const restored = await (await scene.service.restore('s1', 1)).json()
+    assert.deepEqual(restored.skipped, [{ path: 'sub/local.log', reason: 'ignore-unverified' }])
+    assert.equal(await readIn(scene, 'sub/local.log'), 'latest')
+    assert.equal(await readIn(scene, 'other'), 'original')
+    assert.equal(await readIn(scene, 'new'), null)
+  } finally {
+    fs.readFile = original
+    syncBuiltinESMExports()
+  }
 })
 
 // ---- 检查点里有、现在被忽略的文件 ----

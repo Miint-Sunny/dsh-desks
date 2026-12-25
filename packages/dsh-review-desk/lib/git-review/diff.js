@@ -416,6 +416,35 @@ export async function readUntrackedFileDiff(repoRoot, relPath, maxFileBytes, sig
   }
 }
 
+// Git 应用补丁时可能转换整份文件。按工作区行号核对前后两段和块内所有上下文，连换行一起比较。
+export function preservesUnselectedBytes(before, after, hunk) {
+  const source = Buffer.from(before.base64, 'base64')
+  const output = Buffer.from(after.base64, 'base64')
+  const next = (bytes, start) => {
+    const lf = bytes.indexOf(10, start)
+    return lf < 0 ? bytes.length : lf + 1
+  }
+  let left = 0
+  for (let i = 0; i < hunkOffset(hunk, true); i++) {
+    if (left === source.length) return false
+    left = next(source, left)
+  }
+  if (!source.subarray(0, left).equals(output.subarray(0, left))) return false
+  let right = left
+  for (const { kind } of hunk.lines) {
+    const start = left, end = right
+    if (kind !== 'delete') left = next(source, left)
+    if (kind !== 'add') right = next(output, right)
+    if ((kind !== 'delete' && start === left) || (kind !== 'add' && end === right)) return false
+    if (kind === 'context' && !source.subarray(start, left).equals(output.subarray(end, right))) return false
+  }
+  return source.subarray(left).equals(output.subarray(right))
+}
+
+// 未选中的前置块不会改变本次补丁的位置。零行一侧标记的是插入点的前一行。
+const hunkOffset = (hunk, reverse) => reverse
+  ? hunk.newStart - Number(hunk.newLines > 0) : hunk.oldStart - Number(hunk.oldLines > 0)
+
 /**
  * 仅从宿主刚算出的文件和 hunk 结构构造供 `git apply` 使用的单块补丁文本。
  * @param {object} file 内部文件差异对象。
@@ -440,8 +469,7 @@ export function buildSingleHunkPatch(file, hunk, reverse = false) {
     header.push(`+++ ${pathB}`)
   }
 
-  // 未选中的前置块不会改变本次补丁的位置。零行一侧标记的是插入点的前一行。
-  const start = reverse ? hunk.newStart - Number(hunk.newLines > 0) : hunk.oldStart - Number(hunk.oldLines > 0)
+  const start = hunkOffset(hunk, reverse)
   const side = count => `${start + Number(count > 0)},${count}`
   header.push(`@@ -${side(hunk.oldLines)} +${side(hunk.newLines)} @@`)
   for (const line of hunk.rawLines) header.push(line)
@@ -478,6 +506,7 @@ export function stripInternalFields(file) {
     ...(file.status === 'renamed' && file.oldPath !== undefined ? { oldPath: file.oldPath } : {}),
     status: file.status,
     ...(file.typeChanged ? { typeChanged: true } : {}),
+    ...(file.contentFilter ? { contentFilter: true } : {}),
     ...(file.readOnlyReason ? { readOnlyReason: file.readOnlyReason } : {}),
     ...(file.unavailable ? { unavailable: true } : {}),
     binary: Boolean(file.binary),

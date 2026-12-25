@@ -168,7 +168,7 @@ for (const phase of ['首次核对', '发布前复核']) {
   })
 }
 
-async function mcpRowHost(t,{presetRows,agents,defaultPreset='standard',failures={},withDiscovery=false,ptcSdk}={}){
+async function mcpRowHost(t,{presetRows,agents,defaultPreset='standard',failures={},withDiscovery=false,ptcSdk,options}={}){
  const dir=await root(t),routes=new Map(),rootCleanups=[],scopeCleanups=[],listeners=new Map(),presetKeys=new Map(),leases={active:0,acquired:[],released:0}
  const emitHost=(name,...args)=>{for(const listener of listeners.get(name)??[])listener(...args)}
  const priorDshHome=process.env.DSH_HOME
@@ -261,11 +261,54 @@ async function mcpRowHost(t,{presetRows,agents,defaultPreset='standard',failures
   for(const agent of preparedAgents){discoveryStates.set(agent.id,{selected:[],description:null});for(const listener of listeners.get('agent/created')??[])listener({agent})}
  }
  const{apply}=await import('../lib/mcp.js')
- apply(ctx)
+ apply(ctx,options)
  await scopeStarted
  if(!withDiscovery)for(const listener of listeners.get('agent/created')??[])for(const agent of preparedAgents)listener({agent})
  return{ctx,scope,routes,agents:preparedAgents,leases,onTools(){return Promise.all((listeners.get('tools/change')??[]).map(listener=>listener()))},async sessionEvent(agent,type){for(const listener of listeners.get('session/event')??[])await listener(agent.session,{type,data:{agentPreset:agent.session.header.agentPreset}})}}
 }
+
+test('MCP 共用预设名单控制隐藏、修改和计数，原 skipPresets 仍按完整名称排除', async t => {
+  const names = ['whale', 'whale-extra', 'whalebone', 'demo', 'demo-a']
+  const { ctx, routes, agents } = await mcpRowHost(t, {
+    presetRows: {}, agents: names.map(preset => ({ id: preset, preset })),
+    options: { skipPresets: ['demo'] },
+  })
+  const state = async id => (await routes.get('/api/dsh-workbench.mcp.state').fetch(
+    new Request('http://localhost/?sessionId=' + id))).json()
+  const excluded = async () => (await Promise.all(names.map(state))).filter(page => page.excluded).map(page => page.sessionId)
+  assert.deepEqual(await excluded(), ['whale', 'whale-extra', 'demo'])
+  const { guardPresetSettings } = await import('../lib/guard-presets.js')
+  const shared = guardPresetSettings(ctx, join(process.env.DSH_HOME, 'dsh-workbench'))
+  const change = async page => routes.get('/api/dsh-workbench.mcp.change').fetch(new Request('http://localhost/', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-workbench-mcp': page.token },
+    body: JSON.stringify({ sessionId: 'whale', scope: 'session', revision: page.revision,
+      target: { kind: 'tool', name: 'mcp__global__read' }, hidden: true }),
+  }))
+  const visible = () => ctx.tools.getAll(agents[0]).some(tool => tool.name === 'mcp__global__read')
+  const call = id => ctx.emit('session/event', agents[0].session,
+    { type: 'tool/call', time: 1, data: { callId: id, name: 'mcp__global__read' } })
+  call('excluded')
+  shared.write({ excludedPresets: [] })
+  assert.deepEqual(await excluded(), ['demo'])
+  call('included')
+  assert.equal((await change(await state('whale'))).status, 200)
+  assert.equal(visible(), false)
+  shared.write({ excludedPresets: ['whale', 'demo-*'] })
+  assert.equal(visible(), true)
+  assert.deepEqual(await excluded(), ['whale', 'demo', 'demo-a'])
+  call('again')
+  const page = await state('whale')
+  assert.equal(page.statistics.rows[0].calls, 1)
+  assert.equal((await (await change(page)).json()).error.code, 'excluded')
+  shared.write({ excludedPresets: [] })
+  assert.equal(visible(), false)
+})
+
+test('MCP 排除说明不假定预设的名称', async () => {
+  const { MCP_ZH, MCP_EN } = await import('../src/client/mcp-copy.js')
+  assert.doesNotMatch(MCP_ZH['mcp.excluded'], /小鲸鱼|whale/i)
+  assert.ok(!MCP_EN['mcp.excluded'].toLowerCase().includes('whale'))
+})
 test('同批工具变化只刷新一次所有会话，组装 PTC 提示期间的变化合并到下一次刷新', async t => {
   const host = await mcpRowHost(t, {
     presetRows: { ptc: [], standard: [] }, ptcSdk: '',

@@ -63,6 +63,8 @@ export function approvalCardOf(data, ids) {
   if (!approvalIsCount(data.otherPending) || !Number.isSafeInteger(data.maxNoteChars) || data.maxNoteChars <= 0) return null
   if (!(data.title === null || approvalIsText(data.title) || approvalIsLocalized(data.title))) return null
   if (!approvalIsTextOrNull(data.command) || !Array.isArray(data.files) || !data.files.every(approvalFileKnown)) return null
+  if (data.workdir !== undefined && !approvalIsTextOrNull(data.workdir)) return null
+  if (data.resolvedWorkdir !== undefined && !approvalIsTextOrNull(data.resolvedWorkdir)) return null
   if (!(data.guard === null || (approvalIsObject(data.guard) && APPROVAL_GUARD_KINDS.has(data.guard.kind)))) return null
   if (!APPROVAL_LEVELS.has(data.level)) return null
   if (typeof data.intentRegistered !== 'boolean' || !approvalIsCount(data.intentSeq)) return null
@@ -70,6 +72,7 @@ export function approvalCardOf(data, ids) {
   const allow = data.sessionAllow
   if (!approvalIsObject(allow) || typeof allow.eligible !== 'boolean' || !approvalIsTextOrNull(allow.reason)) return null
   if (allow.eligible && !(approvalIsObject(allow.scope) && approvalTargetKnown(allow.scope.target))) return null
+  if (allow.scope?.cwd !== undefined && !approvalIsText(allow.scope.cwd)) return null
   return data
 }
 

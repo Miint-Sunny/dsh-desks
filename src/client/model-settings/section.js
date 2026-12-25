@@ -83,14 +83,14 @@ function applyModelSettingsClient(ctx, workbench) {
   // 别处改了设置、凭据或提供商时自动刷新，不轮询。
   ctx.effect(() => {
     const refresh = () => { store.refreshIfLoaded() }
-    const refreshCredentials = () => { store.refreshIfLoaded(true) }
+    const refreshCredentials = ref => { store.refreshIfLoaded(true, ref) }
     const disposers = [
       ctx.remote.$on('settings/document-updated', refresh),
       ctx.remote.$on('credentials/record-updated', refreshCredentials),
       ctx.remote.$on('credentials/reference-updated', refreshCredentials),
       ctx.remote.$on('llm/adapters-updated', refresh),
       ctx.remote.$on('llm/models-updated', refresh),
-      ctx.on('connection/reset', refresh),
+      ctx.on('connection/reset', () => store.refreshIfLoaded(true)),
     ]
     return () => { for (const dispose of disposers) dispose() }
   }, 'dsh-model-settings: pushed invalidations')

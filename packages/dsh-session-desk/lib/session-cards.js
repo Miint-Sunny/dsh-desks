@@ -21,7 +21,7 @@ import { applySessionCardsPrefsRoutes, askDelivery, createCardsStore, readOwnSes
 import {
   CARD_RECORD, MAX_REPORT_LAST, PROPOSE_TOOL, REPORT_SOURCE,
   cardDefaults, cardsFold, cardsInit, cardsViewOf, cardTurnOutcome, checkProposal, directStartBlock, expiredCardIds, parseCardsState, parseCardsView,
-  proposalArgsOf, quoteFromUser, resolveProposedOptions, titleKey, validateStartOptions, withdrawArgsOf,
+  proposalArgsOf, quoteFromUser, resolveProposedOptions, sameSessionSettings, titleKey, validateStartOptions, withdrawArgsOf,
 } from './session-cards-state.js'
 import { assertWritableSource } from './writable-source.js'
 
@@ -458,22 +458,50 @@ export function apply(ctx, options = {}) {
       return next
     }
 
-    /** 回报一次：先持久化最新通知，再按父会话和家族状态决定是否唤醒。 */
-    const reportChild = async (childId, state, entry = activity.get(childId)) => {
+    // 每个子会话只保留最新回报。Agent 释放后，已经结束的一轮仍要写完。
+    const pendingReports = new Map()
+    const persistReport = (childId, report) => {
+      if (!alive || pendingReports.get(childId) !== report) return
+      const { parentId, notice, version } = report
+      let saved
+      try {
+        saved = store.addNotice(parentId, childId, notice, version)
+      } catch (error) {
+        report.failures++
+        // 短暂冲突从 50 毫秒开始重试，持续失败时最多每 5 秒重试一次。
+        report.timer = setTimeout(() => persistReport(childId, report), Math.min(5000, 50 * 2 ** (report.failures - 1)))
+        if (report.failures === 6) {
+          warn(`could not persist report ${childId}`, error)
+          const parent = scope.agents.get(parentId)
+          if (parent) {
+            try {
+              appendPluginRecord(parent.session, CARD_RECORD, { cardId: notice.cardId, childId, action: 'report-delayed' })
+            } catch (recordError) {
+              warn('could not record delayed report', recordError)
+            }
+          }
+        }
+        return
+      }
+      pendingReports.delete(childId)
+      if (saved) return scheduleDelivery(parentId)
+    }
+
+    const reportChild = (childId, state, entry = activity.get(childId)) => {
       if (!alive || !entry) return
       const link = store.linkOf(childId)
       if (link === undefined) return
       const last = (entry.last ?? '').replace(/\s+/gu, ' ').trim().slice(0, MAX_REPORT_LAST)
-      try {
-        store.addNotice(link.parentId, childId, {
-          cardId: link.cardId, title: link.title, state, last,
-          userTurn: entry.userTurn === true, reportedAt: entry.reportedAt || Date.now(),
-        })
-      } catch (error) {
-        warn(`could not persist report ${childId}`, error)
-        return
+      const notice = {
+        cardId: link.cardId, title: link.title, state, last,
+        userTurn: entry.userTurn === true, reportedAt: entry.reportedAt ?? Date.now(),
       }
-      await scheduleDelivery(link.parentId)
+      const previous = pendingReports.get(childId)
+      if (previous && previous.notice.reportedAt > notice.reportedAt) return
+      clearTimeout(previous?.timer)
+      const report = { parentId: link.parentId, notice, version: store.noticeVersionOf(link.parentId, childId), failures: 0 }
+      pendingReports.set(childId, report)
+      return persistReport(childId, report)
     }
 
     /** 审批审计事件先于审批瀑布发出；只有控制器确认仍在等待时才补报。 */
@@ -569,7 +597,11 @@ export function apply(ctx, options = {}) {
         if (alive && scope.agents.get(session.id)?.session === session) expirePendingCards(session)
       })
     }
-    scope.effect(() => () => { for (const entry of activity.values()) clearTimeout(entry.timer) }, 'session-cards report timers')
+    scope.effect(() => () => {
+      for (const entry of activity.values()) clearTimeout(entry.timer)
+      for (const report of pendingReports.values()) clearTimeout(report.timer)
+      pendingReports.clear()
+    }, 'session-cards report timers')
 
     /**
      * 新建过工作树的会话归档以后，等官方工作树服务的归档清理（rc.3：归档时清理这个会话自己建的、
@@ -614,10 +646,13 @@ export function apply(ctx, options = {}) {
         if (child === undefined) throw new Error('new session did not start')
         attachChild(child)
         activityOf(childId).autoPromptPending = true
-        await scope.sessionController.selectModel({
-          sessionId: childId, provider: chosen.model.provider, model: chosen.model.model,
-          ...(chosen.reasoningEffort === undefined ? {} : { reasoningEffort: chosen.reasoningEffort }),
-        })
+        // sessionController.selectModel 还会保存 DSH 默认值。新会话只在自己的日志中记录选择。
+        const llm = ctx.get('llm')
+        const selected = compactOptions({ ...chosen.model, reasoningEffort: chosen.reasoningEffort })
+        if (!await llm.isModelInCatalog(selected.provider, selected.model)) throw new Error('model unavailable')
+        await llm.resolveCallConfig(selected)
+        requireLiveParent(parent, signal)
+        child.model.select(selected)
         if (chosen.permission !== undefined) {
           const permissions = ctx.get('permissionPresets')
           if (permissions === undefined) throw new Error('permission presets unavailable')
@@ -629,6 +664,10 @@ export function apply(ctx, options = {}) {
           worktree = await worktrees.create(child, {}, signal)
         }
         requireLiveParent(parent, signal)
+        const actual = currentOf(child)
+        if (scope.agents.get(childId) !== child || !sameSessionSettings({ ...chosen, permission: chosen.permission ?? actual.permission }, actual)) {
+          throw new CardError('target-changed', 409)
+        }
         beforePrompt?.()
         operation.dispatched = true
         const sent = await scope.sessionController.prompt({ requestId: `wbcard-${randomUUID()}`, sessionId: childId, mode: 'queue', content: [{ type: 'text', text: card.brief }] }, signal)
@@ -646,6 +685,8 @@ export function apply(ctx, options = {}) {
         const removed = forget()
         clearTimeout(activity.get(childId)?.timer)
         activity.delete(childId)
+        clearTimeout(pendingReports.get(childId)?.timer)
+        pendingReports.delete(childId)
         const detached = child === undefined ? undefined : detachChild(child)
         let archived = false
         try {
@@ -658,6 +699,7 @@ export function apply(ctx, options = {}) {
         if (!removed) forget()
         const left = worktree !== undefined && !(archived && await worktreeRemoved(child.session))
         await detached
+        if (!left && error instanceof CardError && (error.code === 'card-decided' || error.code === 'target-changed')) throw error
         throw new StartError(error, left ? worktree.path : undefined)
       }
       if (card.kind !== 'ask') {
@@ -687,7 +729,10 @@ export function apply(ctx, options = {}) {
         return fillCopy(text.askPending, { title })
       }
       if (value?.card?.started !== undefined) return fillCopy(text.startedNow, { title })
-      if (typeof value?.notStarted === 'string') return fillCopy(text.notStarted, { title, reason: text.notStartedReasons[value.notStarted] ?? value.notStarted })
+      if (typeof value?.notStarted === 'string') {
+        const message = fillCopy(text.notStarted, { title, reason: text.notStartedReasons[value.notStarted] ?? value.notStarted })
+        return value.worktree ? `${message} ${fillCopy(text.worktreeLeft, { path: value.worktree })}` : message
+      }
       return fillCopy(text.proposed, { title })
     }
 
@@ -704,10 +749,13 @@ export function apply(ctx, options = {}) {
       const expired = new Set(expiredCardIds(state, { now: Date.now(), expiryDays: proposalExpiryDays }))
       const card = state.cards.find(item => titleKey(item.title) === titleKey(args.title))
       if (card === undefined) return { ok: true, withdrawn: false, title: args.title, reason: 'not-found' }
-      if (expired.has(card.id)) return { ok: true, withdrawn: false, title: card.title, reason: 'expired' }
-      const reasons = { started: 'started', here: 'closed', dismissed: 'closed', withdrawn: 'withdrawn', expired: 'expired' }
-      if (card.state !== 'pending') return { ok: true, withdrawn: false, title: card.title, reason: reasons[card.state] ?? 'not-found' }
+      const attempt = askDelivery(workbenchDataDir(), agent.session.id, card.id)
+      const reason = card.state === 'pending'
+        ? attempt.decision()?.reason ?? (expired.has(card.id) ? 'expired' : undefined)
+        : card.state === 'dismissed' ? 'closed' : card.state
+      if (reason) return { ok: true, withdrawn: false, title: card.title, reason }
       appendPluginRecord(agent.session, CARD_RECORD, { cardId: card.id, action: 'withdraw' })
+      attempt.mark('withdrawn')
       return { ok: true, withdrawn: true, title: card.title }
     }
 
@@ -749,7 +797,16 @@ export function apply(ctx, options = {}) {
       }
       for (const cardId of expiredCardIds(state, { now: Date.now(), expiryDays: proposalExpiryDays })) {
         try {
+          const attempt = askDelivery(workbenchDataDir(), session.id, cardId)
+          const decision = attempt.decision()
+          // 卡片过期后不再显示重试按钮，先用已有回执补记，保留查看会话的入口。
+          if (decision?.receipt) {
+            appendPluginRecord(session, CARD_RECORD, decision.receipt.record)
+            attempt.clear()
+          }
+          if (decision) continue
           appendPluginRecord(session, CARD_RECORD, { cardId, action: 'expire' })
+          attempt.mark('expired')
         } catch (error) {
           warn(`could not expire proposal ${cardId}`, error)
         }
@@ -804,25 +861,34 @@ export function apply(ctx, options = {}) {
     }
 
     // 准备工作树或选择模型期间，父会话的工作区和权限仍可能改变。
-    const startChecked = async (agent, card, chosen, operation, blockedBy) => {
+    const startChecked = async (agent, card, chosen, operation, blockedBy, dispatch) => {
+      // 插话在下一步才写入 user/message。只拦截自动新建，用户点击卡片时由 dispatch 核对决定。
+      const hasSteering = () => !dispatch && agent.inbox.nextStep.some(message => message.source?.kind === 'user')
+      if (hasSteering()) return { notStarted: 'quote' }
       const beforePrompt = () => {
-        const reason = blockedBy(currentOf(agent))
+        const reason = hasSteering() ? 'quote' : blockedBy(currentOf(agent))
         if (reason !== undefined) throw new CardError(reason)
+        dispatch?.()
       }
       try {
         const childId = await startChild(agent, card, chosen, operation, beforePrompt)
         return { childId, options: chosen }
       } catch (error) {
-        if (error instanceof StartError && error.cause instanceof CardError && !error.worktree) return { notStarted: error.cause.code }
+        if (!dispatch && error instanceof CardError && error.code === 'target-changed') return { notStarted: 'options' }
+        if (error instanceof StartError && error.cause instanceof CardError) {
+          if (!error.worktree) return { notStarted: error.cause.code }
+          if (error.cause.code === 'quote') return { notStarted: 'quote', worktree: error.worktree }
+        }
         throw error
       }
     }
 
     /** 用户没改过选项的 A：原样沿用当前会话。先核对一次，准备完成后、实际投递首条消息前再核对当时的父会话。 */
-    const startAskChild = (agent, card, callId, callerSignal) => withParent(agent, callerSignal, async (signal, operation) => {
+    const startAskChild = (agent, card, callId, callerSignal, dispatch, expectedCurrent) => withParent(agent, callerSignal, async (signal, operation) => {
       const choices = await readChoices(agent, signal, { forAskStart: true })
       requireLiveParent(agent, signal)
       const current = currentOf(agent)
+      if (expectedCurrent !== undefined && !sameSessionSettings(expectedCurrent, current)) return { notStarted: 'target-changed' }
       let chosen
       try {
         chosen = compactOptions(validateStartOptions(cardDefaults({ current, choices }), choices))
@@ -836,6 +902,7 @@ export function apply(ctx, options = {}) {
         throw error
       }
       const blockedBy = parent => {
+        if (expectedCurrent !== undefined && !sameSessionSettings(expectedCurrent, parent)) return 'target-changed'
         if (chosen.agentPreset !== parent.agentPreset || chosen.model.provider !== parent.model?.provider
           || chosen.model.model !== parent.model?.model || chosen.reasoningEffort !== parent.reasoningEffort) return 'options'
         if (chosen.permission !== parent.permission) return 'permission'
@@ -843,7 +910,7 @@ export function apply(ctx, options = {}) {
       }
       const notStarted = blockedBy(current)
       if (notStarted !== undefined) return { notStarted }
-      return startChecked(agent, { ...card, kind: 'ask', id: callId }, chosen, operation, blockedBy)
+      return startChecked(agent, { ...card, kind: 'ask', id: callId }, chosen, operation, blockedBy, dispatch)
     })
 
     /** 执行卡片 A（ask: true）：按设置直接开、在当前会话处理，或立即返回轮末待处理卡。 */
@@ -945,7 +1012,11 @@ export function apply(ctx, options = {}) {
             if (state.turnSource !== 'user') return { ok: true, card, notStarted: 'automatic' }
             // 直接开：用户这一轮亲口要求另开会话，并且不越过当前会话（工作区相同、权限不更高，
             // 按当前会话实际的权限比）。不满足的照样出卡（选项照模型给的），等用户点「新建会话」。
-            if (!quoteFromUser(args.userQuote, state.turnText)) return { ok: true, card, notStarted: 'quote' }
+            const requested = () => {
+              const latest = projection.stateOf(agent.session)
+              return latest.lastTurn === state.lastTurn && quoteFromUser(args.userQuote, latest.turnText)
+            }
+            if (!requested()) return { ok: true, card, notStarted: 'quote' }
             const current = currentOf(agent)
             let chosen
             try {
@@ -956,8 +1027,8 @@ export function apply(ctx, options = {}) {
             }
             const blocked = blockedStart(chosen, current)
             if (blocked !== undefined) return { ok: true, card, notStarted: blocked }
-            const started = await startChecked(agent, { ...card, id: exec.callId }, chosen, operation, parent => blockedStart(chosen, parent))
-            return started.notStarted ? { ok: true, card, notStarted: started.notStarted } : { ok: true, card: { ...card, started } }
+            const started = await startChecked(agent, { ...card, id: exec.callId }, chosen, operation, parent => requested() ? blockedStart(chosen, parent) : 'quote')
+            return started.notStarted ? { ok: true, card, ...started } : { ok: true, card: { ...card, started } }
           })
         } catch (error) {
           releaseAccepted(agent.session, exec.callId, state.lastTurn)
@@ -1008,7 +1079,7 @@ export function apply(ctx, options = {}) {
     }
 
     /** 网页显式选定的配置可与父会话不同。页面刷新不应取消已提交的创建。 */
-    const startWithOptions = (parent, card, options) => withParent(parent, AbortSignal.timeout(START_TIMEOUT_MS), async (signal, operation) => {
+    const startWithOptions = (parent, card, options, dispatch) => withParent(parent, AbortSignal.timeout(START_TIMEOUT_MS), async (signal, operation) => {
       let chosen
       try {
         chosen = compactOptions(validateStartOptions(options, await readChoices(parent, signal)))
@@ -1016,48 +1087,58 @@ export function apply(ctx, options = {}) {
         if (error?.code === 'invalid-options') return { invalid: json({ ok: false, error: { code: 'invalid-options', field: error.field } }, 400) }
         throw error
       }
-      const childId = await startChild(parent, card, chosen, operation)
+      const childId = await startChild(parent, card, chosen, operation, dispatch)
       return { childId, options: chosen }
     })
 
-    /** 处理 ask 卡片的点击动作（含防重入收据、偏好持久化与继承校验）。 */
-    const handleAskAction = async (parent, card, body, remember, signal) => {
-      const attempt = askDelivery(workbenchDataDir(), parent.session.id, card.id)
-      if (!attempt.claim()) throw new CardError('busy', 409)
-      try {
-        const delivered = attempt.read()
-        if (delivered !== undefined) return recordDelivery(parent, attempt, delivered, body.verb)
-        let notSaved = false
-        if (remember !== undefined) {
-          try {
-            writeOwnSessionPrefs(workbenchDataDir(), { ownSession: remember })
-          } catch (error) {
-            warn('could not save the own-session preference', error)
-            notSaved = true
-          }
-        }
-        const record = { cardId: card.id, action: body.verb, ...(remember === undefined ? {} : { remember }) }
-        if (body.verb === 'here') {
-          await sendHerePrompt(parent, card, body, signal)
-        } else if (body.options !== undefined) {
-          // 用户在卡片上改过选项：和卡片 B 一样按选的开，不要求和当前会话一致，也不改「上一次选的模型」。
-          const chosen = await startWithOptions(parent, card, body.options)
-          if (chosen.invalid !== undefined) return chosen.invalid
-          record.childId = chosen.childId
-          record.options = chosen.options
-        } else {
-          // 页面刷新不该打断正在创建的会话。
-          const started = await startAskChild(parent, card, card.id, AbortSignal.timeout(START_TIMEOUT_MS))
-          if (started.notStarted !== undefined) {
-            return json({ ok: false, error: { code: 'ask-not-inheritable', reason: started.notStarted } }, 409)
-          }
-          record.childId = started.childId
-          record.options = started.options
-        }
-        return recordDelivery(parent, attempt, { sessionId: parent.session.id, record, notSaved })
-      } finally {
-        attempt.release()
+    /** 两类卡片在发出消息前都要同步核对决定和期限。投递后只允许补记回执。 */
+    const handleAction = async (parent, card, body, remember, signal, attempt) => {
+      const delivered = attempt.read()
+      if (delivered !== undefined) return recordDelivery(parent, attempt, delivered, body.verb)
+      const requirePending = () => {
+        const state = projection.stateOf(parent.session)
+        const latest = cardsViewOf(state, { now: Date.now(), expiryDays: proposalExpiryDays }).cards.find(item => item.id === card.id)
+        if (latest?.state !== 'pending' || attempt.decision()) throw new CardError('card-decided', 409)
       }
+      const dispatch = () => {
+        requirePending()
+        attempt.mark('sending')
+      }
+      requirePending()
+      if (body.verb === 'dismiss') {
+        appendPluginRecord(parent.session, CARD_RECORD, { cardId: card.id, action: 'dismiss' })
+        return json({ ok: true })
+      }
+      const inherits = body.verb === 'start' && card.kind === 'ask' && body.options === undefined
+      if (inherits && body.expectedCurrent !== undefined && !sameSessionSettings(body.expectedCurrent, currentOf(parent))) {
+        throw new CardError('target-changed', 409)
+      }
+      let notSaved = false
+      if (remember !== undefined) {
+        try {
+          writeOwnSessionPrefs(workbenchDataDir(), { ownSession: remember })
+        } catch (error) {
+          warn('could not save the own-session preference', error)
+          notSaved = true
+        }
+      }
+      const record = { cardId: card.id, action: body.verb, ...(remember === undefined ? {} : { remember }) }
+      if (body.verb === 'here') {
+        dispatch()
+        await sendHerePrompt(parent, card, body, signal)
+      } else if (body.verb === 'start') {
+        const started = inherits
+          ? await startAskChild(parent, card, card.id, AbortSignal.timeout(START_TIMEOUT_MS), dispatch, body.expectedCurrent)
+          : await startWithOptions(parent, card, body.options, dispatch)
+        if (started.invalid !== undefined) return started.invalid
+        if (started.notStarted === 'target-changed') throw new CardError('target-changed', 409)
+        if (started.notStarted !== undefined) {
+          return json({ ok: false, error: { code: 'ask-not-inheritable', reason: started.notStarted } }, 409)
+        }
+        record.childId = started.childId
+        record.options = started.options
+      } else throw new CardError('invalid-input')
+      return recordDelivery(parent, attempt, { sessionId: parent.session.id, record, notSaved })
     }
 
     /** 以用户的名义向父会话发「在当前会话处理」这一句；只认中英固定写法，别的照宿主语言。 */
@@ -1135,30 +1216,15 @@ export function apply(ctx, options = {}) {
           if (parent === undefined) throw new CardError('session-unavailable', 404)
           expirePendingCards(parent.session)
           const state = projection.stateOf(parent.session)
-          const card = cardsViewOf(state, { now: Date.now(), expiryDays: proposalExpiryDays }).cards.find(item => item.id === body.cardId)
+          const card = state.cards.find(item => item.id === body.cardId)
           if (card === undefined) throw new CardError('card-not-found', 404)
           if (card.state !== 'pending') throw new CardError('card-decided', 409)
           if (card.kind === 'ask') requireLiveParent(parent)
           const remember = parseCardRemember(card, body)
-          if (card.kind === 'ask') return await handleAskAction(parent, card, body, remember, request.signal)
-
           const attempt = askDelivery(workbenchDataDir(), parent.session.id, card.id)
           if (!attempt.claim()) throw new CardError('busy', 409)
           lock = attempt
-          const delivered = attempt.read()
-          if (delivered !== undefined) return recordDelivery(parent, attempt, delivered, verb)
-          if (body.verb === 'dismiss') {
-            appendPluginRecord(parent.session, CARD_RECORD, { cardId: card.id, action: 'dismiss' })
-            return json({ ok: true })
-          }
-          if (body.verb === 'here') {
-            await sendHerePrompt(parent, card, body, request.signal)
-            return recordDelivery(parent, attempt, { sessionId: parent.session.id, record: { cardId: card.id, action: 'here' }, notSaved: false })
-          }
-          if (body.verb !== 'start') throw new CardError('invalid-input')
-          const chosen = await startWithOptions(parent, card, body.options)
-          if (chosen.invalid !== undefined) return chosen.invalid
-          return recordDelivery(parent, attempt, { sessionId: parent.session.id, record: { cardId: card.id, action: 'start', ...chosen }, notSaved: false })
+          return await handleAction(parent, card, body, remember, request.signal, attempt)
         } catch (error) {
           if (error instanceof CardError) return json({ ok: false, error: { code: error.code } }, error.status)
           warn(verb ?? 'act', error)

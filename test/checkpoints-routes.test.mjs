@@ -128,7 +128,7 @@ test('routes：整条链路 turn/start 存档、preview 列差异、restore 恢�
   }
 })
 
-test('routes：preview 截断到 50 条、notes 带 gitignore-changed', async () => {
+test('routes：预览包含第 50 项之后的删除路径和操作，保留忽略规则提示', async () => {
   const scene = await serviceScenario()
   try {
     await write(join(scene.repo, '.gitignore'), 'build/\n')
@@ -137,10 +137,14 @@ test('routes：preview 截断到 50 条、notes 带 gitignore-changed', async ()
     await scene.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => undefined)
     for (let index = 0; index < 60; index += 1) await write(join(scene.repo, `f${index}.txt`), '改\n')
     await write(join(scene.repo, '.gitignore'), '')
+    await write(join(scene.repo, 'z-notes.txt'), 'draft')
     const preview = await (await post(scene.routes.get('/api/dsh-workbench.checkpoints.preview'), { sessionId: 's1', turn: 1 })).json()
-    assert.equal(preview.total, 61)
-    assert.equal(preview.files.length, 50)
-    assert.equal(preview.truncated, true)
+    assert.equal(preview.total, 62)
+    assert.equal(preview.files.length, 62)
+    assert.equal(preview.truncated, false)
+    assert.equal(preview.counts.delete, 1)
+    assert.equal(preview.files.find(item => item.path === 'z-notes.txt').action, 'delete')
+    assert.deepEqual(preview.files.map(item => item.path), preview.manifest.map(item => item.path))
     assert.deepEqual(preview.notes, ['gitignore-changed'])
   } finally {
     await rm(scene.work, { recursive: true, force: true })

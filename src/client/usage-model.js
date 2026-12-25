@@ -3,6 +3,7 @@
  * 不碰 React 和 DOM，测试直接 import。文字一律不在这里拼，由 usage.js 经字典取。
  */
 import { moneySample, moneySum, moneyToCny } from '../../lib/usage-money.js'
+import { quantile, usageIsVolume } from '../../lib/usage-stats.js'
 
 const USAGE_Z_FORMAT = new Intl.NumberFormat('en-US', { signDisplay: 'always', minimumFractionDigits: 1, maximumFractionDigits: 1 })
 
@@ -133,16 +134,17 @@ export function usageCostZ(vital) {
  * 有汇率时页面把各币种的数折成人民币画一条，中位线是宿主给的人民币中位数。
  * @param {string} key 监控项的名字。
  * @param {number[] | Record<string, number[]>} values 接口的 `series[key]`。
- * @param {{x?: number | Record<string, number> | null, m?: number | null, by?: Record<string, {m?: number | null}>}} vital 这一项。
+ * @param {{x?: number | Record<string, number> | null, m?: number | null, baselineReady?: boolean, by?: Record<string, {m?: number | null}>}} vital 这一项。
  * @param {number | null} [rate] 汇率。
  * @returns {Array<{key: string, values: number[], median: number | null}>} 每条柱子的数和中位线。
  */
 export function usageMonitorSeries(key, values, vital, rate) {
-  if (key !== 'c') return [{ key, values, median: vital.m ?? null }]
+  const median = vital.baselineReady === false ? null : vital.m ?? null
+  if (key !== 'c') return [{ key, values, median }]
   if (typeof vital.x === 'number') {
     const length = Math.max(values.USD?.length ?? 0, values.CNY?.length ?? 0)
     const merged = Array.from({ length }, (_, i) => (values.CNY?.[i] ?? 0) + (values.USD?.[i] ?? 0) * rate)
-    return [{ key, values: merged, median: vital.m ?? null }]
+    return [{ key, values: merged, median }]
   }
   return Object.keys(values).sort(usageMoneyCompare).map(cur => ({ key: `c:${cur}`, values: values[cur], median: null }))
 }
@@ -286,30 +288,19 @@ export function usageVitalTone(z) {
 }
 
 /**
- * 顶栏的结论。`anomaly` 由宿主按 |z| ≥ 3 算好，这里只数。
- * @param {Array<{key: string, anomaly: boolean}>} vitals 接口的 `vitals`。
+ * 顶栏和侧边栏共用宿主的异常标记。累计用量没有 z 值时不计入正常。
+ * @param {Array<{key: string, anomaly: boolean, z?: number | null}>} vitals 接口的 `vitals`。
  * @returns {{bad: number, ok: number, serious: boolean}} 异常数、正常数，以及重试是否异常（用橙色）。
  */
 export function usageVerdict(vitals) {
   const bad = vitals.filter(vital => vital.anomaly)
   const present = value => value != null && (typeof value === 'number' || Object.keys(value).length > 0)
-  const ok = vitals.filter(vital => !vital.anomaly && vital.observed !== false && vital.n > 0 && present(vital.x) && present(vital.m)).length
+  const ok = vitals.filter(vital => !vital.anomaly && vital.observed !== false && vital.n > 0 &&
+    present(vital.x) && present(vital.m) && (!usageIsVolume(vital.key) || vital.z != null)).length
   return { bad: bad.length, ok, serious: bad.some(vital => vital.key === 'retry') }
 }
 
-/**
- * 线性插值的分位数。
- * @param {number[]} values 数值，可以无序，至少一个。
- * @param {number} p 0–1。
- * @returns {number} 分位数。
- */
-export function usageQuantile(values, p) {
-  const sorted = [...values].sort((a, b) => a - b)
-  const at = (sorted.length - 1) * p
-  const low = Math.floor(at)
-  const high = Math.ceil(at)
-  return sorted[low] + (sorted[high] - sorted[low]) * (at - low)
-}
+export const usageQuantile = quantile
 
 /**
  * 一天落在第几级。

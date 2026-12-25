@@ -443,7 +443,7 @@ function UsageBarChart({ t, view, selected, lit, onBar, warn, today }) {
       }, label.kind === 'date' ? usageMonthDay(label.day) : usageClockLabel(t, view.slots[label.index]))))),
     view.lines || view.hitAny || hasBars ? h('div', { className: 'dwb-us-hfoot' },
       h('span', { className: 'dwb-us-lg' },
-        view.lines ? h('span', null, h('i', { className: 'ln', style: { background: lineColor } }), t(view.end === today && view.kind !== '24h' ? 'usage.chart.today' : 'usage.chart.cumulative')) : null,
+        view.lines ? h('span', null, h('i', { className: 'ln', style: { background: lineColor } }), t(view.end === today && (view.kind !== '24h' || view.base) ? 'usage.chart.today' : 'usage.chart.cumulative')) : null,
         geometry.median ? h('span', null, h('i', { className: 'ln dash' }), t('usage.chart.median'),
           geometry.band ? null : ` · ${t('usage.life.days', { n: baseline.n })}`) : null,
         geometry.band ? h('span', null, h('i', { className: 'ar' }), t('usage.chart.band', { n: baseline.n })) : null,

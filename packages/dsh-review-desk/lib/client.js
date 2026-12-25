@@ -391,21 +391,12 @@ window.__ModuleLoader__.load({
   .dwb-notify-info{background:var(--dsw-alias-interactive-bg-hover);border-radius:var(--dsw-radius-lg);padding:10px 12px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
   `
 
-  /**
-   * 回答和提问下方的图标排（官方 ui-chat 的 MessageIconActions，排是带 data-clock 的 div）：官方按钮之间隔 8px，这里收到 2px；回答排最后的时间那一格（用量和时间）离前面的按钮 4px，格内间隔 6px。
-   * 工作台加进这一排的按钮组（rerun 的 .dwb-rr）用同一个 --dwb-icon-gap，排里每个按钮之间都一样宽。选择器带元素名，比官方的单个类名优先。
-   */
-  const ICON_ROW_CSS = `
-  div[data-clock]{--dwb-icon-gap:2px;gap:var(--dwb-icon-gap)}
-  div[data-clock='end'] > span:last-child{margin-left:4px;gap:6px}
-  `
-
   /** 把样式挂到文档上；返回移除函数。 */
   function mountStyle(ctx) {
     ctx.effect(() => {
       const style = document.createElement('style')
       style.dataset.plugin = PACKAGE_ID + '-shared'
-      style.textContent = CSS + ICON_ROW_CSS
+      style.textContent = CSS
       document.head.appendChild(style)
       return () => { style.remove() }
     }, 'dsh-workbench: styles')
@@ -1110,6 +1101,9 @@ window.__ModuleLoader__.load({
     'review.loading': '正在读取本轮改动…',
     'review.missingTitle': '本轮改动已不可用',
     'review.missingBody': 'DSH 重启或会话卸载后，无法再查看或回退本轮改动。',
+    'review.summaryFailed': '暂时无法读取本轮改动',
+    'review.refreshHint': '请使用“刷新变更”重试',
+    'review.diffFailed': '暂时无法读取此文件的差异，请使用“刷新变更”重试',
     'review.revertedStrip': '已回退：{what}',
     'review.commentAt': '评论 · 第 {line} 行',
     'review.commentPlaceholder': '例如：这里改成只在提交时校验',
@@ -1138,10 +1132,15 @@ window.__ModuleLoader__.load({
     'rp.menu.files': '{n} 个文件',
     'rp.menu.compare': '对比 {base}',
     'rp.menu.unavailable': '不可用',
+    'rp.menu.readFailed': '读取失败',
     'rp.menu.notGit': '不是 Git 仓库',
     'rp.repo.aria': '仓库：{name}',
     'rp.repo.all': '全部仓库',
     'rp.repo.noChanges': '没有变更',
+    'rp.repo.unverified': '无法核验仓库路径',
+    'rp.repo.tooLarge': 'Git 输出过大',
+    'rp.repo.failed': 'Git 命令执行失败',
+    'rp.repo.unavailable': '{reason}，无法读取此仓库的 Git 信息。请检查仓库后重试。',
     'rp.files': '{n} 个文件',
     'rp.filesTruncated': '已列出 {n} 个文件，共 {total} 个',
     'rp.reviewedListed': '已审阅列表中的 {viewed} / {total} 个文件',
@@ -1245,6 +1244,7 @@ window.__ModuleLoader__.load({
     'rp.undo': '撤销',
     'rp.retainedOriginal': '文件已更新。请核对保留的原文件 {path}，其中可能有稍后保存的改动。',
     'rp.revertCleanupFailed': '文件已回退，临时文件未能清理。仍可撤销。',
+    'rp.checkRestoredFile': '文件已恢复，无法确认原有的全部权限和换行格式。请在使用前核对。',
     'rp.undoCleanupFailed': '文件已恢复，回退记录未能清理。无需再次撤销。',
     'rp.revertAll.title': '回退全部未暂存的变更？',
     'rp.revertAll.body': '{n} 个文件未暂存的变更将回退。回退后可以撤销。',
@@ -1303,6 +1303,7 @@ window.__ModuleLoader__.load({
     'rp.err.branchExists': '已有同名分支',
     'rp.err.notFound': '找不到此项，可能已被更改。已重新读取。',
     'rp.err.tooLarge': '变更太大，无法在这里显示。',
+    'rp.err.wholeFileOnly': 'Git 可能会转换所选改动以外的内容。请按整个文件操作。',
     'rp.err.badPath': '路径不在仓库里，已拒绝。',
     'rp.err.badRequest': '请求无效，已拒绝。',
     'rp.err.gitUnavailable': '找不到 Git，无法读取仓库。',
@@ -1324,25 +1325,26 @@ window.__ModuleLoader__.load({
     'rp.turn.hunk-index': '改动处下标超出该文件的范围。',
     'rp.turn.changes-read-failed': '读取本轮改动失败：{reason}',
     'rp.turn.read-failed': '读取 {file} 失败：{reason}',
-    'rp.turn.not-utf8': '读取 {file} 失败：文件不是有效的 UTF-8 文本，无法安全写回。',
+    'rp.turn.not-utf8': '{file} 不是有效的 UTF-8 文本。请在支持原编码的编辑器中修改文件。',
+    'rp.turn.unknown-encoding': '无法确认 {file} 的原始编码，写回可能产生乱码。请从备份恢复原文件。',
+    'rp.turn.mixed-endings': '{file} 或本轮差异混用了换行符，或含有单独的回车符。请在编辑器中核对换行格式并手动修改文件。',
+    'rp.turn.content-filter': '无法确认 Git 对 {file} 的内容转换能否无损还原。请核对文件属性后手动恢复。',
+    'rp.turn.was-symlink': '{file} 原为符号链接，无法按文本回退。请核对链接目标后手动恢复。',
+    'rp.turn.unknown-type': '无法确认 {file} 原来是否为普通文件。请从版本库或备份恢复原件。',
+    'rp.turn.snapshot-mismatch': '{file} 的快照与本轮差异不一致。请核对版本后手动恢复。',
+    'rp.turn.unsafe-path': '无法确认 {file} 仍是原路径上的普通文件。请检查文件类型和所在文件夹。',
+    'rp.turn.unconfirmed-creation': '无法确认 {file} 是本轮新建的文件。文件已保留，请核对后手动处理。',
     'rp.turn.binary': '二进制文件，无法显示改动或回退。',
     'rp.turn.oversized': '文件超过大小上限，无法显示改动或回退。',
     'rp.turn.cancelled': '请求已取消',
-    'rp.turn.conflict-gone-file': '无法回退整个文件：{file} 已不存在，与本轮结束时不一致。',
-    'rp.turn.conflict-gone-hunk': '无法回退这一处：{file} 已不存在，与本轮结束时不一致。',
-    'rp.turn.conflict-changed-file': '无法回退整个文件：本轮之后 {file} 已被修改，与本轮结束时不一致。',
-    'rp.turn.conflict-changed-hunk': '无法回退这一处：本轮之后 {file} 已被修改，与本轮结束时不一致。',
-    'rp.turn.conflict-lines': '无法回退这一处：本轮之后 {file} 的第 {start}–{end} 行已被修改，与本轮结束时不一致。',
-    'rp.turn.conflict-line': '无法回退这一处：本轮之后 {file} 的第 {line} 行已被修改，与本轮结束时不一致。',
+    'rp.turn.turn-unavailable': '无法核对 {file} 在本轮结束时的内容。请对照本轮差异手动修改。',
+    'rp.turn.conflict-changed-file': '本轮结束后，{file} 又有改动。请对照本轮差异手动修改。',
     'rp.turn.record-save-failed': '保存回退记录失败：{reason}',
     'rp.turn.revert-write-failed': '回退 {file} 时写文件失败：{reason}',
     'rp.turn.revert-held': '回退 {file} 时写文件失败：文件已变化，原文件保留在 {held}',
     'rp.turn.no-record': '未找到该回退记录。',
     'rp.turn.record-changed': '回退记录已变更，请重新加载。',
-    'rp.turn.state-changed': '文件状态已变化，无法撤销回退。',
-    'rp.turn.undo-modified': '无法撤销回退：回退后 {file} 已被修改。',
-    'rp.turn.undo-lines-missing': '无法撤销回退：回退后 {file} 已被修改，未找到回退时写回的行。',
-    'rp.turn.undo-file-changed': '文件已变化，请重新查看。',
+    'rp.turn.undo-modified': '回退后 {file} 已被修改，无法撤销回退。请对照本轮差异手动恢复改动。',
     'rp.turn.undo-write-failed': '撤销回退 {file} 时写文件失败：{reason}',
     'rp.turn.undo-held': '撤销回退 {file} 时写文件失败：文件已变化，原文件保留在 {held}',
     'rp.turn.invalid-request': '请求不合法，已拒绝。',
@@ -1354,6 +1356,9 @@ window.__ModuleLoader__.load({
     'review.loading': 'Reading this turn’s changes…',
     'review.missingTitle': "This turn's changes are no longer available",
     'review.missingBody': "After DSH restarts or the session is unloaded, this turn's changes cannot be viewed or rolled back.",
+    'review.summaryFailed': "Could not load this turn's changes",
+    'review.refreshHint': 'Select “Refresh changes” to try again.',
+    'review.diffFailed': 'Could not load the diff for this file. Select “Refresh changes” to try again.',
     'review.revertedStrip': 'Rolled back {what}',
     'review.commentAt': 'Comment · line {line}',
     'review.commentPlaceholder': 'e.g. validate on submit instead',
@@ -1382,10 +1387,15 @@ window.__ModuleLoader__.load({
     'rp.menu.files': '{n} files',
     'rp.menu.compare': 'vs {base}',
     'rp.menu.unavailable': 'Unavailable',
+    'rp.menu.readFailed': 'Read failed',
     'rp.menu.notGit': 'Not a Git repository',
     'rp.repo.aria': 'Repository: {name}',
     'rp.repo.all': 'All repositories',
     'rp.repo.noChanges': 'No changes',
+    'rp.repo.unverified': 'Path not verified',
+    'rp.repo.tooLarge': 'Git output too large',
+    'rp.repo.failed': 'Git command failed',
+    'rp.repo.unavailable': 'Could not read Git information for this repository. {reason}. Check the repository and retry.',
     'rp.files': '{n} files',
     'rp.filesTruncated': 'Showing {n} of {total} files',
     'rp.reviewedListed': '{viewed} / {total} listed files viewed',
@@ -1489,6 +1499,7 @@ window.__ModuleLoader__.load({
     'rp.undo': 'Undo',
     'rp.retainedOriginal': 'File updated. Check the original at {path} for edits saved during the operation.',
     'rp.revertCleanupFailed': 'File reverted. Temporary files could not be removed. Undo is still available.',
+    'rp.checkRestoredFile': 'File restored. Check permissions and line endings before use. The snapshot may omit these details.',
     'rp.undoCleanupFailed': 'The file was restored. The revert record could not be removed. No further undo is needed.',
     'rp.revertAll.title': 'Roll back all unstaged changes?',
     'rp.revertAll.body': 'Unstaged changes in {n} files will be rolled back. This can be undone afterwards.',
@@ -1547,6 +1558,7 @@ window.__ModuleLoader__.load({
     'rp.err.branchExists': 'A branch with this name already exists',
     'rp.err.notFound': 'This item could not be found; it may have changed. The changes were read again.',
     'rp.err.tooLarge': 'These changes are too large to show here',
+    'rp.err.wholeFileOnly': 'Git may change content outside the selected lines. Apply the action to the whole file.',
     'rp.err.badPath': 'The path is outside the repository and was refused.',
     'rp.err.badRequest': 'The request was not valid and was refused.',
     'rp.err.gitUnavailable': 'Git was not found; the repository cannot be read.',
@@ -1568,25 +1580,26 @@ window.__ModuleLoader__.load({
     'rp.turn.hunk-index': 'This change is not among the changes to the file.',
     'rp.turn.changes-read-failed': "Could not read this turn's changes: {reason}",
     'rp.turn.read-failed': 'Could not read {file}: {reason}',
-    'rp.turn.not-utf8': 'Could not read {file}: it is not valid UTF-8 text, so it cannot be written back safely.',
+    'rp.turn.not-utf8': '{file} is not valid UTF-8. Use an editor that supports the original encoding.',
+    'rp.turn.unknown-encoding': 'The original encoding of {file} is unknown. Writing the text could corrupt it. Restore the file from a backup.',
+    'rp.turn.mixed-endings': '{file} or the diff contains mixed line endings or a lone carriage return. Check the line endings in your editor and edit the file manually.',
+    'rp.turn.content-filter': 'Git may have transformed the contents of {file}. Check the Git attributes and restore the file manually.',
+    'rp.turn.was-symlink': '{file} was a symbolic link. Check its target and restore the link manually.',
+    'rp.turn.unknown-type': 'Could not verify that {file} was a regular file. Restore it from version control or a backup.',
+    'rp.turn.snapshot-mismatch': 'The snapshot of {file} differs from the diff for this turn. Check the version and restore it manually.',
+    'rp.turn.unsafe-path': 'Could not verify that {file} is still a regular file at its original path. Check the file type and parent folder.',
+    'rp.turn.unconfirmed-creation': 'Could not verify that this turn created {file}. The file is unchanged. Review it before removing it manually.',
     'rp.turn.binary': 'Changes to a binary file cannot be shown or rolled back.',
     'rp.turn.oversized': 'This file is over the size limit, so its changes cannot be shown or rolled back.',
     'rp.turn.cancelled': 'The request was cancelled',
-    'rp.turn.conflict-gone-file': 'Cannot roll back the file: {file} no longer exists, so it differs from the end of this turn.',
-    'rp.turn.conflict-gone-hunk': 'Cannot roll back this change: {file} no longer exists, so it differs from the end of this turn.',
-    'rp.turn.conflict-changed-file': 'Cannot roll back the file: {file} was modified after this turn, so it differs from the end of this turn.',
-    'rp.turn.conflict-changed-hunk': 'Cannot roll back this change: {file} was modified after this turn, so it differs from the end of this turn.',
-    'rp.turn.conflict-lines': 'Cannot roll back this change: lines {start}–{end} of {file} were modified after this turn, so they differ from the end of this turn.',
-    'rp.turn.conflict-line': 'Cannot roll back this change: line {line} of {file} was modified after this turn, so it differs from the end of this turn.',
+    'rp.turn.turn-unavailable': 'Could not check what {file} contained at the end of this turn. Use the turn diff to edit the file manually.',
+    'rp.turn.conflict-changed-file': '{file} changed after this turn. Use the turn diff to edit the file manually.',
     'rp.turn.record-save-failed': 'Could not save the rollback record: {reason}',
     'rp.turn.revert-write-failed': 'Could not write {file} while rolling back: {reason}',
     'rp.turn.revert-held': 'Could not write {file} while rolling back: the file changed. The original is kept at {held}',
     'rp.turn.no-record': 'This rollback record could not be found.',
     'rp.turn.record-changed': 'The rollback record changed. Reload and try again.',
-    'rp.turn.state-changed': 'The file was added or removed since the rollback, so it cannot be undone.',
-    'rp.turn.undo-modified': 'Cannot undo the rollback: {file} was modified after it.',
-    'rp.turn.undo-lines-missing': 'Cannot undo the rollback: {file} was modified after it, and the restored lines were not found.',
-    'rp.turn.undo-file-changed': 'The file changed. Check it again.',
+    'rp.turn.undo-modified': 'Cannot undo the rollback because {file} has changed. Use the turn diff to reapply the changes manually.',
     'rp.turn.undo-write-failed': 'Could not write {file} while undoing the rollback: {reason}',
     'rp.turn.undo-held': 'Could not write {file} while undoing the rollback: the file changed. The original is kept at {held}',
     'rp.turn.invalid-request': 'The request was not valid and was refused.',
@@ -1687,7 +1700,7 @@ window.__ModuleLoader__.load({
    */
   function scopeMenuEntries({ repo, base, turns, turnFiles }) {
     const git = repo?.kind === 'git'
-    const disabled = git ? { disabled: false } : { disabled: true, reason: 'not-git' }
+    const disabled = git ? { disabled: false } : { disabled: true, reason: repo?.kind === 'unavailable' ? 'unavailable' : 'not-git' }
     const entries = GIT_SCOPES.map(id => (id === 'branch'
       ? { id, scope: { kind: 'branch' }, base: git ? base : null, ...disabled }
       : { id, scope: { kind: id }, count: git ? repo.counts[id] : undefined, ...disabled }))
@@ -1758,7 +1771,7 @@ window.__ModuleLoader__.load({
    * @returns {{stage?: object, unstage?: object, revert?: object}} 操作和是否可用。
    */
   function hunkActions({ scope, file, running }) {
-    if (file.typeChanged || file.unavailable || file.readOnlyReason || file.status === 'conflict') return {}
+    if (file.contentFilter || file.typeChanged || file.unavailable || file.readOnlyReason || file.status === 'conflict') return {}
     const revert = running ? rpBlocked('running') : RP_ENABLED
     if (scope.kind === 'unstaged') return { stage: RP_ENABLED, revert }
     if (scope.kind === 'staged') return { unstage: RP_ENABLED }
@@ -1795,6 +1808,7 @@ window.__ModuleLoader__.load({
     'invalid-branch-name': 'rp.err.invalidBranch',
     'not-found': 'rp.err.notFound',
     'too-large': 'rp.err.tooLarge',
+    'whole-file-only': 'rp.err.wholeFileOnly',
     'bad-path': 'rp.err.badPath',
     'bad-request': 'rp.err.badRequest',
     'git-unavailable': 'rp.err.gitUnavailable',
@@ -1827,10 +1841,9 @@ window.__ModuleLoader__.load({
    */
   function turnFailureText(t, { code, params = {} }) {
     if (code === 'network') return t('review.disconnected')
-    const one = code === 'conflict-lines' && params.start === params.end
-    const key = `rp.turn.${one ? 'conflict-line' : code}`
+    const key = `rp.turn.${code}`
     if (!Object.hasOwn(REVIEW_PANEL_ZH, key)) return t('rp.err.unknown', { code })
-    return t(key, one ? { ...params, line: params.start } : params)
+    return t(key, params)
   }
 
   /**
@@ -2009,7 +2022,7 @@ window.__ModuleLoader__.load({
    * 调改动审阅的回退或撤销路由（照 lib/review/routes.js 的坐标）。
    * @param {string} path 路由（api/dsh-workbench.review.revert 或 .undo）。
    * @param {{sessionId: string, seq: number, fileIndex: number, hunkIndex: number | null}} coordinate 回退的坐标。
-   * @returns {Promise<object>} 成功时 `{ ok: true, cleanupFailed?, recoveryPath? }`；失败时 `{ ok: false, code, params? }`，连不上是 network。
+   * @returns {Promise<object>} 成功时 `{ ok: true, cleanupFailed?, recoveryPath?, checkRestoredFile? }`；失败时 `{ ok: false, code, params? }`，连不上是 network。
    */
   async function rpTurnPost(path, coordinate) {
     try {
@@ -2193,9 +2206,25 @@ window.__ModuleLoader__.load({
   }
 
   function rpSelectedRepo(repos, choice) {
-    return repos.find(item => item.id === choice || (choice?.root !== undefined && item.root === choice.root))
-      ?? repos.find(item => item.kind === 'git') ?? repos[0]
+    if (!choice) return repos.find(item => item.kind === 'git') ?? repos[0]
+    return repos.find(item => item.id === choice.id)
+      ?? { id: choice.id, name: choice.name, root: choice.root, kind: 'unavailable', error: 'bad-path' }
   }
+
+  /** 只有 404 表示记录不存在。连接中断、其他错误和不完整的响应都可以刷新重读。 */
+  async function rpTurnRead(path, signal, valid) {
+    const result = await fetchJson(path, signal).catch(() => undefined)
+    if (result?.status === 404) return 'missing'
+    return result?.ok && valid(result.body) ? result.body : 'error'
+  }
+
+  const rpTurnSummaryValid = body => Array.isArray(body?.files)
+    && body.files.every(file => typeof file?.path === 'string' && typeof file.display === 'string')
+
+  const rpTurnDiffValid = body => body?.kind === 'binary' || body?.kind === 'oversized'
+    || (body?.kind === 'text' && typeof body.before === 'boolean' && typeof body.after === 'boolean'
+      && Array.isArray(body.hunks) && body.hunks.every(hunk => Number.isSafeInteger(hunk?.oldStart)
+        && Number.isSafeInteger(hunk.newStart) && Array.isArray(hunk.lines) && hunk.lines.every(line => typeof line === 'string')))
 
   /** 管理当前查看的仓库、范围、差异和操作状态。 */
   function ReviewPanel(props) {
@@ -2262,7 +2291,7 @@ window.__ModuleLoader__.load({
     }
 
     const repos = host.phase === 'ready' ? host.repos : []
-    const repo = rpSelectedRepo(repos, repoChoice)
+    const repo = host.phase === 'ready' ? rpSelectedRepo(repos, repoChoice) : undefined
     const git = repo?.kind === 'git'
     const running = sessionRunning || host.running === true
     const branches = loadedBranches?.repo === repo?.id ? loadedBranches : undefined
@@ -2309,11 +2338,10 @@ window.__ModuleLoader__.load({
     const readSummary = useCallback(async (seq, signal) => {
       if (turnFiles.get(seq) === null) return 'missing'
       const params = new URLSearchParams({ sessionId, seq: String(seq) })
-      const result = await fetchJson(`api/changes.summary?${params}`, signal).catch(() => undefined)
-      if (signal.aborted) return 'missing'
-      const summary = result?.ok && Array.isArray(result.body?.files) ? result.body : undefined
-      turnFiles.set(seq, summary ? { count: summary.files.length, total: summary.total } : result?.status === 404 ? null : 'error')
-      return summary ?? 'missing'
+      const summary = await rpTurnRead(`api/changes.summary?${params}`, signal, rpTurnSummaryValid)
+      if (signal.aborted) return
+      turnFiles.set(seq, summary === 'missing' ? null : summary === 'error' ? 'error' : { count: summary.files.length, total: summary.total })
+      return summary
     }, [sessionId, turnFiles])
 
     const loadTurn = useCallback(async ({ seq }, signal) => {
@@ -2327,7 +2355,7 @@ window.__ModuleLoader__.load({
       const reverts = state?.ok && state.body?.ok && Array.isArray(state.body.reverts) ? state.body.reverts : undefined
       setTurnData(current => ({
         seq, summary,
-        diffs: current?.seq === seq ? new Map([...current.diffs].filter(([, value]) => value !== 'missing')) : new Map(),
+        diffs: current?.seq === seq ? new Map([...current.diffs].filter(([, value]) => typeof value === 'object')) : new Map(),
         reverts: reverts ?? [], revertsLoaded: reverts !== undefined,
         errors: current?.seq === seq ? current.errors : new Map(),
       }))
@@ -2343,14 +2371,20 @@ window.__ModuleLoader__.load({
       const turn = nextScope.kind === 'turn' ? loadTurn(nextScope, signal) : undefined
       const status = await rpGet({ sessionId }, signal)
       if (signal.aborted) return
+      const target = status.ok ? rpSelectedRepo(status.repos, nextRepo) : undefined
       if (status.ok) {
         tokenRef.current = status.token
-        setHost({ phase: 'ready', repos: status.repos, running: status.running })
+        // 首次显示的仓库也是用户正在审阅的仓库。后续刷新不能把操作转到另一份同名文件上。
+        if (!turn && !nextRepo && target?.kind === 'git') {
+          activeView.current = { scope: nextScope, repoChoice: target }
+          setView(activeView.current)
+        }
+        const repos = target && !status.repos.includes(target) ? [target, ...status.repos] : status.repos
+        setHost({ phase: 'ready', repos, running: status.running })
       } else {
         setHost({ phase: 'error', code: status.code })
       }
       if (turn) return turn
-      const target = rpSelectedRepo(status.ok ? status.repos : [], nextRepo)
       if (target?.kind !== 'git') {
         setDiff({ phase: 'idle' })
         return
@@ -2439,10 +2473,11 @@ window.__ModuleLoader__.load({
     }
 
     function changeRepo(id) {
-      if (repo?.id === id) return
+      const choice = repos.find(item => item.id === id)
+      if (!choice || repo?.id === id) return
       changeScope(scope.kind === 'branch'
         ? { kind: 'branch', base: null, includeUncommitted: scope.includeUncommitted === true }
-        : scope, id)
+        : scope, choice)
     }
 
     /** 写操作的公共部分：清掉旧通知，发请求，失败时写原因（钩子失败带输出），成功或失败之后都重读。 */
@@ -2526,9 +2561,8 @@ window.__ModuleLoader__.load({
         if (seq === undefined || activeView.current.scope.seq !== seq) return
         reads.current?.enqueue('diff:' + seq + ':' + index, async signal => {
           const params = new URLSearchParams({ sessionId, seq: String(seq), index: String(index) })
-          const response = await fetchJson(`api/changes.diff?${params}`, signal).catch(() => undefined)
+          const value = await rpTurnRead(`api/changes.diff?${params}`, signal, rpTurnDiffValid)
           if (signal.aborted) return
-          const value = response?.ok && response.body ? response.body : 'missing'
           setTurnData(current => current?.seq === seq ? { ...current, diffs: new Map(current.diffs).set(index, value) } : current)
         })
       },
@@ -2553,6 +2587,7 @@ window.__ModuleLoader__.load({
           await refresh()
           if (result.recoveryPath) setNotice({ tone: 'warning', text: t('rp.retainedOriginal', { path: result.recoveryPath }) })
           else if (result.cleanupFailed) setNotice({ tone: 'warning', text: t(path.endsWith('.undo') ? 'rp.undoCleanupFailed' : 'rp.revertCleanupFailed') })
+          else if (result.checkRestoredFile) setNotice({ tone: 'warning', text: t('rp.checkRestoredFile') })
         }
       },
     }
@@ -2561,7 +2596,7 @@ window.__ModuleLoader__.load({
       ? (turnData?.seq === scope.seq && typeof turnData.summary === 'object' ? { files: turnData.summary.total ?? turnData.summary.files.length, added: turnData.summary.added ?? 0, deleted: turnData.summary.deleted ?? 0 } : undefined)
       : diff.phase === 'ready' && git ? diff.totals : undefined
     return h('div', { className: 'dwb-rp', 'data-testid': 'dwb-review-panel', onKeyDown: leaveMenu },
-      h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, diff, turnData }),
+      h(RpToolbar, { controller, entries: scopeMenuEntries({ repo, base: menuBase, turns, turnFiles }), repos, files: toolbarFiles, diff, turnData, turnFiles }),
       host.phase === 'error' ? h(RpHostError, { t, code: host.code, retry: () => controller.refresh() }) : null,
       running ? h('div', { className: 'dwb-rp-banner', role: 'status' }, h(ui.IconWarningOutlineRegular, { size: 16 }), h('span', null, t('review.running'))) : null,
       git && (repo.conflicts ?? 0) > 0 && scope.kind !== 'turn' && scope.kind !== 'branch'
@@ -2571,9 +2606,18 @@ window.__ModuleLoader__.load({
       dialog && (dialog.kind === 'commit' || repo !== undefined) ? h(RpDialog, { controller, dialog, diff }) : null)
   }
 
-  /** 审阅面板主体区域：根据范围渲染轮次视图、非 Git 提示或 Git 差异视图。 */
+  function rpRepoFailure(t, repo) {
+    if (repo.error === 'bad-path') return t('rp.repo.unverified')
+    if (repo.error === 'too-large') return t('rp.repo.tooLarge')
+    return t('rp.repo.failed')
+  }
+
+  /** 审阅面板主体区域：根据范围渲染轮次视图、仓库提示或 Git 差异视图。 */
   function RpPanelBody({ t, scope, repo, git, host, controller, turnData, diff, branches, commits, branchBase, inputActions, undos }) {
     if (scope.kind === 'turn') return h(RpTurnView, { key: `turn:${scope.seq}`, controller, turnData, inputActions })
+    if (repo?.kind === 'unavailable') return h('div', { className: 'dwb-rp-empty' },
+      h('span', { role: 'status' }, t('rp.repo.unavailable', { reason: rpRepoFailure(t, repo) })),
+      h(ui.Button, { variant: 'outline', size: 'sm', onClick: controller.refresh }, t('rp.retry')))
     if (repo !== undefined && !git) return h('div', { className: 'dwb-rp-info' }, t('rp.notGit'))
     if (host.phase === 'ready' && repo !== undefined) {
       return h(RpGitView, {
@@ -2601,11 +2645,12 @@ window.__ModuleLoader__.load({
   }
 
   /** 工具栏：范围、仓库、文件数和行数、左右对比、自动换行、刷新（窄时后三个收进「更多视图选项」）。 */
-  function RpToolbar({ controller, entries, repos, files, diff, turnData }) {
+  function RpToolbar({ controller, entries, repos, files, diff, turnData, turnFiles }) {
     const { t, scope, repo, split, wrap, openMenu, setOpenMenu } = controller
     const scopeId = scope.kind === 'turn' ? `turn:${scope.seq}` : scope.kind
     const sub = entry => (entry.reason === 'not-git' ? t('rp.menu.notGit')
-      : entry.unavailable ? t('rp.menu.unavailable')
+      : entry.reason === 'unavailable' ? t('rp.menu.readFailed')
+      : entry.unavailable ? t(turnFiles.get(entry.scope.seq) === 'error' ? 'rp.menu.readFailed' : 'rp.menu.unavailable')
         : entry.id === 'branch' ? (entry.base ? t('rp.menu.compare', { base: entry.base }) : '')
           : entry.total > entry.count ? t('rp.filesTruncated', { n: entry.count, total: entry.total })
             : entry.count === undefined ? '' : t('rp.menu.files', { n: entry.count }))
@@ -2649,7 +2694,9 @@ window.__ModuleLoader__.load({
         items: repos.map(item => ({
           id: item.id, disabled: scope.kind !== 'turn' && item.kind !== 'git',
           label: h('span', { className: 'dwb-rp-mi' }, h('span', { className: 'dwb-rp-mi-name' }, item.name),
-            h('span', { className: 'dwb-rp-mi-sub' }, item.kind !== 'git' ? t('rp.menu.notGit') : item.counts.uncommitted === 0 ? t('rp.repo.noChanges') : t('rp.menu.files', { n: item.counts.uncommitted }))),
+            h('span', { className: 'dwb-rp-mi-sub' }, item.kind === 'unavailable' ? rpRepoFailure(t, item)
+              : item.kind !== 'git' ? t('rp.menu.notGit')
+                : item.counts.uncommitted === 0 ? t('rp.repo.noChanges') : t('rp.menu.files', { n: item.counts.uncommitted }))),
         })),
         selectedId: repo?.id,
         onSelect: (id) => { close(); controller.changeRepo(id) },
@@ -3070,7 +3117,7 @@ window.__ModuleLoader__.load({
   /**
    * 一个文件：文件头（收起展开、路径、标签、行数、已审阅、这个范围的按钮、更多操作），再是每一处改动。
    * file 是统一后的样子：path、display、status、binary、tooLarge、added、deleted、oldPath，hunks 里每一处带 rows；
-   * 轮次的文件还带 index，hunks 没读到时是 'loading'，读不到是 'missing'。turn 是轮次给的回退、撤销和状态条。
+   * 轮次文件的 hunks 在读取中、记录缺失或读取失败时分别为 'loading'、'missing'、'error'。
    */
   function RpFile({ controller, comment, file, collapsed, toggle, reviewed, setReviewed, absolute, turn }) {
     const { t, scope, running, busy, sessionId, panelId } = controller
@@ -3123,6 +3170,8 @@ window.__ModuleLoader__.load({
           ref: menuButton, type: 'button', className: 'dwb-rp-ib', 'aria-label': t('rp.moreActions', { name: file.display }), 'aria-haspopup': 'menu',
           onClick: event => openMenu(event),
         }, h(ui.IconEllipsisOutlineRegular, { size: 16 }))),
+      file.contentFilter && !file.readOnlyReason && !file.unavailable && file.status !== 'conflict'
+        ? h('p', { className: 'dwb-rp-note' }, t('rp.err.wholeFileOnly')) : null,
       file.readOnlyReason === 'path-conflict' ? h('p', { className: 'dwb-rp-note' }, t('rp.pathConflict')) : null,
       file.readOnlyReason === 'parent-file' ? h('p', { className: 'dwb-rp-note' }, t('rp.parentFile')) : null,
       file.readOnlyReason === 'hidden-copy' ? h('p', { className: 'dwb-rp-note' }, t('rp.hiddenCopy')) : null,
@@ -3132,11 +3181,11 @@ window.__ModuleLoader__.load({
       collapsed ? null : h(Fragment, null,
         file.unavailable ? h('p', { className: 'dwb-rp-note' }, t('rp.err.badPath'))
           : file.binary || file.tooLarge ? h('div', { className: 'dwb-rp-body1' }, wholeHint === undefined ? t(file.binary ? 'rp.binaryBody' : 'rp.tooLargeBody') : `${t(file.binary ? 'rp.binaryBody' : 'rp.tooLargeBody')}${t(wholeHint)}`)
-          : file.hunks === 'loading' ? h('p', { className: 'dwb-rp-note' }, t('rp.loading'))
-            : file.hunks === 'missing' ? h('p', { className: 'dwb-rp-note' }, t('review.missingTitle'))
-              : hunks.map((hunk, at) => h(RpHunk, {
-                key: hunk.id, controller, comment, file, hunk, hunkIndex: at, absolute, turn,
-              }))))
+          : typeof file.hunks === 'string' ? h('p', { className: 'dwb-rp-note', role: 'status' },
+            t(file.hunks === 'loading' ? 'rp.loading' : file.hunks === 'missing' ? 'review.missingTitle' : 'review.diffFailed'))
+            : hunks.map((hunk, at) => h(RpHunk, {
+              key: hunk.id, controller, comment, file, hunk, hunkIndex: at, absolute, turn,
+            }))))
   }
 
   /** 一处改动：行区间和这一处的操作，再是代码；评论和写评论的框插在对应的行下面。 */
@@ -3338,9 +3387,8 @@ window.__ModuleLoader__.load({
         noTextChange: raw?.kind === 'text' && raw.before === raw.after && raw.hunks.length === 0,
         status: raw?.before === false ? 'added' : raw?.after === false ? 'deleted' : 'modified',
         binary: file.binary === true || raw?.kind === 'binary', tooLarge: file.oversized === true || raw?.kind === 'oversized', added: file.added, deleted: file.deleted,
-        hunks: raw === undefined || raw === 'loading' ? 'loading'
-          : raw === 'missing' || (raw.kind !== 'text' && raw.kind !== 'binary' && raw.kind !== 'oversized') ? 'missing'
-            : raw.kind === 'text' ? raw.hunks.map((hunk, at) => ({ ...hunk, id: `t${at}`, rows: hunkRows(hunk) })) : [],
+        hunks: typeof raw !== 'object' ? raw ?? 'loading'
+          : raw.kind === 'text' ? raw.hunks.map((hunk, at) => ({ ...hunk, id: `t${at}`, rows: hunkRows(hunk) })) : [],
       }
     })
     const isCollapsed = index => (seen.has(index) ? !collapsed.has(`open:${index}`) : collapsed.has(index))
@@ -3383,6 +3431,8 @@ window.__ModuleLoader__.load({
     })
     useEffect(() => { controller.touchReviewed() }, [seen])
     if (summary === 'loading') return h('p', { className: 'dwb-rp-note' }, t('review.loading'))
+    if (summary === 'error') return h('div', { className: 'dwb-rp-empty', role: 'alert' },
+      h('b', null, t('review.summaryFailed')), h('span', null, t('review.refreshHint')))
     if (summary === 'missing') return h('div', { className: 'dwb-rp-empty' }, h('b', null, t('review.missingTitle')), h('span', null, t('review.missingBody')))
     return h(Fragment, null,
       summary.total > files.length ? h('div', { className: 'dwb-rp-info', role: 'status' },
