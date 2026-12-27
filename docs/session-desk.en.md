@@ -65,6 +65,7 @@ Checkpoints are not a backup.
 ### Other limits
 
 - Git checkpoints saved in 0.4.0 and 0.4.1 don’t record which files had the `skip-worktree` flag. If you clear the flag after saving one of these checkpoints, restoring it may overwrite the current file with the version in the Git index at the time of the checkpoint. Back up those files separately and check the restore preview first.
+- A checkpoint covers the session’s working directory, or the whole repository if that directory is in a Git repository. Other folders the session can write to are not covered, such as the other directories of a DSH 0.4 workspace and external folders. Changes in them are not restored. The preview lists these folders.
 - Checkpoints and undo records stay with the original folder, so switch back to that folder under its original name before you restore files or undo a restore. If an older checkpoint’s directory conflicts with the session after a move, you may need to undo the move first.
 - If a Git content filter applies to files in the working tree or the snapshot, you can’t preview or restore files from that snapshot. This includes rules in global settings and ignored `.gitattributes` files. You can still fork the session or undo an earlier restore with per-file backups.
 - Restore and undo are unavailable while the session is running. Two restores or undo operations cannot run at the same time in the same directory or in nested directories. Check the file list first, as a restore can also affect changes you or other sessions made.
@@ -121,13 +122,13 @@ Use **Sessions** in the sidebar to group sessions by date or label, assign color
 
 ### Find in conversation and turn navigation
 
-Cmd+F (Ctrl+F on Windows) searches the focused conversation pane. Press Enter for the next match. If the same session is open in the main area and the right sidebar, only the focused pane shows the find bar. Search covers loaded content. Choose **Load all** to include earlier turns. You can retry if loading fails. Words split across text nodes may not match.
+Cmd+F (Ctrl+F on Windows) searches the focused conversation pane. Press Enter for the next match. If the same session is open in the main area and the right sidebar, only the focused pane shows the find bar. Search covers loaded content. Choose **Load all** to include earlier turns. You can retry if loading fails. Words split across text nodes may not match. The code viewer in DSH 0.4 uses the same shortcut: it searches the file when the focus is in the code, and the conversation everywhere else.
 
 DSH shows turn navigation when there’s enough space to the left of the conversation. Opening the right sidebar can hide it. Hover to preview a turn, drag to jump, use the arrow keys to move up or down, or bookmark a turn. Bookmarks stay in this browser and work across interface languages. The plugin settings show when DSH’s page structure is incompatible.
 
 ### Session titles
 
-DSH still names new sessions from the first message. `/retitle` or **Regenerate title** in the session menu sends the first message and recent conversation to the model and replaces the current title, including one you edited by hand. Each regeneration makes one model request and uses the title model you configured, if any.
+DSH still names new sessions from the first message. `/retitle` or **Regenerate title** in the session menu sends the first message and recent conversation to the model and replaces the current title, including one you edited by hand. Each regeneration makes one model request. DSH 0.4 and later use the auxiliary model chosen for session titles, and earlier versions use the session’s current model. If you pin a model in this row’s configuration, that model is used.
 
 Periodic updates are off by default. If the first attempt yields a temporary title, the plugin still sends the first message and recent conversation to the model for one retry at the end of a turn after a new user message. To prevent the retry, turn off **Session titles** on the Plugins page. See the [configuration guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/configuration.en.md) for the interval and model settings.
 

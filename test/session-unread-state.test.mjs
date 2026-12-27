@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { apply as applyOrganize } from '../lib/organize.js'
 import { createOrganizeFile } from '../lib/organize-state.js'
 import { applySessionUnreadRoute, createSessionUnreadService, readSessionUnreadState } from '../lib/session-unread-state.js'
 
@@ -127,6 +128,32 @@ test('v2 merges legacy unread once, restores sessions absent from an empty basel
   assert.deepEqual(stateOnDisk(f.dir), { version: 2, sessions: ['archived', 'legacy', 'saved'], legacyImported: true })
   await service.stop()
   await task
+})
+
+test('DSH 0.4 permanently deletes a closed session: its unread mark goes with it, and the others stay', async t => {
+  const f = fixture(t, { present: new Set(['gone', 'kept']) })
+  const dir = join(f.dir, 'dsh-workbench'), listeners = new Map(), disposers = []
+  const { DSH_HOME } = process.env
+  process.env.DSH_HOME = f.dir
+  t.after(async () => {
+    for (const dispose of disposers) await dispose?.()
+    if (DSH_HOME === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = DSH_HOME
+  })
+  const scope = {
+    connection: { fetch: { register: () => () => {} } }, sessionStatus: f.official, workspaceRegistry: { archivedSessionIds: [] },
+    sessionPersistence: { stat: async id => (f.present.has(id) ? { header: { id } } : undefined) },
+    sessionQuery: { readSession: async () => ({ events: [] }) }, sessions: { get: () => undefined },
+    effect: install => { disposers.push(install()) }, on: (event, listener) => { listeners.set(event, listener) },
+  }
+  applyOrganize({ inject: (_names, mount) => mount(scope) })
+  f.official.pushBaseline(['gone', 'kept'].map(id => record(id, { manualUnread: true })))
+  const saved = () => readSessionUnreadState(dir).state.sessions
+  await waitFor(() => saved().length === 2)
+  f.present.delete('gone')
+  listeners.get('workspace/session-deleted')({ sessionIds: ['gone'] })
+  await waitFor(() => saved().length === 1, 'the deleted session is still marked unread')
+  assert.deepEqual(saved(), ['kept'])
 })
 
 test('baseline records are authoritative and changed frames move unread IDs to the end', async t => {

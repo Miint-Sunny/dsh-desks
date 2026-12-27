@@ -164,7 +164,7 @@ function ModelPicker({ app, picker, setPicker, rows, disabled, onAdd, onAddAll, 
  * 模型目录编辑器。
  * @param {object} props 见下面的解构。rows 是当前生效的行；inherited 表示还在用适配器默认目录；overridePending 表示这次刚开始自定义、还没保存；
  *   discover 是「获取可用模型」，由页面按提供商的种类给（目录里的提供商同时读目录、向提供商请求一次；自定义的提供商向它的地址请求）；
- *   catalogIds 是安装包目录里的模型 ID（自定义的提供商没有），用来标「数据不全」；savedIds 是已保存的模型 ID，只有这些能设为默认模型。
+ *   catalogIds 是安装包目录里的模型 ID（自定义的提供商没有），用来标「数据不全」；outsideIds 是 DSH 因为目录中没有而不能使用的模型 ID，对应的行写明原因；savedIds 是已保存的模型 ID，只有这些能设为默认模型。
  *   isDefault 判断一行是不是默认模型（缺省按 defaultModel 比模型 ID；目录外的模型要连条目一起比）；defaultPendingFor 给出这一行暂时不能设为默认的文案键。
  *   reasoningOf 按行给出能用的推理档位 { levels, levelsOnly }（目录外的模型各行协议不同）；不给时所有行共用 reasoningLevels、levelsOnly。
  *   newRow 给出「添加模型」新加的那一行（目录外的模型要带上协议）；不给时是模型 ID 为空的一行。
@@ -173,7 +173,7 @@ function ModelPicker({ app, picker, setPicker, rows, disabled, onAdd, onAddAll, 
  */
 function ModelsEditor(props) {
   const { app, family, rows, inherited, overridePending = false, onChange, onReset, reasoningLevels = [], levelsOnly = false, reasoningOf, inputDefaults, reasoningIds, defaultModel,
-    discover, discoverBlocked, catalogIds, savedIds, onSetDefault, isDefault: isDefaultOf, defaultPendingFor, disabled, title = true, showSource = true,
+    discover, discoverBlocked, catalogIds, outsideIds, savedIds, onSetDefault, isDefault: isDefaultOf, defaultPendingFor, disabled, title = true, showSource = true,
     heading, headingMeta, hideAdd = false, newRow, protocolOptions, protocolBlocked, extraRows = [], onPick, adoptExtra, endpoint, capabilities,
     catalogFollowStatus, onFollowCatalog } = props
   const [expanded, setExpanded] = useState(() => new Set())
@@ -420,7 +420,8 @@ function ModelsEditor(props) {
       const reasons = reasoningIds?.has(model.id) === true || readEfforts(model) !== undefined
       const reasoning = reasoningFor(model)
       const open = expanded.has(keys.current[index])
-      const rowFailure = failureOfRows?.index === index ? app.t(failureOfRows.key) : undefined
+      const rowFailureKey = failureOfRows?.index === index ? failureOfRows.key : outsideIds?.has(model.id) ? 'modelIdNotInCatalog' : undefined
+      const rowFailure = rowFailureKey === undefined ? undefined : app.t(rowFailureKey)
       const rowKey = keys.current[index]
       const idBase = `dms-model-${index}`
       const idText = typeof model.id === 'string' && model.id.length > 0 ? model.id : app.t('modelId')
@@ -467,7 +468,7 @@ function ModelsEditor(props) {
           h(Field, { id: `${idBase}-name`, label: app.t('modelName') },
             h(TextInput, { id: `${idBase}-name`, value: typeof model.name === 'string' ? model.name : '', placeholder: app.t('modelNamePlaceholder'), disabled, onChange: text => patch(index, { name: text }) })),
           h(Field, { id: `${idBase}-id`, label: app.t('modelId') },
-            h(TextInput, { id: `${idBase}-id`, mono: true, value: typeof model.id === 'string' ? model.id : '', disabled, invalid: rowFailure !== undefined && failureOfRows.key.startsWith('modelId'), onChange: text => replace(index, { ...model, id: text }) })),
+            h(TextInput, { id: `${idBase}-id`, mono: true, value: typeof model.id === 'string' ? model.id : '', disabled, invalid: rowFailureKey?.startsWith('modelId') === true, onChange: text => replace(index, { ...model, id: text }) })),
           CAPACITY_FIELDS.map(field => h(Field, { key: field, id: `${idBase}-${field}`, label: app.t(field) },
             h(TextInput, { id: `${idBase}-${field}`, value: capacityText(model, index, field), placeholder: app.t('capacityPlaceholder'), disabled,
               invalid: Number.isNaN(model[field]), onChange: text => editCapacity(index, field, text) })))),
@@ -483,7 +484,7 @@ function ModelsEditor(props) {
           ? h(ReasoningEditor, { app, model, levels: reasoning.levels, levelsOnly: reasoning.levelsOnly, disabled, idBase, onChange: next => replace(index, next) })
           : null,
         // 推理等级只收某几档（Gemini API）的错，推理等级编辑里已经写了一遍，这里不再重复。
-        rowFailure === undefined || (failureOfRows.key === 'modelReasoningLevelsOnly' && reasoning.levels.length > 0) ? null
+        rowFailure === undefined || (rowFailureKey === 'modelReasoningLevelsOnly' && reasoning.levels.length > 0) ? null
           : h('p', { className: 'dms-note dms-err', role: 'alert' }, rowFailure))
     }))),
     menuIndex < 0 ? null : h(ui.Menu, {

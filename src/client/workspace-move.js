@@ -10,6 +10,7 @@
  * 小进程等不到退出会放弃（宿主端 120 秒），这里显示结果。
  */
 import { mountModuleStyle } from './style.js'
+import { WORKSPACE_MOVE_ZH } from './workspace-move-copy.js'
 
 const MOVE_API = 'api/dsh-workbench.workspace-move'
 const MOVE_TOKEN_HEADER = 'x-dsh-workbench-move'
@@ -220,13 +221,19 @@ export function moveSummaryLines(t, preview) {
     ...preview.carries.length > 0 ? [t('move.carries', { list: moveJoin(t, preview.carries.map(key => t(`move.carry.${key}`))) })] : [],
   ]
   const subfolder = preview.warnings.find(item => item.code === 'subfolder-sessions')
+  const elsewhere = preview.warnings.find(item => item.code === 'other-folder-sessions')
+  const ungrouped = preview.warnings.find(item => item.code === 'ungrouped-sessions')
+  const schedules = preview.warnings.find(item => item.code === 'schedules-affected')
   const retained = preview.warnings.find(item => item.code === 'checkpoints-retained')
   const stays = [
     ...retained ? [t('move.checkpointsRetained', { count: retained.count })] : [],
     ...preview.untouched.length > 0 ? [t('move.untouched', { list: moveJoin(t, preview.untouched.map(key => t(`move.untouched.${key}`))) })] : [],
     ...subfolder === undefined ? [] : [t('move.subfolderSessions', { count: subfolder.count })],
+    ...elsewhere === undefined ? [] : [t('move.otherFolderSessions', { count: elsewhere.count })],
+    ...ungrouped === undefined ? [] : [t('move.ungroupedSessions', { count: ungrouped.count })],
   ]
   const tips = [
+    ...schedules === undefined ? [] : [t('move.schedules', { count: schedules.count, source: preview.source.title })],
     ...preview.warnings.some(item => item.code === 'memory-conflict') ? [t('move.memoryConflict')] : [],
     ...preview.warnings.some(item => item.code === 'memory-retained') ? [t('move.memoryRetained')] : [],
     ...preview.warnings.some(item => item.code === 'memory-unreadable') ? [t('move.memoryUnreadable')] : [],
@@ -394,7 +401,7 @@ export function MovePanel({ t, client, titleOf, move, busy, reveal, onRechoose, 
         h(ui.Button, { variant: 'primary', size: 'sm', onClick: onClose }, t('move.close'))))
   }
   if (move.error !== undefined) {
-    const known = ['same-folder', 'target-missing', 'target-invalid', 'no-workspace', 'source-unknown', 'data-format', 'stale-plan', 'blocked', 'busy'].includes(move.error)
+    const known = move.error !== 'failed' && Object.hasOwn(WORKSPACE_MOVE_ZH, `move.error.${move.error}`)
     return h('div', { className: 'dwb-wf-panel' }, line,
       h('p', { ...focusTarget, className: 'dwb-wf-alert', role: 'alert' }, known ? t(`move.error.${move.error}`) : t('move.error.failed', { reason: move.error })),
       h('div', { className: 'dwb-wf-btns' }, h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: onRechoose }, t('folders.rechoose'))))

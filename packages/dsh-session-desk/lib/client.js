@@ -2483,11 +2483,12 @@ window.__ModuleLoader__.load({
   /**
    * 独立样式（前缀 `.dwb-tl-`）：颜色全用 DSH `--dsw-alias-*` / `--dsw-radius-*` 变量。
    * 外框和每轮末尾的其他卡片一样，照 DSH 文件卡的圆角、描边和底色（DESIGN.md「每轮末尾的卡片」）；
+   * 第一条：节点没有内容时整行不显示，DSH 0.4 不再自动去掉空行的间距。DSH 0.4 的轮次末尾整块不能选择文字，卡片自己写明可以选择。
    * 列表最大高度 216px（8 行 × 20px + 7 个 × 8px 间距），恰好 8 项不滚动，第 9 项起内部滚动。
    */
   const TODO_LIST_CSS = `
-  [data-chat-flow-kind=dsh-workbench-todo]:empty{display:none}
-  .dwb-tl-card{box-sizing:border-box;display:grid;gap:0;padding:10px 16px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);min-width:0}
+  [data-chat-flow-kind=dsh-workbench-todo]:has(>[data-slot="conversation.chat.node"]:empty){display:none}
+  .dwb-tl-card{box-sizing:border-box;display:grid;gap:0;padding:10px 16px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);min-width:0;-webkit-user-select:text;user-select:text}
   .dwb-tl-list{list-style:none;margin:0;padding:0;display:grid;gap:8px;max-height:216px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--dsw-alias-label-dimmed) transparent;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}
   .dwb-tl-line+.dwb-tl-list{margin-top:8px}
   .dwb-tl-item{display:flex;align-items:center;gap:10px;min-width:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
@@ -3067,6 +3068,7 @@ window.__ModuleLoader__.load({
     return h('section', {
       className: 'dwb-tl-card',
       'data-testid': 'dwb-todo-tail',
+      'data-turn-card': '',
       'data-turn': String(turnNumber),
       'data-ended': '',
       'aria-label': app.t('todoList.title'),
@@ -3548,8 +3550,9 @@ window.__ModuleLoader__.load({
     'choice.collapse': 'Show less',
   }
 
+  /** DSH 0.4 的轮次末尾整块不能选择文字，卡片自己写明可以选择。 */
   const CHOICE_CSS = `
-  .dwb-ch-card{box-sizing:border-box;container-type:inline-size;min-width:0;overflow:hidden;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);color:var(--dsw-alias-label-primary)}
+  .dwb-ch-card{box-sizing:border-box;container-type:inline-size;min-width:0;overflow:hidden;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);color:var(--dsw-alias-label-primary);-webkit-user-select:text;user-select:text}
   .dwb-ch-card[data-focus]{border-color:var(--dsw-alias-border-l4)}
   .dwb-ch-card *{box-sizing:border-box}
   .dwb-ch-head{display:flex;align-items:flex-start;gap:10px;min-width:0;padding:10px}
@@ -4044,6 +4047,8 @@ window.__ModuleLoader__.load({
       label: app.t('wrap.summary'),
       className: 'dwb-wrapup',
       testId: 'dwb-wrapup-box',
+      // DSH 0.4 用这个标记把轮次末尾的卡片排成同一种间距。
+      'data-turn-card': '',
       icon: entry.ask === undefined ? 'IconChecklistOutlineRegular' : 'IconQuestionOutlineRegular',
       title: entry.ask ?? app.t('wrap.summary'),
       desc: h(ChoiceDesc, { app, text: entry.recap }),
@@ -6488,6 +6493,14 @@ window.__ModuleLoader__.load({
 
   // ---------- 挂载 ----------
 
+  const FIND_COMMAND = 'dsh-workbench.find'
+  /** DSH 0.4.0 起代码查看器固定占用的“在文件中查找”，与本功能的默认键相同。 */
+  const FIND_FIXED_BY_DSH = 'codeViewer.find'
+
+  /** 按下的键是否正好是这组快捷键。 */
+  const findGestureIs = (binding, gesture) => binding?.code === gesture.code && binding.secondCode === undefined
+    && ['control', 'alt', 'shift', 'meta'].every(key => gesture[key] === binding.modifiers.includes(key))
+
   /**
    * 挂载本功能的界面：⌘F 快捷键和各会话的查找条；返回撤销函数（这一行关掉时调用，撤掉全部
    * 注册并清掉打开状态）。
@@ -6499,9 +6512,25 @@ window.__ModuleLoader__.load({
     const t = app.t
     const disposers = [mountModuleStyle('dsh-workbench-find', FIND_CSS)]
     const keep = dispose => { disposers.push(dispose) }
+    const resolve = context => {
+      if (context?.region === 'terminal' || (context?.modal != null && context.modal !== 'sidebar')
+        || ctx.layout?.panelInfo.getSnapshot().activePanelId != null) return { status: 'pass' }
+      const sessionId = findResolveSession(
+        context?.target, ctx.sessions?.list?.getSnapshot?.()?.byId, findBar.getSnapshot().sessionId,
+      )
+      if (sessionId === undefined) return { status: 'pass' }
+      const target = context?.target
+      const bar = target?.closest?.('[data-dwb-find-bar]')
+      const host = target?.closest?.('[data-conversation-session]')
+        ?? (typeof document !== 'undefined' ? document.querySelector?.('[data-conversation-variant="main"]') : null)
+      const anchor = bar ?? host?.querySelector?.('[data-dwb-find-anchor]')
+      const owner = anchor?.getAttribute('data-dwb-find-owner') ?? undefined
+      if (typeof document !== 'undefined' && !owner) return { status: 'pass' }
+      return { status: 'handled', run: () => { findBar.open(sessionId, owner) } }
+    }
     keep(ctx.effect(() => ctx.shortcuts.register({
       // 只声明 desktop:* 的默认键位：网页端不接受 Mod+F，注册 web 默认会抛错（dsh-client-shortcuts）。
-      id: 'dsh-workbench.find',
+      id: FIND_COMMAND,
       label: () => t('find.shortcut'),
       aliases: [],
       defaults: {
@@ -6511,23 +6540,20 @@ window.__ModuleLoader__.load({
       },
       regions: ['page', 'editable'],
       modals: ['sidebar'],
-      resolve: context => {
-        if (context?.region === 'terminal' || (context?.modal != null && context.modal !== 'sidebar')
-          || ctx.layout?.panelInfo.getSnapshot().activePanelId != null) return { status: 'pass' }
-        const sessionId = findResolveSession(
-          context?.target, ctx.sessions?.list?.getSnapshot?.()?.byId, findBar.getSnapshot().sessionId,
-        )
-        if (sessionId === undefined) return { status: 'pass' }
-        const target = context?.target
-        const bar = target?.closest?.('[data-dwb-find-bar]')
-        const host = target?.closest?.('[data-conversation-session]')
-          ?? (typeof document !== 'undefined' ? document.querySelector?.('[data-conversation-variant="main"]') : null)
-        const anchor = bar ?? host?.querySelector?.('[data-dwb-find-anchor]')
-        const owner = anchor?.getAttribute('data-dwb-find-owner') ?? undefined
-        if (typeof document !== 'undefined' && !owner) return { status: 'pass' }
-        return { status: 'handled', run: () => { findBar.open(sessionId, owner) } }
-      },
+      resolve,
     }), '@miint-sunny/dsh-workbench/find: shortcut'))
+    // 固定快捷键优先于插件的默认键：DSH 0.4.0 把本功能判为冲突，按下没有反应。焦点在代码查看器里时仍归它，其他位置由这里打开。
+    // 只在与它冲突时接管；用户改过或清除了本功能的快捷键时，照用户的设置。
+    keep(ctx.effect(() => ctx.shortcuts.observeFixedInput(input => {
+      if (input.type !== 'keydown' || input.gesture.composing || input.gesture.defaultPrevented) return
+      const row = ctx.shortcuts.catalog.getSnapshot().find(entry => entry.id === FIND_COMMAND)
+      if (!row?.conflicts.includes(FIND_FIXED_BY_DSH) || !findGestureIs(row.binding, input.gesture)) return
+      if (input.context.target?.closest?.('.cm-editor')) return
+      const resolution = resolve(input.context)
+      if (resolution.status !== 'handled') return
+      input.consume()
+      if (!input.gesture.repeat) resolution.run()
+    }), '@miint-sunny/dsh-workbench/find: shortcut beside the code viewer'))
     keep(ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
       { name: 'conversation.input.dock', id: 'dsh-workbench-find', order: 100, locale: PACKAGE_NAME },
       props => h(FindDock, { ...props, app }))), '@miint-sunny/dsh-workbench/find: dock entry'))
@@ -8131,6 +8157,7 @@ window.__ModuleLoader__.load({
     'checkpoints.note.ignored': '被 .gitignore 忽略的文件不受影响。',
     'checkpoints.note.directory': '本轮切换过工作目录。此次使用在 {cwd} 保存的检查点。',
     'checkpoints.note.nongit': '此检查点仅记录文件工具修改的文件，不记录命令行所做的修改。',
+    'checkpoints.note.uncovered': '以下文件夹中，检查点范围以外的改动不会恢复：{folders}',
     'checkpoints.note.gitignoreChanged': '检查点创建后仓库的 .gitignore 已修改，原先被忽略的文件将保留。',
     'checkpoints.note.lfsOrFilters': '仓库使用了改写文件内容的过滤器（如 Git LFS），恢复后的内容可能与检查点时不完全一致。',
     'checkpoints.footer': '恢复前将当前状态保存为检查点',
@@ -8306,6 +8333,7 @@ window.__ModuleLoader__.load({
     'checkpoints.note.ignored': 'Files ignored by .gitignore are not affected.',
     'checkpoints.note.directory': 'The working directory changed during this turn. This checkpoint was saved in {cwd}.',
     'checkpoints.note.nongit': 'This checkpoint covers changes made by file tools. Command-line changes are excluded.',
+    'checkpoints.note.uncovered': 'Changes in these folders that are outside this checkpoint are not restored: {folders}',
     'checkpoints.note.gitignoreChanged': "The repository's .gitignore changed after the checkpoint; previously ignored files are kept.",
     'checkpoints.note.lfsOrFilters': 'The repository uses filters that rewrite file contents (such as Git LFS); restored contents may not exactly match the checkpoint.',
     'checkpoints.footer': 'The current state is saved as a checkpoint before restoring',
@@ -8770,8 +8798,8 @@ window.__ModuleLoader__.load({
   /**
    * 文件列表下面的说明句：git 仓库写范围（会话目录不是仓库根时带上仓库名和
    * 会话目录），不在 git 里写只记文件工具改过的文件；notes 里的 'gitignore-changed'、
-   * 'lfs-or-filters' 各一句，不认识的忽略。纯函数。
-   * @param {{kind: string, root: string, cwdInside: boolean, notes?: string[]}} preview preview 的回答。
+   * 'lfs-or-filters' 各一句，不认识的忽略；uncovered 是会话能写、但不全在检查点范围内的文件夹。纯函数。
+   * @param {{kind: string, root: string, cwdInside: boolean, notes?: string[], uncovered?: string[]}} preview preview 的回答。
    * @param {{cwd?: string}} [session] 会话列表条目的工作目录（算会话目录在仓库里的相对路径）。
    * @returns {{key: string, params?: Record<string, string>, tone: 'info' | 'warning'}[]} 说明句，按显示顺序。
    */
@@ -8792,6 +8820,7 @@ window.__ModuleLoader__.load({
     } else {
       lines.push({ key: 'checkpoints.note.ignored', tone: 'info' })
     }
+    if (preview?.uncovered?.length > 0) lines.push({ key: 'checkpoints.note.uncovered', params: { folders: preview.uncovered.join(' · ') }, tone: 'warning' })
     if (notes.includes('gitignore-changed')) lines.push({ key: 'checkpoints.note.gitignoreChanged', tone: 'info' })
     if (notes.includes('lfs-or-filters')) lines.push({ key: 'checkpoints.note.lfsOrFilters', tone: 'warning' })
     return lines
@@ -9242,6 +9271,7 @@ window.__ModuleLoader__.load({
       const preview = { ok: true, root: body.root, cwdInside: body.cwdInside, kind: body.kind, files, total: body.total, truncated: body.truncated, notes }
       for (const key of ['version', 'cwd', 'forkCwd']) if (typeof body[key] === 'string') preview[key] = body[key]
       if (typeof body.separateFork === 'boolean') preview.separateFork = body.separateFork
+      if (Array.isArray(body.uncovered)) preview.uncovered = body.uncovered.filter(folder => typeof folder === 'string')
       if (Array.isArray(body.manifest)) preview.manifest = body.manifest
       if (body.counts) preview.counts = body.counts
       return preview
@@ -12925,10 +12955,35 @@ window.__ModuleLoader__.load({
     return promise
   }
 
+  /**
+   * 同名工作区各自能区分开的最短一段路径，写法照 DSH 0.4 的工作区选择器（ui-workspace 的 path-suffix.ts）。纯函数。
+   * @param {Array<{id: string, path?: string}>} workspaces 列出的工作区。
+   * @param {(workspace: object) => string} titleOf 界面上的名称。
+   * @returns {Map<string, string>} 工作区 id 到路径片段；名称不重复的没有。
+   */
+  function workspacePathSuffixes(workspaces, titleOf) {
+    const parts = path => (path ?? '').split(/[\\/]/u).filter(Boolean)
+    const suffixes = new Map()
+    for (const item of workspaces) {
+      const own = parts(item.path)
+      const peers = workspaces.filter(other => other !== item && titleOf(other) === titleOf(item)).map(other => parts(other.path))
+      if (peers.length === 0 || own.length === 0) continue
+      const tail = (list, count) => list.slice(-count).join(item.path.includes('\\') ? '\\' : '/')
+      let count = 1
+      while (count < own.length && peers.some(peer => tail(peer, count) === tail(own, count))) count++
+      suffixes.set(item.id, tail(own, count))
+    }
+    return suffixes
+  }
+
   /** 显示名查找：工作区、预设、模型、推理等级、权限。 */
   function cardNamesOf(app, context, showProvider = false) {
     const t = app.t
     const choices = context?.choices
+    // DSH 的默认工作区存的名字是 default-workspace，界面上叫「默认工作区」（照 workspaceDisplayTitle）。
+    const workspaceTitle = item => item?.title === 'default-workspace' ? t('scard.defaultWorkspace')
+      : item?.title || (item?.path ?? '').split(/[\\/]/u).filter(Boolean).at(-1)
+    const suffixes = workspacePathSuffixes(choices?.workspaces ?? [], workspaceTitle)
     const modelNames = new Map()
     for (const item of choices?.models ?? []) {
       const label = item.name ?? item.model
@@ -12940,10 +12995,8 @@ window.__ModuleLoader__.load({
     }
     return {
       workspace: id => {
-        const workspace = choices?.workspaces.find(item => item.id === id)
-        // DSH 的默认工作区存的名字是 default-workspace，界面上叫「默认工作区」（照 workspaceDisplayTitle）。
-        if (workspace?.title === 'default-workspace') return t('scard.defaultWorkspace')
-        return workspace?.title || (workspace?.path ?? '').split(/[\\/]/u).filter(Boolean).at(-1) || id
+        const title = workspaceTitle(choices?.workspaces.find(item => item.id === id))
+        return suffixes.has(id) ? `${title} · ${suffixes.get(id)}` : title || id
       },
       worktree: () => t('scard.worktree.new'),
       // 内置预设的名字由 DSH 界面按 id 查词典（照 presetDisplayText），这里一样；自定义预设用它自己的名字。
@@ -13316,7 +13369,7 @@ window.__ModuleLoader__.load({
     if (cards.length === 0) return null
     const rest = cards.length - 1
     const shown = open ? cards : [leadCardOf(cards)]
-    return h('div', { className: 'dwb-scards', 'data-stack': rest > 0 ? '' : undefined },
+    return h('div', { className: 'dwb-scards', 'data-turn-card': '', 'data-stack': rest > 0 ? '' : undefined },
       shown.map(card => h(SessionCard, { key: card.id, app, card, sessionId, latestTurn: view.lastTurn, useSessionStatus, useSessions, useProjection })),
       rest > 0
         ? h('button', { key: 'rest', type: 'button', className: 'dwb-scards-rest', 'aria-expanded': open, onClick: () => { setOpen(!open) } },
@@ -14121,6 +14174,7 @@ window.__ModuleLoader__.load({
   }
 
   const ASK_CSS = `
+  [data-chat-flow-kind=dsh-workbench-ask]:has(>[data-slot="conversation.chat.node"]:empty){display:none}
   .dwb-ask-card{margin:8px 0}
   .dwb-ask-question{margin:6px 0 0;font-size:13px;font-weight:500;line-height:20px;overflow-wrap:anywhere;white-space:pre-wrap}
   .dwb-ask-status{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}

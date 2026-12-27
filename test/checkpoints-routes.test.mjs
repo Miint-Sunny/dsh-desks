@@ -8,7 +8,7 @@ import { createCheckpointsStore } from '../lib/checkpoints-store.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
-import { readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerCheckpointsRoutes } from '../lib/checkpoints.js'
@@ -20,7 +20,7 @@ const write = (path, text) => writeFile(path, text, 'utf8')
 /**
  * 搭一套服务场景：临时 DSH_HOME（configDir 是它下面的 dsh-workbench，dataRoot 是
  * dsh-workbench/checkpoints）、真 git 仓库当会话工作目录、五个路由都注册好。
- * @param {{ runningIds?: string[], persistence?: { header: { id: string } }[], clock?: () => number }} [options] 会话运行态和持久清单、时钟。
+ * @param {{ runningIds?: string[], persistence?: { header: { id: string } }[], clock?: () => number, writableRoots?: Function }} [options] 会话运行态和持久清单、时钟、会话的其他可写文件夹。
  * @returns 情景：service、routes、repo、home 等。
  */
 async function serviceScenario(options = {}) {
@@ -40,6 +40,7 @@ async function serviceScenario(options = {}) {
     dataRoot,
     configDir,
     clock: options.clock,
+    writableRoots: options.writableRoots,
     logger: { warn: () => {}, info: () => {} },
   })
   const routes = new Map()
@@ -56,6 +57,31 @@ const startTurn = (service, sessionId, turn, cwd, header = {}) =>
   service.onSessionEvent({ id: sessionId, header: { cwd, ...header } }, { type: 'turn/start', seq: turn * 10, data: { turn } })
 
 const post = async (route, body) => route.fetch(new Request('http://dsh/api', { method: 'POST', body: JSON.stringify(body) }))
+
+test('preview 写明会话能写、但检查点不包含的文件夹；读不出时照常预览', async () => {
+  let roots
+  const scene = await serviceScenario({ writableRoots: session => roots(session) })
+  try {
+    await startTurn(scene.service, 's1', 1, scene.repo)
+    await scene.service.onPreExecute({ agent: { session: { id: 's1' } } }, () => 'next-result')
+    const root = await realpath(scene.repo), outside = join(scene.work, '第二个目录')
+    const uncovered = async () => (await (await scene.service.preview('s1', 1)).json()).uncovered
+    // 仓库里面的目录在快照范围内；同一个目录登记几次只列一次。
+    roots = session => session.id === 's1' ? [outside, join(root, 'packages'), root, outside] : []
+    assert.deepEqual(await uncovered(), [outside])
+    // 快照不保存嵌套仓库和子模块的内容，写在里面的改动同样不会恢复。
+    const vendor = join(root, 'vendor'), submodule = join(root, 'packages', 'sub')
+    await mkdir(join(vendor, '.git'), { recursive: true })
+    await mkdir(join(submodule, 'src'), { recursive: true })
+    await write(join(submodule, '.git'), 'gitdir: ../../.git/modules/sub\n')
+    roots = () => [vendor, join(submodule, 'src'), join(root, 'packages')]
+    assert.deepEqual(await uncovered(), [vendor, join(submodule, 'src')])
+    roots = () => { throw new Error('sandbox root is invalid') }
+    assert.deepEqual(await uncovered(), [])
+  } finally {
+    await rm(scene.work, { recursive: true, force: true })
+  }
+})
 
 test('routes：整条链路 turn/start 存档、preview 列差异、restore 恢复、undo 撤销', async () => {
   const scene = await serviceScenario()

@@ -1339,6 +1339,28 @@ test('a direct start that would raise the permission or change the workspace sho
   row.dispose()
 })
 
+test('DSH 0.4 的工作区不带 path：按主文件夹的路径和目录名仍认得工作区，卡片选项里有路径', async t => {
+  const host = createHost()
+  t.after(() => host.cleanup())
+  const parent = host.addAgent('parent', { permission: 'workspace-write' })
+  host.events.set('parent', turnOf(1, '整理一下。'))
+  const row = await host.open()
+  const environments = { e1: ['/work/repo', '/work/shared'], e2: ['/work/other'] }
+  row.workspaceRegistry.list = () => [
+    { id: 'w1', title: '主仓库', defaultEnvironmentId: 'e1', sessionIds: ['parent'] }, { id: 'w2', title: '另一个', defaultEnvironmentId: 'e2', sessionIds: [] },
+  ]
+  row.workspaceRegistry.environments = { get: id => ({ id, resources: environments[id].map(path => ({ kind: 'dir', path })) }) }
+  for (const [index, [workspace, id]] of [['/work/other/', 'w2'], ['repo', 'w1'], ['另一个', 'w2']].entries()) {
+    host.events.set('parent', turnOf(index + 1, '整理一下。'))
+    const result = await propose(host, parent, { title: `整理 ${index}`, brief: '整理', options: { workspace } }, `call-${index}`)
+    assert.equal(result.card.options.workspaceId, id, workspace)
+  }
+  const { body } = await host.get('/api/dsh-workbench.session-cards.context?sessionId=parent')
+  assert.deepEqual(body.value.choices.workspaces, [{ id: 'w1', title: '主仓库', path: '/work/repo' }, { id: 'w2', title: '另一个', path: '/work/other' }])
+  assert.equal(body.value.current.workspaceId, 'w1')
+  row.dispose()
+})
+
 test('a custom permission counts as read-only for a direct start, not as the fallback default', async (t) => {
   const host = createHost()
   t.after(() => host.cleanup())

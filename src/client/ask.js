@@ -31,6 +31,7 @@ export const ASK_EN = {
 }
 
 const ASK_CSS = `
+[data-chat-flow-kind=dsh-workbench-ask]:has(>[data-slot="conversation.chat.node"]:empty){display:none}
 .dwb-ask-card{margin:8px 0}
 .dwb-ask-question{margin:6px 0 0;font-size:13px;font-weight:500;line-height:20px;overflow-wrap:anywhere;white-space:pre-wrap}
 .dwb-ask-status{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}

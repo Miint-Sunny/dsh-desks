@@ -551,3 +551,35 @@ test('站点根路径及带查询串的本地引用保留原样并提示，样�
   }
   assert.doesNotMatch(result.warnings.join(' '), /\p{Script=Han}/u)
 })
+
+test('图片只转成 data: 地址，不按文本解码；脚本和样式解码一次', async t => {
+  const decode = t.mock.method(TextDecoder.prototype, 'decode')
+  const { readAsset } = fakeAssets({
+    'a.png': { bytes: Buffer.from([0xff, 0xd8, 0x00, 0x80]), mime: 'image/png' },
+    'a.js': { bytes: Buffer.from('run()'), mime: 'text/javascript' },
+    'a.css': { bytes: Buffer.from('p{background:url(a.png)}'), mime: 'text/css' },
+  })
+  const result = await inlineHtml('<img src="a.png"><script src="a.js"></script><script src="a.js"></script><link rel="stylesheet" href="a.css">', readAsset)
+  assert.equal(decode.mock.callCount(), 2)
+  assert.equal(result.html, '<img src="data:image/png;base64,/9gAgA=="><script>run()</script><script>run()</script><style>p{background:url("data:image/png;base64,/9gAgA==")}</style>')
+})
+
+test('大量行内样式、内嵌图片和图片集的页面，按匹配数量检查是否需要让出主线程', async t => {
+  const checks = async html => {
+    const now = t.mock.method(performance, 'now')
+    try { return { result: await inlineHtml(html, async () => { throw new Error('不应读取') }), count: now.mock.callCount() } } finally { now.mock.restore() }
+  }
+  const { count: base } = await checks('<p>x</p>')
+  const pages = {
+    行内样式: '<td style="color:red">x</td>',
+    内嵌图片: '<img src="data:image/png;base64,AA==">',
+    图片集: '<p srcset="a.png 2x">',
+    音视频来源: '<source src="a.mp4">',
+    视频封面: '<video poster="a.png">',
+  }
+  for (const [name, tag] of Object.entries(pages)) {
+    const html = tag.repeat(4000), { result, count } = await checks(html)
+    assert.equal(result.html, html, name)
+    assert.ok(count >= base + 4000 / 200, `${name}：只检查了 ${count} 次`)
+  }
+})

@@ -3,9 +3,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { locateWorkspaceFile, MAX_HTML_BYTES, readWorkspaceAsset, readWorkspaceHtml, rebaseWorkspacePath, sameSourcePath, titleOfHtml } from '../lib/pages-read.js'
 import { publishHtml, publishResultText, PUBLISH_PAGE_DESCRIPTION } from '../lib/pages-publish.js'
 import { createPagesStore } from '../lib/pages-store.js'
@@ -20,6 +21,7 @@ registerHooks({
   },
 })
 const { registerPublishPageTool } = await import('../lib/pages-tool.js')
+const { applyPages } = await import('../lib/pages.js')
 
 test('publish_page 工具行的标题跟随界面语言', () => {
   let tool
@@ -213,7 +215,7 @@ test('publishHtml：发布、内联、加 CSP；同一个来源文件再发布�
     assert.equal(first.version.n, 1)
     assert.deepEqual(first.version.assets, { scripts: 0, styles: 1, images: 1 })
     // 存下来的 HTML 已内联并叠了 CSP
-    const stored = store.readVersion(first.meta.id, 1)
+    const stored = await store.readVersion(first.meta.id, 1)
     assert.match(stored.html, /<style>body\{background:url\("data:image\/png/)
     assert.match(stored.html, /<meta http-equiv="Content-Security-Policy"/)
     assert.match(stored.html, /<script>.*dwb-csp/s)
@@ -224,7 +226,7 @@ test('publishHtml：发布、内联、加 CSP；同一个来源文件再发布�
     assert.equal(second.meta.id, first.meta.id)
     assert.equal(second.version.n, 2)
     assert.equal(second.meta.title, '看板 v2')
-    assert.equal(store.listPages().pages.length, 1)
+    assert.equal((await store.listPages()).pages.length, 1)
 
     // 别的会话发不同文件：新页面；再给那个页面显式加版
     writeFileSync(join(dir, 'report.htm'), '<html><head><title>周报</title></head></html>')
@@ -253,7 +255,7 @@ test('publishHtml：HTML 在子目录里，资源路径相对 HTML 所在目录�
     const result = await publishHtml(store, { sessionId: 's1', path: 'out/index.html', workspaceRoot: dir })
     assert.deepEqual(result.warnings, [])
     assert.deepEqual(result.version.assets, { scripts: 1, styles: 1, images: 1 })
-    const stored = store.readVersion(result.meta.id, 1).html
+    const stored = (await store.readVersion(result.meta.id, 1)).html
     assert.match(stored, /window\.fromOut = true/)
     assert.doesNotMatch(stored, /fromRoot/)
 
@@ -280,7 +282,7 @@ test('publishHtml：超限抛 PagesError，写明哪个文件多大', async () =
       return true
     })
     // 失败的发布不留下半页
-    assert.deepEqual(store.listPages(), { pages: [] })
+    assert.deepEqual(await store.listPages(), { pages: [] })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -443,4 +445,45 @@ test('发布工具的结果和展示数据包含实际的资源计数', async t 
   assert.deepEqual(result.assets, { scripts: 1, styles: 1, images: 2 })
   assert.deepEqual(tool.output.presentationMeta({}, result).assets, result.assets)
   assert.equal(tool.output.schema.properties.assets.properties.images.type, 'integer')
+})
+
+/** 宿主端入口用到的上下文；工具注册后从 tool 取得。 */
+function hostContext() {
+  const host = { warnings: [], disposers: [], services: {} }
+  host.ctx = {
+    get: () => undefined,
+    logger: { warn: message => host.warnings.push(message) },
+    provide: (name, value) => { host.services[name] = value },
+    effect: run => { host.disposers.push(run()) },
+    inject: (names, mount) => { if (names[0] === 'tools') mount({ effect: run => run(), tools: { register: tool => { host.tool = tool; return () => {} } } }) },
+  }
+  return host
+}
+
+test('启动时清理回收目录失败只记日志，页面仍可列出', async t => {
+  const dir = dirOf()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, '.trash', 'page-1000-1'), { recursive: true })
+  writeFileSync(join(dir, '.issued'), '') // 编号记录的位置被文件占用，清理无法开始。
+  const host = hostContext()
+  applyPages(host.ctx, { dataDir: dir })
+  await Promise.all(host.disposers.map(dispose => dispose()))
+  await setImmediate()
+  assert.equal(host.warnings.length, 1)
+  assert.match(host.warnings[0], /清理回收目录失败/)
+  assert.deepEqual(await host.services.workbenchPages.listPages(), { pages: [] })
+})
+
+test('停用时等正在写入的页面写完', async t => {
+  const dir = dirOf(), work = dirOf()
+  t.after(() => { for (const path of [dir, work]) rmSync(path, { recursive: true, force: true }) })
+  writeFileSync(join(work, 'big.html'), '<title>big</title>' + '<p>text</p>\n'.repeat(700000))
+  const host = hostContext()
+  applyPages(host.ctx, { dataDir: dir })
+  const published = host.tool.execute({ path: 'big.html' }, { agent: { session: { id: 's', header: { cwd: work } } } })
+  const started = () => readdirSync(dir).find(name => name.startsWith('big-'))
+  while (!started()) await setImmediate()
+  await Promise.all(host.disposers.map(dispose => dispose()))
+  assert.equal(existsSync(join(dir, started(), 'meta.json')), true)
+  assert.equal((await published).n, 1)
 })

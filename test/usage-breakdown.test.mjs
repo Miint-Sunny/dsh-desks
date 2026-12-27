@@ -87,3 +87,14 @@ test('只有重试或结束记录的同分项按完整日志首次出现排序�
     assert.deepEqual(data.providers.map(p => key === 'retryLog' ? p.retries : p.errors), [1, 1])
   }
 })
+
+test('Token 相同的条目按完整历史中首次出现的先后排列，不受近期窗口影响', () => {
+  const row = (s, day, hour) => ({ s, m: 'm-' + s, p: 'p-' + s, t: Date.parse(`${day}T0${hour}:00:00Z`), kind: 'main', input: 10, rd: 0, wr: 0, out: 0, prompt: 10 })
+  const digest = (s, rows) => ({ session: { s, title: s, ws: 'w', preset: null, created: 0 }, rows, tools: [], retryLog: [], turnEnds: [], deleted: false })
+  // b 半年前就有记录，近期窗口内则是 a 先出现。
+  const list = [digest('a', [row('a', '2026-11-04', 1)]), digest('b', [row('b', '2026-05-04', 1), row('b', '2026-11-04', 2)])]
+  const { breakdown } = buildOverview(list, config, { now })
+  assert.deepEqual(breakdown.sessions.map(r => [r.name, r.tokens]), [['b', 10], ['a', 10]])
+  assert.deepEqual(breakdown.models.map(r => r.name), ['m-b', 'm-a'])
+  assert.deepEqual(breakdown.providers.map(r => r.name), ['p-b', 'p-a'])
+})

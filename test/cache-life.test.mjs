@@ -89,7 +89,7 @@ test('分叉沿用继承段选中的预设，缓存寿命只统计该分叉自�
   ].map(([type, data], seq) => ({ type, data, seq, time: seq * MIN }))
   const live = { seq: events.length }
   const sessionQuery = { listSessions: async () => [{ header: session, live: true }], readSession: async () => ({ session, events, inheritedEventCount: 3 }) }
-  await createUsageStore({ dir, sessionQuery, sessions: { get: () => live }, digest: digestSession }).refresh()
+  await createUsageStore({ dir, sessionQuery, sessions: { get: () => live } }).refresh()
   const life = createLifeReader({ dir, presets: ['standard'], refreshMs: 60_000 })
   assert.equal((await life('p')).n, 1)
 })

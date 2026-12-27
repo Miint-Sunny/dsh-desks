@@ -49,11 +49,12 @@ export const TODO_LIST_EN = {
 /**
  * 独立样式（前缀 `.dwb-tl-`）：颜色全用 DSH `--dsw-alias-*` / `--dsw-radius-*` 变量。
  * 外框和每轮末尾的其他卡片一样，照 DSH 文件卡的圆角、描边和底色（DESIGN.md「每轮末尾的卡片」）；
+ * 第一条：节点没有内容时整行不显示，DSH 0.4 不再自动去掉空行的间距。DSH 0.4 的轮次末尾整块不能选择文字，卡片自己写明可以选择。
  * 列表最大高度 216px（8 行 × 20px + 7 个 × 8px 间距），恰好 8 项不滚动，第 9 项起内部滚动。
  */
 export const TODO_LIST_CSS = `
-[data-chat-flow-kind=dsh-workbench-todo]:empty{display:none}
-.dwb-tl-card{box-sizing:border-box;display:grid;gap:0;padding:10px 16px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);min-width:0}
+[data-chat-flow-kind=dsh-workbench-todo]:has(>[data-slot="conversation.chat.node"]:empty){display:none}
+.dwb-tl-card{box-sizing:border-box;display:grid;gap:0;padding:10px 16px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);min-width:0;-webkit-user-select:text;user-select:text}
 .dwb-tl-list{list-style:none;margin:0;padding:0;display:grid;gap:8px;max-height:216px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--dsw-alias-label-dimmed) transparent;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}
 .dwb-tl-line+.dwb-tl-list{margin-top:8px}
 .dwb-tl-item{display:flex;align-items:center;gap:10px;min-width:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
@@ -633,6 +634,7 @@ function TodoTurnTail({ app, turn, useChat, useProjection }) {
   return h('section', {
     className: 'dwb-tl-card',
     'data-testid': 'dwb-todo-tail',
+    'data-turn-card': '',
     'data-turn': String(turnNumber),
     'data-ended': '',
     'aria-label': app.t('todoList.title'),

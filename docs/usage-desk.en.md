@@ -20,6 +20,7 @@ Replaces **Settings → Models**: categories on the left, providers on the right
 - If a custom provider shares a name with a built-in provider, the original routes stay in **Common**. You can open either provider from **All** or search results. You can also right-click a model in the bundled catalog to make it the default.
 - When you add a model outside the catalog for a provider such as OpenCode or OpenRouter, it uses the protocol set for the whole route, if any. On mixed routes, each protocol has its own group. You can reorder models within each group. Check the protocol inferred from the model ID and change it if needed.
 - You can set reasoning effort for models outside the catalog. The Gemini API supports `minimal`, `low`, `medium`, `high` and `xhigh`.
+- In DSH 0.4 and later, **Default auxiliary model** appears below the list. DSH uses it for tasks such as naming sessions and running automatic reviews, and your choice is saved right away. To choose a model for one task, open the settings of its plugin on the Plugins page.
 
 ### Updating model capabilities
 
@@ -84,9 +85,9 @@ The idle timer is off by default. When enabled, it compacts context once the ses
 
 The compaction command follows the active session preset. If idle compaction hits a rate limit, it pauses across all sessions, including queued sessions, for 30 minutes by default.
 
-After you switch models, DSH may still use the previous model for manual or mid-turn compaction. If that model fails before returning content, the plugin sends the same messages to the current model for one retry. A different provider may receive the messages, and the retry can use extra tokens. The plugin skips this retry if you cancel, the previous model has already returned content, or the idle timer started compaction.
+After you switch models, DSH may still use the previous model for manual or mid-turn compaction. If that model fails, the same messages are sent to the current model for one retry. A different provider may receive the messages, and the retry can use extra tokens. Compaction started by the idle timer never retries with another model.
 
-To prevent this retry, turn off the entire **Auto-compact when idle** row on the Plugins page. Turning off the timer alone still allows retries.
+In DSH 0.3, the plugin makes this retry and skips it if the previous model has already returned content. To prevent the retry, turn off the entire **Auto-compact when idle** row on the Plugins page. Turning off the timer alone still allows retries. From DSH 0.4, DSH makes this retry itself, so turning off the row doesn’t prevent it.
 
 ## Defaults
 

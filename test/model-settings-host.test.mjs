@@ -100,8 +100,23 @@ function storageDir(t) {
   return dir
 }
 
+/**
+ * 照 DSH 写入时的校验（0.3.0-rc.5 和 0.4.0-rc.1 相同）：只看有变化的提供商，先查单独修改，再查模型列表，一次只报第一个型号。
+ * installed 是协议混合的提供商的目录：Provider ID → 型号。
+ */
+function assertServiceable(next, previous, installed) {
+  for (const [provider, profile] of Object.entries(next)) {
+    const known = installed[provider]
+    if (known === undefined || JSON.stringify(profile) === JSON.stringify(previous[provider])) continue
+    const override = Object.keys(profile.modelOverrides ?? {}).find(id => !known.includes(id))
+    if (override !== undefined) throw new Error(`llm-pi-ai: provider "${provider}" modelOverrides names "${override}", which the installed catalog does not describe`)
+    const model = (profile.models ?? []).find(({ id }) => !known.includes(id))
+    if (model !== undefined) throw new Error(`llm-pi-ai: provider "${provider}" cannot serve model "${model.id}"; the installed catalog does not list it, and this provider's models use more than one API protocol, so its protocol cannot be inferred; add the model through a custom model API instead`)
+  }
+}
+
 /** 模拟配置编辑器在锁内同步配置、提交更改。停用文件和原子替换使用真实临时目录。 */
-function providerHost(t, providers, { catalog = [], base = {}, defaults, dir = storageDir(t), name = 'lab' } = {}) {
+function providerHost(t, providers, { catalog = [], base = {}, defaults, dir = storageDir(t), name = 'lab', installed } = {}) {
   const file = join(dir, 'disabled-providers', name + '.json')
   const pi = { options: { id: 'llm-pi-ai', config: { providers: structuredClone(providers), other: true } } }
   const own = { options: { id: 'dsh-workbench-model-settings', config: { capabilitiesRefreshDays: 0 } } }
@@ -115,6 +130,7 @@ function providerHost(t, providers, { catalog = [], base = {}, defaults, dir = s
       await editor.before?.(entry)
       const next = change(structuredClone(entry.options.config), {})
       if (editor.fail === entry) throw new Error('disk')
+      if (entry === pi && installed) assertServiceable(next.providers, live(), installed)
       if (entry === own) assert.ok(modelSettings.Config['~standard'].validate(next).value)
       entry.options.config = next
       if (entry === pi) revision++
@@ -159,6 +175,48 @@ test('停用只搬用户原值，目录、自定义和带覆盖与附属线路�
     assert.equal(host.pi.options.config.other, true)
     assert.deepEqual(host.own.options.config, { capabilitiesRefreshDays: 0 })
     assert.deepEqual(host.writes, ['llm-pi-ai', 'llm-pi-ai'])
+  }
+})
+
+test('停用期间 DSH 去掉了型号：重新启用时移除这些型号和它们的单独修改，其余原样恢复，并列出移除了哪些', async t => {
+  const installed = { go: ['a', 'b'], router: ['a'] }
+  const initial = {
+    go: { apiKeyEnv: 'GO_API_KEY', models: [{ id: 'gone-1' }, { id: 'a', maxTokens: 1 }, { id: 'gone-2' }, { id: 'b' }] },
+    'go--anthropic': companion,
+    router: { modelOverrides: { gone: { name: 'Old' }, a: { name: 'Mine' } } },
+    only: { modelOverrides: { gone: { name: 'Old' } } },
+  }
+  const host = providerHost(t, initial, { catalog: ['go', 'router', 'only'], installed: { ...installed, only: ['a'] } })
+  for (const id of ['go', 'router', 'only']) assert.equal((await host.act(id, 'disable')).ok, true)
+  assert.deepEqual(await host.act('go', 'enable'), { ok: true, removed: ['gone-1', 'gone-2'] })
+  assert.deepEqual(await host.act('router', 'enable'), { ok: true, removed: ['gone'] })
+  assert.deepEqual(await host.act('only', 'enable'), { ok: true, removed: ['gone'] })
+  assert.deepEqual(host.live(), {
+    go: { apiKeyEnv: 'GO_API_KEY', models: [{ id: 'a', maxTokens: 1 }, { id: 'b' }] },
+    'go--anthropic': companion,
+    router: { modelOverrides: { a: { name: 'Mine' } } },
+    only: {},
+  })
+  assert.deepEqual(host.saved(), {})
+})
+
+test('固定的模型列表移除后一个型号都不剩时不启用，保留停用的设置并列出型号；不能写成空列表，否则会变成跟随目录', async t => {
+  const initial = { go: { models: [{ id: 'gone-1' }, { id: 'gone-2' }] } }
+  const host = providerHost(t, initial, { catalog: ['go'], installed: { go: ['a'] } })
+  await host.act('go', 'disable')
+  assert.deepEqual(await host.act('go', 'enable'), { ok: false, reason: 'models', models: ['gone-1', 'gone-2'] })
+  assert.deepEqual(host.live(), {})
+  assert.deepEqual(host.saved().go.routes, initial)
+})
+
+test('启用被拒绝的其他原因不移除任何内容；报错指向别的提供商时也不移除', async t => {
+  const initial = { go: { models: [{ id: 'a' }], modelOverrides: {} } }
+  for (const message of ['disk full', 'llm-pi-ai: provider "other" modelOverrides names "a", which the installed catalog does not describe', 'llm-pi-ai: provider "go" modelOverrides names "missing", which the installed catalog does not describe']) {
+    const host = providerHost(t, initial, { catalog: ['go'] })
+    await host.act('go', 'disable')
+    host.editor.before = () => { throw new Error(message) }
+    assert.deepEqual(await host.act('go', 'enable'), { ok: false, reason: 'write' }, message)
+    assert.deepEqual(host.saved().go.routes, initial, message)
   }
 })
 

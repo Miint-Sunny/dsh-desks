@@ -7,8 +7,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fixture } from './fixtures/usage/events.mjs'
 import { digestSession, DIGEST_VERSION } from '../lib/usage-digest.js'
-import { parseUsageConfig } from '../lib/usage-config.js'
-import { buildOverview, buildCost } from '../lib/usage-overview.js'
+import { calendar, parseUsageConfig, priceRows } from '../lib/usage-config.js'
+import { buildOverview, buildCost, costSteps } from '../lib/usage-overview.js'
 import { applyUsageRoutes } from '../lib/usage.js'
 import { readUsagePriceState } from '../lib/usage-prices-store.js'
 import { usageBarSlots, usageBarView, usageBarAxis } from '../src/client/usage-charts.js'
@@ -284,3 +284,37 @@ for (const [time, index, firstHour] of [
     assert.equal(week.seps.length, 6)
   })
 }
+
+test('时区换算与逐分钟用 Intl 格式化的结果相同，包括调整时钟的时刻、半小时时区和很远的年份', () => {
+  // 每个时区取一个调整时钟的时刻，前后各看几个小时。
+  const moments = {
+    'America/New_York': ['2026-03-08T07:00Z', '2026-11-01T06:00Z'], 'Europe/London': ['2026-10-25T01:00Z'],
+    'Australia/Lord_Howe': ['2026-04-04T15:00Z', '2026-10-03T15:30Z'], 'Pacific/Chatham': ['2026-09-26T14:00Z'],
+    'Asia/Kathmandu': ['2026-06-30T18:15Z'], 'America/St_Johns': ['2026-03-08T05:30Z'], 'Asia/Shanghai': ['2026-12-31T16:00Z'],
+    'America/Sao_Paulo': ['2019-02-17T02:00Z'], 'Pacific/Apia': ['2011-12-30T10:00Z'], UTC: ['1970-01-01T03:00Z', '9999-12-30T00:00Z'],
+  }
+  for (const [timeZone, list] of Object.entries(moments)) {
+    const at = calendar(timeZone)
+    const format = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    for (const moment of list) for (let minute = -190; minute <= 190; minute++) {
+      const time = Date.parse(moment) + minute * 60e3 + 1234
+      if (time < 0) continue
+      const parts = Object.fromEntries(format.formatToParts(time).map(p => [p.type, p.value])), day = `${parts.year}-${parts.month}-${parts.day}`
+      assert.deepEqual(at(time), {
+        day, month: day.slice(0, 7), hour: Number(parts.hour), wd: (new Date(`${day}T00:00Z`).getUTCDay() + 6) % 7, hm: `${parts.hour}:${parts.minute}`,
+      }, `${timeZone} ${new Date(time).toISOString()}`)
+    }
+  }
+  assert.throws(() => calendar('Not/AZone'), RangeError)
+})
+
+test('余额对账分步计算，合计与先筛选、再计价、最后相加的结果逐位相同', () => {
+  const rows = Array.from({ length: 9000 }, (_, i) => ({ ...record(now - i * 37e3, 1 + i * 7 % 991, i), p: i % 3 ? 'a' : 'b', m: i % 2 ? 'claude-sonnet-5' : 'deepseek-v4-flash', out: i % 50 }))
+  const list = [digest(rows.slice(0, 4000)), digest(rows.slice(4000))], options = { providers: ['a'], since: now - 2 * DAY, now }
+  const money = {}
+  let n = 0
+  for (const row of priceRows(rows.filter(r => r.p === 'a' && r.t >= options.since), config).rows) { money[row.cur] = (money[row.cur] ?? 0) + row.c; n++ }
+  assert.equal(Object.keys(money).length, 2)
+  assert.deepEqual(buildCost(list, config, options), { money, n })
+  assert.equal([...costSteps(list, config, options)].length, 4, '每 2000 条停一次')
+})

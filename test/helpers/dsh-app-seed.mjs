@@ -6,9 +6,10 @@
  *                parent?, inherit?, origin?, depth? }]   会话；cwd 是 folder 的真实路径。分叉会话（有 parent、
  *                                                       没有 origin）的 events 里要自己写上继承部分之后那条
  *                                                       ['session/end-seed', { inherited: true }]，inherit 是继承的事件数
- *   workspaces: [{ folder, sessions: [id, ...] }]         按 sessions 的顺序显示
+ *   workspaces: [{ folder, sessions: [id, ...], others? }] 按 sessions 的顺序显示；others 是 0.4 工作区的其他目录
  *   archived: [id, ...], pinned: [id, ...]
- *   appends: [{ id, events: [[type, data], ...] }]       在已有会话后面接着写（以写方式打开再追加）
+ *   appends: [{ id, events: [[type, data], ...], follows? }] 在已有会话后面接着写（以写方式打开再追加）；follows 是工作区的 folder，
+ *                                                       最前面加一条「跟随这个工作区的目录记录」（0.4 会话第一次运行时写的）
  * 输出 { folders: { "Documents/old": 真实路径 } }。
  */
 import { mkdirSync, realpathSync } from 'node:fs'
@@ -55,8 +56,11 @@ for (const session of spec.sessions ?? []) {
 for (const workspace of spec.workspaces ?? []) {
   const entity = await ctx.workspaceRegistry.create(folders[workspace.folder])
   for (const id of [...workspace.sessions].reverse()) await entity.attachSession(id)
+  if (workspace.others) await ctx.workspaceRegistry.environments.setResources(entity.defaultEnvironmentId, [workspace.folder, ...workspace.others].map(folder => ({ kind: 'dir', path: folders[folder] })))
 }
-for (const { id, events } of spec.appends ?? []) {
+for (const { id, events: appended = [], follows } of spec.appends ?? []) {
+  const followed = follows && (await ctx.workspaceRegistry.resolveByPath(realpathSync(join(home, follows)))).defaultEnvironmentId
+  const events = [...followed ? [['environment/change', { id: followed }]] : [], ...appended]
   const handle = await ctx.sessionPersistence.open(id, 'write')
   const { events: existing } = await handle.read()
   const next = existing.length

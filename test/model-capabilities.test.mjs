@@ -9,7 +9,7 @@ import { CURATED_CAPABILITIES, diffModelCapabilities, endpointKey, generalCapabi
 import { GENERATED_CAPABILITIES } from '../lib/model-settings/capabilities-generated.js'
 import { MAKER_PLATFORMS, buildCapabilityData, curatedConflicts, diffCapabilities, endpointNarrowings, moduleText, modelsDevCapabilities, normalizeModel, normalizeOpenRouterModel, officialPrice, officialPrices, openRouterCapabilities, priceTuple } from '../scripts/model-capabilities.mjs'
 import { addPickedModels, adoptCandidate } from '../src/client/model-settings/models.js'
-import { officialLine } from '../lib/compaction-policy.js'
+import { officialSpace } from '../lib/compaction-policy.js'
 
 /** DSH pi-ai 的推理档位（dsh-llm-pi-ai catalog.ts 的 THINKING_LEVEL_GATE）。 */
 const DSH_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -147,7 +147,7 @@ test('能力表里任何一个模型预填后，官方自动压缩的线都不�
   for (const id of Object.keys(GENERATED_MODELS)) {
     const row = withKnownCapabilities({ id }, 'pi-ai', 'input')
     if (row.contextWindow === undefined) continue
-    const line = output => officialLine({ window: row.contextWindow, output, thresholdRatio: 0.8, headroomTokens: 65_536 })
+    const line = output => officialSpace({ window: row.contextWindow, output, policy: { thresholdRatio: 0.8, headroomTokens: 65_536 } }).line
     assert.equal(line(row.maxTokens ?? 0), line(0), `${id}：输出上限 ${row.maxTokens ?? 0} 把压缩线压到 ${line(row.maxTokens ?? 0)}`)
   }
 })

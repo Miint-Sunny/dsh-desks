@@ -18,7 +18,8 @@ import { moveBlockerText, moveKindText, moveResultNotice, moveSummaryLines } fro
 import { WORKSPACE_FOLDERS_ZH } from '../src/client/workspace-folders-copy.js'
 import { WORKSPACE_MOVE_EN, WORKSPACE_MOVE_ZH } from '../src/client/workspace-move-copy.js'
 import { NEEDS_APP, seedHome } from './helpers/dsh-app.mjs'
-import { crashMove, done, NOT_RUNNING, setup } from './helpers/workspace-move-fixture.mjs'
+import { listWorkspaces } from '../lib/workspace-registry.js'
+import { crashMove, done, NOT_RUNNING, registryService, setup } from './helpers/workspace-move-fixture.mjs'
 
 const CLIENT = new URL('../lib/client.js', import.meta.url)
 const ZH = { ...WORKSPACE_FOLDERS_ZH, ...WORKSPACE_MOVE_ZH }
@@ -66,6 +67,9 @@ test('迁移的内容和不迁移的内容：没有的项不写', () => {
   })
   const bare = moveSummaryLines(t, { ...PREVIEW, counts: { sessions: 2, forks: 0, subagents: 0, archived: 0 }, carries: [], untouched: [], warnings: [{ code: 'subfolder-sessions', count: 3 }, { code: 'memory-conflict' }] })
   assert.deepEqual(bare, { moves: ['2 个会话'], stays: ['3 个会话位于原文件夹的子文件夹中，不迁移'], tips: ['新位置已有项目记忆，原记忆不合并。'] })
+  const merged = moveSummaryLines(t, { ...PREVIEW, carries: [], untouched: [], warnings: [{ code: 'other-folder-sessions', count: 2 }, { code: 'ungrouped-sessions', count: 3 }, { code: 'schedules-affected', count: 1 }] })
+  assert.deepEqual(merged.stays, ['2 个会话使用其他文件夹，不迁移', '“未分组”中有 3 个会话使用原文件夹，不迁移'])
+  assert.deepEqual(merged.tips, [t('move.schedules', { count: 1, source: PREVIEW.source.title })])
 })
 
 test('预览在不迁移的内容中列出留在原目录的检查点数和使用条件', () => {
@@ -99,13 +103,13 @@ test('结果：迁移成功带撤销；校验失败、出错、中断带在文�
  * 网页端的 fetch 按路径分给两条路由。
  */
 function host(home) {
-  const registry = () => Object.entries(JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8')).tables.workspaces)
-    .map(([id, item]) => ({ id, path: item.path, title: item.title ?? item.path.split('/').at(-1) }))
+  const service = registryService(home)
+  const registry = () => listWorkspaces(service)
   const routes = new Map()
   const scope = {
     on: () => () => {},
     sandboxPolicy: { registerWritableRoot: () => () => {} },
-    workspaceRegistry: { list: registry },
+    workspaceRegistry: service,
     connection: { fetch: { register: (def) => { routes.set(def.path, def); return () => {} } } },
     agents: { list: () => [] },
     systemPrompt: { getContextOrder: () => 110, context: () => () => {} },
@@ -489,7 +493,7 @@ test('撤销或恢复完成但核对失败、迁移完成但重开失败：区�
   }
 })
 
-test('源数据无法确认时以两种界面语言说明原因和下一步', () => {
+test('源数据无法确认时以两种界面语言说明原因和下一步，其他已知的错误也显示自己的说明', () => {
   const ui = timedClient()
   try {
     for (const [copy, explanation] of [[WORKSPACE_MOVE_ZH, /检查.*数据/], [WORKSPACE_MOVE_EN, /check.*data/i]]) {
@@ -497,6 +501,10 @@ test('源数据无法确认时以两种界面语言说明原因和下一步', ()
       const message = textOf(ui.react.one(n => n.props.role === 'alert'))
       assert.match(message, explanation)
       assert.doesNotMatch(message, /data-format|move\.error/)
+      for (const key of Object.keys(copy).filter(key => key.startsWith('move.error.') && key !== 'move.error.failed')) {
+        ui.mount('MovePanel', { t: key => copy[key] ?? key, move: { error: key.slice('move.error.'.length) } })
+        assert.equal(textOf(ui.react.one(n => n.props.role === 'alert')), copy[key], '每种已知的错误都显示自己的说明')
+      }
     }
   } finally {
     ui.react.unmount()

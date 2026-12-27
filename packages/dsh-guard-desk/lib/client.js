@@ -3946,6 +3946,9 @@ window.__ModuleLoader__.load({
     'move.untouched.pages': '网页发布',
     'move.untouched.other': '其他插件数据',
     'move.subfolderSessions': '{count} 个会话位于原文件夹的子文件夹中，不迁移',
+    'move.otherFolderSessions': '{count} 个会话使用其他文件夹，不迁移',
+    'move.ungroupedSessions': '“未分组”中有 {count} 个会话使用原文件夹，不迁移',
+    'move.schedules': '{count} 个自动化任务在 {source} 中新建会话。{source} 移除后，这些任务需要重新选择工作区才能运行。',
     'move.checkpointsRetained': '{count} 个检查点不随工作区移动，只能在原文件夹中恢复和撤销。',
     'move.memoryConflict': '新位置已有项目记忆，原记忆不合并。',
     'move.memoryRetained': '共享或无法确认归属的项目记忆保留在原位置。',
@@ -3964,6 +3967,7 @@ window.__ModuleLoader__.load({
     'move.error.source-unknown': '此工作区已不存在。',
     'move.error.data-format': '无法确认 DSH 数据的格式或位置。请检查工作区数据后重试。',
     'move.error.stale-plan': '迁移内容已过期，请重新选择文件夹。',
+    'move.error.registry-unsupported': '插件不支持此 DSH 版本的工作区数据格式，未做任何更改。请更新插件后重试。',
     'move.error.blocked': '暂时无法迁移，请重新检查。',
     'move.error.busy': '另一项迁移正在进行。',
     'move.error.failed': '操作未完成：{reason}',
@@ -4017,6 +4021,7 @@ window.__ModuleLoader__.load({
     'move.conflict.memory-oversized': '撤销后项目记忆将超出大小限制，请先精简项目记忆。',
     'move.conflict.memory-changed': '项目记忆中的文件头与迁移记录不符。',
     'move.conflict.registry-changed': '工作区登记有冲突，请检查工作区路径和会话归属。',
+    'move.conflict.registry-upgraded': '合并工作区后升级过 DSH，工作区数据的格式已改变，无法撤销此次合并。会话和文件不受影响。',
     'move.undoRefused.gone': '此次迁移已无法撤销。',
     'move.recoverTitle': '上次迁移未完成',
     'move.recoverBody': '{source} 迁移到 {target} 时中断。部分会话可能已在新位置。恢复到迁移前的状态需要退出 DSH，完成后自动重新打开。恢复前请勿继续这些会话。',
@@ -4068,6 +4073,9 @@ window.__ModuleLoader__.load({
     'move.untouched.pages': 'published pages',
     'move.untouched.other': 'other plugin data',
     'move.subfolderSessions': 'Sessions in subfolders of the old folder stay where they are: {count}',
+    'move.otherFolderSessions': 'Sessions that use other folders stay where they are: {count}',
+    'move.ungroupedSessions': 'Sessions under Ungrouped that use the old folder stay where they are: {count}',
+    'move.schedules': 'Automation tasks that create sessions in {source}: {count}. After {source} is removed, choose another workspace for these tasks so that they can run.',
     'move.checkpointsRetained': 'Checkpoints stay with the original folder and can only be restored or undone there ({count}).',
     'move.memoryConflict': 'The new location already has project memory. The old project memory is not merged.',
     'move.memoryRetained': 'Shared memory and memory with unclear ownership stay at the old location.',
@@ -4086,6 +4094,7 @@ window.__ModuleLoader__.load({
     'move.error.source-unknown': 'This workspace no longer exists.',
     'move.error.data-format': 'DSH could not verify the format or location of the workspace data. Check the data and try again.',
     'move.error.stale-plan': 'The move details are out of date. Choose the folder again.',
+    'move.error.registry-unsupported': 'The plugin does not support the workspace data format of this DSH version. Nothing was changed. Update the plugin and try again.',
     'move.error.blocked': 'Cannot move yet. Check again.',
     'move.error.busy': 'Another move is in progress.',
     'move.error.failed': 'Could not finish: {reason}',
@@ -4139,6 +4148,7 @@ window.__ModuleLoader__.load({
     'move.conflict.memory-oversized': 'Undo would exceed the memory size limit. Shorten the project memory first.',
     'move.conflict.memory-changed': 'The project memory header no longer matches the move record.',
     'move.conflict.registry-changed': 'The workspace registrations conflict. Check the folder paths and session assignments.',
+    'move.conflict.registry-upgraded': 'DSH was upgraded after the workspaces were merged and the workspace data format changed, so this merge cannot be undone. Sessions and files are not affected.',
     'move.undoRefused.gone': 'This move can no longer be undone.',
     'move.recoverTitle': 'The last move did not finish',
     'move.recoverBody': 'Moving {source} to {target} was interrupted. Some sessions may already be at the new location. Restoring requires quitting DSH, and DSH reopens when it finishes. Do not continue these sessions before restoring.',
@@ -4372,13 +4382,19 @@ window.__ModuleLoader__.load({
       ...preview.carries.length > 0 ? [t('move.carries', { list: moveJoin(t, preview.carries.map(key => t(`move.carry.${key}`))) })] : [],
     ]
     const subfolder = preview.warnings.find(item => item.code === 'subfolder-sessions')
+    const elsewhere = preview.warnings.find(item => item.code === 'other-folder-sessions')
+    const ungrouped = preview.warnings.find(item => item.code === 'ungrouped-sessions')
+    const schedules = preview.warnings.find(item => item.code === 'schedules-affected')
     const retained = preview.warnings.find(item => item.code === 'checkpoints-retained')
     const stays = [
       ...retained ? [t('move.checkpointsRetained', { count: retained.count })] : [],
       ...preview.untouched.length > 0 ? [t('move.untouched', { list: moveJoin(t, preview.untouched.map(key => t(`move.untouched.${key}`))) })] : [],
       ...subfolder === undefined ? [] : [t('move.subfolderSessions', { count: subfolder.count })],
+      ...elsewhere === undefined ? [] : [t('move.otherFolderSessions', { count: elsewhere.count })],
+      ...ungrouped === undefined ? [] : [t('move.ungroupedSessions', { count: ungrouped.count })],
     ]
     const tips = [
+      ...schedules === undefined ? [] : [t('move.schedules', { count: schedules.count, source: preview.source.title })],
       ...preview.warnings.some(item => item.code === 'memory-conflict') ? [t('move.memoryConflict')] : [],
       ...preview.warnings.some(item => item.code === 'memory-retained') ? [t('move.memoryRetained')] : [],
       ...preview.warnings.some(item => item.code === 'memory-unreadable') ? [t('move.memoryUnreadable')] : [],
@@ -4546,7 +4562,7 @@ window.__ModuleLoader__.load({
           h(ui.Button, { variant: 'primary', size: 'sm', onClick: onClose }, t('move.close'))))
     }
     if (move.error !== undefined) {
-      const known = ['same-folder', 'target-missing', 'target-invalid', 'no-workspace', 'source-unknown', 'data-format', 'stale-plan', 'blocked', 'busy'].includes(move.error)
+      const known = move.error !== 'failed' && Object.hasOwn(WORKSPACE_MOVE_ZH, `move.error.${move.error}`)
       return h('div', { className: 'dwb-wf-panel' }, line,
         h('p', { ...focusTarget, className: 'dwb-wf-alert', role: 'alert' }, known ? t(`move.error.${move.error}`) : t('move.error.failed', { reason: move.error })),
         h('div', { className: 'dwb-wf-btns' }, h(ui.Button, { variant: 'primary', size: 'sm', disabled: busy, onClick: onRechoose }, t('folders.rechoose'))))
@@ -4908,14 +4924,18 @@ window.__ModuleLoader__.load({
     'folders.retry': '重试',
     'folders.main': '主文件夹',
     'folders.followsSession': '跟随会话权限',
+    'folders.official': '工作区的其他目录，在“编辑工作区”中添加或移除',
     'folders.subfolder': '子文件夹，单独的工作区。该工作区的会话里，主文件夹：',
     'folders.notFound': '未找到此文件夹',
     'folders.writeAccess': '“{name}”的会话能否写主文件夹',
     'folders.readOnly': '只读',
     'folders.writable': '可写',
     'folders.writableFrom': '主文件夹由上层授权可写（{paths}）',
+    'folders.writableOwn': '主文件夹可写：“{name}”的工作区包含 {paths}',
+    'folders.noteJoin': '；',
     'folders.grantHere': '是否单独允许“{name}”的会话写入主文件夹',
     'folders.inherit': '沿用上层',
+    'folders.noGrant': '不另外授权',
     'folders.grant': '单独授权',
     'folders.external': '外部文件夹，和主文件夹同一档',
     'folders.externalTag': '外部文件夹',
@@ -4958,14 +4978,18 @@ window.__ModuleLoader__.load({
     'folders.retry': 'Retry',
     'folders.main': 'Main folder',
     'folders.followsSession': 'Follows session permission',
+    'folders.official': 'Another directory of this workspace; add or remove it in Edit workspace',
     'folders.subfolder': 'Subfolder, a separate workspace. In sessions of that workspace, the main folder is:',
     'folders.notFound': 'Folder not found',
     'folders.writeAccess': 'Whether sessions of “{name}” can write the main folder',
     'folders.readOnly': 'Read-only',
     'folders.writable': 'Writable',
     'folders.writableFrom': 'The main folder is writable via {paths}',
+    'folders.writableOwn': 'The main folder is writable because the workspace “{name}” includes {paths}',
+    'folders.noteJoin': '; ',
     'folders.grantHere': 'Grant sessions in “{name}” separate write access to the main folder',
     'folders.inherit': 'Inherit',
+    'folders.noGrant': 'No extra grant',
     'folders.grant': 'Grant here',
     'folders.external': 'External folder, same access as the main folder',
     'folders.externalTag': 'External folder',
@@ -5001,6 +5025,7 @@ window.__ModuleLoader__.load({
    * - 子文件夹：主文件夹里面另登记的工作区。添加用官方 workspaces.create，移除用官方 workspaces.delete（先确认，说明照官方删除工作区），
    *   「只读 / 可写」存到宿主端。
    * - 外部文件夹：存到宿主端，由宿主端给这个工作区的会话登记可写目录。
+   * - DSH 0.4 的「编辑工作区」里主目录以外的目录：只列出，添加和移除仍在「编辑工作区」里进行。
    * 选文件夹：桌面端用它的选择文件夹窗口（preload 的 __DSH_DIRECTORY_PICKER__），浏览器里请宿主打开（官方 uiWorkspace.pickDirectory），
    * 和官方「添加工作区」的原生做法一样。选好以后由宿主端解析真实路径并分类（lib/workspace-folders.js）。
    */
@@ -5182,8 +5207,8 @@ window.__ModuleLoader__.load({
         cancelRename()
         return
       }
-      // 和官方重命名一样，先在本地查重名（按工作区 id 排除自己）。
-      if (ctx.workspaces.list.getSnapshot().items.some(item => item.workspaceId !== workspaceId && item.title === title)) {
+      // 0.3 的工作区不能重名，和官方重命名一样先在本地检查（按工作区 id 排除自己）；0.4 起可以重名。
+      if (ctx.workspaces.environments === undefined && ctx.workspaces.list.getSnapshot().items.some(item => item.workspaceId !== workspaceId && item.title === title)) {
         setRenameError(t('folders.renameConflict', { name: title }))
         return
       }
@@ -5365,17 +5390,28 @@ window.__ModuleLoader__.load({
           onResult: moveFinished, onClose: () => { returnToChange.current = true; setMove(null); void reloadMoves() },
         }))
       }
+      for (const row of data.official ?? []) {
+        rows.push(folderRow({
+          key: `official-${row.path}`, display: row.display, note: t(row.missing ? 'folders.notFound' : 'folders.official'), warn: row.missing,
+          side: tag(t('folders.followsSession')),
+        }))
+      }
       for (const row of data.subfolders) {
-        const inherited = row.writableFrom?.length > 0
-        const note = inherited ? t('folders.writableFrom', { paths: row.writableFrom.join(' · ') }) : t('folders.subfolder')
+        // 即使这里不授权，主文件夹仍可写：来源是上层工作区的授权，或者子工作区自己添加的文件夹，要到不同的地方撤销。
+        const granted = row.writableFrom ?? [], own = row.writableOwn ?? []
+        const covered = granted.length + own.length > 0
+        const note = covered ? [
+          ...granted.length > 0 ? [t('folders.writableFrom', { paths: granted.join(' · ') })] : [],
+          ...own.length > 0 ? [t('folders.writableOwn', { name: row.title, paths: own.join(' · ') })] : [],
+        ].join(t('folders.noteJoin')) : t('folders.subfolder')
         rows.push(folderRow({
           key: `sub-${row.id}`, child: true, display: row.display, note: row.missing ? t('folders.notFound') : note, warn: row.missing,
           side: h(ui.SegmentedControl, {
-            id: `dwb-wf-${row.id}`, className: 'dwb-wf-seg', label: t(inherited ? 'folders.grantHere' : 'folders.writeAccess', { name: row.title }), disabled: busy,
+            id: `dwb-wf-${row.id}`, className: 'dwb-wf-seg', label: t(covered ? 'folders.grantHere' : 'folders.writeAccess', { name: row.title }), disabled: busy,
             value: row.writable ? 'writable' : 'read-only',
             options: [
-              { value: 'read-only', label: t(inherited ? 'folders.inherit' : 'folders.readOnly') },
-              { value: 'writable', label: t(inherited ? 'folders.grant' : 'folders.writable') },
+              { value: 'read-only', label: t(granted.length > 0 ? 'folders.inherit' : covered ? 'folders.noGrant' : 'folders.readOnly') },
+              { value: 'writable', label: t(covered ? 'folders.grant' : 'folders.writable') },
             ],
             onChange: value => { void setWritable(row, value) },
           }),

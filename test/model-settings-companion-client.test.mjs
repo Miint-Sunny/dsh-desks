@@ -25,9 +25,9 @@ function goRow() {
 }
 
 /** 挂上 OpenCode Go 的详情页。protocols 是宿主端「目录协议」的回答；writeSettings 默认写成功。 */
-function open(t0, providers, { protocols = MIXED, live, row = goRow(), written = { kind: 'written', view: { revision: 4, user: { providers: {} } } } } = {}) {
+function open(t0, providers, { protocols = MIXED, live, row = goRow(), catalog = { groups: [] }, written = { kind: 'written', view: { revision: 4, user: { providers: {} } } } } = {}) {
   const snapshot = {
-    status: 'ready', writable: true, checks: new Map(), rows: [row], catalog: { groups: [] },
+    status: 'ready', writable: true, checks: new Map(), rows: [row], catalog,
     namespaces: new Map([['llm-pi-ai', { ns: 'llm-pi-ai', revision: 3, schema: {}, value: { providers }, user: { providers }, base: {} }]]),
   }
   const client = loadClient(CLIENT)
@@ -122,7 +122,7 @@ test('协议混合的提供商：这一家自己的目录里改出安装包目�
   await react.settle()
   react.one(node => node.props?.id === 'dms-model-0-id', '第一行的模型 ID').props.onChange({ target: { value: 'test-model-abc' } })
   await react.settle()
-  assert.match(pageText(react), /modelOutsideCatalog \{"ids":"test-model-abc","provider":"OpenCode Go"\}/)
+  assert.match(pageText(react), /modelOutsideCatalog \{"ids":"test-model-abc"\}/)
   assert.equal(button(react, 'save').props.disabled, true)
   // 绕过禁用直接调保存：保存里自己也先查这一条，不发写入。
   calls.length = 0
@@ -195,4 +195,99 @@ test('保存自定义线路时提示指定协议，不提示添加伴随条目',
   react.fire(button(react, 'save'), 'onClick')
   await react.settle()
   assert.match(pageText(react), /saveRouteNeedsApi \{"model":"test-model-abc","provider":"relay"\}/)
+})
+
+// ---- 已保存的配置有误（DSH 升级后目录去掉了型号等） ----
+
+/** DSH 每次只报第一个不在目录里的型号；0.3.0-rc.5 和 0.4.0-rc.1 的原文相同。 */
+const cannotServe = id => `llm-pi-ai: provider "opencode-go" cannot serve model "${id}"; the installed catalog does not list it, and this provider's models use more than one API protocol, so its protocol cannot be inferred; add the model through a custom model API instead`
+const brokenRow = (entry) => { const row = goRow(); return { ...row, entry: { ...row.entry, ...entry } } }
+const states = react => react.all(node => node.props?.className === 'dms-state').map(textOf)
+const times = (react, text) => pageText(react).split(text).length - 1
+const PINNED = [GO[0].id, 'gone-a', GO[1].id, 'gone-b']
+const pinned = { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: PINNED.map(id => ({ id })) } }
+
+test('固定的模型列表里有目录没有的型号：标题下只写短状态，原因写一次并列出全部型号，标出对应的行；全部删除后可以保存', async (t0) => {
+  const { react, calls } = open(t0, pinned, { row: brokenRow({ error: cannotServe('gone-a') }) })
+  await react.settle()
+  assert.deepEqual(states(react), ['statusCatalogError'])
+  assert.equal(times(react, 'cannot serve model'), 0)
+  assert.equal(times(react, 'modelOutsideCatalog {"ids":"gone-a、gone-b"}'), 1)
+  assert.equal(times(react, 'modelOutsideCatalogRemove'), 1)
+  assert.equal(times(react, 'modelOutsideCatalogReadd'), 1)
+  const marked = () => react.all(node => node.props?.className === 'dms-mrow' && textOf(node).includes('modelIdNotInCatalog')).map(node => PINNED.find(id => textOf(node).includes(id)))
+  assert.deepEqual(marked(), ['gone-a', 'gone-b'])
+
+  const remove = async id => {
+    react.fire(react.one(node => node.props?.['aria-label'] === `removeModel ${id}`, `删除 ${id}`), 'onClick')
+    await react.settle()
+  }
+  await remove('gone-a')
+  assert.deepEqual(marked(), ['gone-b'])
+  assert.equal(button(react, 'save').props.disabled, true)
+  assert.equal(times(react, 'modelOutsideCatalogLeft {"count":1}'), 1)
+  await remove('gone-b')
+  assert.equal(times(react, 'modelOutsideCatalog'), 0)
+  assert.equal(times(react, 'cannot serve model'), 0)
+  assert.equal(button(react, 'save').props.disabled, false)
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.deepEqual(writesOf(calls), [['set providers.opencode-go.models']])
+  assert.deepEqual(calls.find(([op]) => op === 'write')[1][0].value.map(model => model.id), [GO[0].id, GO[1].id])
+})
+
+test('模型列表里全是目录没有的型号时，写明先添加其他模型：最后一个模型不能删除', async (t0) => {
+  const { react } = open(t0, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [{ id: 'gone-a' }] } }, { row: brokenRow({ error: cannotServe('gone-a') }) })
+  await react.settle()
+  assert.equal(times(react, 'modelOutsideCatalogReplace'), 1)
+  assert.equal(times(react, 'modelOutsideCatalogRemove'), 0)
+})
+
+test('模型列表里全是目录没有的型号，又改了 API 地址时，写明先取消修改：保存和获取都要等对方先完成', async (t0) => {
+  const { react } = open(t0, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: [{ id: 'gone-a' }] } }, { row: brokenRow({ error: cannotServe('gone-a') }) })
+  await react.settle()
+  react.fire(react.one(node => node.props?.className === 'dms-disc'), 'onClick')
+  await react.settle()
+  react.fire(react.one(node => node.props?.id === 'dms-url-opencode-go'), 'onChange', { target: { value: 'https://test.invalid/v1' } })
+  await react.settle()
+  assert.equal(times(react, 'fetchNeedsCancel'), 1)
+  assert.equal(times(react, 'fetchNeedsSave'), 0)
+})
+
+test('展开目录没有的型号时，原因写在这一行，模型 ID 标为有误', async (t0) => {
+  const { react } = open(t0, pinned, { row: brokenRow({ error: cannotServe('gone-a') }) })
+  await react.settle()
+  react.fire(react.one(node => node.props?.className === 'dms-model' && textOf(node).startsWith('gone-a')), 'onClick')
+  await react.settle()
+  assert.equal(react.one(node => node.props?.id === 'dms-model-1-id').props['aria-invalid'], 'true')
+  assert.match(textOf(react.one(node => node.props?.className === 'dms-module')), /modelIdNotInCatalog/)
+})
+
+test('没有协议可以放目录外的模型时，不提示重新添加', async (t0) => {
+  const { react } = open(t0, pinned, { protocols: { ...MIXED, protocols: {} }, row: brokenRow({ error: cannotServe('gone-a') }) })
+  await react.settle()
+  assert.equal(times(react, 'modelOutsideCatalog {"ids":"gone-a、gone-b"}'), 1)
+  assert.equal(times(react, 'modelOutsideCatalogReadd'), 0)
+})
+
+test('读不到目录的协议时，按 DSH 报出的型号说明；读取期间不显示原文', async (t0) => {
+  const reading = open(t0, pinned, { protocols: new Promise(() => {}), row: brokenRow({ error: cannotServe('gone-a') }) })
+  await reading.react.settle()
+  assert.equal(times(reading.react, 'cannot serve model'), 0)
+  const failed = open(t0, pinned, { protocols: { ok: false }, row: brokenRow({ error: cannotServe('gone-a') }) })
+  await failed.react.settle()
+  assert.equal(times(failed.react, 'cannot serve model'), 0)
+  assert.equal(times(failed.react, 'modelOutsideCatalog {"ids":"gone-a"}'), 1)
+})
+
+const RAW = 'llm-pi-ai: provider "opencode-go" sets compat "supportsStore", but no model on the route speaks a protocol that takes it'
+for (const [name, options, state] of [
+  ['提供商正在运行', { row: brokenRow({ error: RAW }) }, 'statusCatalogError'],
+  ['提供商未运行', { row: brokenRow({ error: RAW, active: false }) }, 'statusNotRunning'],
+  ['读取模型目录失败', { catalog: { groups: [], failures: [{ id: 'opencode-go', message: RAW }] } }, 'statusCatalogError'],
+]) test(`认不出的配置错误保留原文，只写一次，标题下只写短状态：${name}`, async (t0) => {
+  const { react } = open(t0, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' } }, options)
+  await react.settle()
+  assert.deepEqual(states(react), [state])
+  assert.equal(times(react, RAW), 1)
 })

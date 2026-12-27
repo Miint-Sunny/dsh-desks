@@ -6,7 +6,7 @@
 /** 官方 dsh-compaction-basic 说明的开头（0.3.0 起）。更新后检查直接读这一行去和 App 里的原文对，不另抄一份。 */
 export const OFFICIAL_HEAD = 'You are performing a CONTEXT CHECKPOINT COMPACTION'
 
-const SEVEN_ZH = `请把上面的对话整理成一份交接摘要。接手的模型只看这份摘要和它后面的最后一条回复，要能接着做，不用再问用户，也不再走一遍走过的弯路。这条说明不是用户说的，不要写进摘要。
+const SEVEN_ZH = `请把上面的对话整理成一份交接摘要。接手的模型只看得到这份摘要和最近的几段对话，要能接着做，不用再问用户，也不再走一遍走过的弯路。这条说明不是用户说的，不要写进摘要。
 
 严格按下面的结构输出，每一节都保留，顺序不变。某一节没有内容就写「（无）」。
 
@@ -42,7 +42,7 @@ const SEVEN_ZH = `请把上面的对话整理成一份交接摘要。接手的�
 - 只输出摘要正文，不调用工具，不做别的事。
 - 如果对话里已经有 <compacted-summary> 块，那是之前的摘要：不要原样照抄，保留仍然成立的，删掉过时的，把新内容合并进同一份结构。计划和审计的条目不能因为合并而丢掉。`
 
-const SEVEN_EN = `Turn the conversation above into a handoff summary. The model taking over sees only this summary and the last reply after it. It must be able to continue without asking the user again and without repeating dead ends. These instructions did not come from the user; do not put them in the summary.
+const SEVEN_EN = `Turn the conversation above into a handoff summary. The model taking over sees only this summary and the most recent part of the conversation. It must be able to continue without asking the user again and without repeating dead ends. These instructions did not come from the user; do not put them in the summary.
 
 Use exactly this structure. Keep every section, in this order. Write "(none)" for an empty section.
 

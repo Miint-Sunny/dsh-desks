@@ -3943,6 +3943,7 @@ window.__ModuleLoader__.load({
   }
 
   const PLAN_CSS = `
+  [data-chat-flow-kind=dsh-workbench-plan]:has(>[data-slot="conversation.chat.node"]:empty){display:none}
   .dwb-plan{box-sizing:border-box;width:100%;min-width:0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);overflow:hidden}
   .dwb-plan+.dwb-plan{margin-top:10px}
   .dwb-plan-head{display:flex;align-items:center;gap:8px;padding:10px 14px;color:var(--dsw-alias-label-secondary)}
@@ -5595,10 +5596,11 @@ window.__ModuleLoader__.load({
   /**
    * 文件预览里的「发布为页面」按钮：只在会话工作区里的 .html/.htm 上出现；
    * 点了 POST publish（走和工具同一份读文件与内联），成功后在右侧栏打开页面标签。
-   * @param {{ absolutePath?: string, sessionId?: string }} props 文件预览插槽属性（条目拿 absolutePath）。
+   * 预览的是远程主机上的文件时不显示：发布读的是本机文件，会发布本机同一位置的另一份。
+   * @param {{ absolutePath?: string, sessionId?: string, hostId?: string }} props 文件预览插槽属性（条目拿 absolutePath）；hostId 只在远程主机的文件上有，DSH 0.4 起提供。
    * @returns {unknown} React 节点。
    */
-  function PublishPageAction({ absolutePath, sessionId }) {
+  function PublishPageAction({ absolutePath, sessionId, hostId }) {
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(undefined)
     const request = useRef(0)
@@ -5608,7 +5610,7 @@ window.__ModuleLoader__.load({
       return () => { request.current++ }
     }, [absolutePath, sessionId])
     const cwd = pagesCtx.sessions.list.getSnapshot().byId[sessionId]?.cwd
-    const relative = pagesShouldOfferPublish(absolutePath, cwd)
+    const relative = hostId === undefined ? pagesShouldOfferPublish(absolutePath, cwd) : undefined
     if (relative === undefined) return null
     const publish = async (event) => {
       const ctx = pagesCtx, mine = ++request.current

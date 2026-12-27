@@ -37,7 +37,7 @@ In **Settings → Approval rules**, newly saved permanent rules show the name us
 
 ## DSH data and workspace protection
 
-Asks for approval when an agent may change `$DSH_HOME/sessions` or `$DSH_HOME/storages` (`~/.dsh` when unset), or move, rename or delete a registered workspace root; approval rules never answer for you. It also asks when a command names a protected folder but its effect cannot be determined. Under Full access and in subagents the action is blocked.
+Asks for approval when an agent may change `$DSH_HOME/sessions` or `$DSH_HOME/storages` (`~/.dsh` when unset), or move, rename or delete a registered workspace root; approval rules never answer for you. In DSH 0.4 and later, a workspace can have several directories, and each one is protected as a root. It also asks when a command names a protected folder but its effect cannot be determined. Under Full access and in subagents the action is blocked.
 
 Protection checks and approval cards use the same list of patch files and move destinations. Relative paths in a persistent terminal follow its starting directory and subsequent confirmed directory changes. The plugin checks each known output path in a loop. Deleting matched files with `find … -type f … -exec` or restoring specific files with `git restore --staged` or `git checkout --` does not trigger a warning just because another workspace is nested elsewhere in the project.
 
@@ -49,7 +49,9 @@ This guards against mistakes; **it cannot stop a deliberate bypass**. Abbreviate
 
 **Workspace settings…** in the sidebar workspace menu renames a workspace and adds subfolders and external folders. A subfolder becomes its own workspace. By default, its sessions can’t write to the main folder. Under Workspace Write, external folders are writable like the main folder. The filesystem root, your home directory and its parents, and the DSH data directory cannot be added.
 
-Suppose `/A`, `/A/B` and `/A/B/C` are workspaces. If A lets sessions in C write to A, they can also write to B. In B’s settings, the row for C shows that the main folder is writable via `/A/`. **Grant here** gives C separate access to B. Switching back to **Inherit** revokes only B’s grant. To revoke A’s grant, change it in A’s settings.
+In DSH 0.4 and later, DSH’s own **Edit workspace…** can add more directories to a workspace. **Workspace settings…** lists them, but you add, remove and reorder them in **Edit workspace…**.
+
+Suppose `/A`, `/A/B` and `/A/B/C` are workspaces. If A lets sessions in C write to A, they can also write to B. In B’s settings, the row for C shows that the main folder is writable via `/A/`. **Grant here** gives C separate access to B. Switching back to **Inherit** revokes only B’s grant. To revoke A’s grant, change it in A’s settings. If C’s own workspace includes B or a folder above it, the row says so, and you remove that folder in C’s settings.
 
 Removing a subfolder’s workspace immediately revokes the extra write permissions the plugin granted to its sessions. Reading is unrestricted. Background jobs started before a folder was made read-only or removed can still write to it until they exit. A shell command can modify a file in the main folder through an existing hard link in the subfolder. Settings are in `$DSH_HOME/dsh-workbench/workspace-folders.json`. Programs that can run commands on this computer can call DSH’s local API directly. The plugin’s token does not prevent those calls.
 
@@ -57,15 +59,17 @@ Removing a subfolder’s workspace immediately revokes the extra write permissio
 
 **Scope.** The workspace is pointed at the new folder, or merged into a workspace already there. Sessions, forks, subagent sessions, project memory, workspace trust and folder settings move with it, which rewrites DSH’s session records and workspace registry. No file in either folder is moved or copied, untracked files included.
 
-**Not moved.** Checkpoints and undo records stay with the original folder. The preview shows how many checkpoints will stay there. MCP project rules, approval rules, published pages, other plugins’ data and sessions in subfolders also stay in place. If the new folder already has project memory, the old project memory stays where it is. Old paths in conversation text are not updated.
+In DSH 0.4 and later, the workspace registry decides which workspace a session belongs to. Sessions that belong to another workspace, sessions under **Ungrouped**, and sessions of this workspace that use another folder stay where they are, and the preview says how many there are of the last two. The workspace keeps its other directories. When it is merged into another workspace, those directories are added to that workspace. Its sessions that use another folder then belong to that workspace and keep their folder.
 
-**Preview.** The plugin refreshes the preview if you rename the workspace, remove a subfolder’s workspace or change folder settings that will be merged. A move is blocked if any session being moved has a turn or background job in progress, or if DSH uses SQLite session storage.
+**Not moved.** Checkpoints and undo records stay with the original folder. The preview shows how many checkpoints will stay there. MCP project rules, approval rules, published pages, other plugins’ data and sessions in subfolders also stay in place. If the new folder already has project memory, the old project memory stays where it is. If another workspace also uses the old folder, project memory and workspace trust stay there, and you need to trust the new folder again. Old paths in conversation text are not updated.
+
+**Preview.** The plugin refreshes the preview if you rename the workspace, remove a subfolder’s workspace or change folder settings that will be merged. When you merge workspaces, the preview shows how many automation tasks create sessions in the old workspace. Choose another workspace for those tasks after the merge. A move is blocked if any session being moved has a turn or background job in progress, or if DSH uses SQLite session storage. It is also blocked, with no data changed, if the plugin doesn’t support the format of the workspace registry.
 
 **Quitting and reopening.** DSH must quit before a move, undo or recovery. On macOS, when the plugin recognizes the app bundle, it reopens DSH with the same data directory. macOS may ask for Automation permission when the plugin requests that DSH quit. If you decline, press Cmd+Q to quit. On other desktops, follow the prompts to quit and restart DSH manually. Interactive terminals also require a manual restart. If DSH runs as a background command, the plugin runs the original command again.
 
 When the plugin uses the desktop app’s modules to verify sessions, it reads their contents and checks write locks. Verification leaves older logs in their original format. If a move is interrupted, follow the recovery prompt after reopening DSH before continuing those sessions.
 
-**Undo.** The plugin makes a backup first. Use the prompt after restart or workspace settings to undo the move within 30 days by default (`moveUndoDays`). Records are in `$DSH_HOME/dsh-workbench/workspace-moves/`. If you keep chatting, undo preserves complete entries appended to the log. Rewriting the original log, adding other files to the session folder or creating a conflict in the workspace registry can block undo.
+**Undo.** The plugin makes a backup first. Use the prompt after restart or workspace settings to undo the move within 30 days by default (`moveUndoDays`). Records are in `$DSH_HOME/dsh-workbench/workspace-moves/`. If you keep chatting, undo preserves complete entries appended to the log. Rewriting the original log, adding other files to the session folder or creating a conflict in the workspace registry can block undo. A folder change made in DSH 0.3 can still be undone after you upgrade to 0.4, but a workspace merge can’t.
 
 ## Workspace trust
 
@@ -162,6 +166,7 @@ In Code mode and Full mode, the preset viewer and copied YAML show each shared M
 
 - The plugin skips the whole file if the path is relative, the file is unreadable, the JSON is invalid, or the version, target, server list, names, transports or disabled flags fail the checks above.
 - The same message appears if just one server lacks a startup command or cannot connect. Other servers can still go online and provide tools. Code mode and Full mode remain available.
+- Servers connect in the background after DSH starts, and no status is shown while they connect. Messages sent during this time wait up to 15 seconds. To change the limit, see `mcpWaitMs` in [Configuration](configuration.en.md#mcp).
 
 To stop every server in this file, set `disabled` to `true` for each one, save the file and restart DSH.
 

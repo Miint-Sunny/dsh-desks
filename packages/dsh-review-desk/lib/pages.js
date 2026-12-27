@@ -48,7 +48,9 @@ export function applyPages(ctx, config = {}) {
   const store = createPagesStore(pagesDataDir(config))
   ctx.provide('workbenchPages', { readVersion: store.readVersion, listPages: store.listPages })
   // 行启动时清一次回收目录；之后每次删除时 store 自己清。
-  store.purgeTrash()
+  store.purgeTrash().catch(error => ctx.logger?.warn?.(`dsh-workbench/pages: 清理回收目录失败：${String(error?.message ?? error)}`))
+  // 停用这一行或退出 DSH 时，等正在写入的页面写完。
+  ctx.effect(() => store.settled, '@miint-sunny/dsh-workbench/pages: pending writes')
   ctx.inject(['tools'], (scope) => {
     scope.effect(() => registerPublishPageTool(scope, {
       store,

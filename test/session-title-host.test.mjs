@@ -3,7 +3,7 @@
  * 替身照 DSH 0.2.2-rc.5 的几处行为写：标题服务同时只有一个提供方，register 返回撤销函数、登记在调用方的 ctx 上；
  * 轮末是 session/event 的 turn/end；/retitle 经 commands 注册，返回撤销函数。effect 照 cordis：async generator 的
  * effect 在后台跑，yield 出来的撤销函数归这个 effect，撤下时倒序、一个接一个跑。
- * lib/session-title.js 依赖的四个 DSH 包用 module.registerHooks 换成替身：schemastery 记下每个字段的默认值，
+ * lib/session-title.js 依赖的五个 DSH 包用 module.registerHooks 换成替身：schemastery 记下每个字段的默认值，
  * BlockAssembler 把流里的文字收成一块，deadline 交回调用方的 signal。
  */
 import { test } from 'node:test'
@@ -30,6 +30,8 @@ const STUBS = {
     }`,
   '@deepseek-ai/dsh-timeout': 'export const deadline = signal => ({ signal, [Symbol.dispose]() {} })',
   '@deepseek-ai/dsh-session-title': 'export const SessionTitleProviderId = id => id; export const normalizeSessionTitle = text => text.trim()',
+  // 0.3 没有 bindSessionTitleModel；测 0.4 时用 use 换上。
+  '@deepseek-ai/dsh-session-title-llm': 'export let bindSessionTitleModel; export const use = bind => { bindSessionTitleModel = bind }',
 }
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -215,6 +217,41 @@ test('/retitle：注册成命令；带参数时报用法；成功写出新标题
   assert.deepEqual(await empty.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session: emptySession } }), { kind: 'error', text: '这个会话还没有可用来起标题的消息。' })
   await empty.ctx.disposeAll()
   await host.ctx.disposeAll()
+})
+
+test('DSH 0.4：重新生成标题用辅助模型的设置，用户指定的推理等级优先；配置里固定了模型时不用', async t => {
+  const titleLlm = await import('@deepseek-ai/dsh-session-title-llm')
+  t.after(() => titleLlm.use(undefined))
+  const seen = []
+  let selection
+  titleLlm.use(ctx => ({ resolve: async (route, signal) => { seen.push({ ctx, route, aborted: signal.aborted }); return selection } }))
+  const run = async (options) => {
+    const host = createHost()
+    row.apply(host.ctx, config(options))
+    await host.ready()
+    const session = sessionOf(`aux-${seen.length}`, [human(1, '写一个解析器')])
+    const answer = await host.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session } })
+    await host.ctx.disposeAll()
+    return { answer, host, session, request: host.requests.at(-1) }
+  }
+  // 没有单独指定等级：仍按这一行的偏好取最安静的一档（替身模型声明 low、high）。
+  selection = { route: { provider: 'aux', model: 'small' }, configure: () => { throw new Error('不应调用') } }
+  const plain = await run()
+  assert.equal(plain.answer.kind, 'success')
+  assert.deepEqual([plain.request.provider, plain.request.model, plain.request.reasoningEffort], ['aux', 'small', 'low'])
+  assert.deepEqual(seen.map(({ ctx, route, aborted }) => [ctx === plain.host.ctx, route, aborted]), [[true, { provider: 'p', model: 'm' }, false]])
+  assert.deepEqual(plain.session.title.source.model, { provider: 'aux', model: 'small' })
+
+  selection = { route: { provider: 'aux', model: 'small' }, requestedEffort: 'high', configure: (controls, info) => ({ ...controls, reasoningEffort: info.reasoning.efforts.find(item => item.id === 'high').id }) }
+  const chosen = await run()
+  const logged = ({ session }) => session.appended.find(event => event.type === 'session/title-llm-request').data
+  assert.deepEqual([chosen.request.reasoningEffort, logged(chosen).reasoningEffort, logged(plain).reasoningEffort], ['high', 'high', 'low'], '请求用的等级同时记进会话日志')
+  selection = { route: { provider: 'aux', model: 'small' }, requestedEffort: 'max', configure: () => { throw new Error('does not support reasoning effort "max"') } }
+  assert.deepEqual((await run()).answer, { kind: 'error', text: '重新生成标题失败：does not support reasoning effort "max"' })
+
+  const before = seen.length
+  const pinned = await run({ provider: 'fixed', model: 'title' })
+  assert.deepEqual([pinned.request.provider, pinned.request.model, seen.length], ['fixed', 'title', before])
 })
 
 test('英文界面：/retitle 的说明和每一种执行结果都不含汉字；改界面语言后命令说明跟着换', async () => {

@@ -36,7 +36,7 @@ Each feature has its own row on the Plugins page and can be turned on or off sep
 
 ## Requirements and limitations
 
-- DSH desktop app `>=0.3.0-rc.1 <0.4.0-0`; verified in isolated test setups on 0.3.0-rc.4 and 0.3.0-rc.5.
+- DSH desktop app `>=0.3.0-rc.1 <0.5.0-0`; verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1.
 - The current version has not been verified on Windows.
 - Review needs git; `/pr` and `/fix-ci` usually need gh.
 - Rollback needs an idle session. A rollback of Git changes can only be undone in the same window, not after a page reload; undo a per-turn rollback before you restart DSH.

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import {
   armDecision,
   classifyFailure,
+  defaultPolicy,
   fireDecision,
-  officialLine,
+  officialQuote,
+  officialSpace,
   resumeDecision,
 } from '../lib/compaction-policy.js'
 
@@ -96,11 +98,43 @@ test('App 重启后：没到点的接着等，超过的不压', () => {
   assert.deepEqual(resumeDecision({ endedAt: NOW - 36 * minute, now: NOW, idleMinutes: 30, lateMs: 5 * minute }), { action: 'stale' })
 })
 
-test('官方线按官方公式算', () => {
-  assert.equal(officialLine({ window: 1_000_000, output: 384_000, thresholdRatio: 0.8, headroomTokens: 65_536 }), 550_464)
-  assert.equal(officialLine({ window: 1_000_000, output: 256_000, thresholdRatio: 0.8, headroomTokens: 65_536 }), 678_464)
-  assert.equal(officialLine({ window: 1_000_000, output: null, thresholdRatio: 0.8, headroomTokens: 65_536 }), null)
-  assert.equal(officialLine({ window: null, output: 256_000, thresholdRatio: 0.8, headroomTokens: 65_536 }), null)
+test('DSH 0.3 的官方线：先扣输出上限，再扣余量', () => {
+  const space = (window, output, options) => officialSpace({ window, output, policy: { thresholdRatio: 0.8, headroomTokens: 65_536 }, ...options })
+  assert.deepEqual(space(1_000_000, 384_000), { line: 550_464, reserve: 384_000, headroom: 65_536 })
+  assert.equal(space(1_000_000, 256_000).line, 678_464)
+  assert.equal(space(1_000_000, null).line, null)
+  assert.deepEqual(space(null, 256_000), { line: null, reserve: 256_000, headroom: 65_536 })
+  assert.deepEqual(space(1_000_000, 256_000, { applies: false }), { line: null, reserve: 256_000, headroom: 65_536 })
+})
+
+test('DSH 0.4 的官方线：不扣输出上限，线上方都是余量；摘要的输出空间不够时官方不自动压缩', () => {
+  const policy = { thresholdRatio: 0.9, headroomTokens: 32_768, maxTokens: 65_536, minSummaryTokens: 16_384, summarizationProvider: '' }
+  const space = (window, options) => officialSpace({ window, output: 256_000, policy, ...options })
+  const none = { line: null, reserve: 0, headroom: null }
+  // 官方升级指南里 DeepSeek 默认路由的数：窗口 1,048,576，在 943,718 处压缩。
+  assert.deepEqual(space(1_048_576), { line: 943_718, reserve: 0, headroom: 104_858 })
+  assert.deepEqual(space(1_048_576, { output: null }), { line: 943_718, reserve: 0, headroom: 104_858 }, '输出上限未知也算得出')
+  assert.equal(space(200_000).line, 167_232, '窗口较小时由余量决定')
+  assert.deepEqual([null, 32_768].map(window => space(window)), [none, none])
+  assert.deepEqual(space(1_048_576, { applies: false }), none)
+  // 指南第 2 条：余量低于 21846 时留给摘要的输出不够；另指定摘要模型时官方不检查。
+  assert.deepEqual(space(200_000, { policy: { ...policy, headroomTokens: 21_844 } }), none)
+  assert.equal(space(200_000, { policy: { ...policy, headroomTokens: 21_846 } }).line, 178_154)
+  assert.equal(space(200_000, { policy: { ...policy, headroomTokens: 4096, summarizationProvider: 'p' } }).line, 180_000)
+})
+
+test('默认策略按 DSH 版本取', () => {
+  for (const version of ['0.3.0-rc.1', '0.3.0-rc.5', '0.3.2']) assert.equal(defaultPolicy(version).thresholdRatio, 0.8, version)
+  for (const version of ['0.4.0-alpha.1', '0.4.0-rc.1', '0.5.0', '1.3.0']) assert.equal(defaultPolicy(version).thresholdRatio, 0.9, version)
+  assert.equal(officialSpace({ window: 1_048_576, output: 256_000, policy: defaultPolicy('0.4.0-rc.1') }).line, 943_718)
+  assert.equal(officialSpace({ window: 1_048_576, output: 256_000, policy: defaultPolicy('0.3.0-rc.5') }).line, 727_040)
+})
+
+test('压缩后留下的对话原文：0.4 取窗口的 16% 和 32,768 中较小的；0.3、另存末尾消息和窗口未知时没有', () => {
+  const policy = defaultPolicy('0.4.0-rc.1')
+  assert.deepEqual([1_048_576, 128_000, null].map(window => officialQuote({ window, policy })), [32_768, 20_480, 0])
+  assert.equal(officialQuote({ window: 1_048_576, policy: { ...policy, retainTail: true } }), 0)
+  assert.equal(officialQuote({ window: 1_048_576, policy: defaultPolicy('0.3.0-rc.5') }), 0)
 })
 
 test('429 和过载算限流，要冷却；其它失败不算', () => {

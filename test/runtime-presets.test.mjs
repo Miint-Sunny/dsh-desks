@@ -87,7 +87,7 @@ test('malformed optional MCP fields leave both base presets healthy',
       { serverName: 'fixture', transport: 'stdio', command: process.execPath, args: 123, env: { BAD: false }, startupTimeoutMs: -1 }]) {
       const file = join(dir, 'export.json')
       writeFileSync(file, JSON.stringify({ version: 1, target: 'dsh-desktop', servers: [{ name: '@deepseek-ai/dsh-mcp-client', config }] }))
-      const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } }] })
+      const result = await presetHost({ waitForMcp: true, rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } }] })
       for (const id of modeIds) {
         const preset = result.roster.find(row => row.id === id)
         assert(preset)
@@ -204,7 +204,7 @@ test('optional exported MCP registers all four servers in both modes and none in
       headers: { Example: 'fixture-private-header' },
     } })
     writeFileSync(mcpConfigFile, JSON.stringify({ version: 1, target: 'dsh-desktop', servers }))
-    const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile } }],
+    const result = await presetHost({ waitForMcp: true, rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile } }],
       inspect: `return Object.fromEntries(await Promise.all(${JSON.stringify(modeIds)}.map(async id =>
         [id, (await registry.readDocument(id)).content])))` })
     for (const id of modeIds) {

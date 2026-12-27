@@ -541,3 +541,14 @@ for (const [field, key, label, replacement] of [
   assert.equal(card.sent[0].options[key], replacement)
   assert.deepEqual(card.alerts(), [])
 })
+
+test('同名工作区附上能区分开的最短路径，名称不重复的不附', () => {
+  const suffixes = loadClient(new URL('../lib/client.js', import.meta.url)).get('workspacePathSuffixes')
+  const titleOf = item => item.title
+  const of = rows => Object.fromEntries(suffixes(rows, titleOf))
+  assert.deepEqual(of([{ id: 'a', title: 'app', path: '/w/one/app' }, { id: 'b', title: 'app', path: '/w/two/app' }, { id: 'c', title: 'docs', path: '/w/docs' }]),
+    { a: 'one/app', b: 'two/app' })
+  assert.deepEqual(of([{ id: 'a', title: '接口', path: 'C:\\w\\api' }, { id: 'b', title: '接口', path: 'C:\\w\\server' }]), { a: 'api', b: 'server' })
+  // 主文件夹相同的两个工作区没有能区分的一段，写全路径；没有路径的不附。
+  assert.deepEqual(of([{ id: 'a', title: 'x', path: '/w/x' }, { id: 'b', title: 'x', path: '/w/x' }, { id: 'c', title: 'x' }]), { a: 'w/x', b: 'w/x' })
+})

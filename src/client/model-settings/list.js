@@ -127,7 +127,7 @@ function addedMetaLine(app, snapshot, row) {
 /** 「已添加」一行的数据与读屏标签。 */
 function addedRowData(app, snapshot, row) {
   const meta = metaOf(app, row)
-  const status = rowStatusOf(app, snapshot, row)
+  const status = statusOf(app, snapshot, row)
   const tags = [meta.tag, row.entry.declared === true ? app.t('customTag') : undefined].filter(Boolean)
   const line = addedMetaLine(app, snapshot, row)
   return { meta, status, tags, line, label: [meta.name, ...tags, line, status.text].filter(Boolean).join(' ') }
@@ -148,7 +148,7 @@ function AddedRow({ app, snapshot, row, go, index, active }) {
 /** 单线路条目在分类里的数据与读屏标签。 */
 function singleEntryData(app, snapshot, entry, single) {
   const row = single.added ? snapshot.rows.find(candidate => candidate.entry.provider === single.provider) : undefined
-  const status = row === undefined ? undefined : rowStatusOf(app, snapshot, row)
+  const status = row === undefined ? undefined : statusOf(app, snapshot, row)
   const tags = [single.tag, entry.kind === 'custom' ? app.t('customTag') : undefined].filter(Boolean)
   const line = row === undefined ? single.domain ?? '' : addedMetaLine(app, snapshot, row)
   return { status, tags, line, label: [entry.name, ...tags, line, status?.text].filter(Boolean).join(' ') }
@@ -158,7 +158,7 @@ function singleEntryData(app, snapshot, entry, single) {
 function multiEntryData(app, snapshot, entry) {
   const variants = entry.variants.map((variant) => {
     const row = variant.added ? snapshot.rows.find(candidate => candidate.entry.provider === variant.provider) : undefined
-    const status = row === undefined ? undefined : rowStatusOf(app, snapshot, row)
+    const status = row === undefined ? undefined : statusOf(app, snapshot, row)
     const rawLabel = variant.label ?? variant.route
     const chipText = variant.added ? app.t(row?.disabled ? 'variantDisabled' : 'variantAdded', { label: rawLabel }) : rawLabel
     const chipLabel = [entry.name, chipText, row?.disabled ? undefined : status?.text].filter(Boolean).join(' ')
@@ -417,5 +417,6 @@ function ListPage({ app, snapshot, go, saved, notice }) {
           ? h('div', { className: 'dms-empty' },
             h('p', { className: 'dms-intro' }, app.t('noMatch', { query: query.trim() })),
             h(ui.Button, { variant: 'outline', size: 'sm', disabled: !canAdd, onClick: () => go({ page: 'custom', name: query.trim() }) }, app.t('addWithCustom')))
-          : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))))
+          : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))),
+    h(AuxiliaryModel, { app, snapshot }))
 }

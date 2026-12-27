@@ -4,8 +4,9 @@
  */
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, matchesGlob, resolve, sep } from 'node:path'
 import { dshHomeDir } from './data-dir.js'
+import { storedFolders, workspaceFolders } from './workspace-registry.js'
 
 const MAX_SYMLINK_DEPTH = 16
 function firstGlobIndex(path) {
@@ -46,7 +47,27 @@ function realOrSelf(target) {
   }
 }
 
-function resolvePhysical(absPath, depth = 0, cache) {
+/**
+ * 不是链接的文件夹，真实路径就是上级目录的真实路径加上自己的名字。realpath 每次要几十微秒，登记的工作区多时逐个解析
+ * 会明显变慢；它们大多在几个共同的上级目录里，因此一次检查内每个上级目录只解析一次。
+ * 非 ASCII 的名字（磁盘上可能用另一种编码形式保存）和带 ~ 的名字（可能是 Windows 的短文件名）仍解析整条路径。
+ * 结果保留传入的大小写，只用于比较。
+ * @param {string} path 已存在、自己不是链接的绝对路径。
+ * @param {Map<string, string>} parents 上级目录 → 真实路径。只在一次检查内使用，不能留到下一次。
+ * @returns {string} 真实路径。
+ */
+function realChild(path, parents) {
+  const name = basename(path), parent = dirname(path)
+  if (parent === path || !/^[\x20-\x7d]+$/.test(name)) return realOrSelf(path)
+  try {
+    if (!parents.has(parent)) parents.set(parent, realpathSync.native(parent))
+  } catch { // 上级目录无权访问。
+    return realOrSelf(path)
+  }
+  return join(parents.get(parent), name)
+}
+
+function resolvePhysical(absPath, depth = 0, cache, parents) {
   if (!absPath || absPath.includes('\0')) return absPath
   let cur = absPath
   const tail = []
@@ -60,7 +81,7 @@ function resolvePhysical(absPath, depth = 0, cache) {
         if (error.code !== 'ENOTDIR' && error.code !== 'ENOENT') base = cur
       }
       if (entry) {
-        base = realOrSelf(cur)
+        base = parents && !entry.isSymbolicLink() ? realChild(cur, parents) : realOrSelf(cur)
         if (entry.isSymbolicLink() && base === cur && depth < MAX_SYMLINK_DEPTH) {
           const link = readlinkSync(cur)
           const target = isAbsolute(link) ? link : dirname(cur) + sep + link
@@ -89,28 +110,32 @@ export function canonicalizePath(rawPath, { cwd = process.cwd(), home, dshHome, 
   return resolvePhysical(abs, 0, physicalPaths)
 }
 
+// 只换算字符串，与磁盘状态无关，结果可以保留到后面的检查。超过 1024 个字符的参数不保留。
+const normalized = new Map()
 function normalizeForCompare(target) {
-  const cleaned = resolve(target)
-  return CASE_INSENSITIVE_FS ? cleaned.toLowerCase() : cleaned
+  let result = normalized.get(target)
+  if (result === undefined) {
+    const cleaned = resolve(target)
+    result = CASE_INSENSITIVE_FS ? cleaned.toLowerCase() : cleaned
+    if (target.length <= 1024) {
+      if (normalized.size >= 4096) normalized.clear()
+      normalized.set(target, result)
+    }
+  }
+  return result
 }
 
 function isSamePath(left, right) {
   return normalizeForCompare(left) === normalizeForCompare(right)
 }
 
-function isSameOrInside(root, target) {
-  const r = normalizeForCompare(root)
-  const t = normalizeForCompare(target)
-  const rel = relative(r, t)
-  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel))
-}
-
 function isStrictAncestor(ancestor, descendant) {
   const a = normalizeForCompare(ancestor)
-  const d = normalizeForCompare(descendant)
-  if (a === d) return false
-  const rel = relative(a, d)
-  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
+  return normalizeForCompare(descendant).startsWith(a.endsWith(sep) ? a : a + sep) && !isSamePath(ancestor, descendant)
+}
+
+function isSameOrInside(root, target) {
+  return isSamePath(root, target) || isStrictAncestor(root, target)
 }
 
 function ancestorsOf(target) {
@@ -138,11 +163,16 @@ function globMatches(candidate, pattern) {
   return matchesGlob(normalizeForCompare(candidate), normalizeForCompare(pattern))
 }
 
-function globCouldTouch(patternAbs, protectedPath, includeDescendants) {
-  if (firstGlobIndex(patternAbs) < 0) return false
+/** 带通配符的目标：固定前缀解析为真实路径后的模式和前缀目录；没有通配符时 null。每个目标只解析一次。 */
+function globTarget(patternAbs) {
+  if (firstGlobIndex(patternAbs) < 0) return null
   const resolvedPattern = globPrefixCanonical(patternAbs)
-  const wildcardAt = firstGlobIndex(resolvedPattern)
-  const prefix = dirname(resolvedPattern.slice(0, wildcardAt) + '_')
+  return { resolvedPattern, prefix: dirname(resolvedPattern.slice(0, firstGlobIndex(resolvedPattern)) + '_') }
+}
+
+function globCouldTouch(glob, protectedPath, includeDescendants) {
+  if (glob === null) return false
+  const { resolvedPattern, prefix } = glob
   if (!includeDescendants && isSamePath(prefix, protectedPath)) return false
   if (!isSameOrInside(prefix, protectedPath) && !(includeDescendants && isSameOrInside(protectedPath, prefix))) return false
   // 无法安全展开的模式只按明确写出的目录名判断，不能仅凭共同父目录拦截。
@@ -173,10 +203,10 @@ function matchesProtectedGlob(resolvedPattern, protectedPath, includeDescendants
 }
 
 /**
- * 从 $DSH_HOME/storages/workspace.json 读取已登记工作区的根路径。
+ * 从 $DSH_HOME/storages/workspace.json 读取已登记工作区的全部文件夹。
  * @param {string} dshHome DSH 数据目录。
  * @param {{ missingIsEmpty?: boolean }} [options] 登记服务故障时必须有可读的回退文件。
- * @returns {string[]} 登记表里的工作区路径列表；首次启动、文件尚不存在时返回空数组。
+ * @returns {string[]} 登记表里的文件夹；首次启动、文件尚不存在时返回空数组。
  */
 export function readWorkspaceRootsFromFile(dshHome, { missingIsEmpty = true } = {}) {
   if (!dshHome) return []
@@ -189,33 +219,23 @@ export function readWorkspaceRootsFromFile(dshHome, { missingIsEmpty = true } = 
   }
   const workspaces = parsed?.tables?.workspaces
   if (!workspaces || typeof workspaces !== 'object' || Array.isArray(workspaces)) throw new Error('Invalid workspace registry')
-  const paths = []
-  for (const record of Object.values(workspaces)) {
-    if (typeof record?.path !== 'string' || !record.path.trim()) throw new Error('Missing workspace path')
-    paths.push(record.path)
-  }
-  return paths
+  return Object.keys(workspaces).flatMap(id => storedFolders(parsed, id))
 }
 
 /**
- * 读取当前全部已登记工作区路径：优先读宿主 workspaceRegistry，拿不到时回退到 workspace.json。
- * @param {{ workspaceRegistry?: { list?: () => Array<{ path?: string }> }, dshHome: string }} options 来源选项。
- * @returns {string[]} 去重后的工作区路径。
+ * 读取当前全部已登记工作区的文件夹：优先读宿主 workspaceRegistry，拿不到时回退到 workspace.json。
+ * DSH 0.4 的工作区可以有几个文件夹，每个都要保护。
+ * @param {{ workspaceRegistry?: { list?: () => object[], environments?: object }, dshHome: string }} options 来源选项。
+ * @returns {string[]} 去重后的文件夹。
+ * @throws {Error} 登记服务和文件都读不出时，由调用处按查不清处理。
  */
 export function resolveWorkspaceRoots({ workspaceRegistry, dshHome }) {
-  const rawPaths = []
-  if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
-    try {
-      for (const item of workspaceRegistry.list() ?? []) {
-        if (typeof item?.path === 'string' && item.path.trim() !== '') rawPaths.push(item.path)
-      }
-    } catch {
-      return readWorkspaceRootsFromFile(dshHome, { missingIsEmpty: false })
-    }
-  } else {
-    rawPaths.push(...readWorkspaceRootsFromFile(dshHome))
+  if (typeof workspaceRegistry?.list !== 'function') return [...new Set(readWorkspaceRootsFromFile(dshHome))]
+  try {
+    return [...new Set(workspaceRegistry.list().flatMap(workspace => workspaceFolders(workspaceRegistry, workspace)))]
+  } catch {
+    return [...new Set(readWorkspaceRootsFromFile(dshHome, { missingIsEmpty: false }))]
   }
-  return [...new Set(rawPaths)]
 }
 
 /**
@@ -257,13 +277,23 @@ export function buildProtectedContext({ dshHome, home, cwd = process.cwd(), work
         rootsInput = []
       }
     }
-    const rootPaths = []
+    const parents = new Map(), seen = new Set(), roots = [], registered = new Map()
+    const add = (path, source) => {
+      const norm = normalizeForCompare(path)
+      if (seen.has(norm)) return
+      seen.add(norm)
+      roots.push(path)
+      if (source !== undefined) registered.set(path, source)
+    }
     for (const root of rootsInput) {
       if (typeof root !== 'string' || root.trim() === '') continue
-      const expanded = expandPathVars(root, { home: effectiveHome, dshHome: effectiveDshHome, env })
-      rootPaths.push(resolve(expanded), resolvePhysical(resolve(expanded)))
+      const path = resolve(expandPathVars(root, { home: effectiveHome, dshHome: effectiveDshHome, env }))
+      add(path)
+      add(resolvePhysical(path, 0, undefined, parents), path)
     }
-    return { rootsAvailable, workspaceRoots: uniqueNorm(rootPaths) }
+    // 提示里显示磁盘上的实际名称，大小写可能与登记的不同。
+    const folderOf = root => registered.has(root) ? resolvePhysical(registered.get(root)) : root
+    return { rootsAvailable, workspaceRoots: roots, folderOf }
   }
   const baseContext = {
     home: effectiveHome,
@@ -282,12 +312,7 @@ export function buildProtectedContext({ dshHome, home, cwd = process.cwd(), work
       resolveRoots: () => (cachedRoots ??= computeRoots()),
     }
   }
-  const resolved = computeRoots()
-  return {
-    ...baseContext,
-    rootsAvailable: resolved.rootsAvailable,
-    workspaceRoots: resolved.workspaceRoots,
-  }
+  return { ...baseContext, ...computeRoots() }
 }
 
 /**
@@ -311,12 +336,14 @@ export function classifyPathTarget(rawPath, mode, context) {
 
   const mention = mode === 'mention'
   const removing = mode === 'move-or-delete' || mode === 'tree-contents'
+  const globs = new Map()
   for (const cand of candidates) {
+    globs.set(cand, mention ? null : globTarget(cand))
     for (const [folder, dirs] of [['storages/', ctx.storagesDirs], ['sessions/', ctx.sessionsDirs]]) {
       for (const dir of dirs) {
         // 单凭当前目录不能认定未知命令的普通参数是写入目标。
         if (mention && !isAbsolute(expanded) && isSameOrInside(dir, ctx.cwd)) continue
-        const glob = !mention && globCouldTouch(cand, dir, true)
+        const glob = globCouldTouch(globs.get(cand), dir, true)
         if (isSameOrInside(dir, cand) || (removing && isStrictAncestor(cand, dir)) || glob) {
           return { kind: mention || glob === 'unverified' ? 'unverified' : 'dsh-data', target: cand, folder }
         }
@@ -330,10 +357,10 @@ export function classifyPathTarget(rawPath, mode, context) {
   const unavailable = roots.rootsAvailable === false
   for (const cand of candidates) {
     for (const root of unavailable ? [ctx.sessionCwd] : roots.workspaceRoots) {
-      const glob = removing && globCouldTouch(cand, root, false)
+      const glob = removing && globCouldTouch(globs.get(cand), root, false)
       if ((mode !== 'tree-contents' && isSamePath(cand, root)) || (removing && isStrictAncestor(cand, root)) || glob) {
         const kind = mention || unavailable || glob === 'unverified' ? 'unverified' : 'workspace-root'
-        return { kind, target: cand, folder: root, workspace: true }
+        return { kind, target: cand, folder: roots.folderOf?.(root) ?? root, workspace: true }
       }
     }
   }
@@ -361,8 +388,11 @@ export function findProtectedMention(text, ctx) {
   for (const [folder, dirs] of [['storages/', ctx.storagesDirs], ['sessions/', ctx.sessionsDirs]]) {
     for (const dir of dirs) if (mentions(dir, true)) return { kind: 'unverified', target: dir, folder }
   }
-  for (const root of (ctx.resolveRoots?.() ?? ctx).workspaceRoots) {
-    if (mentions(root, false)) return { kind: 'unverified', target: root, folder: root, workspace: true }
+  const roots = ctx.resolveRoots?.() ?? ctx
+  for (const root of roots.workspaceRoots) {
+    if (!mentions(root, false)) continue
+    const folder = roots.folderOf?.(root) ?? root
+    return { kind: 'unverified', target: folder, folder, workspace: true }
   }
   return null
 }

@@ -26,8 +26,9 @@ export const CHOICE_EN = {
   'choice.collapse': 'Show less',
 }
 
+/** DSH 0.4 的轮次末尾整块不能选择文字，卡片自己写明可以选择。 */
 const CHOICE_CSS = `
-.dwb-ch-card{box-sizing:border-box;container-type:inline-size;min-width:0;overflow:hidden;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);color:var(--dsw-alias-label-primary)}
+.dwb-ch-card{box-sizing:border-box;container-type:inline-size;min-width:0;overflow:hidden;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);color:var(--dsw-alias-label-primary);-webkit-user-select:text;user-select:text}
 .dwb-ch-card[data-focus]{border-color:var(--dsw-alias-border-l4)}
 .dwb-ch-card *{box-sizing:border-box}
 .dwb-ch-head{display:flex;align-items:flex-start;gap:10px;min-width:0;padding:10px}

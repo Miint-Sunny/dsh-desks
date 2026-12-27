@@ -79,7 +79,9 @@ function applyModelSettingsClient(ctx, workbench) {
     writeText: text => navigator.clipboard.writeText(text),
   })
   // memory：同一次打开 DSH 里记住模型页上次选的分类。
-  const app = { ctx, store, ops: store.operations, schema: store.schema, t, memory: {}, account, features: workbench?.store }
+  // pickerGroups：提供商的顺序和名称与 DSH 的模型选择器一致；没有那个服务时照目录的顺序。
+  const app = { ctx, store, ops: store.operations, schema: store.schema, t, memory: {}, account, features: workbench?.store,
+    pickerGroups: groups => ctx.get('modelDirectories')?.pickerGroups?.(groups) ?? groups }
   // 别处改了设置、凭据或提供商时自动刷新，不轮询。
   ctx.effect(() => {
     const refresh = () => { store.refreshIfLoaded() }

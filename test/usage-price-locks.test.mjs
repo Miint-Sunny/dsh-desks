@@ -185,3 +185,18 @@ test('概览与费用路由在返回金额前保存每日价，损坏历史标�
   assert.deepEqual(broken.life.money, { USD: 5 })
   assert.equal(readFileSync(join(dir, locks.USAGE_PRICES_FILE), 'utf8'), '{}')
 })
+
+test('一次锁价中，没有目录价格的模型只查一次能力表', t => {
+  const dir = directory(t), prepared = data(), reads = []
+  prepared.modelsDev.models = new Proxy({}, { getOwnPropertyDescriptor(target, key) { reads.push(key); return undefined }, get(target, key) { reads.push(key); return undefined } })
+  const days = Array.from({ length: 30 }, (_, i) => row('no-price-model', date - i * 86400e3))
+  locks.lockUsagePrices(dir, days.slice(0, 1), prepared)
+  const once = reads.length
+  assert.ok(once > 0)
+  reads.length = 0
+  locks.lockUsagePrices(dir, [...days, ...days, ...days], prepared)
+  assert.equal(reads.length, once)
+  const saved = locks.readUsagePriceState(dir).prices
+  assert.equal(Object.keys(saved).length, 30)
+  assert.ok(Object.values(saved).every(price => price === null))
+})

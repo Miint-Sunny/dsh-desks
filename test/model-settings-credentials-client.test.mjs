@@ -827,7 +827,7 @@ test('单独存储写入前发现名字刚被占用，保留旧凭据', async ()
 })
 
 // 远端设置和凭据用内存替身，刷新、合并与检查结果走页面的真实存储。
-async function modelsFixture(t0, initial, { saved = [], order = [], failedRead = false, checked = { ok: true, ms: 12, model: 'm1' } } = {}) {
+async function modelsFixture(t0, initial, { saved = [], order = [], failedRead = false, checked = { ok: true, ms: 12, model: 'm1' }, catalog } = {}) {
   const client = loadClient(CLIENT, { fetch: async (url, init) => {
     if (!url.endsWith('.providers')) return Response.json(checked)
     const { credentialRef } = JSON.parse(init.body)
@@ -857,7 +857,8 @@ async function modelsFixture(t0, initial, { saved = [], order = [], failedRead =
     remote: {
       llm: {
         listProviders: () => ok(Object.keys(host.providers).map(id => ({ id }))),
-        listConfigurableProviders: () => ok(Object.keys(host.providers).map(id => row(id, { declared: true }).entry)),
+        listConfigurableProviders: () => ok(Object.keys(host.providers).map(id => row(id, { declared: catalog === undefined }).entry)),
+        discoverModels: () => (catalog === undefined ? { ok: false, error: { message: 'offline' } } : ok(catalog)),
       },
       models: { catalog: () => ok({ groups: [] }) },
       credentials: {
@@ -869,12 +870,15 @@ async function modelsFixture(t0, initial, { saved = [], order = [], failedRead =
         calls.push(['write', revision])
         if (revision !== host.revision) return { ok: false, error: { code: 'settings/conflict' } }
         const providers = structuredClone(host.providers)
+        // 和 DSH 一样：删除不存在的配置项时会补出空的上级对象。
         for (const op of ops) {
-          const [, id, key] = op.path
-          const target = key ? providers[id] : providers
-          if (op.op === 'unset') delete target[key ?? id]
-          else target[key ?? id] = op.value
+          let target = { providers }
+          for (const key of op.path.slice(0, -1)) target = target[key] ??= {}
+          if (op.op === 'unset') delete target[op.path.at(-1)]
+          else target[op.path.at(-1)] = op.value
         }
+        const stale = catalog && Object.values(providers).flatMap(profile => Object.keys(profile.modelOverrides ?? {})).find(id => !catalog.some(model => model.id === id))
+        if (stale) return { ok: false, error: { code: 'settings/invalid', message: `modelOverrides names "${stale}", which the installed catalog does not describe` } }
         host.providers = providers
         host.revision++
         const written = view()
@@ -993,6 +997,48 @@ for (const phase of ['提交前', '提交期间']) {
     assert.deepEqual(calls.filter(([op]) => op === 'set'), [['set', 'FOO_3_API_KEY']])
   })
 }
+
+const withStale = () => ({ apiKeyEnv: 'FOO_API_KEY', modelOverrides: { gone: { name: 'Old' }, m1: { name: 'Mine' } } })
+const status = react => react.all(node => node.props.role === 'status').map(textOf).join(' ')
+
+// 撤回的是写入前的配置，和保存前在页面上做过什么无关。
+for (const reset of [false, true]) test('单独替换写入后撤回时，恢复原来的凭据名和有效的修改，不写回失效的，并写明已移除' + (reset ? '（先恢复默认）' : ''), async t0 => {
+  let taken = false
+  const { react, host } = await modelsFixture(t0, { foo: withStale(), bar: { apiKeyEnv: 'FOO_API_KEY' } }, { catalog: [{ id: 'm1' }] })
+  host.describe = ref => ({ configured: ref === 'FOO_API_KEY' || (taken && ref === 'FOO_2_API_KEY'), source: 'file', writable: true })
+  host.afterWrite = () => { taken = true }
+  if (reset) { react.fire(button(react, 'resetLocalOverrides'), 'onClick'); await react.settle() }
+  await typeKey(react, 'fixture')
+  await choose(react, 'only')
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.deepEqual(host.providers.foo, { apiKeyEnv: 'FOO_API_KEY', modelOverrides: { m1: { name: 'Mine' } } })
+  assert.doesNotMatch(alerts(react).join(' '), /keyRollbackFailed|modelOverridesMissing/)
+  assert.match(status(react), /modelOverridesRemoved \{"models":"gone"\}/)
+})
+
+test('配置已写入、密钥保存失败时，写明哪些修改已经移除', async t0 => {
+  const { react, host, app } = await modelsFixture(t0, { foo: withStale() }, { catalog: [{ id: 'm1' }] })
+  app.ops.storeCredential = async () => 'fixture-error'
+  await typeKey(react, 'fixture')
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  assert.deepEqual(Object.keys(host.providers.foo.modelOverrides), ['m1'])
+  assert.match(alerts(react).join(' '), /saveFailed/)
+  assert.match(status(react), /modelOverridesRemoved \{"models":"gone"\}/)
+})
+
+test('遇到版本冲突后恢复默认，仍保留冲突提示和重新加载', async t0 => {
+  const { react, host } = await modelsFixture(t0, { foo: withStale() }, { catalog: [{ id: 'm1' }] })
+  host.revision += 1
+  react.fire(button(react, 'save'), 'onClick')
+  await react.settle()
+  react.fire(button(react, 'resetLocalOverrides'), 'onClick')
+  await react.settle()
+  assert.ok(alerts(react).includes('conflict'))
+  assert.ok(button(react, 'reload'))
+  assert.equal(button(react, 'save').props.disabled, true)
+})
 
 test('单独替换回滚遇到新修订时不覆盖第三方更新，明确提示核对引用', async t0 => {
   const { react, host, calls } = await modelsFixture(t0, { foo: profileOf('FOO_API_KEY'), bar: profileOf('FOO_API_KEY') })
@@ -1246,6 +1292,27 @@ test('详情页有未保存的密钥时开关锁定，取消后可以立即切�
   await react.settle()
   assert.equal(enabledSwitch(react).props.disabled, false)
   assert.ok(alerts(react).includes('providerChanged'))
+})
+
+test('重新启用时写明移除了哪些失效的型号；一个型号都不剩时写明原因和处理方法，提供商保持停用', async t0 => {
+  const saved = [{ provider: 'foo', stamp: 'v1', routes: [{ provider: 'foo', ...profileOf('FOO_API_KEY') }] }]
+  const { react, app, host, update } = await modelsFixture(t0, {}, { saved })
+  app.ops.changeProvider = async () => ({ ok: false, reason: 'models', models: ['gone-a', 'gone-b'] })
+  enabledSwitch(react).props.onChange(true)
+  await react.settle()
+  assert.ok(alerts(react).includes('providerModelsGone {"models":"gone-a、gone-b"}'))
+  assert.equal(enabledSwitch(react).props.checked, false)
+  app.ops.changeProvider = async () => {
+    saved.pop()
+    host.providers = { foo: profileOf('FOO_API_KEY') }
+    host.revision++
+    return { ok: true, removed: ['gone-a'] }
+  }
+  enabledSwitch(react).props.onChange(true)
+  await react.settle()
+  await update()
+  assert.equal(enabledSwitch(react).props.checked, true)
+  assert.match(status(react), /providerModelsRemoved \{"models":"gone-a"\}/)
 })
 
 test('默认模型属于此提供商时先确认，取消不写，确认后传入已确认的模型', async t0 => {

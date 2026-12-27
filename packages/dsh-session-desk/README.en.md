@@ -45,7 +45,7 @@ Each feature has its own row on the Plugins page and can be turned on or off sep
 
 ## Requirements and limitations
 
-- DSH desktop app `>=0.3.0-rc.1 <0.4.0-0`; verified in isolated test setups on 0.3.0-rc.4 and 0.3.0-rc.5.
+- DSH desktop app `>=0.3.0-rc.1 <0.5.0-0`; verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1.
 - The current version has not been verified on Windows.
 - No restore while the session is running. Changes made by other sessions in the same workspace, or by hand, are restored too. Only the latest restore can be undone, and not after a newer checkpoint exists.
 - Outside a Git repository, or in one that uses content filters such as Git LFS, checkpoints record only edits made by file tools, and restoring may also change or delete ignored files. They are not a backup.

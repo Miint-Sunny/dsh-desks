@@ -10,6 +10,7 @@ import { createCheckpointsStore } from '../../lib/checkpoints-store.js'
 import { identity } from '../../lib/checkpoints-files.js'
 import { createMemoryStore } from '../../lib/memory-store.js'
 import { pendingWorkspaceMoves } from '../../lib/workspace-move.js'
+import { mainFolder } from '../../lib/workspace-move-registry.js'
 import { createTrustStore } from '../../lib/workspace-trust-store.js'
 import { seedHome, treeHashes } from './dsh-app.mjs'
 import { tempDir } from './temp-dir.mjs'
@@ -23,11 +24,30 @@ export const NOT_RUNNING = () => false
 export const MOVES = rel => rel.startsWith(join('dsh-workbench', 'workspace-moves'))
 export const MEMORY = data => createMemoryStore({ root: join(data, 'memory'), maxBytes: 16_384 })
 
-/** 普通撤销会更新被搬工作区的 updatedAt，其余登记字段和文件都参与比对。 */
+const readRegistry = home => JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
+
+/** 主文件夹是 path 的工作区 id。测试用哪个版本的 App 造数据，登记就是哪种格式，两种都认。 */
+export function workspaceIdOf(home, path) {
+  const registry = readRegistry(home)
+  return Object.keys(registry.tables.workspaces).find(id => mainFolder(registry, id) === path)
+}
+
+/** 登记表文件当作宿主的 workspaceRegistry 服务来读：0.3 的工作区带 path，0.4 的目录在 environments 里。 */
+export function registryService(home) {
+  const table = name => readRegistry(home).tables[name]
+  return {
+    list: () => Object.entries(table('workspaces')).map(([id, row]) => ({ id, ...row })),
+    ...table('environments') === undefined ? {} : { environments: { get: id => table('environments')[id] } },
+  }
+}
+
+/** 普通撤销会更新被搬工作区（0.4 还有它的目录记录）的 updatedAt，其余登记字段和文件都参与比对。 */
 export function undoTree(home, id) {
   const path = join('storages', 'workspace.json')
-  const registry = JSON.parse(readFileSync(join(home, path)))
-  delete registry.tables.workspaces[id].updatedAt
+  const registry = readRegistry(home)
+  const row = registry.tables.workspaces[id]
+  delete row.updatedAt
+  delete registry.tables.environments?.[row.defaultEnvironmentId]?.updatedAt
   return { ...treeHashes(home, MOVES), [path]: JSON.stringify(registry) }
 }
 
@@ -65,9 +85,7 @@ export async function setup(options) {
   await checkpoints.appendEntry('session-a', { turn: 1, seq: 0, time: T0, kind: 'files', cwd: old, root: old, directoryId, rootId: directoryId, captures: {} })
   await MEMORY(data).write(old, { content: '记住：课程笔记在这个文件夹里', revision: (await MEMORY(data).view(old)).revision })
   createTrustStore(data).trust(old)
-  const registry = JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
-  const idOf = path => Object.entries(registry.tables.workspaces).find(([, item]) => item.path === path)?.[0]
-  return { home, data, old, work: folders['Documents/work'], other: folders['Documents/other'], id: idOf(old), workId: idOf(folders['Documents/work']) }
+  return { home, data, old, work: folders['Documents/work'], other: folders['Documents/other'], id: workspaceIdOf(home, old), workId: workspaceIdOf(home, folders['Documents/work']) }
 }
 
 /**

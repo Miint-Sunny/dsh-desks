@@ -1,4 +1,5 @@
 /** 按需上下文页：固定观察、官方估算、数值响应；无模型调用或原文接口。 */
+import { defaultPolicy } from './compaction-policy.js'
 import { parseContextConfig } from './context-config.js'
 import { summarizeContext } from './context-stats.js'
 import { createContextStore } from './context-store.js'
@@ -19,14 +20,16 @@ export function applyContextRoutes(ctx,store) {
 /** 新增独立功能行，卸载等待所有观察释放。 */
 export const inject = ['connection','sessionData','sessionQuery','sessions','tokenMeter']
 export async function apply(ctx,options) {
-  const config=parseContextConfig(options)
+  parseContextConfig(options)
   let closed=false
   ctx.effect(()=>()=>{closed=true},'workbench context startup')
-  const [sessionApi,sessionDataApi]=await Promise.all([
+  const [sessionApi,sessionDataApi,{getDshRuntimeVersion}]=await Promise.all([
     import('@deepseek-ai/dsh-session'),
     import('@deepseek-ai/dsh-session-data'),
+    import('@deepseek-ai/dsh-app-boot'),
   ])
   if(closed||ctx.fiber?.uid===null)return
+  const config=parseContextConfig(options,defaultPolicy(getDshRuntimeVersion()))
   const store=createContextStore({sessionQuery:ctx.sessionQuery,config,
     price: rows => priceUsageReadOnly(workbenchDataDir(), rows),
     aggregate:(lease,{signal})=>summarizeContext(lease,{

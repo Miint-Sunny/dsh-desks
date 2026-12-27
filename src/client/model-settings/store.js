@@ -278,9 +278,10 @@ function createModelsStore(ctx) {
       try {
         const response = await ctx.remote.settings.mutate(ns, ops, revision)
         if (response.ok) return { kind: 'written', view: response.value }
+        // rejected：DSH 收到请求、校验后拒绝。连接中断、超时等没有这一项。
         return response.error.code === 'settings/conflict'
           ? { kind: 'conflict', message: response.error.message }
-          : { kind: 'refused', message: response.error.message }
+          : { kind: 'refused', message: response.error.message, ...response.error.code === 'settings/rejected' ? { rejected: true } : {} }
       } catch (error) { return { kind: 'refused', message: message(error) } }
     },
     async discoverModels(ns, request) {
@@ -386,10 +387,10 @@ async function writeProviderSettings(app, namespace, ops, revision, key) {
         return unavailableName()
       }
       if (value === undefined) return write()
-      // 仅在本次写入的版本上撤回改动，其他窗口写过以后不能覆盖。
-      const undo = ops.map(({ path }) => {
+      // 仅在本次写入的版本上撤回改动，其他窗口写过以后不能覆盖。原来就没有值的删除不用撤回：DSH 删除不存在的配置项时会补出空的上级对象。
+      const undo = ops.flatMap(({ op, path }) => {
         const old = app.schema.getPath(namespace.user, path)
-        return old === undefined ? { op: 'unset', path } : { op: 'set', path, value: old }
+        return old !== undefined ? [{ op: 'set', path, value: old }] : op === 'unset' ? [] : [{ op: 'unset', path }]
       })
       const written = await write()
       if (written.kind !== 'written') return written

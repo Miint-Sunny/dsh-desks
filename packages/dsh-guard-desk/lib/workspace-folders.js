@@ -2,8 +2,8 @@
  * dsh-workbench/workspace-folders 行的宿主端：工作区的子文件夹和外部文件夹，以及它们落到会话上的可写目录。
  *
  * 落地方式是官方的 `ctx.sandboxPolicy.registerWritableRoot(session, dir)`：它只对活着的会话、只在「工作区内修改」下起作用，
- * 不进会话日志、重启和分叉后不保留，所以设置存在工作台的数据目录（lib/workspace-folders-store.js），按会话头的 cwd 找到工作区，
- * 在这几处把登记对一遍：
+ * 不进会话日志、重启和分叉后不保留，所以设置存在工作台的数据目录（lib/workspace-folders-store.js），找到会话所属的工作区
+ * （lib/workspace-registry.js：DSH 0.3 按会话头的 cwd，0.4 按登记），在这几处把登记对一遍：
  * - 会话加载时（agent/created，含恢复、分叉、子智能体）；挂载这一行时，对已经加载的会话（agents.list()）各一次；
  * - 组装系统提示词时：一个不出文字的 context 排在官方沙箱说明（SANDBOX_POLICY）前一位。rc.3 的 context 按 order 依次同步求值，
  *   组装时和发请求前的刷新（refreshContext）都是，所以沙箱说明写的就是刚对好的目录。rc.3 发请求前那次刷新本来就在 agent/pre-step
@@ -14,11 +14,14 @@
  *
  * 子智能体：会话头的 cwd 是父会话的（rc.3 dsh-subagent 的 childSessionMeta），模型传给 subagent 工具的 cwd 只经
  * workingDirectory.set 改工作目录，所以按会话头算出的可写目录和父会话一样：借不到别的工作区的目录，也不会漏登父会话的。
+ * 0.4 的登记里没有子智能体，沿父会话找到所属工作区以后记住它，父会话先关闭时授权不变。
+ *
+ * 0.4 的工作区可以在官方「编辑工作区」里列几个目录，主目录以外的由官方 session-environment 授权。这里只在列表中显示它们，不重复登记。
  *
  * 路由挂在 DSH 共用的 /api 通道上（进来前已过 Host/Origin 栅栏和登录检查）。POST 会扩大模型能写的范围，所以照工作区信任的做法
  * 再加一道：只收 JSON 正文，并带上只由 GET 回答的令牌（见 lib/workspace-trust.js 文件头的说明）。令牌挡的是别的网页和预览框；
  * 能在本机执行命令的程序（包括「工作区内修改」下模型运行的 bash）可以直接调用 DSH 的本机接口，令牌挡不住，DSH 官方的接口也是这样。
- * - GET  /api/dsh-workbench.workspace-folders?workspaceId=…：主文件夹、子文件夹、外部文件夹和令牌
+ * - GET  /api/dsh-workbench.workspace-folders?workspaceId=…：主文件夹、官方添加的目录、子文件夹、外部文件夹和令牌
  * - POST /api/dsh-workbench.workspace-folders：`{ action: 'classify' | 'add-external', workspaceId, path }`、
  *   `{ action: 'remove-external', workspaceId, path }`、`{ action: 'set-writable', workspaceId, subfolderId, writable }`
  * 子文件夹的添加和移除走官方的 `workspaces.create`、`workspaces.delete`（网页端调），这里只存「只读 / 可写」。
@@ -30,6 +33,7 @@ import { dshHomeDir, jsonResponse as json, workbenchDataDir } from './data-dir.j
 import { createFoldersStore } from './workspace-folders-store.js'
 import { createExternalRefusal, displayFolder, externalRefusal, folderList, resolvePickedFolder, usableFolder, usableRoots, writableRootsFor } from './workspace-folders-model.js'
 import { applyWorkspaceMoveRoute } from './workspace-move-route.js'
+import { listWorkspaces, workspaceOfSession } from './workspace-registry.js'
 
 export const name = '@miint-sunny/dsh-workbench/workspace-folders'
 
@@ -110,11 +114,24 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
   const refuse = path => externalRefusal(path, { homes, dshHomes })
   const token = randomBytes(32).toString('base64url')
   const warn = message => scope.logger?.warn?.(message)
-  const registry = () => scope.workspaceRegistry.list().map(workspace => ({ id: workspace.id, path: workspace.path, title: workspace.title }))
-  const rootsFor = agent => usableRoots(writableRootsFor({
-    cwd: realOr(agent.session?.header?.cwd ?? ''), workspaces: registry(), settings: store.read(),
-    refuse: createExternalRefusal({ homes, dshHomes }),
-  }))
+  const registry = () => listWorkspaces(scope.workspaceRegistry)
+  /** 0.4 按登记归组时，记住会话上次找到的工作区。 */
+  const owners = new WeakMap()
+  const headerOf = agent => (agent?.session === undefined ? undefined : { id: agent.session.id, ...agent.session.header })
+  const ownerOf = (agent, workspaces) => {
+    const own = workspaceOfSession(workspaces, headerOf(agent), { headerOf: id => headerOf(scope.agents.get(id)) })
+      ?? workspaces.find(workspace => workspace.id === owners.get(agent))
+    if (own !== undefined) owners.set(agent, own.id)
+    return own ?? null
+  }
+  const rootsFor = (agent) => {
+    const workspaces = registry()
+    return usableRoots(writableRootsFor({
+      cwd: realOr(agent.session?.header?.cwd ?? ''), workspaces, settings: store.read(),
+      own: workspaces.some(workspace => workspace.byAccount) ? ownerOf(agent, workspaces) : undefined,
+      refuse: createExternalRefusal({ homes, dshHomes }),
+    }))
+  }
   const sync = createRootSync({
     register: (session, dir) => scope.sandboxPolicy.registerWritableRoot(session, dir),
     rootsFor,
@@ -129,9 +146,9 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
   }
   const offs = [
     scope.on('agent/created', ({ agent }) => { sync.sync(agent) }),
-    // 删除工作区不会卸载会话，已打开的会话要在下次工具调用前收回额外授权。
+    // 删除工作区不会卸载会话，0.4 还能随时换掉工作区的目录。已打开的会话要在下次工具调用前收回额外授权。
     scope.on('domain/changed', change => {
-      if (change.domain === 'workspace' && change.table === 'workspaces' && change.operation === 'deleted') sync.syncAll()
+      if (change.domain === 'workspace' && (change.table === 'environments' || (change.table === 'workspaces' && change.operation === 'deleted'))) sync.syncAll()
     }),
     scope.on('agent/pre-step', ({ agent }, next) => {
       syncQuietly(agent)
@@ -159,9 +176,11 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
     return {
       ok: true,
       workspace: { id: workspace.id, title: workspace.title, path: workspace.path, display: displayFolder(workspace.path, homes), missing: list.main.missing },
+      official: list.official.map(row => ({ path: row.path, display: displayFolder(row.path, homes), missing: row.missing })),
       subfolders: list.subfolders.map(row => ({
         id: row.id, title: titleOf(row.id), path: row.path, display: displayFolder(row.path, homes), writable: row.writable, missing: row.missing,
         ...row.writableFrom && { writableFrom: row.writableFrom.map(path => displayFolder(path, homes)) },
+        ...row.writableOwn && { writableOwn: row.writableOwn.map(path => displayFolder(path, homes)) },
       })),
       externals: list.externals.map(row => ({ path: row.path, display: displayFolder(row.path, homes), missing: row.missing, ...row.refused === undefined ? {} : { refused: row.refused } })),
     }
@@ -203,7 +222,7 @@ export function applyWorkspaceFolders(scope, { dataDir, home, dshHome }) {
       if (action === 'classify' || action === 'add-external') {
         if (typeof body.path !== 'string') return json({ ok: false, reason: 'bad-request' }, 400)
         const list = folderList({ workspace, workspaces, settings: store.read(), exists: usableFolder })
-        const listed = [...list.subfolders.map(row => row.path), ...list.externals.map(row => row.path)]
+        const listed = [...list.official, ...list.subfolders, ...list.externals].map(row => row.path)
         const result = resolvePickedFolder({ main: realOr(workspace.path), picked: body.path, listed, refuse })
         const located = result.path === undefined ? {} : { path: result.path, display: displayFolder(result.path, homes) }
         if (result.error !== undefined) return json({ ok: false, reason: result.error, ...located })

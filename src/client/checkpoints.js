@@ -135,6 +135,7 @@ export const CHECKPOINTS_ZH = {
   'checkpoints.note.ignored': '被 .gitignore 忽略的文件不受影响。',
   'checkpoints.note.directory': '本轮切换过工作目录。此次使用在 {cwd} 保存的检查点。',
   'checkpoints.note.nongit': '此检查点仅记录文件工具修改的文件，不记录命令行所做的修改。',
+  'checkpoints.note.uncovered': '以下文件夹中，检查点范围以外的改动不会恢复：{folders}',
   'checkpoints.note.gitignoreChanged': '检查点创建后仓库的 .gitignore 已修改，原先被忽略的文件将保留。',
   'checkpoints.note.lfsOrFilters': '仓库使用了改写文件内容的过滤器（如 Git LFS），恢复后的内容可能与检查点时不完全一致。',
   'checkpoints.footer': '恢复前将当前状态保存为检查点',
@@ -310,6 +311,7 @@ export const CHECKPOINTS_EN = {
   'checkpoints.note.ignored': 'Files ignored by .gitignore are not affected.',
   'checkpoints.note.directory': 'The working directory changed during this turn. This checkpoint was saved in {cwd}.',
   'checkpoints.note.nongit': 'This checkpoint covers changes made by file tools. Command-line changes are excluded.',
+  'checkpoints.note.uncovered': 'Changes in these folders that are outside this checkpoint are not restored: {folders}',
   'checkpoints.note.gitignoreChanged': "The repository's .gitignore changed after the checkpoint; previously ignored files are kept.",
   'checkpoints.note.lfsOrFilters': 'The repository uses filters that rewrite file contents (such as Git LFS); restored contents may not exactly match the checkpoint.',
   'checkpoints.footer': 'The current state is saved as a checkpoint before restoring',
@@ -774,8 +776,8 @@ function checkpointsRelativeDir(root, cwd) {
 /**
  * 文件列表下面的说明句：git 仓库写范围（会话目录不是仓库根时带上仓库名和
  * 会话目录），不在 git 里写只记文件工具改过的文件；notes 里的 'gitignore-changed'、
- * 'lfs-or-filters' 各一句，不认识的忽略。纯函数。
- * @param {{kind: string, root: string, cwdInside: boolean, notes?: string[]}} preview preview 的回答。
+ * 'lfs-or-filters' 各一句，不认识的忽略；uncovered 是会话能写、但不全在检查点范围内的文件夹。纯函数。
+ * @param {{kind: string, root: string, cwdInside: boolean, notes?: string[], uncovered?: string[]}} preview preview 的回答。
  * @param {{cwd?: string}} [session] 会话列表条目的工作目录（算会话目录在仓库里的相对路径）。
  * @returns {{key: string, params?: Record<string, string>, tone: 'info' | 'warning'}[]} 说明句，按显示顺序。
  */
@@ -796,6 +798,7 @@ export function noteLines(preview, { cwd } = {}) {
   } else {
     lines.push({ key: 'checkpoints.note.ignored', tone: 'info' })
   }
+  if (preview?.uncovered?.length > 0) lines.push({ key: 'checkpoints.note.uncovered', params: { folders: preview.uncovered.join(' · ') }, tone: 'warning' })
   if (notes.includes('gitignore-changed')) lines.push({ key: 'checkpoints.note.gitignoreChanged', tone: 'info' })
   if (notes.includes('lfs-or-filters')) lines.push({ key: 'checkpoints.note.lfsOrFilters', tone: 'warning' })
   return lines
@@ -1246,6 +1249,7 @@ const CHECKPOINTS_ADOPT = {
     const preview = { ok: true, root: body.root, cwdInside: body.cwdInside, kind: body.kind, files, total: body.total, truncated: body.truncated, notes }
     for (const key of ['version', 'cwd', 'forkCwd']) if (typeof body[key] === 'string') preview[key] = body[key]
     if (typeof body.separateFork === 'boolean') preview.separateFork = body.separateFork
+    if (Array.isArray(body.uncovered)) preview.uncovered = body.uncovered.filter(folder => typeof folder === 'string')
     if (Array.isArray(body.manifest)) preview.manifest = body.manifest
     if (body.counts) preview.counts = body.counts
     return preview

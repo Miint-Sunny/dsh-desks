@@ -2,9 +2,15 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { setImmediate } from 'node:timers/promises'
 import { writeFileAtomic } from './atomic-file.js'
-import { DIGEST_VERSION, usageTimestamp, usageCountValid } from './usage-digest.js'
+import { createSessionFold, DIGEST_VERSION, usageTimestamp, usageCountValid } from './usage-digest.js'
+import { createPause } from './pacing.js'
+
+// 逐个等待文件时，会话越多越慢。一批文件同时读取，结果仍按原来的顺序处理。
+// DSH 的文件操作默认共用 4 个线程，一批更多只会让其他读写排队，总时间几乎不变。
+const FILE_BATCH = 16
+// 长日志分段折叠，每段之间可以让出主线程。
+const EVENT_BATCH = 200
 
 const hash = value => createHash('sha256').update(value).digest('hex')
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -50,31 +56,40 @@ function readEntry(name, entry, includeCandidates = false) {
   if (valid(entry) && name === `${hash(entry.digest.session.s)}.json`) return entry
 }
 
+/** 读取目录中的摘要，有效的按目录顺序交给 use；目录不存在时没有摘要。 */
+async function readEntries(dir, includeCandidates, use) {
+  let names
+  try { names = await readdir(dir) } catch (e) { if (e.code === 'ENOENT') return; throw e }
+  names = names.filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+  const pause = createPause()
+  const read = name => readFile(join(dir, name), 'utf8').catch(e => { if (e.code === 'ENOENT') return 'null'; throw e })
+  for (let from = 0; from < names.length; from += FILE_BATCH) {
+    const batch = names.slice(from, from + FILE_BATCH), texts = await Promise.all(batch.map(read))
+    for (const [i, name] of batch.entries()) {
+      let entry
+      try { entry = JSON.parse(texts[i]) } catch (e) { if (e instanceof SyntaxError) continue; throw e }
+      entry = readEntry(name, entry, includeCandidates)
+      if (entry) use(entry)
+      await pause()
+    }
+  }
+}
+
 /**
  * 创建缓存。冷会话使用官方 location 的文件元数据，活会话使用对象身份和 seq。
  * 持久层没有可复用文件位置时，revision 只在当前服务实例内复用。
  * 一个会话读取失败时留着上次的摘要，其他会话照常；被删除的会话留下数字，不留标题。
- * @param {object} options dir、sessionQuery、digest，变更观察所需的 sessionPersistence、sessions，以及可选的 hasSessionData、logger。
+ * @param {object} options dir、sessionQuery，变更观察所需的 sessionPersistence、sessions，以及可选的 hasSessionData、logger。
  * @returns {{refresh: function(AbortSignal=): Promise<object[]>, unreadable: function(): number}} 共享刷新入口，单个调用取消不影响其他调用；上一轮读取失败的会话数。
  */
-export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence, sessions, hasSessionData, logger = console }) {
-  const cache = new Map(), identities = new WeakMap(), epoch = randomUUID()
+export function createUsageStore({ dir, sessionQuery, sessionPersistence, sessions, hasSessionData, logger = console }) {
+  const cache = new Map(), identities = new WeakMap(), folds = new WeakMap(), epoch = randomUUID()
   let loaded, flight, unreadable = 0, version = 0
   const file = id => join(dir, `${hash(id)}.json`)
   const ensureLoaded = () => {
-    loaded ??= load().catch(error => { loaded = undefined; throw error })
+    loaded ??= readEntries(dir, true, entry => { cache.set(entry.digest.session.s, entry); version++ })
+      .catch(error => { loaded = undefined; throw error })
     return loaded
-  }
-  async function load() {
-    let names
-    try { names = await readdir(dir) } catch (e) { if (e.code === 'ENOENT') return; throw e }
-    for (const name of names) {
-      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
-      let entry
-      try { entry = JSON.parse(await readFile(join(dir, name), 'utf8')) } catch (e) { if (e instanceof SyntaxError || e.code === 'ENOENT') continue; throw e }
-      entry = readEntry(name, entry, true)
-      if (entry) { cache.set(entry.digest.session.s, entry); version++ }
-    }
   }
   async function save(id, entry, signal) {
     signal?.throwIfAborted()
@@ -86,9 +101,7 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
     if (!identities.has(live)) identities.set(live, randomUUID())
     return `live:${identities.get(live)}:${live.seq}`
   }
-  async function keyOf(record, persisted, signal) {
-    const live = sessions?.get(record.header.id)
-    if (live) return liveKey(live)
+  async function coldKey(record, persisted, signal) {
     if (record.live) throw new Error('usage source changed')
     const snapshot = persisted.get(record.header.id)
     if (!snapshot) throw new Error('usage source unavailable')
@@ -100,24 +113,53 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
     if (!identities.has(sessionPersistence)) identities.set(sessionPersistence, randomUUID())
     return hash(`${epoch}:${identities.get(sessionPersistence)}:${snapshot.revision}`)
   }
-  async function refreshDigest(id, key, signal) {
+  async function foldAll(fold, events, signal, pause) {
+    for (let from = 0; from < events.length; from += EVENT_BATCH) {
+      fold.push(events.slice(from, from + EVENT_BATCH))
+      await pause()
+      signal.throwIfAborted()
+    }
+    return fold.result()
+  }
+  /** 活会话的事件只增不改。折叠状态随会话对象保留，下次刷新只处理新增的事件。 */
+  async function foldLive(live, lease, signal, pause) {
+    const { header, inheritedEventCount } = lease, end = lease.cursor + 1
+    let state = folds.get(live)
+    // 连同上次的最后一条一起读。它不再是同一个对象，说明日志已经换了，要从头折叠。
+    let events = state?.count > 0 && state.count <= end ? await lease.data.readEvents(state.count - 1, end) : []
+    if (events.length > 0 && events[0] === state.last && state.header === header && state.inheritedEventCount === inheritedEventCount) events = events.slice(1)
+    else {
+      state = { header, inheritedEventCount, fold: createSessionFold(header, inheritedEventCount), count: 0 }
+      events = await lease.data.readEvents(0, end)
+    }
+    // 折叠中断时状态只处理了一部分，不能留给下次使用。
+    folds.delete(live)
+    signal.throwIfAborted()
+    const value = await foldAll(state.fold, events, signal, pause)
+    folds.set(live, { ...state, count: state.count + events.length, last: events.at(-1) ?? state.last })
+    return value
+  }
+  async function refreshDigest(id, key, live, signal, pause) {
     let value
     if (sessionQuery.observeSession && (hasSessionData?.() ?? true)) {
       // 定点观察不会重新列举持久层。活会话仍可能增长，只读这次观察的前缀。
       const lease = await sessionQuery.observeSession(id, { projectionMode: 'none', signal })
       try {
         signal.throwIfAborted()
-        const events = await lease.data.readEvents(0, lease.cursor + 1)
-        signal.throwIfAborted()
-        value = digest({ session: lease.header, inheritedEventCount: lease.inheritedEventCount, events })
+        if (live) value = await foldLive(live, lease, signal, pause)
+        else {
+          const events = await lease.data.readEvents(0, lease.cursor + 1)
+          signal.throwIfAborted()
+          value = await foldAll(createSessionFold(lease.header, lease.inheritedEventCount), events, signal, pause)
+        }
       } finally {
         lease[Symbol.dispose]()
       }
     } else {
       // 只挂持久层、未挂 sessionData 的宿主仍可读完整日志。
-      const source = await sessionQuery.readSession(id)
+      const { session, inheritedEventCount, events } = await sessionQuery.readSession(id)
       signal.throwIfAborted()
-      value = digest(source)
+      value = await foldAll(createSessionFold(session, inheritedEventCount), events, signal, pause)
     }
     await save(id, { version: DIGEST_VERSION, key, digest: { ...value, deleted: false } }, signal)
   }
@@ -127,22 +169,29 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
     const records = await sessionQuery.listSessions(signal)
     const persisted = new Map((await sessionPersistence?.list({ signal }) ?? []).map(s => [s.header.id, s]))
     const present = new Set(records.map(r => r.header.id))
-    const failed = new Set()
-    for (const record of records) {
-      signal.throwIfAborted()
-      const id = record.header.id
-      try {
-        const key = await keyOf(record, persisted, signal), previous = cache.get(id)
-        // 被删除时标题已经清掉，会话重新出现要重读。
-        if (previous?.key !== key || previous.digest.deleted) {
-          await refreshDigest(id, key, signal)
+    const failed = new Set(), pause = createPause()
+    for (let from = 0; from < records.length; from += FILE_BATCH) {
+      const batch = records.slice(from, from + FILE_BATCH)
+      // 键总是先于日志内容取得，日志在这之后变化时，下次刷新会重读。
+      const cold = batch.map(record => sessions?.get(record.header.id) ? undefined : coldKey(record, persisted, signal))
+      for (const key of cold) key?.catch(() => {})
+      for (const [i, record] of batch.entries()) {
+        signal.throwIfAborted()
+        const id = record.header.id
+        try {
+          const live = sessions?.get(id), previous = cache.get(id)
+          const key = live ? liveKey(live) : await (cold[i] ?? coldKey(record, persisted, signal))
+          // 被删除时标题已经清掉，会话重新出现要重读。
+          if (previous?.key !== key || previous.digest.deleted) {
+            await refreshDigest(id, key, live, signal, pause)
+          }
+        } catch (error) {
+          if (signal.aborted) throw error
+          failed.add(id)
+          logger.warn?.(`dsh-workbench/usage: 会话 ${id} 读取失败：${String(error?.message ?? error)}`)
         }
-      } catch (error) {
-        if (signal.aborted) throw error
-        failed.add(id)
-        logger.warn?.(`dsh-workbench/usage: 会话 ${id} 读取失败：${String(error?.message ?? error)}`)
+        await pause()
       }
-      await setImmediate()
     }
     for (const [id, previous] of cache) {
       if (previous.digest.incomplete) failed.add(id)
@@ -189,15 +238,7 @@ export function createUsageStore({ dir, sessionQuery, digest, sessionPersistence
  * @returns {Promise<object[]>} 所有有效摘要的请求行；目录不存在时是空的。
  */
 export async function readDigestRows(dir) {
-  let names
-  try { names = await readdir(dir) } catch (e) { if (e.code === 'ENOENT') return []; throw e }
   const rows = []
-  for (const name of names) {
-    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
-    let entry
-    try { entry = JSON.parse(await readFile(join(dir, name), 'utf8')) } catch (e) { if (e instanceof SyntaxError || e.code === 'ENOENT') continue; throw e }
-    const saved = readEntry(name, entry)
-    if (saved) rows.push(...saved.digest.rows)
-  }
+  await readEntries(dir, false, entry => { for (const row of entry.digest.rows) rows.push(row) })
   return rows
 }

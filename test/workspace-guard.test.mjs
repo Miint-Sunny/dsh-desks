@@ -681,6 +681,58 @@ test('登记服务出错且回退文件尚不存在时，不能把已有工作�
   assert.equal(result.kind, 'ask')
 })
 
+/** DSH 0.4 的登记：工作区不带 path，文件夹在它拥有的环境里，可以有几个。 */
+function registry040(folders) {
+  const environments = new Map(folders.map((paths, i) => [`e${i}`, { id: `e${i}`, resources: paths.map(path => ({ kind: 'dir', path })) }]))
+  return {
+    list: () => folders.map((_, i) => ({ id: `w${i}`, title: `w${i}`, defaultEnvironmentId: `e${i}`, sessionIds: [] })),
+    environments: { get: id => environments.get(id) },
+  }
+}
+
+test('DSH 0.4 的工作区：主文件夹和其他文件夹都受保护，文件夹里的文件照常移动', async t => {
+  const { home, dshHome, docs, dshWork, work } = setupWorkspace(t)
+  for (const approvalPolicy of ['ask', 'never']) {
+    const { ctx, agent } = fakeHost({ cwd: docs, approvalPolicy })
+    ctx.workspaceRegistry = registry040([[dshWork, work]])
+    t.after(createWorkspaceGuard(ctx, { home, dshHome: join(home, 'elsewhere') }))
+    const inspect = command => ctx.dispatchPreExecute({ agent, name: 'bash', arguments: { command } })
+    for (const folder of [dshWork, work]) {
+      const result = await inspect(`rm -rf "${folder}"`)
+      assert.equal(result.kind, approvalPolicy === 'ask' ? 'ask' : 'deny', folder)
+      assert.ok((result.displayReason?.zh ?? result.info.reason).includes(folder))
+    }
+    assert.equal((await inspect(`mv "${work}/README.md" "${work}/README.old.md"`)).kind, 'allow')
+  }
+})
+
+test('DSH 0.4 的登记读不出文件夹时不能当成没有工作区：改读登记文件，文件也没有时按查不清处理', async t => {
+  const { home, dshHome, dshWork, work, storages } = setupWorkspace(t)
+  const { ctx, agent } = fakeHost({ cwd: work })
+  ctx.workspaceRegistry = { ...registry040([[dshWork], [work]]), environments: undefined }
+  t.after(createWorkspaceGuard(ctx, { home, dshHome }))
+  const remove = folder => ctx.dispatchPreExecute({ agent, name: 'bash', arguments: { command: `rm -rf "${folder}"` } })
+  writeFileSync(join(storages, 'workspace.json'), JSON.stringify({
+    unit: { name: 'workspace', version: 3 }, global: { initialized: true, workspaceIds: ['w1'] },
+    tables: {
+      workspaces: { w1: { title: 'work', defaultEnvironmentId: 'e1', sessionIds: [] } },
+      environments: { e1: { resources: [{ kind: 'dir', path: dshWork }, { kind: 'dir', path: work }] } },
+    },
+  }))
+  for (const folder of [dshWork, work]) {
+    const found = await remove(folder)
+    assert.equal(found.kind, 'ask')
+    assert.doesNotMatch(found.displayReason.zh, /无法确认/, '登记文件里查得到')
+  }
+  for (const text of ['{"tables":{"workspaces":{"w1":{"defaultEnvironmentId":"e1"}},"environments":{}}}', undefined]) {
+    if (text === undefined) rmSync(join(storages, 'workspace.json'))
+    else writeFileSync(join(storages, 'workspace.json'), text)
+    const unknown = await remove(work)
+    assert.equal(unknown.kind, 'ask')
+    assert.match(unknown.displayReason.zh, /无法确认/)
+  }
+})
+
 const app = process.env.DSH_PROTOCOL_APP ?? process.env.DSH_APP ?? '/Applications/DeepSeek Harness.app'
 test('随 App 发布的自动审查在两种监听顺序下都保留人工询问，审查失败则拒绝', t => {
   const { binary, skip } = probeDshApp(app)

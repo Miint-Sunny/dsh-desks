@@ -19,6 +19,9 @@ const hooks = registerHooks({
         shortCircuit: true,
       }
     }
+    if (specifier === '@deepseek-ai/dsh-app-boot') {
+      return { url: 'data:text/javascript,export const getDshRuntimeVersion = () => globalThis.__dwbContextVersion ?? "0.3.0-rc.5"', format: 'module', shortCircuit: true }
+    }
     if (specifier === '@deepseek-ai/dsh-session-data') {
       const gate = globalThis.__dwbContextImportGate
       if (gate) {
@@ -48,7 +51,7 @@ const { apply: applyContext } = await import('../lib/context.js')
 test('cold context measurements prepare Sessions from service-bound readonly data', async t => {
   const contextModule = await import('../lib/context.js')
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-session-data'], '>=0.3.0-rc.1 <0.4.0-0')
+  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-session-data'], '>=0.3.0-rc.1 <0.5.0-0')
   const priorHome = process.env.DSH_HOME
   const home = mkdtempSync(join(tmpdir(), 'dwb-context-session-data-'))
   process.env.DSH_HOME = home

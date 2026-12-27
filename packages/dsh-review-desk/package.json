@@ -1,6 +1,6 @@
 {
   "name": "dsh-review-desk",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "publishConfig": {
     "access": "public"
   },
@@ -107,7 +107,7 @@
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.5.0-0"
   },
   "dsh": {
     "bundle": {
@@ -137,7 +137,7 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0"
+    "@deepseek-ai/cordis": "~4.2.0 || ~4.3.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.5.0-0"
   }
 }

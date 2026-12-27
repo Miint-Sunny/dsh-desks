@@ -71,21 +71,21 @@ export function applyPagesRoutes(scope, { store, workspaceRootOf, locale }) {
     path: '/api/dsh-workbench.pages.list',
     methods: ['GET'],
     requestBody: 'buffered',
-    fetch: () => json(store.listPages()),
+    fetch: async () => json(await store.listPages()),
   }))
 
   keep(scope.connection.fetch.register({
     path: '/api/dsh-workbench.pages.html',
     methods: ['GET', 'HEAD'],
     requestBody: 'buffered',
-    fetch: (request) => {
+    fetch: async (request) => {
       const params = new URL(request.url).searchParams
       const page = params.get('page')
       const v = params.get('v')
       if (page === null || !PAGE_ID_PATTERN.test(page)) return json({ ok: false, message: '页面 id 不合法。' }, 400)
       if (v === null || !/^\d+$/.test(v) || Number(v) < 1) return json({ ok: false, message: '版本号不合法。' }, 400)
       const head = request.method === 'HEAD'
-      const found = head ? store.hasVersion(page, Number(v)) : store.readVersion(page, Number(v))
+      const found = await (head ? store.hasVersion(page, Number(v)) : store.readVersion(page, Number(v), { encoding: null }))
       if (!found) return json({ ok: false, message: '页面或版本不存在。' }, 404)
       return new Response(head ? null : found.html, { status: 200, headers: htmlHeaders })
     },
@@ -115,10 +115,10 @@ export function applyPagesRoutes(scope, { store, workspaceRootOf, locale }) {
     path: '/api/dsh-workbench.pages.delete',
     methods: ['POST'],
     requestBody: 'buffered',
-    fetch: post((body) => {
+    fetch: post(async (body) => {
       const page = body.page
       if (typeof page !== 'string' || !PAGE_ID_PATTERN.test(page)) throw new PagesError('invalid-page', `页面 id 不合法。`)
-      if (!store.deletePage(page)) throw new PagesError('not-found', `页面 ${page} 不存在。`, { key: 'page-missing', params: { id: page } })
+      if (!await store.deletePage(page)) throw new PagesError('not-found', `页面 ${page} 不存在。`, { key: 'page-missing', params: { id: page } })
       return { ok: true }
     }),
   }))
@@ -127,10 +127,10 @@ export function applyPagesRoutes(scope, { store, workspaceRootOf, locale }) {
     path: '/api/dsh-workbench.pages.restore',
     methods: ['POST'],
     requestBody: 'buffered',
-    fetch: post((body) => {
+    fetch: post(async (body) => {
       const page = body.page
       if (typeof page !== 'string' || !PAGE_ID_PATTERN.test(page)) throw new PagesError('invalid-page', `页面 id 不合法。`)
-      if (!store.restorePage(page)) throw new PagesError('not-found', `回收目录中不存在页面 ${page}。`, { key: 'trash-missing', params: { id: page } })
+      if (!await store.restorePage(page)) throw new PagesError('not-found', `回收目录中不存在页面 ${page}。`, { key: 'trash-missing', params: { id: page } })
       return { ok: true }
     }),
   }))

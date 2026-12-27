@@ -30,8 +30,8 @@ const ROUTE = '/api/dsh-workbench.workspace-move'
 export const MOVE_TOKEN_HEADER = 'x-dsh-workbench-move'
 /** 宿主内存里最多留几份预览；更早的作废，界面重新预览。 */
 const KEPT_PLANS = 8
-/** 界面会显示的提醒；其余（比如目录不在旧文件夹、App 本来就不显示的会话）用户没法据此做决定，不显示。 */
-const SHOWN_WARNINGS = new Set(['subfolder-sessions', 'checkpoints-retained', 'memory-conflict', 'memory-unreadable', 'memory-retained'])
+/** 界面会显示的提醒；其余（比如 0.3 里目录不在旧文件夹、App 本来就不显示的会话）用户没法据此做决定，不显示。 */
+const SHOWN_WARNINGS = new Set(['subfolder-sessions', 'other-folder-sessions', 'ungrouped-sessions', 'schedules-affected', 'checkpoints-retained', 'memory-conflict', 'memory-unreadable', 'memory-retained'])
 const isMissing = error => error?.code === 'ENOENT'
 // 宿主仍按桌面进程树等待。没有可重开的应用包时，界面要明确提示用户自行退出和启动。
 const clientKind = ({ kind, relaunch }) => kind === 'desktop' && relaunch.kind === 'none' ? 'manual' : kind
@@ -44,6 +44,9 @@ async function readJson(path) {
     throw error
   }
 }
+
+/** 随迁的会话数，含子智能体；留在原处、只改目录记录的不算。 */
+const movedCount = plan => plan.sessions.filter(item => !item.stays).length
 
 /** 迁移没改的工作台文件，按功能归类（mcp-visibility.json 是 MCP 项目规则，approval-rules.json 是放行规则，pages/ 是网页发布）。 */
 export function untouchedKind(file) {
@@ -62,7 +65,6 @@ export function untouchedKind(file) {
  */
 export function planView(plan, homes) {
   const display = path => displayFolder(path, homes)
-  const moved = new Set(plan.sessions.map(item => item.id))
   const carries = [
     ...plan.workbench.memory.action === 'move' ? ['memory'] : [],
     ...plan.workbench.trust.action === 'none' ? [] : ['trust'],
@@ -72,7 +74,7 @@ export function planView(plan, homes) {
     source: { workspaceId: plan.source.workspaceId, title: plan.source.title, display: display(plan.source.path) },
     target: {
       kind: plan.target.kind, title: plan.target.title, display: display(plan.target.path),
-      sessions: plan.target.kind === 'workspace' ? plan.result.sessionIds.filter(id => !moved.has(id)).length : 0,
+      sessions: plan.target.sessions ?? 0,
     },
     result: { title: plan.result.title },
     counts: plan.counts,
@@ -155,7 +157,7 @@ export function applyWorkspaceMoveRoute(scope, { dshHome, homes, undoDays, facts
   const moveSummary = async (moveId) => {
     const plan = await readRecord(join(movesDir, moveId, 'plan.json'))
     if (plan === undefined) return undefined
-    return { source: { title: plan.source.title, display: display(plan.source.path) }, target: { title: plan.result.title, display: display(plan.target.path) }, sessions: plan.sessions.length, workspaceId: plan.result.workspaceId }
+    return { source: { title: plan.source.title, display: display(plan.source.path) }, target: { title: plan.result.title, display: display(plan.target.path) }, sessions: movedCount(plan), workspaceId: plan.result.workspaceId }
   }
 
   /** 一次请求现在的样子。小进程刚起、还没写 status.json 时按起它时的 pid 判断活着没有。 */
@@ -169,7 +171,7 @@ export function applyWorkspaceMoveRoute(scope, { dshHome, homes, undoDays, facts
     const recordedId = status.moveId ?? request.moveId
     const moveId = validId(recordedId) ? recordedId : undefined
     const summary = request.plan !== undefined
-      ? { source: { title: request.plan.source.title, display: display(request.plan.source.path) }, target: { title: request.plan.result.title, display: display(request.plan.target.path) }, sessions: request.plan.sessions.length }
+      ? { source: { title: request.plan.source.title, display: display(request.plan.source.path) }, target: { title: request.plan.result.title, display: display(request.plan.target.path) }, sessions: movedCount(request.plan) }
       : moveId === undefined ? {} : (await moveSummary(moveId)) ?? {}
     return {
       requestId, action: request.action, phase: status.phase, running,

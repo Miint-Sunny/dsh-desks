@@ -98,6 +98,22 @@ test('关闭自动压缩或当前模型有独立策略时，不提供全局阈�
   assert.equal(host.limits(agent).official, 800000)
   config.modelPolicies[0].model = 'm'
   assert.equal(host.limits(agent).official, null)
+  assert.deepEqual(host.limits(agent), { window: 1000000, reserve: 8000, headroom: 20000, official: null, quote: 0 })
+})
+
+test('DSH 0.4 解析过的压缩配置按新公式算线，不预留输出；关闭自动压缩时没有线和余量', async () => {
+  const agent = fakeAgent('policy-040')
+  const config = { auto: true, thresholdRatio: .9, headroomTokens: 32_768, maxTokens: 65_536, minSummaryTokens: 16_384, quoteRatio: .16, quoteTokens: 32_768, summarizationProvider: '', modelPolicies: [] }
+  const host = createHost({
+    agentPresets: { serviceFor: () => ({ config }) },
+    sessionProjections: { snapshot: () => ({ values: {} }) },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_048_576 }, defaultMaxTokens: 256_000 }) },
+  }, parseCompactionConfig())
+  host.limits(agent)
+  await Promise.resolve()
+  assert.deepEqual(host.limits(agent), { window: 1_048_576, reserve: 0, headroom: 104_858, official: 943_718, quote: 32_768 })
+  config.auto = false
+  assert.deepEqual(host.limits(agent), { window: 1_048_576, reserve: 0, headroom: null, official: null, quote: 32_768 })
 })
 
 test('host：增量追加的后续 system/message 留在可压缩区域之外', () => {
@@ -367,4 +383,94 @@ test('工作台闲时压缩仍换提示词，失败后不使用新选模型', as
   assert.deepEqual(await done.promise, [gone])
   assert.deepEqual(streamed.map(req => req.model), ['alpha'])
   assert.equal(streamed[0].messages.at(-1).content[0].text, prompt.custom)
+})
+
+test('当前模型有单独的压缩配置时，预计留下的对话原文按合并后的配置算', async () => {
+  const agent = fakeAgent('override-040')
+  const override = { provider: 'p', model: 'm', quoteTokens: 0 }
+  const config = { auto: true, thresholdRatio: .9, headroomTokens: 32_768, maxTokens: 65_536, minSummaryTokens: 16_384, quoteRatio: .16, quoteTokens: 32_768, retainTail: false, modelPolicies: [override] }
+  const host = createHost({
+    agentPresets: { serviceFor: () => ({ config }) },
+    sessionProjections: { snapshot: () => ({ values: {} }) },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_048_576 } }) },
+  }, parseCompactionConfig())
+  host.limits(agent)
+  await Promise.resolve()
+  assert.deepEqual([host.limits(agent).official, host.limits(agent).quote], [null, 0])
+  Object.assign(override, { quoteTokens: undefined, quoteRatio: .01 })
+  assert.equal(host.limits(agent).quote, 10_485)
+  override.retainTail = true
+  assert.equal(host.limits(agent).quote, 0)
+  override.model = 'other'
+  assert.equal(host.limits(agent).quote, 32_768, '别的模型的配置不影响当前模型')
+})
+
+/** DSH 0.4 的压缩服务：原模型失败后，自己用会话现在选的模型再请求一次。 */
+const engine040 = { config: { thresholdRatio: 0.9, headroomTokens: 32_768, maxTokens: 65_536, minSummaryTokens: 16_384 } }
+async function officialSummary(root, stream, signal) {
+  const attempt = async target => {
+    const chunks = await Array.fromAsync(stream({ ...summaryRequest(root.id), ...target, signal }))
+    const finish = chunks.at(-1)
+    if (finish.reason.kind === 'error') throw Object.assign(new Error('summary failed'), { failure: finish.reason.failure })
+    return { ...target, chunks }
+  }
+  try { return await attempt(previous) } catch { return attempt(root.model.current()) }
+}
+
+test('DSH 0.4 自己换模型重试时，手动压缩只请求新模型一次，提示词和说明在两次请求里都有', async t => {
+  const { root, scope, stream, streamed, warnings, official } = mountCompaction(t, request => (request.model === 'alpha' ? [gone] : success))
+  scope.agentPresets.serviceFor = (_agent, kind) => (kind === 'compaction' ? engine040 : undefined)
+  official.handler = async ({ agent, signal, commandId }) => {
+    agent.session.append('compaction/start', { turn: null, sourceCommandId: commandId })
+    return officialSummary(agent, stream, signal)
+  }
+  const result = await root.mounted[0].handler({ agent: root, commandId: 'c', rawInput: '记下文件名' })
+  assert.deepEqual(result, { ...selected, chunks: success })
+  assert.deepEqual(streamed.map(request => request.model), ['alpha', 'beta'])
+  for (const request of streamed) assert.match(request.messages.at(-1).content[0].text, /记下文件名/)
+  assert.deepEqual(warnings, [])
+})
+
+for (const [label, chunks] of [['还没有内容', [gone]], ['已经有内容', [success[0], gone]]]) {
+  test(`DSH 0.4 的后台压缩失败后（${label}），历史不会发给新选的模型`, async t => {
+    const { root, scope, stream, streamed, warnings } = mountCompaction(t, request => (request.model === 'alpha' ? chunks : success))
+    scope.agentPresets.serviceFor = (_agent, kind) => (kind === 'compaction' ? engine040 : undefined)
+    root.session.append('compaction/start', { turn: null })
+    await assert.rejects(officialSummary(root, stream), error => error.failure === gone.reason.failure)
+    assert.deepEqual(streamed.map(request => request.model), ['alpha'])
+    assert.equal(warnings.length, 1)
+    // 官方因输入太长删减后重发时模型不变，照常放行；用新模型聊过以后，下一次后台压缩从新模型开始。
+    await Array.fromAsync(stream(summaryRequest()))
+    root.session.append('compaction/end', { turn: null })
+    root.session.append('assistant/message', { message: { source: selected, content: [] } })
+    root.session.append('compaction/start', { turn: null })
+    await Array.fromAsync(stream({ ...summaryRequest(), ...selected }))
+    assert.deepEqual(streamed.map(request => request.model), ['alpha', 'alpha', 'beta'])
+  })
+}
+
+test('DSH 0.4 读不到原模型的信息、直接改用新选的模型时，后台压缩不发送历史；手动压缩照常', async t => {
+  const { root, scope, stream, streamed, warnings } = mountCompaction(t, () => success)
+  let config = { ...engine040.config, summarizationProvider: '', summarizationModel: '', modelPolicies: [] }
+  scope.agentPresets.serviceFor = (_agent, kind) => (kind === 'compaction' ? { config } : undefined)
+  const answered = route => root.session.append('assistant/message', { message: { source: route, content: [] } })
+  // 官方先查原模型的信息，查不到就不发请求，插件第一次见到的请求已经是新选的模型。
+  const compact = async (source, route = selected) => {
+    root.session.append('compaction/start', { turn: null, ...source })
+    try { return await Array.fromAsync(stream({ ...summaryRequest(), ...route })) } finally { root.session.append('compaction/end', { turn: null, ...source }) }
+  }
+  await assert.rejects(compact(), /p\/m/, '还没有回复时，原模型是最近一次请求用的')
+  answered(previous)
+  await assert.rejects(compact(), /old\/alpha/)
+  assert.deepEqual([streamed.length, warnings.length], [0, 2])
+  assert.deepEqual(await compact({ sourceCommandId: 'c' }), success)
+
+  config = { ...config, summarizationProvider: selected.provider, summarizationModel: selected.model }
+  assert.deepEqual(await compact(), success, '另外指定的摘要模型不算换模型')
+  config = { ...config, summarizationProvider: '', summarizationModel: '', modelPolicies: [{ ...previous, summarizationProvider: selected.provider, summarizationModel: selected.model }] }
+  assert.deepEqual(await compact(), success, '只为原模型指定的摘要模型也一样')
+  config = { ...config, modelPolicies: [] }
+  assert.deepEqual(await compact({}, { provider: 'third', model: 'gamma' }), success, '不是会话新选的模型，由替换了官方总结器的插件决定')
+  answered(selected)
+  assert.deepEqual(await compact(), success, '用新模型聊过以后，后台压缩就用新模型')
 })

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { officialSpace } from '../lib/compaction-policy.js'
 import { parseContextConfig } from '../lib/context-config.js'
 import { summarizeContext } from '../lib/context-stats.js'
 import { createContextStore } from '../lib/context-store.js'
@@ -510,7 +511,7 @@ test('换会话后旧压缩写入不能覆盖新面板', async t => {
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { document: createWindow(), fetch: async (url, init) => {
     if (init.method === 'POST') return gate.promise
     const sessionId = new URL(url, 'http://localhost').searchParams.get('sessionId')
-    return url.includes('.context?') ? Response.json({ ...data, sessionId, threshold: { tokens: 600000 } }) : state(sessionId === 'a' ? 100000 : 200000)
+    return url.includes('.context?') ? Response.json({ ...data, sessionId }) : state(sessionId === 'a' ? 100000 : 200000)
   } })
   const { react } = client
   const page = sessionId => react.React.createElement(client.get('ContextPanel'), { sessionId, app: { t: k => k, ctx: {}, store: contextFeatures }, useTabInfo: () => ({ tab: { visible: true } }) })
@@ -579,6 +580,34 @@ test('上下文页跟随压缩行开关，停用时撤掉计时器并丢弃旧�
   await react.settle()
   assert.equal(menu().value, '300000')
   assert.equal(timers.size, 1)
+})
+
+test('上下文页的输出预留、余量和剩余照宿主算好的数显示；会话没有加载时按当前 DSH 的默认策略', async () => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const { defaultPolicy } = await import('../lib/compaction-policy.js')
+  /** 尾部三行里显示的标签和数值。 */
+  const tail = async (official, version) => {
+    const observed = fixture()
+    const policy = parseContextConfig({ timeZone: 'UTC', chunkEvents: 2 }, defaultPolicy(version))
+    const data = await summarizeContext(observed, { config: policy, estimateMessage })
+    data.pressure = { used: 100_000, window: 1_048_576, percent: 10 }
+    if (!official) data.threshold = { ...data.threshold, ...officialSpace({ window: 1_048_576, output: 256_000, policy: policy.officialPolicy }) }
+    const comp = { settings: { idle: null, idleMinutes: 30 }, root: true, allowed: true, live: Boolean(official), runtime: {}, presets: [], tiers: { min: 100000, step: 100000 }, idleMinutes: [30], official }
+    const client = loadClient(new URL('../lib/client.js', import.meta.url), { document: createWindow(), fetch: async url => Response.json(url.includes('.context?') ? data : comp) })
+    const { react } = client
+    react.mount(react.React.createElement(client.get('ContextPanel'), { sessionId: data.sessionId, app: { t: key => key, ctx: {}, store: contextFeatures }, useTabInfo: () => ({ tab: { visible: true } }) }))
+    await react.settle()
+    const rows = react.instancesOf(client.get('ContextRow')).filter(row => ['context.reserve', 'context.headroom', 'context.free'].includes(row.props.label))
+    const lines = react.all(node => node.props.className === 'dwb-ctx-reserved').length
+    react.unmount()
+    return { ...Object.fromEntries(rows.map(row => [row.props.label.slice(8), row.props.value])), lines }
+  }
+  const window = 1_048_576
+  assert.deepEqual(await tail({ window, reserve: 256_000, headroom: 65_536, official: 727_040 }, '0.3.0-rc.5'), { reserve: 256_000, headroom: 65_536, free: 627_040, lines: 1 })
+  assert.deepEqual(await tail({ window, reserve: 0, headroom: 104_858, official: 943_718 }, '0.4.0-rc.1'), { headroom: 104_858, free: 843_718, lines: 1 })
+  assert.deepEqual(await tail({ window, reserve: 0, headroom: null, official: null }, '0.4.0-rc.1'), { free: 948_576, lines: 0 }, '关闭自动压缩')
+  assert.deepEqual(await tail(null, '0.3.0-rc.5'), { reserve: 256_000, headroom: 65_536, free: 627_040, lines: 0 })
+  assert.deepEqual(await tail(null, '0.4.0-rc.1'), { headroom: 104_858, free: 843_718, lines: 0 })
 })
 
 test('压缩设置与菜单样式在只开启压缩行时仍有效，停用时独立撤销', async () => {

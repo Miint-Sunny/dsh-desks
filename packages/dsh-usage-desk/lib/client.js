@@ -1695,12 +1695,13 @@ window.__ModuleLoader__.load({
       const allowed = comp ? comp.allowed ?? comp.presets.includes(data.preset ?? comp.defaultPreset) : false
       const subagent = comp ? (comp.root === null ? data.origin === 'subagent' : !comp.root) : false
       const compView = comp ? { ...comp, excluded: !allowed && !subagent, subagent } : null
-      const line = comp?.official?.official
-      const reserve = comp?.official?.output ?? data.maxOutput
-      const headroom = comp?.official?.headroom ?? null
+      // 输出预留和余量由宿主按官方公式算好。会话没有加载或停用闲时压缩时，用按默认策略算的一份，不画压缩线。
+      const line = comp?.official?.official ?? null
+      const { reserve, headroom, quote = 0 } = comp?.official ?? data.threshold
       const settings = comp?.settings
       const reducible = data.display.reducible
-      const after = Math.max(0, used - reducible) + 2000
+      // 摘要按 2000 个 Token 估算；DSH 0.4 另外留下最近的对话原文，不超过现有的对话文字和官方上限。
+      const after = Math.max(0, used - reducible) + 2000 + Math.min(quote, parts.msg)
       const cost = comp?.estimate === undefined ? data.estimate : comp.estimate
       const blue = CONTEXT_BLUE.reduce((n, k) => n + parts[k], 0) + data.display.since
       const g1 = CONTEXT_TOOLS.reduce((n, k) => n + parts[k], 0)
@@ -1710,7 +1711,7 @@ window.__ModuleLoader__.load({
         ? h(
             'div',
             { className: 'dwb-ctx-meter', 'aria-hidden': true },
-            line !== null && line !== undefined ? h('span', { className: 'dwb-ctx-reserved', style: { left: width(line) } }) : null,
+            line !== null ? h('span', { className: 'dwb-ctx-reserved', style: { left: width(line) } }) : null,
             settings?.idle ? h('span', { className: 'dwb-ctx-tick', style: { left: width(settings.idle) } }) : null,
             h(
               'span',
@@ -1815,7 +1816,7 @@ window.__ModuleLoader__.load({
           return t('context.toolsNote', { n: data.display.unused[key].n, t: contextTokens(data.display.unused[key].tokens) })
         return null
       }
-      const free = window ? Math.max(0, window - used - (reserve ?? 0) - (headroom ?? 65536)) : null
+      const free = window ? Math.max(0, window - used - (reserve ?? 0) - (headroom ?? 0)) : null
       const maxHistory = Math.max(1, ...data.history.map((x) => x.input))
       const table = h(
         'div',
@@ -1830,7 +1831,7 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dwb-ctx-tail' },
               reserve ? h(ContextRow, { swatch: 'dim', label: t('context.reserve'), value: reserve, window }) : null,
-              h(ContextRow, { swatch: 'dim', label: t('context.headroom'), value: headroom ?? 65536, window }),
+              headroom ? h(ContextRow, { swatch: 'dim', label: t('context.headroom'), value: headroom, window }) : null,
               h(ContextRow, { label: t('context.free'), value: free, window }),
             )
           : null,
@@ -4189,12 +4190,23 @@ window.__ModuleLoader__.load({
     return { m, s, n: samples.length, z, anomaly, ...(!enough && { baselineReady: false }) }
   }
 
+  function usageSortedQuantile(sorted, p) {
+    const i = (sorted.length - 1) * p
+    return sorted[Math.floor(i)] + (sorted[Math.ceil(i)] - sorted[Math.floor(i)]) * (i - Math.floor(i))
+  }
+
   /** 插值分位数。@param {number[]} values 样本。@param {number} p 分位点。@returns {number|null} 分位数。 */
   function quantile(values, p) {
     if (!values.length) return null
-    const sorted = [...values].sort((a, b) => a - b)
-    const i = (sorted.length - 1) * p
-    return sorted[Math.floor(i)] + (sorted[Math.ceil(i)] - sorted[Math.floor(i)]) * (i - Math.floor(i))
+    return usageSortedQuantile([...values].sort((a, b) => a - b), p)
+  }
+
+  /** 同一组样本的几个分位数，只排序一次。@param {number[]} values 有限数。@param {number[]} points 分位点。@returns {Array<number|null>} 依次对应各分位点。 */
+  function usageQuantiles(values, points) {
+    if (!values.length) return points.map(() => null)
+    // 定长数组排序不调用比较函数，样本多时快几倍。
+    const sorted = values.length === 1 ? values : new Float64Array(values).sort()
+    return points.map(p => usageSortedQuantile(sorted, p))
   }
 
   /** 正态一致性缩放的 MAD。可传入已经按费用精度归一的中位数。 */
@@ -8593,6 +8605,73 @@ window.__ModuleLoader__.load({
     return ops
   }
 
+  // ---- lib/model-settings/missing-models.js ----
+  /**
+   * DSH 升级后，模型目录可能去掉一些型号，而配置中仍有它们。DSH 启动时照常读取这样的配置，但不接受再次写入。
+   * 宿主端（routes.js 的重新启用）和页面（构建时拼进 lib/client.js）共用这一份。
+   */
+
+  /**
+   * DSH 报告型号不在安装包目录中的两种原文（0.3.0-rc.5 和 0.4.0-rc.1 相同）。DSH 每次只报第一个型号。
+   * @param {string} [message] DSH 的原文。
+   * @returns {{ provider: string, field: 'models' | 'modelOverrides', id: string } | undefined} 提供商、型号和它所在的配置字段；其他报错返回 undefined。
+   */
+  function missingCatalogModel(message = '') {
+    const listed = /provider "([^"]+)" cannot serve model "([^"]+)"; the installed catalog does not list it/.exec(message)
+    if (listed !== null) return { provider: listed[1], field: 'models', id: listed[2] }
+    const override = /provider "([^"]+)" modelOverrides names "([^"]+)", which the installed catalog does not describe/.exec(message)
+    return override === null ? undefined : { provider: override[1], field: 'modelOverrides', id: override[2] }
+  }
+
+  /**
+   * 单独修改过、但已不在目录中的型号。
+   * 只按读到的目录判断：目录为空、读取失败或正在读取时返回空列表，不移除任何内容。
+   * @param {unknown} overrides 配置中的 `modelOverrides`。
+   * @param {readonly { id: string }[] | undefined} catalog 读到的 DSH 模型目录；没有读到时为 undefined。
+   * @returns {string[]} 型号 ID。
+   */
+  function staleOverrideIds(overrides, catalog) {
+    if (typeof overrides !== 'object' || overrides === null || !(catalog?.length > 0)) return []
+    const known = new Set(catalog.map(model => model.id))
+    return Object.keys(overrides).filter(id => !known.has(id))
+  }
+
+  /** 移除这些型号的单独修改，一项都不剩时连同 `modelOverrides` 一起移除，其余配置项的顺序不变；没有要移除的返回原对象。 */
+  function withoutOverrides(profile, ids) {
+    if (ids.length === 0) return profile
+    return Object.fromEntries(Object.entries(profile).flatMap(([key, value]) => {
+      if (key !== 'modelOverrides') return [[key, value]]
+      const kept = Object.entries(value ?? {}).filter(([id]) => !ids.includes(id))
+      return kept.length > 0 ? [[key, Object.fromEntries(kept)]] : []
+    }))
+  }
+
+  /**
+   * 写入停用期间留存的设置。DSH 因为型号不在目录中而拒绝时，移除这个型号后重试；其他原因的拒绝照原样抛出。
+   * @param {Record<string, object>} routes 留存的设置：Provider ID → 配置。
+   * @param {(routes: Record<string, object>) => Promise<void>} write 写入，被拒绝时抛出 DSH 的错误。
+   * @returns {Promise<{ routes: Record<string, object>, removed: string[], empty?: boolean }>} 实际写入的设置和移除的型号；
+   *   empty 表示固定的模型列表已没有可用的型号，没有写入。空的模型列表在 DSH 中等于跟随目录，不能写。
+   */
+  async function writeWithoutMissing(routes, write) {
+    const removed = new Set()
+    for (;;) {
+      try {
+        await write(routes)
+        return { routes, removed: [...removed] }
+      } catch (error) {
+        const missing = missingCatalogModel(error instanceof Error ? error.message : undefined)
+        const profile = missing !== undefined && Object.hasOwn(routes, missing.provider) ? routes[missing.provider] : undefined
+        const present = missing?.field === 'models' ? profile?.models?.some(model => model?.id === missing.id) : profile?.modelOverrides?.[missing?.id] !== undefined
+        if (!present) throw error
+        removed.add(missing.id)
+        const next = missing.field === 'models' ? { ...profile, models: profile.models.filter(model => model?.id !== missing.id) } : withoutOverrides(profile, [missing.id])
+        if (missing.field === 'models' && next.models.length === 0) return { routes, removed: [...removed], empty: true }
+        routes = { ...routes, [missing.provider]: next }
+      }
+    }
+  }
+
   // ---- lib/base-url.js ----
   /**
    * API 地址的比较写法。模型页按它认出照火山方舟的预设建的自定义提供商（src/client/model-settings/catalog.js 的 presetMatching），
@@ -10098,7 +10177,8 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 卡片和详情页头部的状态。按顺序取第一个成立的：已停用、检查失败、已登录、目录出错、密钥。
+   * 卡片和详情页头部的状态，只有短文字；DSH 报错的原文写在详情页的标题行下面。
+   * 按顺序取第一个成立的：已停用、检查失败、已登录、未运行、目录出错、密钥。
    * @param {object} row 拼好的行。
    * @param {{ check?: { ok: boolean, reason?: string, status?: number, message?: string }, catalogFailure?: string, credentialError?: boolean }} [extra] 这次打开设置后的检查结果和模型目录的错误。
    * @returns {{ tone: 'ok' | 'warn' | 'err' | 'idle', key: string, vars?: Record<string, string> }} 颜色和文案键。
@@ -10107,12 +10187,9 @@ window.__ModuleLoader__.load({
     if (row.disabled) return { tone: 'idle', key: 'statusDisabled' }
     if (extra.check?.ok === false) return { tone: 'err', key: 'statusCheckFailed' }
     if (row.entry.provider === 'deepseek-account') return { tone: 'ok', key: 'statusSignedIn' }
-    // 配置在、DSH 却没有把它注册成路由：有原因写原因，没原因也说清是没在运行，不再落到下面的密钥状态。
-    if (row.entry.active === false) {
-      return row.entry.error === undefined ? { tone: 'err', key: 'statusNotRunning' } : { tone: 'err', key: 'statusNotRunningWhy', vars: { message: row.entry.error } }
-    }
-    if (row.entry.error !== undefined) return { tone: 'err', key: 'statusCatalogError', vars: { message: row.entry.error } }
-    if (extra.catalogFailure !== undefined) return { tone: 'err', key: 'statusCatalogError', vars: { message: extra.catalogFailure } }
+    // 配置在、DSH 却没有把它注册成路由：写明没有运行，不再落到下面的密钥状态。
+    if (row.entry.active === false) return { tone: 'err', key: 'statusNotRunning' }
+    if (row.entry.error !== undefined || extra.catalogFailure !== undefined) return { tone: 'err', key: 'statusCatalogError' }
     if (extra.credentialError) return { tone: 'idle', key: 'statusUnknown' }
     const named = row.apiKeyEnv !== undefined
     const info = named ? row.credential : row.derivedCredential
@@ -10186,6 +10263,10 @@ window.__ModuleLoader__.load({
     nav: '模型', title: '模型', categories: '分类',
     catalogLang: 'zh',
     modelSwitchPrompt: '切换模型时提示',
+    auxiliaryDefaultModel: '默认辅助模型', auxiliaryAutomatic: '自动', auxiliaryDefault: '默认', auxiliaryUnavailable: '不可用',
+    auxiliaryAutomaticHint: '按配置顺序选择第一个可用的模型。如果都不可用，就使用主模型。',
+    auxiliaryHint: '用于生成会话标题、自动审查等任务。单项任务的模型可在对应插件中设置。',
+    auxiliaryConflict: '这些设置刚在其他位置修改，已重新读取。请重新选择。',
     back: '模型',
     loadFailedSettings: '无法读取最新设置，请重试',
     loadFailedCredentials: '无法读取 API 密钥状态，请重试',
@@ -10194,7 +10275,7 @@ window.__ModuleLoader__.load({
     saved: '已保存 {provider}。',
     emptyTitle: '暂无可用模型', emptyBody: '添加模型提供商并填写 API 密钥后即可开始对话。',
     emptyDeepSeek: '填写 DeepSeek API 密钥', emptyOther: '添加其他提供商',
-    statusCheckFailed: '检查失败：{reason}', statusSignedIn: '已登录', statusCatalogError: '{message}', statusCatalogErrorShort: '配置有误',
+    statusCheckFailed: '检查失败：{reason}', statusSignedIn: '已登录', statusCatalogError: '配置有误',
     statusEnv: '已检测到环境变量 {name}', statusKeyConfigured: 'API 密钥已配置', statusKeyMissing: '未配置 API 密钥',
     statusNoKeyNeeded: '不需要 API 密钥', statusUnknown: 'API 密钥状态未知',
     metaModels: '{count} 个模型', metaDefault: '默认模型 {model}', customTag: '自定义',
@@ -10255,7 +10336,7 @@ window.__ModuleLoader__.load({
     followCatalogChanged: '模型设置已更改，请重新打开恢复预览。',
     followCatalogMove: '{model} 将移到“目录外的模型”，使用 {protocol}。',
     followCatalogDuplicate: '无法迁移 {model}：“目录外的模型”中已存在同 ID 模型。请先处理重复模型。',
-    followCatalogProtocol: '无法迁移 {model}：无法确定可用协议。请先设置提供商的协议。',
+    followCatalogProtocol: '无法迁移 {model}：无法确定可用协议。请先从模型列表中删除此模型。',
     followCatalogDestination: '无法迁移 {model}：对应协议的条目已被占用或没有可用地址。请先处理该条目。',
     followCatalogInvalidOverride: '目录已移除模型 {model}，原有覆盖为 {fields}。确认“一起删除”才会删除这些覆盖，否则请取消。',
     followCatalogRemoveInvalid: '一起删除无效覆盖并恢复',
@@ -10274,7 +10355,11 @@ window.__ModuleLoader__.load({
     fixedModelsCount: '模型列表已固定，App 目录中有 {count} 个模型未显示。恢复时也会恢复此前删除的模型。',
     modelSelectionConflict: '上级设置中的模型覆盖与固定模型列表冲突，无法保存。请先由上级设置的维护者解除冲突。',
     modelLastRequired: '模型列表未更改，请至少保留一个模型',
-    modelOverridesMissing: 'App 目录中没有 {models}，已保留这些模型的原字段覆盖。',
+    modelOverridesMissing: '以下模型不在 App 模型目录中，为这些模型保存的修改已失效：{models}。',
+    modelOverridesMissingRemove: '点击“保存”会移除这些修改，其他模型的修改不受影响。', pendingEditFirst: '请先完成或取消上方的处理',
+    modelOverridesRemoved: '已移除为以下模型保存的修改：{models}。',
+    modelOverridesInherited: '以下模型不在 App 模型目录中，上级配置中为这些模型保存的修改已失效：{models}。请由该配置的维护者移除。',
+    saveOverridesMissing: '保存失败：为 {model} 保存的修改已失效，读取 App 模型目录后才能移除。请在目录读取成功后重新保存。',
     followCatalogEmpty: 'App 模型目录为空，当前没有可恢复的模型。',
     resetLocalOverrides: '恢复默认',
     followCatalogOverrides: '将保留的字段覆盖',
@@ -10318,6 +10403,8 @@ window.__ModuleLoader__.load({
     providerEnabled: '启用', statusDisabled: '已停用', variantDisabled: '{label}（已停用）',
     providerEnabledHint: '停用后，模型不在模型菜单中显示，也不查询余额和额度。API 密钥和设置保留。',
     providerDirty: '请先保存或取消修改，再切换启用状态。',
+    providerModelsRemoved: '已启用。以下模型不在 App 模型目录中，已移除这些模型和为其保存的修改：{models}。',
+    providerModelsGone: '无法启用：模型列表中的模型都不在 App 模型目录中（{models}）。请删除此提供商后重新添加。',
     providerDisableTitle: '停用 {provider}？', providerDisable: '停用',
     providerDisableDescription: '默认模型 {model} 属于此提供商。停用后，新建会话需要重新选择模型。',
     providerReadFailed: '无法读取已停用的提供商。请重试后再修改 API 密钥或切换提供商状态。',
@@ -10331,7 +10418,7 @@ window.__ModuleLoader__.load({
     reloadFailed: '已保留本页的修改。重新加载成功后，这些修改将被替换。',
     conflict: '打开此页期间，这些设置已被其他位置修改。点击「重新加载」在当前值上编辑，本页的修改将被放弃。', reload: '重新加载',
     accountNote: '模型来自账号的模型列表；模型覆盖写在 cordis.patch.yml 中。',
-    statusNotRunning: '未运行', statusNotRunningWhy: '未运行：{message}',
+    statusNotRunning: '未运行',
     keyPlaceholder: '输入 API 密钥', keyPlaceholderEnv: '留空使用环境认证（{name}）', keyRemovedPlaceholder: '粘贴新的 API 密钥，留空则保存后清除',
     keyReveal: '显示密钥', keyHide: '隐藏密钥', keyClear: '清除', keyUndo: '撤销',
     keyReplacePending: '保存后替换已保存的 API 密钥。', keyRemovePending: '保存后清除已保存的 API 密钥。',
@@ -10349,7 +10436,7 @@ window.__ModuleLoader__.load({
     keyWriteChanged: '设置已写入，但无法确认当前使用该凭据的提供商。密钥未保存，请核对后重试。',
     keyRetryOccupied: '凭据名 {ref} 已有值。', keyRetryTarget: '将改用凭据名 {ref}。',
     keyProbeFailed: '无法确认凭据名是否可用，请重试。',
-    keyCheckPending: '保存 API 密钥后才能检查。', fetchNeedsSave: '保存 API 密钥和 API 地址的修改后才能获取。', protocolNeedsKey: 'Gemini API 需要 API 密钥。',
+    keyCheckPending: '保存 API 密钥后才能检查。', fetchNeedsSave: '保存 API 密钥和 API 地址的修改后才能获取。', fetchNeedsCancel: '请先取消 API 密钥和 API 地址的修改，再获取可用模型。保存模型列表后可以重新修改。', protocolNeedsKey: 'Gemini API 需要 API 密钥。',
     modelReasoningLevelsOnly: 'Gemini API 仅支持 minimal、low、medium、high 和 xhigh，参数值须与档位名称相同。请修改或删除不符合要求的档位。',
     retryPolicy: '重试策略', retryModeDefault: '默认（{mode}）', retryModeNormal: '仅临时错误', retryModeAlways: '所有错误',
     retryAlwaysHint: '失败的请求会持续重试，直到成功或本轮被停止。', retryMaxRetries: '最大重试次数', retryCodes: '错误码',
@@ -10375,7 +10462,11 @@ window.__ModuleLoader__.load({
     companionModels: '目录外的模型', companionModelsMeta: '{count} 个 · 对话里显示在「{names}」下', companionName: '{provider}（{protocol}）',
     companionModelsEmpty: '该提供商的模型协议不统一，目录外的模型在此添加，每个模型需选择协议',
     companionAddBlocked: '这一家的模型协议不统一，现在没有能放目录外模型的协议。',
-    modelOutsideCatalog: '「{ids}」不在安装包目录中。{provider} 的模型协议不统一，DSH 无法确定其使用的协议：请先从模型目录中删除，再在「目录外的模型」中添加并选择协议。',
+    modelOutsideCatalog: '以下模型不在 App 模型目录中，无法使用：{ids}。',
+    modelOutsideCatalogRemove: '请从模型列表中删除，删除后才能保存此页的修改。',
+    modelOutsideCatalogReplace: '模型列表至少需要一个模型，请先点击“获取可用模型”添加，再删除这些模型并保存。',
+    modelOutsideCatalogReadd: '如需继续使用，请在“目录外的模型”中重新添加并选择协议。',
+    modelIdNotInCatalog: '不在 App 模型目录中', modelOutsideCatalogLeft: '请先删除无法使用的模型（剩余 {count} 个）',
     modelInCatalog: '「{id}」在安装包目录中，可删除此行，改用上方的「获取可用模型」将其加入模型目录。',
     saveNeedsApi: '保存失败：DSH 无法确定模型「{model}」使用的协议。{provider} 的模型协议不统一，目录外的模型需添加到「目录外的模型」中并选定协议。',
     saveRouteNeedsApi: '无法保存模型“{model}”。请在 {provider} 的配置中指定 API 协议。',
@@ -10401,7 +10492,7 @@ window.__ModuleLoader__.load({
     capChangeCount: '{count} 处不同',
     capDataDate: '数据日期 {date}',
     capIncompleteRefresh: '上次刷新的数据不完整，未采用',
-    capDescription: '上下文窗口、输入类型和推理等级将更新为获取的模型数据，已填写的值也会被覆盖。最大输出 token 数不变。',
+    capDescription: '上下文窗口、输入类型和推理等级将更新为获取的模型数据，已填写的值也会被覆盖。这些模型的最大输出 token 数不变。',
     capFetching: '正在获取最新的模型能力参数…',
     capFetchFailed: '获取失败：{reason}。改用 {date} 的数据。',
     capSourceLive: '模型能力参数 · {date} · 实时获取',
@@ -10415,7 +10506,10 @@ window.__ModuleLoader__.load({
     capApply: '更新 {count} 处',
     capDone: '已更新 {models} 个模型，共 {changes} 处。',
     capDoneDraft: '已更新 {models} 个模型，共 {changes} 处。保存后写入。',
-    capPartial: '已更新 {models} 个模型，共 {changes} 处。{failed} 没有写入：{message}',
+    capOverridesStale: '{provider} 的以下模型不在 App 模型目录中，更新时会移除为这些模型保存的全部修改：{models}。',
+    capOverridesRemoved: '{provider} 的以下模型不在 App 模型目录中，已移除为这些模型保存的修改：{models}。',
+    capNotWritten: '{failed} 没有写入：{message}',
+    capModelOutsideCatalog: '模型列表中的 {model} 不在 App 模型目录中，请打开该提供商的页面删除',
     capConflict: '这些设置刚在其他位置修改，已重新读取。请再次选择“更新模型能力参数”。',
     capUnreadable: '{provider}：无法读取模型列表，未检查。',
     capPlanFailed: '无法读取待检查的模型行：{message}',
@@ -10434,6 +10528,10 @@ window.__ModuleLoader__.load({
     nav: 'Models', title: 'Models', categories: 'Categories',
     catalogLang: 'en',
     modelSwitchPrompt: 'Prompt when switching models',
+    auxiliaryDefaultModel: 'Default auxiliary model', auxiliaryAutomatic: 'Automatic', auxiliaryDefault: 'Default', auxiliaryUnavailable: 'Unavailable',
+    auxiliaryAutomaticHint: 'Automatic follows the profile order and uses the primary model if none are available.',
+    auxiliaryHint: 'Used for tasks like naming sessions and running automatic reviews. To choose a model for one task, open its plugin settings.',
+    auxiliaryConflict: 'These settings just changed elsewhere and have been reloaded. Choose again.',
     back: 'Models',
     loadFailedSettings: 'Could not load the latest settings. Try again.',
     loadFailedCredentials: 'Could not check API key status. Try again.',
@@ -10442,7 +10540,7 @@ window.__ModuleLoader__.load({
     saved: 'Saved {provider}.',
     emptyTitle: 'No model is available yet', emptyBody: 'Add a model provider and enter its API key to start chatting.',
     emptyDeepSeek: 'Enter DeepSeek API key', emptyOther: 'Add another provider',
-    statusCheckFailed: 'Check failed: {reason}', statusSignedIn: 'Signed in', statusCatalogError: '{message}', statusCatalogErrorShort: 'Configuration error',
+    statusCheckFailed: 'Check failed: {reason}', statusSignedIn: 'Signed in', statusCatalogError: 'Configuration error',
     statusEnv: 'Env var detected: {name}', statusKeyConfigured: 'API key configured', statusKeyMissing: 'API key missing',
     statusNoKeyNeeded: 'No API key needed', statusUnknown: 'API key state unknown',
     metaModels: '{count} models', metaDefault: 'Default model {model}', customTag: 'Custom',
@@ -10503,7 +10601,7 @@ window.__ModuleLoader__.load({
     followCatalogChanged: 'Model settings changed. Open the restore preview again.',
     followCatalogMove: 'Move {model} to Models outside the catalog using {protocol}.',
     followCatalogDuplicate: 'Cannot move {model} because Models outside the catalog already contains this ID. Resolve the duplicate first.',
-    followCatalogProtocol: 'Cannot move {model} because the protocol is ambiguous. Set the provider protocol first.',
+    followCatalogProtocol: 'Cannot move {model} because its protocol cannot be determined. Remove it from the model list first.',
     followCatalogDestination: 'Cannot move {model} because its protocol entry is occupied or has no available endpoint. Resolve the entry first.',
     followCatalogInvalidOverride: 'The App removed {model}, which has these saved overrides: {fields}. Confirm Remove invalid overrides to delete them, or cancel.',
     followCatalogRemoveInvalid: 'Remove invalid overrides and restore',
@@ -10522,7 +10620,11 @@ window.__ModuleLoader__.load({
     fixedModelsCount: 'The model list is fixed. {count} models in the App catalog are missing. Restoring the catalog also restores models previously removed.',
     modelSelectionConflict: 'Inherited model overrides conflict with the fixed model list. Ask the inherited settings owner to resolve the conflict before saving.',
     modelLastRequired: 'The model list is unchanged. Keep at least one model.',
-    modelOverridesMissing: 'The App catalog no longer contains {models}. Their saved field overrides have been kept.',
+    modelOverridesMissing: 'These models are not in the App catalog, so the changes saved for them no longer apply: {models}.',
+    modelOverridesMissingRemove: 'Saving removes these changes. Your changes to other models are kept.', pendingEditFirst: 'Finish or cancel the step above first',
+    modelOverridesRemoved: 'Removed the changes saved for these models: {models}.',
+    modelOverridesInherited: 'These models are not in the App catalog, so the inherited changes for them no longer apply: {models}. Ask the settings owner to remove them.',
+    saveOverridesMissing: 'Save failed: the changes saved for {model} no longer apply and can only be removed after the App catalog loads. Save again once it has loaded.',
     followCatalogEmpty: 'The App model catalog is empty. There are no models to restore.',
     resetLocalOverrides: 'Restore defaults',
     followCatalogOverrides: 'Field overrides to keep',
@@ -10566,6 +10668,8 @@ window.__ModuleLoader__.load({
     providerEnabled: 'Enabled', statusDisabled: 'Disabled', variantDisabled: '{label} (disabled)',
     providerEnabledHint: 'Disabling this provider hides its models from the model menu and stops balance and quota checks. Your API key and settings are saved.',
     providerDirty: 'Save or cancel your changes before switching this provider on or off.',
+    providerModelsRemoved: 'Enabled. These models are not in the App catalog, so they and the changes saved for them were removed: {models}.',
+    providerModelsGone: 'Cannot enable this provider because none of the models in its list are in the App catalog ({models}). Delete the provider and add it again.',
     providerDisableTitle: 'Disable {provider}?', providerDisable: 'Disable provider',
     providerDisableDescription: 'The default model, {model}, uses this provider. You’ll need to choose another model for new sessions.',
     providerReadFailed: 'Could not load disabled providers. Retry before changing API keys or enabling or disabling a provider.',
@@ -10579,7 +10683,7 @@ window.__ModuleLoader__.load({
     reloadFailed: 'Your edits are still here. Reloading will replace them once the latest settings are available.',
     conflict: 'These settings changed elsewhere while this page was open. Reload to edit the current values; your changes on this page are discarded.', reload: 'Reload',
     accountNote: 'Models come from the account model list; model overrides live in cordis.patch.yml.',
-    statusNotRunning: 'Not running', statusNotRunningWhy: 'Not running: {message}',
+    statusNotRunning: 'Not running',
     keyPlaceholder: 'Enter API key', keyPlaceholderEnv: 'Leave blank to use environment authentication ({name})', keyRemovedPlaceholder: 'Paste a new API key, or leave blank to clear on save',
     keyReveal: 'Show key', keyHide: 'Hide key', keyClear: 'Clear', keyUndo: 'Undo',
     keyReplacePending: 'Saving replaces the saved API key.', keyRemovePending: 'Saving clears the saved API key.',
@@ -10597,7 +10701,7 @@ window.__ModuleLoader__.load({
     keyWriteChanged: 'Settings were saved. The key was not saved because its current providers could not be verified. Check the settings and try again.',
     keyRetryOccupied: 'The credential name {ref} is already in use. ', keyRetryTarget: 'The new credential name will be {ref}.',
     keyProbeFailed: 'Could not confirm an available credential name. Try again.',
-    keyCheckPending: 'Save the API key before checking.', fetchNeedsSave: 'Save the API key and API endpoint changes before fetching.', protocolNeedsKey: 'The Gemini API needs an API key.',
+    keyCheckPending: 'Save the API key before checking.', fetchNeedsSave: 'Save the API key and API endpoint changes before fetching.', fetchNeedsCancel: 'Cancel the API key and API endpoint changes before fetching. You can make them again after saving the model list.', protocolNeedsKey: 'The Gemini API needs an API key.',
     modelReasoningLevelsOnly: 'The Gemini API accepts only minimal, low, medium, high and xhigh. Each API value must match its level name. Change or remove any invalid levels.',
     retryPolicy: 'Retry policy', retryModeDefault: 'Default ({mode})', retryModeNormal: 'Transient errors only', retryModeAlways: 'All errors',
     retryAlwaysHint: 'Failed requests keep retrying until they succeed or the turn is stopped.', retryMaxRetries: 'Maximum retries', retryCodes: 'Error codes',
@@ -10623,7 +10727,11 @@ window.__ModuleLoader__.load({
     companionModels: 'Models outside the catalog', companionModelsMeta: '{count} · shown in chat under “{names}”', companionName: '{provider} ({protocol})',
     companionModelsEmpty: 'This provider mixes API protocols. Add models outside its catalog here and pick a protocol for each',
     companionAddBlocked: 'This provider mixes API protocols, and none of them can take models outside its catalog right now.',
-    modelOutsideCatalog: '“{ids}” is not in the installed catalog. {provider} mixes API protocols, so DSH cannot tell which one it uses: remove it from the model list, then add it under “Models outside the catalog” and pick a protocol.',
+    modelOutsideCatalog: 'These models are not in the App catalog and cannot be used: {ids}.',
+    modelOutsideCatalogRemove: 'Remove them from the model list before saving changes on this page.',
+    modelOutsideCatalogReplace: 'The model list needs at least one model. Select “Fetch available models” to add one, then remove these and save.',
+    modelOutsideCatalogReadd: 'To keep using a model, add it again under “Models outside the catalog” and pick a protocol.',
+    modelIdNotInCatalog: 'Not in the App catalog', modelOutsideCatalogLeft: 'Remove unusable models first ({count} left)',
     modelInCatalog: '“{id}” is in the installed catalog. You can remove this row and add it to the model list with “Fetch available models” above.',
     saveNeedsApi: 'Save failed: DSH cannot tell which protocol model “{model}” uses. {provider} mixes API protocols, so add models outside its catalog under “Models outside the catalog” and pick a protocol.',
     saveRouteNeedsApi: 'Cannot save model “{model}”. Set the API protocol in the settings for {provider}.',
@@ -10649,7 +10757,7 @@ window.__ModuleLoader__.load({
     capChangeCount: '{count} differences',
     capDataDate: 'Data from {date}',
     capIncompleteRefresh: 'The last refresh was incomplete and was kept out',
-    capDescription: 'Context window, input types and reasoning level will be updated from fetched model data, overwriting any existing values. Max output tokens are unchanged.',
+    capDescription: 'Context window, input types and reasoning level will be updated from fetched model data, overwriting any existing values. Max output tokens for these models are unchanged.',
     capFetching: 'Fetching the latest model capability data…',
     capFetchFailed: 'Fetch failed: {reason}. Using the data from {date} instead.',
     capSourceLive: 'Model capability data · {date} · fetched live',
@@ -10663,7 +10771,10 @@ window.__ModuleLoader__.load({
     capApply: 'Update {count} changes',
     capDone: 'Updated {models} models, {changes} changes in total.',
     capDoneDraft: 'Updated {models} models, {changes} changes in total. Written when you save this page.',
-    capPartial: 'Updated {models} models, {changes} changes in total. Not written for {failed}: {message}',
+    capOverridesStale: 'Updating removes all changes saved in {provider} for these models because they are not in the App catalog: {models}.',
+    capOverridesRemoved: 'Removed the changes saved in {provider} for these models because they are not in the App catalog: {models}.',
+    capNotWritten: 'Not written for {failed}: {message}',
+    capModelOutsideCatalog: '{model} in the model list is not in the App catalog. Open the page for this provider and remove it',
     capConflict: 'These settings just changed elsewhere and have been reloaded. Select “Update model capability data” again.',
     capUnreadable: '{provider}: the model list cannot be read, not checked.',
     capPlanFailed: 'Could not read the model rows to check: {message}',
@@ -10806,6 +10917,24 @@ window.__ModuleLoader__.load({
   .dms-pv .dms-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .dms-pv-card .dms-meta, .dms-pv .dms-meta-wrap { white-space: normal; overflow: visible; }
   .dms-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  /* 「默认辅助模型」在两栏下面，不随列表滚动；名称一栏与上面的分类栏同宽，文字左边对齐。 */
+  .dms-aux { flex: none; display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 4px 12px; align-items: center; }
+  .dms-aux-name { padding-left: 12px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+  .dms-aux-picks { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .dms-aux-model { flex: 1 1 0; min-width: 0; }
+  .dms-aux-effort { flex: 0 1 136px; min-width: 0; }
+  .dms-aux > p { grid-column: 2; }
+  .dms-aux-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: 32px; min-width: 0; padding: 0 12px;
+    border: .5px solid var(--dsw-alias-border-l4); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+    font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
+  .dms-aux-trigger:enabled:hover { background: var(--dsw-alias-interactive-bg-hover); }
+  .dms-aux-trigger:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+  .dms-aux-trigger[aria-busy="true"] { cursor: progress; }
+  .dms-aux-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dms-aux-trigger > svg { flex: none; color: var(--dsw-alias-label-tertiary); }
+  .dms-aux-value { font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+  /* 菜单挂在 body 下，不在 .dms 里面。 */
+  .dms-aux-menuhint { display: block; margin-top: 2px; max-width: 32ch; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); white-space: normal; }
   .dms-chip { font: inherit; font-size: 12px; line-height: 18px; padding: 0 7px; border: .5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm);
     background: none; color: var(--dsw-alias-label-secondary); cursor: pointer; white-space: nowrap; }
   .dms-chip:enabled:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
@@ -10902,11 +11031,14 @@ window.__ModuleLoader__.load({
   /* 「更新能力数据」：入口在模型页标题行右边、「切换模型时提示」开关左边；详情页在标题行右边。 */
   .dms-head-side { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0; }
   .dms-cap-entry { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
-  .dms-cap-entry button { white-space: normal; }
+  /* DSH 的小按钮高度固定为 28 像素；文字换行时按钮随之变高，不与下面的日期重叠。 */
+  .dms-cap-entry button { white-space: normal; height: auto; min-height: 28px; padding-block: 4px; }
   .dms-cap-count { margin-inline-start: 6px; }
   .dms-cap-date { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
-  /* 详情页标题行右边有操作时，名字一块让出位置，按钮靠右。 */
+  /* 详情页标题行右边有操作时，按钮靠右，始终保持一行。宽度不足时先把日期移到按钮下面，仍然不足时名称才换行。 */
   .dms-headrow > .dms-main { flex: 1 1 auto; }
+  .dms-headrow > .dms-cap-entry { flex: 0 999 auto; min-width: min-content; justify-content: flex-end; }
+  .dms-headrow > .dms-cap-entry button { white-space: nowrap; }
   .dms-head-side > :not(.dms-prompt) { flex: none; }
   .dms-head-side > .dms-cap-entry { flex: 0 1 auto; }
   .dms-head-side > .dms-prompt { flex: 0 1 auto; min-width: 0; }
@@ -10942,7 +11074,8 @@ window.__ModuleLoader__.load({
   /* 按这一页实际能用的宽度换排法：rc.5 的设置对话框在窄窗口里仍保留左栏，内容区可能只有一两百像素。 */
   @container (max-width: 460px) {
     .dms-headrow { display: grid; grid-template-columns: auto minmax(0, 1fr); }
-    .dms-headrow > .dms-cap-entry { grid-column: 1 / -1; }
+    .dms-headrow > .dms-cap-entry { grid-column: 1 / -1; min-width: 0; justify-content: flex-start; }
+    .dms-headrow > .dms-cap-entry button { white-space: normal; }
     .dms-pick { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
     /* 窄时分类排成一行，照 DSH 设置页自己的窄导航条：放不下的露出半个、横向滑动，不显示滚动条。 */
     .dms-cats { flex-direction: row; max-height: none; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }
@@ -10953,6 +11086,9 @@ window.__ModuleLoader__.load({
     .dms-lv { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
     .dms-lv > :last-child { grid-column: 1 / -1; justify-self: start; }
     .dms-pv .dms-chev { display: none; }
+    .dms-aux { grid-template-columns: minmax(0, 1fr); }
+    .dms-aux-name { padding-left: 0; }
+    .dms-aux > p { grid-column: 1; }
   }
   `
 
@@ -11251,9 +11387,10 @@ window.__ModuleLoader__.load({
         try {
           const response = await ctx.remote.settings.mutate(ns, ops, revision)
           if (response.ok) return { kind: 'written', view: response.value }
+          // rejected：DSH 收到请求、校验后拒绝。连接中断、超时等没有这一项。
           return response.error.code === 'settings/conflict'
             ? { kind: 'conflict', message: response.error.message }
-            : { kind: 'refused', message: response.error.message }
+            : { kind: 'refused', message: response.error.message, ...response.error.code === 'settings/rejected' ? { rejected: true } : {} }
         } catch (error) { return { kind: 'refused', message: message(error) } }
       },
       async discoverModels(ns, request) {
@@ -11359,10 +11496,10 @@ window.__ModuleLoader__.load({
           return unavailableName()
         }
         if (value === undefined) return write()
-        // 仅在本次写入的版本上撤回改动，其他窗口写过以后不能覆盖。
-        const undo = ops.map(({ path }) => {
+        // 仅在本次写入的版本上撤回改动，其他窗口写过以后不能覆盖。原来就没有值的删除不用撤回：DSH 删除不存在的配置项时会补出空的上级对象。
+        const undo = ops.flatMap(({ op, path }) => {
           const old = app.schema.getPath(namespace.user, path)
-          return old === undefined ? { op: 'unset', path } : { op: 'set', path, value: old }
+          return old !== undefined ? [{ op: 'set', path, value: old }] : op === 'unset' ? [] : [{ op: 'unset', path }]
         })
         const written = await write()
         if (written.kind !== 'written') return written
@@ -11735,15 +11872,13 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * 列表行上用的状态：目录报错的原文太长，行上只写一句短文案，完整报错留在详情页。
-   * @param {object} app 插件的共享对象。
+   * 「配置有误」「未运行」的原因，DSH 的原文。
    * @param {object} snapshot 页面快照。
    * @param {object} row 拼好的行。
-   * @returns {{ key: string, tone: string, text: string }} 状态。
+   * @returns {string | undefined} 原文；没有报错时 undefined。
    */
-  function rowStatusOf(app, snapshot, row) {
-    const status = statusOf(app, snapshot, row)
-    return status.key === 'statusCatalogError' ? { ...status, text: app.t('statusCatalogErrorShort') } : status
+  function configErrorOf(snapshot, row) {
+    return row.entry.error ?? catalogFactsOf(row.entry.provider, snapshot.catalog).failure
   }
 
   function State({ status }) {
@@ -12371,6 +12506,9 @@ window.__ModuleLoader__.load({
         : h('div', { className: 'dms-cbody' },
           state.failure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('capFetchFailed', { reason: capabilityFailureText(app, state.failure), date: capabilityDate(generatedOf(state.data)) })),
           h('p', { className: 'dms-note' }, capabilitySourceText(app, state.data, state.failure)),
+          // 改动清单可能很长，会移除的修改写在清单上面。
+          plan.groups.filter(group => group.changes.length > 0 && group.target.staleOverrides?.length > 0).map(({ target }) => h('p', { key: target.provider, className: 'dms-note dms-warn' },
+            spaced(app.t('capOverridesStale', { provider: target.title, models: target.staleOverrides.join(punctuation(app).list) })))),
           plan.changes === 0 && plan.unknown.length === 0 && state.unreadable.length === 0
             ? h('div', { className: 'dms-cempty' },
               h('p', { className: 'dms-cempty-title' }, app.t('capNoChanges')),
@@ -12435,7 +12573,8 @@ window.__ModuleLoader__.load({
       const endpoint = (user?.baseURL ?? fallback.baseURL ?? row.entry.defaultBaseURL ?? '').trim()
       const meta = metaOf(app, row)
       const target = {
-        provider: row.entry.provider, name: meta.name, meta, endpoint, family,
+        // title 用在提示中：同一提供商的几条线路名称相同，靠线路标签区分。
+        provider: row.entry.provider, name: meta.name, title: [meta.name, meta.tag].filter(Boolean).join(' · '), meta, endpoint, family,
         ns: namespace.ns, path, revision: namespace.revision, user, inherited, declared,
         tags: companion ? [] : [meta.tag, declared ? app.t('customTag') : undefined].filter(Boolean),
       }
@@ -12448,6 +12587,7 @@ window.__ModuleLoader__.load({
         target.catalogRows = catalogRowsWithOverrides(answer.models.map(candidate => adoptCandidate(candidate, family, endpoint)), inherited.modelOverrides)
         target.fixed = false
         target.rows = catalogRowsWithOverrides(target.catalogRows, user?.modelOverrides)
+        target.staleOverrides = staleOverrideIds(user?.modelOverrides, answer.models)
       }
       if (target.catalogRows === undefined && family === 'pi-ai' && !declared) {
         target.catalogRows = target.rows
@@ -12466,68 +12606,88 @@ window.__ModuleLoader__.load({
     return { list, unreadable }
   }
 
+  /** 一家提供商没有写入的原因：固定的模型列表里有目录没有的型号时写明处理方法，其他的保留 DSH 的原文。 */
+  function listWriteFailure(app, written) {
+    if (written.kind === 'conflict') return app.t('capConflict')
+    const missing = missingCatalogModel(written.message)
+    return missing?.field === 'models' ? app.t('capModelOutsideCatalog', { model: missing.id }) : written.message
+  }
+
   /**
-   * 模型页：确认后直接写入，照这一页现有的保存路径（pathOps + writeSettings，带读到的 revision）。
-   * 每个命名空间一次写入；有的命名空间写失败时其余照写，结果里写明谁没写进去；被别处改过的重新读一次。
+   * 模型页：确认后直接写入，照这一页现有的保存路径（pathOps + writeSettings，带读到的 revision）。目录中已没有的型号的单独修改一并移除。
+   * 每个命名空间一次写入。DSH 校验整份写入，被拒绝时改为逐家写入，一家的问题不影响其他提供商；连接中断、被别处改过时不再写其余的。写完重新读一次。
    * @param {object} app 插件的共享对象。
    * @param {object} plan planCapabilityUpdate 的结果。
-   * @returns {Promise<{ models: number, changes: number, failures: { name: string, message: string }[], conflict: boolean }>} 写进去的模型数和处数、没写进去的。
+   * @returns {Promise<{ models: number, changes: number, removed: { name: string, models: string[] }[], failures: { name: string, message: string }[] }>}
+   *   写进去的模型数和处数、移除了哪些型号的单独修改、没写进去的。
    */
   async function applyListCapabilityPlan(app, plan) {
     const byNamespace = new Map()
+    const removed = []
+    const failures = []
     for (const group of plan.groups) {
       if (group.changes.length === 0) continue
       const target = group.target
       const next = applyCapabilityChanges(target.rows, group.changes)
-      const profile = target.family === 'pi-ai' && target.declared !== true && Array.isArray(target.catalogRows)
+      const profile = withoutOverrides(target.family === 'pi-ai' && target.declared !== true && Array.isArray(target.catalogRows)
         ? modelProfileForRows(target.user ?? {}, next, target.catalogRows, target.fixed === true, target.rows)
-        : { ...(target.user ?? {}), models: next }
+        : { ...(target.user ?? {}), models: next }, target.staleOverrides ?? [])
       const problem = modelProfileProblem(profile, target.inherited)
       if (problem !== undefined) {
-        return { models: 0, changes: 0, failures: [{ name: target.name, message: app.t(problem) }], conflict: false }
-      }
-      const bucket = byNamespace.get(target.ns) ?? { revision: target.revision, ops: [], groups: [] }
-      const ops = target.family === 'pi-ai' && target.declared !== true
-        ? modelProfileOps(target.path, target.user, profile, pathOps) : pathOps(target.path, target.user, profile)
-      bucket.ops.push(...ops)
-      bucket.groups.push(group)
-      byNamespace.set(target.ns, bucket)
-    }
-    const failures = []
-    let conflict = false
-    let models = 0
-    let changes = 0
-    for (const [ns, bucket] of byNamespace) {
-      const written = await app.ops.writeSettings(ns, bucket.ops, bucket.revision)
-      if (written.kind !== 'written') {
-        if (written.kind === 'conflict') conflict = true
-        failures.push({
-          name: bucket.groups.map(group => group.target.name).join(punctuation(app).list),
-          message: written.kind === 'conflict' ? app.t('capConflict') : written.message,
-        })
+        failures.push({ name: target.title, message: app.t(problem) })
         continue
       }
-      for (const group of bucket.groups) {
-        changes += group.changes.length
-        models += new Set(group.changes.map(change => change.model)).size
+      const bucket = byNamespace.get(target.ns) ?? { revision: target.revision, entries: [] }
+      const ops = target.family === 'pi-ai' && target.declared !== true
+        ? modelProfileOps(target.path, target.user, profile, pathOps) : pathOps(target.path, target.user, profile)
+      bucket.entries.push({ group, ops })
+      byNamespace.set(target.ns, bucket)
+    }
+    let models = 0
+    let changes = 0
+    for (const [ns, { revision, entries }] of byNamespace) {
+      let current = revision
+      const write = batch => app.ops.writeSettings(ns, batch.flatMap(entry => entry.ops), current)
+      const done = (batch, written) => {
+        current = written.view.revision
+        for (const { group } of batch) {
+          changes += group.changes.length
+          models += new Set(group.changes.map(change => change.model)).size
+          if (group.target.staleOverrides?.length > 0) removed.push({ name: group.target.title, models: group.target.staleOverrides })
+        }
+      }
+      const failed = (batch, written) => failures.push({ name: batch.map(entry => entry.group.target.title).join(punctuation(app).list), message: listWriteFailure(app, written) })
+      const written = await write(entries)
+      if (written.kind === 'written') done(entries, written)
+      else if (!written.rejected || entries.length === 1) failed(entries, written)
+      else for (const [index, entry] of entries.entries()) {
+        const each = await write([entry])
+        if (each.kind === 'written') done([entry], each)
+        else if (each.rejected) failed([entry], each)
+        else {
+          failed(entries.slice(index), each)
+          break
+        }
       }
     }
     if (byNamespace.size > 0) await app.store.load()
-    return { models, changes, failures, conflict }
+    return { models, changes, removed, failures }
   }
 
   /**
-   * 模型页的结果提示：全部写进去写「已更新 N 个模型，共 M 处。」；一处都没写进去写失败原因；写了一部分写明谁没写进去。
+   * 模型页的结果提示，依次写：更新了多少、移除了哪些型号的单独修改、哪一家没有写入和原因。
    * @param {object} app 插件的共享对象。
-   * @param {{ models: number, changes: number, failures: { name: string, message: string }[], conflict: boolean }} result applyListCapabilityPlan 的结果。
+   * @param {Awaited<ReturnType<typeof applyListCapabilityPlan>>} result 写入的结果。
    * @returns {{ ok: boolean, text: string }} 提示的文字和颜色。
    */
   function listCapabilityNotice(app, result) {
-    if (result.failures.length === 0) return { ok: true, text: app.t('capDone', { models: result.models, changes: result.changes }) }
-    const message = result.failures.map(failure => failure.message).join(punctuation(app).clause)
-    if (result.changes === 0) return { ok: false, text: result.conflict ? app.t('capConflict') : app.t('saveFailed', { message }) }
-    const failed = [...new Set(result.failures.map(failure => failure.name))].join(punctuation(app).list)
-    return { ok: false, text: spaced(app.t('capPartial', { models: result.models, changes: result.changes, failed, message })) }
+    const { list, clause, sentence } = punctuation(app)
+    const text = [
+      ...result.changes > 0 ? [app.t('capDone', { models: result.models, changes: result.changes })] : [],
+      ...result.removed.map(item => app.t('capOverridesRemoved', { provider: item.name, models: item.models.join(list) })),
+      ...result.failures.length > 0 ? [result.failures.map(({ name, message }) => app.t('capNotWritten', { failed: name, message })).join(clause)] : [],
+    ].join(sentence)
+    return { ok: result.failures.length === 0, text: spaced(text) }
   }
 
   // ---- src/client/model-settings/api-key-input.js ----
@@ -12762,6 +12922,136 @@ window.__ModuleLoader__.load({
       failure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, failure.message))
   }
 
+  // ---- src/client/model-settings/auxiliary.js ----
+  /**
+   * 「默认辅助模型」：DSH 0.4.0 起的设置，决定生成会话标题、自动审查等任务使用哪个模型。0.3 没有这项设置，整行不显示。
+   * 这一页盖住了官方模型页，官方的辅助模型卡片随之看不到，所以在这里提供同一项设置。
+   * 取值和写入照官方（dsh-client-ui-settings-models 的 AuxiliaryModels.tsx）：更换模型时清除推理等级，只改推理等级时不写模型。
+   */
+
+  const AUXILIARY_NS = 'auxiliary-model'
+  const AUTOMATIC = 'automatic'
+
+  const auxiliaryKey = route => JSON.stringify([route.provider, route.model])
+
+  /**
+   * 从页面数据里取出辅助模型的当前值和可选项。
+   * @param {object} schema 设置 schema 操作。
+   * @param {object} snapshot 页面快照。
+   * @param {(groups: readonly object[]) => readonly object[]} [pickerGroups] 按 DSH 模型选择器的顺序和名称整理提供商。
+   * @returns {{ namespace: object, key: string, effort: string | undefined, groups: readonly object[], routes: Map<string, object>, efforts: readonly { id: string, name: string }[], saved: object | undefined } | undefined}
+   *   当前 DSH 没有这项设置，或者模型目录还没读到时为 undefined。
+   */
+  function auxiliaryModelOf(schema, snapshot, pickerGroups = groups => groups) {
+    const namespace = snapshot.namespaces.get(AUXILIARY_NS)
+    const catalog = snapshot.catalog
+    if (namespace === undefined || catalog?.auxiliarySlots === undefined) return undefined
+    const provider = schema.getPath(namespace.value, ['model', 'provider'])
+    const model = schema.getPath(namespace.value, ['model', 'model'])
+    const saved = typeof provider === 'string' && typeof model === 'string' ? { provider, model } : undefined
+    const effort = schema.getPath(namespace.value, ['reasoningEffort'])
+    const groups = pickerGroups(catalog.groups)
+    const routes = new Map(groups.flatMap(group => group.models.map(item => {
+      const route = { provider: group.id, model: item.id }
+      return [auxiliaryKey(route), { route, item, group }]
+    })))
+    // 「自动」按宿主给出的结果预览推理等级；宿主没有结论时不猜。
+    const automatic = catalog.auxiliaryAutomatic === 'primary' ? catalog.default : catalog.auxiliaryAutomatic
+    const target = saved ?? automatic ?? undefined
+    return {
+      namespace, saved, groups, routes,
+      key: saved === undefined ? AUTOMATIC : auxiliaryKey(saved),
+      effort: typeof effort === 'string' ? effort : undefined,
+      efforts: (target && routes.get(auxiliaryKey(target))?.item.reasoning?.efforts) ?? [],
+    }
+  }
+
+  /** 一个下拉；不能更改时只显示当前值，不画箭头。 */
+  function AuxiliaryPicker({ label, value, valueLabel, items, disabled, busy, className, onSelect }) {
+    const [open, setOpen] = useState(false)
+    const id = React.useId()
+    if (disabled) return h('span', { className: 'dms-aux-value' }, valueLabel)
+    return h(ui.Menu, {
+      className, open: open && !busy, onClose: () => setOpen(false), items, selectedId: value,
+      portal: true, autoFocus: true, align: 'end', minWidthFromAnchor: true,
+      onSelect: (next) => {
+        setOpen(false)
+        if (next !== value) onSelect(next)
+      },
+      anchor: h('button', {
+        type: 'button', className: 'dms-aux-trigger', 'aria-label': label, 'aria-describedby': id,
+        'aria-haspopup': 'menu', 'aria-expanded': open && !busy, 'aria-busy': busy, disabled: busy,
+        onClick: () => setOpen(current => !current),
+      }, h('span', { id }, valueLabel), h(ui.IconChevronDownOutlineRegular, { size: 14 })),
+    })
+  }
+
+  /** 模型页两栏下面的「默认辅助模型」。选中后立即写入。 */
+  function AuxiliaryModel({ app, snapshot }) {
+    const [pending, setPending] = useState(undefined)
+    const [failure, setFailure] = useState(undefined)
+    const liveRef = useRef(true)
+    useEffect(() => {
+      liveRef.current = true
+      return () => { liveRef.current = false }
+    }, [])
+    const current = auxiliaryModelOf(app.schema, snapshot, app.pickerGroups)
+    if (current === undefined) return null
+    const { namespace, groups, routes } = current
+    const busy = pending !== undefined
+    // 写入期间先显示刚选的值；写完重读，显示的总是已保存的值。
+    const key = pending?.key ?? current.key
+    const effort = busy ? pending.effort : current.effort
+    const efforts = pending?.key !== undefined && pending.key !== current.key ? [] : current.efforts
+    const labelOf = ({ item, group }) => `${item.name} · ${group.name}`
+    const unavailable = value => `${app.t('auxiliaryUnavailable')} · ${value}`
+    const modelLabel = key === AUTOMATIC ? app.t('auxiliaryAutomatic')
+      : routes.has(key) ? labelOf(routes.get(key)) : unavailable(JSON.parse(key).join('/'))
+    const effortLabel = effort === undefined ? app.t('auxiliaryDefault')
+      : efforts.find(item => item.id === effort)?.name ?? unavailable(effort)
+    const write = async (next, ops) => {
+      setPending(next)
+      setFailure(undefined)
+      const written = await app.ops.writeSettings(AUXILIARY_NS, ops, namespace.revision)
+      await app.store.load()
+      if (!liveRef.current) return
+      setPending(undefined)
+      if (written.kind !== 'written') setFailure(written.kind === 'conflict' ? app.t('auxiliaryConflict') : app.t('saveFailed', { message: written.message }))
+    }
+    const clearEffort = { op: 'unset', path: ['reasoningEffort'] }
+    const chooseModel = next => void write({ key: next }, [
+      { op: 'set', path: ['model'], value: next === AUTOMATIC ? AUTOMATIC : routes.get(next).route }, clearEffort,
+    ])
+    const chooseEffort = next => void write({ key, effort: next === '' ? undefined : next }, [
+      next === '' ? clearEffort : { op: 'set', path: ['reasoningEffort'], value: next },
+    ])
+    const models = [
+      { id: AUTOMATIC, label: h(Fragment, null, app.t('auxiliaryAutomatic'), h('small', { className: 'dms-aux-menuhint' }, app.t('auxiliaryAutomaticHint'))) },
+      // 已保存的模型不在目录里：列出来说明现状，但不能再选。
+      ...key !== AUTOMATIC && !routes.has(key) ? [{ id: key, disabled: true, label: modelLabel }] : [],
+      ...groups.flatMap(group => [
+        { type: 'label', id: `provider:${group.id}`, text: group.name },
+        ...group.models.map(item => ({ id: auxiliaryKey({ provider: group.id, model: item.id }), label: item.name })),
+      ]),
+    ]
+    const levels = [
+      { id: '', label: app.t('auxiliaryDefault') },
+      ...effort !== undefined && !efforts.some(item => item.id === effort) ? [{ id: effort, disabled: true, label: effortLabel }] : [],
+      ...efforts.map(item => ({ id: item.id, label: item.name })),
+    ]
+    const label = app.t('auxiliaryDefaultModel')
+    const disabled = !snapshot.writable
+    return h('div', { className: 'dms-aux', role: 'group', 'aria-label': label },
+      h('span', { className: 'dms-aux-name' }, label),
+      h('div', { className: 'dms-aux-picks' },
+        h(AuxiliaryPicker, { label, value: key, valueLabel: modelLabel, items: models, disabled, busy, className: 'dms-aux-model', onSelect: chooseModel }),
+        // 所选模型没有推理等级、也没有保存过时不显示这一个。
+        efforts.length === 0 && effort === undefined ? null
+          : h(AuxiliaryPicker, { label: `${label} · ${app.t('modelReasoning')}`, value: effort ?? '', valueLabel: effortLabel, items: levels, disabled, busy, className: 'dms-aux-effort', onSelect: chooseEffort })),
+      h('p', { className: 'dms-hint' }, app.t('auxiliaryHint')),
+      failure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, failure))
+  }
+
   // ---- src/client/model-settings/list.js ----
   /**
    * 模型页：打开「设置 → 模型」就是这一页，左边分类、右边提供商。已添加的点开进详情，没添加的点开进填写页，都只点一次。
@@ -12892,7 +13182,7 @@ window.__ModuleLoader__.load({
   /** 「已添加」一行的数据与读屏标签。 */
   function addedRowData(app, snapshot, row) {
     const meta = metaOf(app, row)
-    const status = rowStatusOf(app, snapshot, row)
+    const status = statusOf(app, snapshot, row)
     const tags = [meta.tag, row.entry.declared === true ? app.t('customTag') : undefined].filter(Boolean)
     const line = addedMetaLine(app, snapshot, row)
     return { meta, status, tags, line, label: [meta.name, ...tags, line, status.text].filter(Boolean).join(' ') }
@@ -12913,7 +13203,7 @@ window.__ModuleLoader__.load({
   /** 单线路条目在分类里的数据与读屏标签。 */
   function singleEntryData(app, snapshot, entry, single) {
     const row = single.added ? snapshot.rows.find(candidate => candidate.entry.provider === single.provider) : undefined
-    const status = row === undefined ? undefined : rowStatusOf(app, snapshot, row)
+    const status = row === undefined ? undefined : statusOf(app, snapshot, row)
     const tags = [single.tag, entry.kind === 'custom' ? app.t('customTag') : undefined].filter(Boolean)
     const line = row === undefined ? single.domain ?? '' : addedMetaLine(app, snapshot, row)
     return { status, tags, line, label: [entry.name, ...tags, line, status?.text].filter(Boolean).join(' ') }
@@ -12923,7 +13213,7 @@ window.__ModuleLoader__.load({
   function multiEntryData(app, snapshot, entry) {
     const variants = entry.variants.map((variant) => {
       const row = variant.added ? snapshot.rows.find(candidate => candidate.entry.provider === variant.provider) : undefined
-      const status = row === undefined ? undefined : rowStatusOf(app, snapshot, row)
+      const status = row === undefined ? undefined : statusOf(app, snapshot, row)
       const rawLabel = variant.label ?? variant.route
       const chipText = variant.added ? app.t(row?.disabled ? 'variantDisabled' : 'variantAdded', { label: rawLabel }) : rawLabel
       const chipLabel = [entry.name, chipText, row?.disabled ? undefined : status?.text].filter(Boolean).join(' ')
@@ -13182,7 +13472,8 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'dms-empty' },
               h('p', { className: 'dms-intro' }, app.t('noMatch', { query: query.trim() })),
               h(ui.Button, { variant: 'outline', size: 'sm', disabled: !canAdd, onClick: () => go({ page: 'custom', name: query.trim() }) }, app.t('addWithCustom')))
-            : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))))
+            : h('ul', { className: 'dms-pvs', 'aria-label': app.t(`cat${shown}`) }, items.map(rowFor)))),
+      h(AuxiliaryModel, { app, snapshot }))
   }
 
   // ---- src/client/model-settings/add.js ----
@@ -13712,7 +14003,7 @@ window.__ModuleLoader__.load({
    * 模型目录编辑器。
    * @param {object} props 见下面的解构。rows 是当前生效的行；inherited 表示还在用适配器默认目录；overridePending 表示这次刚开始自定义、还没保存；
    *   discover 是「获取可用模型」，由页面按提供商的种类给（目录里的提供商同时读目录、向提供商请求一次；自定义的提供商向它的地址请求）；
-   *   catalogIds 是安装包目录里的模型 ID（自定义的提供商没有），用来标「数据不全」；savedIds 是已保存的模型 ID，只有这些能设为默认模型。
+   *   catalogIds 是安装包目录里的模型 ID（自定义的提供商没有），用来标「数据不全」；outsideIds 是 DSH 因为目录中没有而不能使用的模型 ID，对应的行写明原因；savedIds 是已保存的模型 ID，只有这些能设为默认模型。
    *   isDefault 判断一行是不是默认模型（缺省按 defaultModel 比模型 ID；目录外的模型要连条目一起比）；defaultPendingFor 给出这一行暂时不能设为默认的文案键。
    *   reasoningOf 按行给出能用的推理档位 { levels, levelsOnly }（目录外的模型各行协议不同）；不给时所有行共用 reasoningLevels、levelsOnly。
    *   newRow 给出「添加模型」新加的那一行（目录外的模型要带上协议）；不给时是模型 ID 为空的一行。
@@ -13721,7 +14012,7 @@ window.__ModuleLoader__.load({
    */
   function ModelsEditor(props) {
     const { app, family, rows, inherited, overridePending = false, onChange, onReset, reasoningLevels = [], levelsOnly = false, reasoningOf, inputDefaults, reasoningIds, defaultModel,
-      discover, discoverBlocked, catalogIds, savedIds, onSetDefault, isDefault: isDefaultOf, defaultPendingFor, disabled, title = true, showSource = true,
+      discover, discoverBlocked, catalogIds, outsideIds, savedIds, onSetDefault, isDefault: isDefaultOf, defaultPendingFor, disabled, title = true, showSource = true,
       heading, headingMeta, hideAdd = false, newRow, protocolOptions, protocolBlocked, extraRows = [], onPick, adoptExtra, endpoint, capabilities,
       catalogFollowStatus, onFollowCatalog } = props
     const [expanded, setExpanded] = useState(() => new Set())
@@ -13968,7 +14259,8 @@ window.__ModuleLoader__.load({
         const reasons = reasoningIds?.has(model.id) === true || readEfforts(model) !== undefined
         const reasoning = reasoningFor(model)
         const open = expanded.has(keys.current[index])
-        const rowFailure = failureOfRows?.index === index ? app.t(failureOfRows.key) : undefined
+        const rowFailureKey = failureOfRows?.index === index ? failureOfRows.key : outsideIds?.has(model.id) ? 'modelIdNotInCatalog' : undefined
+        const rowFailure = rowFailureKey === undefined ? undefined : app.t(rowFailureKey)
         const rowKey = keys.current[index]
         const idBase = `dms-model-${index}`
         const idText = typeof model.id === 'string' && model.id.length > 0 ? model.id : app.t('modelId')
@@ -14015,7 +14307,7 @@ window.__ModuleLoader__.load({
             h(Field, { id: `${idBase}-name`, label: app.t('modelName') },
               h(TextInput, { id: `${idBase}-name`, value: typeof model.name === 'string' ? model.name : '', placeholder: app.t('modelNamePlaceholder'), disabled, onChange: text => patch(index, { name: text }) })),
             h(Field, { id: `${idBase}-id`, label: app.t('modelId') },
-              h(TextInput, { id: `${idBase}-id`, mono: true, value: typeof model.id === 'string' ? model.id : '', disabled, invalid: rowFailure !== undefined && failureOfRows.key.startsWith('modelId'), onChange: text => replace(index, { ...model, id: text }) })),
+              h(TextInput, { id: `${idBase}-id`, mono: true, value: typeof model.id === 'string' ? model.id : '', disabled, invalid: rowFailureKey?.startsWith('modelId') === true, onChange: text => replace(index, { ...model, id: text }) })),
             CAPACITY_FIELDS.map(field => h(Field, { key: field, id: `${idBase}-${field}`, label: app.t(field) },
               h(TextInput, { id: `${idBase}-${field}`, value: capacityText(model, index, field), placeholder: app.t('capacityPlaceholder'), disabled,
                 invalid: Number.isNaN(model[field]), onChange: text => editCapacity(index, field, text) })))),
@@ -14031,7 +14323,7 @@ window.__ModuleLoader__.load({
             ? h(ReasoningEditor, { app, model, levels: reasoning.levels, levelsOnly: reasoning.levelsOnly, disabled, idBase, onChange: next => replace(index, next) })
             : null,
           // 推理等级只收某几档（Gemini API）的错，推理等级编辑里已经写了一遍，这里不再重复。
-          rowFailure === undefined || (failureOfRows.key === 'modelReasoningLevelsOnly' && reasoning.levels.length > 0) ? null
+          rowFailure === undefined || (rowFailureKey === 'modelReasoningLevelsOnly' && reasoning.levels.length > 0) ? null
             : h('p', { className: 'dms-note dms-err', role: 'alert' }, rowFailure))
       }))),
       menuIndex < 0 ? null : h(ui.Menu, {
@@ -14056,9 +14348,10 @@ window.__ModuleLoader__.load({
   /** 提供商详情：API 密钥、检查连接、模型目录、高级设置和删除都在这一页。写入规则照 DSH 内置页：路径操作带 revision，密钥只写。 */
 
   /** 页头只显示这几种状态：密钥状态、检查结果在页面下面各自的位置显示。 */
-  const HEADER_STATUS = new Set(['statusSignedIn', 'statusCatalogError', 'statusUnknown', 'statusNotRunning', 'statusNotRunningWhy'])
+  const HEADER_STATUS = new Set(['statusSignedIn', 'statusCatalogError', 'statusUnknown', 'statusNotRunning'])
 
-  function DetailHeader({ app, snapshot, row, go, saved, notice, action }) {
+  /** 标题行只写短状态；配置有误的原因（problems）在标题行下面占满宽度写一次。saved 是保存成功后的一句话。 */
+  function DetailHeader({ app, snapshot, row, go, saved, notice, action, problems = [] }) {
     const meta = metaOf(app, row)
     const status = statusOf(app, snapshot, row)
     const keyStatusInField = snapshot.credentialError && status.key === 'statusUnknown'
@@ -14067,8 +14360,9 @@ window.__ModuleLoader__.load({
       h(Crumb, { label: app.t('back'), onClick: () => go({ page: 'list' }) }),
       h(HeadRow, { meta, name: meta.name, tags: [meta.tag, row.entry.declared === true ? app.t('customTag') : undefined].filter(Boolean), domain: meta.domain, side: action },
         headerStatus === undefined ? null : h(State, { status: headerStatus })),
+      problems.map(text => h('p', { key: text, className: 'dms-note dms-err', role: 'alert' }, text)),
       snapshot.writable ? null : h('p', { className: 'dms-note dms-warn' }, app.t('readOnly')),
-      saved ? h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, app.t('saved', { provider: meta.name })) : null,
+      saved === undefined ? null : h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, saved),
       notice === undefined ? null : h('p', { className: `dms-note ${notice.ok ? 'dms-ok' : 'dms-err'}`, role: notice.ok ? 'status' : 'alert', 'aria-live': 'polite' }, notice.text))
   }
 
@@ -14198,7 +14492,7 @@ window.__ModuleLoader__.load({
   }
 
   /** 开关独立于底栏，确认框保留点开时的默认模型和版本。 */
-  function ProviderToggle({ app, row, namespace, meta, dirty, busy, setSwitching, selection, readError }) {
+  function ProviderToggle({ app, row, namespace, meta, dirty, busy, setSwitching, selection, readError, onSwitched }) {
     const [confirmation, setConfirmation] = useState()
     const [failure, setFailure] = useState()
     const writing = useRef(false)
@@ -14216,8 +14510,11 @@ window.__ModuleLoader__.load({
         if (!result.ok) {
           const latest = app.store.getSnapshot().rows.find(item => item.entry.provider === provider)
           const cleanup = request.action === 'enable' && latest?.savedGroup && !latest.disabled
-          setFailure(cleanup ? 'providerCleanupFailed' : result.reason === 'conflict' ? 'providerChanged' : 'providerWriteFailed')
-        } else app.store.setCheck(provider, undefined)
+          setFailure({ key: cleanup ? 'providerCleanupFailed' : { conflict: 'providerChanged', models: 'providerModelsGone' }[result.reason] ?? 'providerWriteFailed', models: result.models })
+        } else {
+          app.store.setCheck(provider, undefined)
+          onSwitched(result.removed ?? [])
+        }
       } finally {
         writing.current = false
         setSwitching(false)
@@ -14240,8 +14537,8 @@ window.__ModuleLoader__.load({
       h('span', { id: hint, className: 'dms-hint' }, app.t(readError ? 'providerReadFailed' : dirty ? 'providerDirty' : 'providerEnabledHint')),
       readError ? h('div', null, h('button', { type: 'button', className: 'dms-link', onClick: () => { void app.store.load() } }, app.t('retry')))
         : failure ? h('div', { className: 'dms-row' },
-        h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t(failure)),
-        failure === 'providerCleanupFailed' ? h('button', { type: 'button', className: 'dms-link', disabled: blocked,
+        h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t(failure.key, failure.models && { models: failure.models.join(punctuation(app).list) })),
+        failure.key === 'providerCleanupFailed' ? h('button', { type: 'button', className: 'dms-link', disabled: blocked,
           onClick: () => { void write({ ...request, action: 'enable' }) } }, app.t('retry')) : null) : null,
       confirmation ? h(ui.Modal, {
         open: true, title: app.t('providerDisableTitle', { provider: meta.name }), closeLabel: app.t('close'),
@@ -14319,6 +14616,7 @@ window.__ModuleLoader__.load({
     }, [namespace.revision])
 
     const [savedHere, setSavedHere] = useState(saved === provider)
+    const [removedOverrides, setRemovedOverrides] = useState([])
     const [notice, setNotice] = useState(undefined)
     const catalogProvider = family === 'pi-ai' && !declared
     const [catalogAttempt, setCatalogAttempt] = useState(0)
@@ -14333,7 +14631,10 @@ window.__ModuleLoader__.load({
       let live = true
       setCatalogResult(undefined)
       void app.ops.discoverModels(namespace.ns, { provider }).then(answer => {
-        if (live) setCatalogResult(answer.kind === 'found' && Array.isArray(answer.models) ? answer.models : null)
+        if (!live) return
+        setCatalogResult(answer.kind === 'found' && Array.isArray(answer.models) ? answer.models : null)
+        // 因为没有读到目录而保存失败的提示，读到以后不再成立。
+        if (answer.models?.length > 0) setSaveState(current => current.catalogUnread ? { busy: false } : current)
       }).catch(() => { if (live) setCatalogResult(null) })
       return () => { live = false }
     }, [provider, row.disabled, catalogProvider, catalogAttempt])
@@ -14357,7 +14658,12 @@ window.__ModuleLoader__.load({
     // 恢复默认后，已保存的 value 仍含旧列表。按上级配置和当前草稿计算显示与编辑所用的行。
     const rowsNow = declared ? modelDrafts(draft.models ?? fallback.models)
       : family === 'deepseek' || fixedModels ? modelDrafts(effectiveProfile.models) : catalogRowsWithOverrides(catalogBaseRows, draft.modelOverrides)
-    const missingOverrideIds = Object.keys(draft.modelOverrides ?? {}).filter(id => inherited !== undefined && !inherited.some(model => model.id === id))
+    // DSH 每次只报第一个不在目录中的型号，这里按目录列出全部。单独修改过的随保存移除；上级配置中的不能在这里移除。
+    const configError = configErrorOf(snapshot, row)
+    const reportedMissing = missingCatalogModel(configError)
+    const inheritedStaleIds = staleOverrideIds(inheritedProfile.modelOverrides, inherited)
+    const staleIds = staleOverrideIds(draft.modelOverrides, inherited).filter(id => !inheritedStaleIds.includes(id))
+    const removalPending = staleIds.length > 0 && !readOnly
     const catalogEmpty = !catalogFailed && inherited !== undefined && inherited.length === 0
     const inputDefaults = useMemo(() => new Map((inherited ?? []).map(candidate => [candidate.id, candidate.inputModalities])), [inherited])
     const catalogIds = useMemo(() => (family === 'pi-ai' && !declared && inherited !== undefined ? new Set(inherited.map(candidate => candidate.id)) : undefined), [inherited])
@@ -14498,9 +14804,10 @@ window.__ModuleLoader__.load({
     // 自定义的提供商：要清除密钥时不能拿它去问；Gemini API 没有密钥时问也是被拒。
     // 目录里的提供商由宿主端用已保存的密钥和地址去问：密钥或 API 地址有没保存的改动时，问出来的和页面上的对不上，先保存再问（和检查连接一样）。
     const savedUrlChanged = (draft.baseURL ?? '') !== (base.original?.baseURL ?? '')
+    const discoverNeedsSave = !declared && (keyValue.length > 0 || savedUrlChanged)
     const discoverBlocked = stale || (snapshot.credentialError && !keyValue) ? '' : keyDraft !== undefined && typeof keyDraft === 'object' ? app.t('keyRemovePending')
       : declared && !isHttpUrl(urlNow) ? app.t('customBaseUrlInvalid')
-        : !declared && (keyValue.length > 0 || savedUrlChanged) ? app.t('fetchNeedsSave')
+        : discoverNeedsSave ? app.t('fetchNeedsSave')
         : geminiKeyMissing && declared ? '' : undefined
 
     // 伴随条目的显示名 = 这一家的名字接协议名，对话的模型选择器里就显示它。
@@ -14562,9 +14869,9 @@ window.__ModuleLoader__.load({
     // 新加的一行先用获取列表时用的协议（LISTING_API），它不能用或被别的条目占着时用第一个能用的；一种都没有时不给加。
     const addableApis = Object.keys(catalogProtocols ?? {}).filter(api => occupied[api] === undefined).sort()
     const newCompanionApi = addableApis.includes(LISTING_API) ? LISTING_API : addableApis[0]
-    const strayIds = needsCompanion && Array.isArray(draft.models)
-      ? modelDrafts(draft.models).map(model => model.id).filter(id => typeof id === 'string' && id.length > 0 && !catalogModelIds.has(id)) : []
-    const strayFailure = strayIds.length === 0 ? undefined : app.t('modelOutsideCatalog', { ids: strayIds.join(punctuation(app).list), provider: meta.name })
+    const strayIds = new Set(modelDrafts(effectiveProfile.models).map(model => model.id).filter(id => typeof id === 'string' && id.length > 0
+      && (needsCompanion ? !catalogModelIds.has(id) : catalogInfo?.ok === false && reportedMissing?.field === 'models' && reportedMissing.id === id)))
+    const onlyStrays = strayIds.size > 0 && rowsNow.every(model => strayIds.has(model.id))
     // 目录外的模型里填了安装包目录本来就有的 ID：能保存，只是重复了，提示改用「获取可用模型」加进这一家的目录。
     const catalogDuplicate = mixedCatalog ? companionDraft.find(model => typeof model.id === 'string' && catalogModelIds.has(model.id)) : undefined
     // 默认模型按「条目 + 模型 ID」认；协议改了还没保存时不能设为默认（条目还没建）。
@@ -14610,10 +14917,11 @@ window.__ModuleLoader__.load({
     const validateOwn = rows => validateModels(rows) ?? (catalogIds !== undefined ? validateReasoningByRow(rows, ownReasoning)
       : allLevels.length > 0 ? validateReasoningEfforts(rows, reasoning.levelsOnly ? reasoning.levels : undefined) : undefined)
     const modelFailure = validateOwn(rowsNow)
-    /** 区分混合目录无法推断协议与自定义线路未指定协议，其他错误保留原文。 */
+    /** 区分混合目录无法推断协议、没有读到目录因而未能移除失效的修改、自定义线路未指定协议，其他错误保留原文。 */
     const saveFailedText = (message) => {
-      const mixed = /cannot serve model "([^"]+)"; .*?models use more than one API protocol/.exec(message)
-      if (mixed) return app.t('saveNeedsApi', { model: mixed[1], provider: meta.name })
+      const missing = missingCatalogModel(message)
+      if (missing?.field === 'models') return app.t('saveNeedsApi', { model: missing.id, provider: meta.name })
+      if (missing !== undefined && !inheritedStaleIds.includes(missing.id)) return app.t('saveOverridesMissing', { model: missing.id })
       const missingApi = /model "([^"]+)" needs an api/.exec(message)
       return missingApi ? app.t('saveRouteNeedsApi', { model: missingApi[1], provider: meta.name }) : app.t('saveFailed', { message })
     }
@@ -14631,9 +14939,8 @@ window.__ModuleLoader__.load({
     }
     const keyConflict = applied => setSaveState({ conflict: true, error: app.t(applied ? 'keyChangedAfterSave' : 'keyChanged') })
     const save = async () => {
-      if (readOnly || replacePending || protocolBlocked || keyReadBlocked || modelWriteBlocked) return
+      if (readOnly || replacePending || protocolBlocked || keyReadBlocked || modelWriteBlocked || strayIds.size > 0 || pendingModelEdit !== undefined) return
       if (modelFailure !== undefined) { setSaveState({ error: app.t('modelRowFailure', { index: modelFailure.index + 1, message: app.t(modelFailure.key) }) }); return }
-      if (strayFailure !== undefined) { setSaveState({ error: strayFailure }); return }
       if (companionFailure !== undefined) { setSaveState({ error: app.t('modelRowFailure', { index: companionFailure.index + 1, message: app.t(companionFailure.key) }) }); return }
       if (companionBlock !== undefined) { setSaveState({ error: companionBlock }); return }
       if (urlInvalid) { setSaveState({ error: app.t('customBaseUrlInvalid') }); return }
@@ -14641,7 +14948,8 @@ window.__ModuleLoader__.load({
       const removing = typeof keyDraft === 'object' && keyDraft !== null
       // 清除目录里的提供商存的派生凭据时，一并去掉配置里点名它的 apiKeyEnv，让它回到原生认证（照官方 rc.2 ProviderEditor.tsx:248-249）。
       const clearsDerivedRef = removing && family === 'pi-ai' && !declared && row.entry.nativeAuth !== undefined && draft.apiKeyEnv === deriveKeyRef(provider)
-      let next = clearsDerivedRef ? Object.fromEntries(Object.entries(draft).filter(([key]) => key !== 'apiKeyEnv')) : draft
+      const kept = withoutOverrides(draft, staleIds)
+      let next = clearsDerivedRef ? Object.fromEntries(Object.entries(kept).filter(([key]) => key !== 'apiKeyEnv')) : kept
       // 只换这一家：配置改点名另起的凭据名，新密钥存到它下面；写配置以后快照可能重读或尚未重读，成功后再记住它。
       const keyTarget = separate.replacement ?? (replaceChoice !== undefined && replaceMode === 'only' ? onlyRef : effectiveKeyRef)
       if (keyTarget !== effectiveKeyRef) next = { ...next, apiKeyEnv: keyTarget }
@@ -14655,6 +14963,7 @@ window.__ModuleLoader__.load({
         if (problem !== undefined) { setSaveState({ error: problem }); return }
       }
       setSaveState({ busy: true })
+      setRemovedOverrides([])
       let writeView = namespace, writeRevision = base.revision
       const version = removing || (keyValue && !committedKeyRef && keyTarget === effectiveKeyRef) ? draftVersion : undefined
       if (keyValue || removing) {
@@ -14734,25 +15043,34 @@ window.__ModuleLoader__.load({
           return credentialReplaceSharers(rows, keyTarget, current).filter(id => !Object.hasOwn(companions, id))
         },
       }
+      // 撤回时恢复写入前的配置，但不写回其中失效的修改，否则 DSH 会拒绝撤回。按写入前的配置判断，草稿可能已经改过。
+      const undoStale = staleOverrideIds(userOf(writeView)?.modelOverrides, inherited)
       const newKey = keyTarget !== effectiveKeyRef ? {
         binding,
         ref: keyTarget, value: keyValue,
         refresh: revision => {
-          if (revision !== undefined) setBase(current => ({ ...current, revision }))
+          if (revision !== undefined) {
+            setBase(current => ({ original: withoutOverrides(current.original, undoStale), revision }))
+            setDraft(current => withoutOverrides(current, undoStale))
+            setRemovedOverrides(undoStale)
+          }
           separate.refresh()
         },
       } : undefined
       let keyError
       let savedRevision = writeRevision
       if (ops.length > 0) {
-        const written = await writeProviderSettings(app, writeView, ops, writeRevision, newKey)
+        const undoView = undoStale.length === 0 ? writeView
+          : { ...writeView, user: { ...writeView.user, providers: { ...writeView.user.providers, [provider]: withoutOverrides(userOf(writeView), undoStale) } } }
+        const written = await writeProviderSettings(app, undoView, ops, writeRevision, newKey)
         keyError = written.keyError
         if (written.kind === 'conflict') { setSaveState({ conflict: true }); return }
         if (written.kind !== 'written') {
-          setSaveState({ error: saveFailedText(written.message) })
+          setSaveState({ error: saveFailedText(written.message), catalogUnread: missingCatalogModel(written.message)?.field === 'modelOverrides' })
           return
         }
         savedRevision = written.view.revision
+        setRemovedOverrides(staleIds)
         if (removing) setKeyDraft({ ...keyDraft, revision: written.view.revision, committed: true })
         if (checkChanged) {
           checkVersion.current++
@@ -14815,6 +15133,7 @@ window.__ModuleLoader__.load({
         setCompanionBase(companions)
       }
       setNotice(undefined)
+      setRemovedOverrides([])
       setDraft(structuredClone(original ?? {}))
       setKeyDraft(undefined)
       setReplaceMode(undefined)
@@ -14913,10 +15232,11 @@ window.__ModuleLoader__.load({
     const [switching, setSwitching] = useState(false)
     const busy = saveState.busy === true || saveState.reloading === true || deleting || switching
     const keyReadBlocked = keyDirty && !credentialSnapshotReady(snapshot)
-    const writingModels = companionModelsChanged || modelsChanged
+    const writingModels = companionModelsChanged || modelsChanged || removalPending
     const modelWriteBlocked = (waitingForCatalog || !!snapshot.catalogError) && writingModels
     const blockedSave = busy || readOnly || modelWriteBlocked || keyReadBlocked || protocolBlocked || saveState.conflict === true || urlInvalid || keyFailure !== undefined || keyTaken !== undefined || replacePending
-      || retryFailure !== undefined || modelFailure !== undefined || strayFailure !== undefined || companionFailure !== undefined || companionBlock !== undefined
+      || retryFailure !== undefined || modelFailure !== undefined || strayIds.size > 0 || companionFailure !== undefined || companionBlock !== undefined
+      || pendingModelEdit !== undefined
     // 输入新密钥时，选项已经说了谁也在用这个凭据名，不再挂「不能在这里清除」。
     const keyError = keyFailure !== undefined ? app.t(keyFailure) : keyTaken ?? (replaceChoice === undefined ? clearBlocked : undefined)
     const shownHint = keyError !== undefined ? { text: keyError, tone: keyFailure !== undefined || keyTaken !== undefined ? 'err' : 'hint' }
@@ -15018,6 +15338,7 @@ window.__ModuleLoader__.load({
     const cancelPendingModelEdit = () => setPendingModelEdit(undefined)
     const resetModelDefaults = () => {
       if (waitingForCatalog) return
+      setSaveState(current => current.conflict ? current : { busy: false })
       setDraft(current => {
         const next = { ...current }
         if (family === 'pi-ai') delete next.modelOverrides
@@ -15078,6 +15399,7 @@ window.__ModuleLoader__.load({
     const toggle = row.removable && !readOnly ? h(ProviderToggle, {
       app, row, namespace, meta, busy: busy || !!snapshot.catalogError, setSwitching, readError: snapshot.providerReadError,
       dirty: !row.disabled && (dirty || !!pendingModelEdit || !!saveState.conflict),
+      onSwitched: removed => setNotice(removed.length === 0 ? undefined : { ok: true, text: app.t('providerModelsRemoved', { models: listed(removed) }) }),
       selection: selection?.provider === provider || ownRoutes.has(selection?.provider) ? selection : undefined,
     }) : null
     const deleteButton = row.removable && !readOnly ? h('button', { type: 'button', className: 'dms-danger', style: { marginTop: '8px' }, disabled: busy, onClick: () => { setDeleteError(undefined); setDeletePlan(confirmed) } },
@@ -15086,18 +15408,32 @@ window.__ModuleLoader__.load({
       app, open: deletePlan !== undefined, deleting, onClose: () => setDeletePlan(undefined), meta, ...confirmed, companionNameFor, confirmDelete, deleteError,
     })
     const readFailure = h(ModelReadFailure, { app, snapshot, providers: !toggle })
+    const sentences = (...parts) => parts.filter(Boolean).join(punctuation(app).sentence)
+    const listed = ids => ids.join(punctuation(app).list)
+    // 没有读到目录时不能确认全部型号，只写 DSH 报出的那一个，也不移除。
+    const reportedOnly = (catalogFailed || catalogEmpty) && reportedMissing?.field === 'modelOverrides' && effectiveProfile.modelOverrides?.[reportedMissing.id] !== undefined
+    const problems = [
+      reportedMissing === undefined ? configError : undefined,
+      strayIds.size > 0 ? sentences(app.t('modelOutsideCatalog', { ids: listed([...strayIds]) }),
+        app.t(onlyStrays ? 'modelOutsideCatalogReplace' : 'modelOutsideCatalogRemove'),
+        needsCompanion && newCompanionApi !== undefined && app.t('modelOutsideCatalogReadd')) : undefined,
+      staleIds.length > 0 || reportedOnly ? sentences(app.t('modelOverridesMissing', { models: listed(reportedOnly ? [reportedMissing.id] : staleIds) }),
+        removalPending && app.t('modelOverridesMissingRemove')) : undefined,
+      inheritedStaleIds.length > 0 ? app.t('modelOverridesInherited', { models: listed(inheritedStaleIds) }) : undefined,
+    ].filter(Boolean)
+    // 配置写入后密钥没有保存成功时，也要写明哪些修改已经移除。
+    const savedText = sentences(savedHere && !dirty && app.t('saved', { provider: meta.name }),
+      removedOverrides.length > 0 && app.t('modelOverridesRemoved', { models: listed(removedOverrides) })) || undefined
     if (row.disabled) return h(Fragment, null,
       h(DetailHeader, { app, snapshot, row, go }), readFailure, toggle, deleteButton, deleteModal)
     return h(Fragment, null,
-      h(DetailHeader, { app, snapshot, row, go, saved: savedHere && !dirty, notice, action: capabilityAction }),
+      h(DetailHeader, { app, snapshot, row, go, saved: savedText, notice, action: capabilityAction, problems }),
       toggle,
       readFailure,
-      row.entry.error === undefined || row.entry.active === false ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, row.entry.error),
       waitingForCatalog && !catalogFailed ? h('p', { className: 'dms-note', role: 'status' }, app.t('catalogLoading')) : null,
       catalogFailed && !fixedModels ? h('div', { className: 'dms-row' },
         h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('followCatalogUnavailable')), catalogRetry) : null,
       catalogEmpty ? h('p', { className: 'dms-note' }, app.t('followCatalogEmpty')) : null,
-      missingOverrideIds.length === 0 ? null : h('p', { className: 'dms-note' }, app.t('modelOverridesMissing', { models: missingOverrideIds.join(punctuation(app).list) })),
       showKey ? h('div', { className: 'dms-field' },
         h(ApiKeyInput, {
           app, id: `dms-key-${provider}`, view: keyView, draft: keyDraft, disabled: readOnly || busy || !!snapshot.credentialError, invalid: keyFailure !== undefined,
@@ -15134,7 +15470,7 @@ window.__ModuleLoader__.load({
         onPick: editModels,
         onReset: declared ? undefined : family === 'pi-ai' ? (resetAvailable ? resetModelDefaults : undefined) : resetModelDefaults,
         resetLabel: family === 'pi-ai' ? 'resetLocalOverrides' : undefined,
-        reasoningLevels: reasoning.levels, levelsOnly: reasoning.levelsOnly, reasoningOf: catalogIds === undefined ? undefined : ownReasoning, inputDefaults, reasoningIds, defaultModel, catalogIds, savedIds, endpoint: urlNow,
+        reasoningLevels: reasoning.levels, levelsOnly: reasoning.levelsOnly, reasoningOf: catalogIds === undefined ? undefined : ownReasoning, inputDefaults, reasoningIds, defaultModel, catalogIds, outsideIds: strayIds, savedIds, endpoint: urlNow,
         capabilities: snapshot.capabilities,
         catalogFollowStatus: family === 'pi-ai' && !declared && fixedModels
           ? {
@@ -15147,13 +15483,13 @@ window.__ModuleLoader__.load({
         onFollowCatalog: openFollowCatalog,
         resetAvailable,
         onSetDefault: readOnly || snapshot.catalogError ? undefined : (model) => { void setDefault(model) },
-        discover, discoverBlocked, discoveryInput,
+        // 模型列表里全是失效型号时，要先获取才能删除最后一个，再要求先保存就互相等待。
+        discover, discoverBlocked: discoverNeedsSave && onlyStrays ? app.t('fetchNeedsCancel') : discoverBlocked, discoveryInput,
         hideAdd: needsCompanion,
         extraRows: companionDraft,
         adoptExtra: candidate => ({ ...adoptCandidate(candidate, 'pi-ai', companionEndpoint(candidate.companionApi), snapshot.capabilities), __api: candidate.companionApi }),
       }),
       followCatalogPlan === undefined ? null : h(FollowCatalogDialog, { app, plan: followCatalogPlan, onCancel: () => setFollowCatalogPlan(undefined), onConfirm: confirmFollowCatalog }),
-      strayFailure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, strayFailure),
       // 为整条线路指定协议后，仍可编辑之前保存的伴随条目。
       companionDraft.length === 0 && !needsCompanion ? null : h(ModelsEditor, {
         app, family: 'pi-ai', rows: companionDraft, inherited: false, showSource: false, disabled: readOnly || busy || waitingForCatalog, endpoint: urlNow, capabilities: snapshot.capabilities,
@@ -15192,8 +15528,11 @@ window.__ModuleLoader__.load({
       }) : null,
       retryFailure === undefined || customizedOpen ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, retryFailure.message),
       deleteButton,
-      dirty || saveState.conflict ? h(ProviderDetailFooter, {
-        app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, cancel, save,
+      dirty || removalPending || saveState.conflict ? h(ProviderDetailFooter, {
+        app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, save,
+        // 只剩失效的修改要移除时，没有可以取消的内容。
+        cancel: dirty || saveState.conflict || saveState.error !== undefined ? cancel : undefined,
+        blockedText: pendingModelEdit !== undefined ? app.t('pendingEditFirst') : strayIds.size > 0 ? app.t('modelOutsideCatalogLeft', { count: strayIds.size }) : undefined,
       }) : null,
       deleteModal)
   }
@@ -15237,14 +15576,15 @@ window.__ModuleLoader__.load({
   }
 
   /** 提供商详情页底部的吸底保存/冲突栏。 */
-  function ProviderDetailFooter({ app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, cancel, save }) {
+  function ProviderDetailFooter({ app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, blockedText, keyDraft, reload, cancel, save }) {
     return h('div', { className: 'dms-foot' },
       saveState.conflict ? h('div', { className: 'dms-banner', style: { marginRight: 'auto' } },
         h('p', { className: 'dms-note dms-warn', role: 'alert' }, saveState.error ?? app.t('conflict')),
         h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: () => { void reload() } }, app.t('reload')))
         : saveState.error !== undefined ? h('p', { className: 'dms-note dms-err', role: 'alert' }, saveState.error)
-          : replaceChoice !== undefined && replaceMode === undefined ? h('p', { className: 'dms-note' }, spaced(app.t('keyReplaceChoose', { provider: replaceWith }))) : null,
-      h(ui.Button, { variant: 'outline', disabled: busy, onClick: cancel }, keyDraft?.committed ? app.t('close') : app.t('cancel')),
+          : replaceChoice !== undefined && replaceMode === undefined ? h('p', { className: 'dms-note' }, spaced(app.t('keyReplaceChoose', { provider: replaceWith })))
+            : blockedText !== undefined ? h('p', { className: 'dms-note' }, blockedText) : null,
+      cancel === undefined ? null : h(ui.Button, { variant: 'outline', disabled: busy, onClick: cancel }, keyDraft?.committed ? app.t('close') : app.t('cancel')),
       h(ui.Button, { variant: 'primary', disabled: blockedSave, onClick: () => { void save() } }, saveState.busy ? app.t('saving') : app.t('save')))
   }
 
@@ -15274,7 +15614,7 @@ window.__ModuleLoader__.load({
     if (row.entry.provider === 'deepseek-account') return h(AccountDetail, { app, snapshot, row, go })
     const namespace = snapshot.namespaces.get(row.entry.settingsNs)
     if (namespace === undefined) {
-      return h(Fragment, null, h(DetailHeader, { app, snapshot, row, go }), h(ModelReadFailure, { app, snapshot }), h('p', { className: 'dms-hint' }, app.t('advancedHint')))
+      return h(Fragment, null, h(DetailHeader, { app, snapshot, row, go, problems: [configErrorOf(snapshot, row)].filter(Boolean) }), h(ModelReadFailure, { app, snapshot }), h('p', { className: 'dms-hint' }, app.t('advancedHint')))
     }
     return h(ProviderDetail, { key: provider, app, snapshot, row, namespace, go, saved })
   }
@@ -15360,7 +15700,9 @@ window.__ModuleLoader__.load({
       writeText: text => navigator.clipboard.writeText(text),
     })
     // memory：同一次打开 DSH 里记住模型页上次选的分类。
-    const app = { ctx, store, ops: store.operations, schema: store.schema, t, memory: {}, account, features: workbench?.store }
+    // pickerGroups：提供商的顺序和名称与 DSH 的模型选择器一致；没有那个服务时照目录的顺序。
+    const app = { ctx, store, ops: store.operations, schema: store.schema, t, memory: {}, account, features: workbench?.store,
+      pickerGroups: groups => ctx.get('modelDirectories')?.pickerGroups?.(groups) ?? groups }
     // 别处改了设置、凭据或提供商时自动刷新，不轮询。
     ctx.effect(() => {
       const refresh = () => { store.refreshIfLoaded() }

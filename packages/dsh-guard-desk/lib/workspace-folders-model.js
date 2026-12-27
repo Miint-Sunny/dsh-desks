@@ -162,22 +162,22 @@ export function resolvePickedFolder({ main, picked, listed, refuse = () => undef
 }
 
 /**
- * 一个会话要登记哪些可写目录（还没检查存在与否）。只看已登记的工作区：会话的 cwd 必须正好是一个工作区的目录。
- * - 它自己的外部文件夹，refuse 拒绝的不算（设置文件可能被手改过）；
- * - 它是某个工作区里面的子文件夹、那个工作区把它设成「可写」时，那个工作区的目录。
- * @param {{ cwd: string | undefined, workspaces: { id: string, path: string }[], settings: object, refuse?: (path: string) => string | undefined, pathApi?: typeof nodePath }} input
- *   会话的工作区根（会话头里的 cwd，真实路径）、当前已登记的工作区、工作台存的设置（工作区 id → { externals, writableSubfolders }）、
- *   外部文件夹的拒绝判据。
+ * 一个会话要登记哪些可写目录（还没检查存在与否）。只看已登记的工作区：
+ * - 会话所属工作区的外部文件夹，refuse 拒绝的不算（设置文件可能被手改过）；
+ * - 这个工作区是某个工作区里面的子文件夹、那个工作区把它设成「可写」时，那个工作区的主文件夹。
+ * @param {{ cwd: string | undefined, own?: { id: string, path: string } | null, workspaces: { id: string, path: string }[], settings: object, refuse?: (path: string) => string | undefined, pathApi?: typeof nodePath }} input
+ *   会话头里的目录（真实路径）、会话所属的工作区（不属于任何一个时 null；缺省时取目录正好是 cwd 的那一个）、当前已登记的工作区（path 是主文件夹）、
+ *   工作台存的设置（工作区 id → { externals, writableSubfolders }）、外部文件夹的拒绝判据。
  * @returns {string[]} 目录，按出现顺序去重，不含 cwd 本身。
  */
-export function writableRootsFor({ cwd, workspaces, settings, refuse = () => undefined, pathApi = nodePath }) {
-  if (typeof cwd !== 'string' || cwd === '') return []
-  const here = comparable(cwd, pathApi)
-  const own = workspaces.find(workspace => comparable(workspace.path, pathApi) === here)
-  if (own === undefined) return []
+export function writableRootsFor({ cwd, own, workspaces, settings, refuse = () => undefined, pathApi = nodePath }) {
+  const here = typeof cwd === 'string' && cwd !== '' ? comparable(cwd, pathApi) : undefined
+  if (own === undefined && here !== undefined) own = workspaces.find(workspace => comparable(workspace.path, pathApi) === here)
+  if (!own) return []
+  const base = comparable(own.path, pathApi)
   const roots = (settings[own.id]?.externals ?? []).filter(root => refuse(root) === undefined)
   for (const workspace of workspaces) {
-    if (workspace.id === own.id || !strictlyInside(comparable(workspace.path, pathApi), here, pathApi)) continue
+    if (workspace.id === own.id || !strictlyInside(comparable(workspace.path, pathApi), base, pathApi)) continue
     if (settings[workspace.id]?.writableSubfolders?.includes(own.id)) roots.push(workspace.path)
   }
   const seen = new Set([here])
@@ -214,15 +214,18 @@ export function usableRoots(roots) {
 
 /**
  * 对话框里的文件夹列表。子文件夹是嵌在主文件夹里面的已登记工作区（任意深度），按路径排；外部文件夹按添加的顺序。
- * writable 只表示当前工作区的授权。writableFrom 列出即使关闭这项授权，仍覆盖主文件夹的可写目录。
+ * writable 只表示当前工作区的授权。即使关闭这项授权，主文件夹仍可能被别的可写目录覆盖：writableFrom 是上层工作区授权的，
+ * writableOwn 是子工作区自己添加的（「编辑工作区」里的其他目录和外部文件夹），两种要到不同的地方撤销。
+ * official 是 DSH 0.4 的「编辑工作区」里主目录以外的目录，由 DSH 自己授权，这里只列出来，不管理。
  * refuse 拒绝的外部文件夹带上原因（refused），宿主不登记它们。
- * @param {{ workspace: { id: string, path: string }, workspaces: { id: string, path: string }[], settings: object, exists: (dir: string) => boolean, refuse?: (path: string) => string | undefined, pathApi?: typeof nodePath }} input
- * @returns {{ main: object, subfolders: object[], externals: object[] }} 三组文件夹，每项带 missing，被拒绝的外部文件夹另带 refused。
+ * @param {{ workspace: { id: string, path: string, folders?: string[] }, workspaces: { id: string, path: string, folders?: string[] }[], settings: object, exists: (dir: string) => boolean, refuse?: (path: string) => string | undefined, pathApi?: typeof nodePath }} input
+ *   工作区的 path 是主文件夹，folders 是全部目录（缺省只有主文件夹）。
+ * @returns {{ main: object, official: object[], subfolders: object[], externals: object[] }} 四组文件夹，每项带 missing，被拒绝的外部文件夹另带 refused。
  */
 export function folderList({ workspace, workspaces, settings, exists, refuse = () => undefined, pathApi = nodePath }) {
   const own = settings[workspace.id] ?? {}
   const base = comparable(workspace.path, pathApi)
-  // 只有主文件夹的上层工作区和子工作区自己的外部文件夹可能覆盖整个主文件夹。
+  // 只有主文件夹的上层工作区和子工作区自己添加的文件夹可能覆盖整个主文件夹。
   const ancestors = workspaces.filter(other => strictlyInside(comparable(other.path, pathApi), base, pathApi))
   const subfolders = workspaces
     .filter(candidate => candidate.id !== workspace.id && strictlyInside(base, comparable(candidate.path, pathApi), pathApi))
@@ -231,16 +234,22 @@ export function folderList({ workspace, workspaces, settings, exists, refuse = (
       const { id, path } = candidate
       const row = { id, path, writable: own.writableSubfolders?.includes(id) === true, missing: !exists(path) }
       if (row.missing) return row
-      const sources = writableRootsFor({ cwd: path, workspaces: [candidate, ...ancestors], settings, refuse, pathApi })
-        .filter(root => {
-          const key = comparable(root, pathApi)
-          return (key === base || strictlyInside(key, base, pathApi)) && exists(root)
-        })
-      if (sources.length) row.writableFrom = sources
+      const covering = roots => [...new Set(roots)].filter(root => {
+        const key = comparable(root, pathApi)
+        return (key === base || strictlyInside(key, base, pathApi)) && exists(root)
+      })
+      const granted = covering(ancestors.filter(other => settings[other.id]?.writableSubfolders?.includes(id)).map(other => other.path))
+      const added = covering([
+        ...(candidate.folders ?? []).filter(folder => folder !== path),
+        ...(settings[id]?.externals ?? []).filter(root => refuse(root) === undefined),
+      ])
+      if (granted.length) row.writableFrom = granted
+      if (added.length) row.writableOwn = added
       return row
     })
   return {
     main: { path: workspace.path, missing: !exists(workspace.path) },
+    official: (workspace.folders ?? []).filter(path => path !== workspace.path).map(path => ({ path, missing: !exists(path) })),
     subfolders,
     externals: (own.externals ?? []).map((path) => {
       const refused = refuse(path)

@@ -34,3 +34,10 @@ test('连续天数和小时基线只用已有日历日，空基线保持 null', 
   assert.deepEqual(stats.streaks(['2026-11-02','2026-11-03','2026-11-05'], '2026-11-06'), { streak: 1, longest: 2 })
   assert.deepEqual(stats.streaks([], '2026-11-06'), { streak: 0, longest: 0 })
 })
+
+test('一次取几个分位数与逐个计算相同', () => {
+  const samples = [[], [3], [2, 1], [5, 5, 5], Array.from({ length: 401 }, (_, i) => (i * 7919 % 1009) / 7)]
+  const points = [0, .25, .5, .9, .99, 1]
+  for (const values of samples) assert.deepEqual(stats.usageQuantiles(values, points), points.map(p => stats.quantile(values, p)))
+  assert.deepEqual(samples[4][1], 7919 % 1009 / 7, '不改变传入的数组')
+})

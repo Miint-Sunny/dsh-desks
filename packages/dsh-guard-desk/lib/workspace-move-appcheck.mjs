@@ -65,17 +65,25 @@ async function check(home) {
       const reader = await ctx.sessionPersistence.open(header.id, 'read')
       try {
         const { events } = await reader.read()
-        // 跟 rc.4 的 workingDirectory 一样，从会话头开始，以最后一次本地目录选择为准。
-        // 另算一份只排除该 cwd 的摘要，确保迁移没有改动其他事件、继承边界或远端 host.cwd。
-        const index = events.findLastIndex(event => event.type === 'workspace-root/change')
-        const change = events[index]
+        // 跟 rc.4 的 workingDirectory 一样，从会话头开始，以最后一次本地目录选择为准；0.4 的会话还记着跟随哪份目录记录。
+        // 另算一份只排除这两个值的摘要，确保迁移没有改动其他事件、继承边界或远端 host.cwd。
+        const rest = [...events]
+        const last = (type, field) => {
+          const index = events.findLastIndex(event => event.type === type)
+          if (index < 0) return undefined
+          rest[index] = { ...events[index], data: { ...events[index].data, [field]: null } }
+          return events[index].data[field]
+        }
+        const chosen = last('workspace-root/change', 'cwd')
+        const environment = last('environment/change', 'id')
         sessions[header.id] = {
           cwd: reader.header.cwd,
-          effectiveCwd: change ? change.data.cwd : reader.header.cwd,
+          effectiveCwd: chosen ?? reader.header.cwd,
+          ...environment === undefined ? {} : { environment },
           events: events.length,
           inherited: Number(reader.inheritedEventCount),
           digest: digest(events),
-          ...change ? { otherDigest: digest(events.with(index, { ...change, data: { ...change.data, cwd: null } })) } : {},
+          ...chosen === undefined && environment === undefined ? {} : { otherDigest: digest(rest) },
         }
       } finally {
         await reader.close()
@@ -94,9 +102,12 @@ async function check(home) {
         writeOpen[header.id] = message(error)
       }
     }
+    // 0.4 的工作区没有 path，目录在它的环境里，第一个是主文件夹。
+    const foldersOf = item => registry.environments === undefined ? { path: item.path }
+      : { path: registry.environments.mainDirectory(item.defaultEnvironmentId), folders: registry.environments.require(item.defaultEnvironmentId).resources.map(resource => resource.path) }
     return {
       ok: Object.values(writeOpen).every(result => result === 'ok'),
-      workspaces: registry.list().map(item => ({ id: item.id, title: item.title, path: item.path, sessionIds: [...item.sessionIds] })),
+      workspaces: registry.list().map(item => ({ id: item.id, title: item.title, ...foldersOf(item), sessionIds: [...item.sessionIds] })),
       archived: [...registry.archivedSessionIds],
       pinned: [...registry.pinnedSessionIds],
       listed: listed.length,

@@ -621,6 +621,14 @@ const FIND_CSS = `
 
 // ---------- 挂载 ----------
 
+const FIND_COMMAND = 'dsh-workbench.find'
+/** DSH 0.4.0 起代码查看器固定占用的“在文件中查找”，与本功能的默认键相同。 */
+const FIND_FIXED_BY_DSH = 'codeViewer.find'
+
+/** 按下的键是否正好是这组快捷键。 */
+const findGestureIs = (binding, gesture) => binding?.code === gesture.code && binding.secondCode === undefined
+  && ['control', 'alt', 'shift', 'meta'].every(key => gesture[key] === binding.modifiers.includes(key))
+
 /**
  * 挂载本功能的界面：⌘F 快捷键和各会话的查找条；返回撤销函数（这一行关掉时调用，撤掉全部
  * 注册并清掉打开状态）。
@@ -632,9 +640,25 @@ export function applyFind(app) {
   const t = app.t
   const disposers = [mountModuleStyle('dsh-workbench-find', FIND_CSS)]
   const keep = dispose => { disposers.push(dispose) }
+  const resolve = context => {
+    if (context?.region === 'terminal' || (context?.modal != null && context.modal !== 'sidebar')
+      || ctx.layout?.panelInfo.getSnapshot().activePanelId != null) return { status: 'pass' }
+    const sessionId = findResolveSession(
+      context?.target, ctx.sessions?.list?.getSnapshot?.()?.byId, findBar.getSnapshot().sessionId,
+    )
+    if (sessionId === undefined) return { status: 'pass' }
+    const target = context?.target
+    const bar = target?.closest?.('[data-dwb-find-bar]')
+    const host = target?.closest?.('[data-conversation-session]')
+      ?? (typeof document !== 'undefined' ? document.querySelector?.('[data-conversation-variant="main"]') : null)
+    const anchor = bar ?? host?.querySelector?.('[data-dwb-find-anchor]')
+    const owner = anchor?.getAttribute('data-dwb-find-owner') ?? undefined
+    if (typeof document !== 'undefined' && !owner) return { status: 'pass' }
+    return { status: 'handled', run: () => { findBar.open(sessionId, owner) } }
+  }
   keep(ctx.effect(() => ctx.shortcuts.register({
     // 只声明 desktop:* 的默认键位：网页端不接受 Mod+F，注册 web 默认会抛错（dsh-client-shortcuts）。
-    id: 'dsh-workbench.find',
+    id: FIND_COMMAND,
     label: () => t('find.shortcut'),
     aliases: [],
     defaults: {
@@ -644,23 +668,20 @@ export function applyFind(app) {
     },
     regions: ['page', 'editable'],
     modals: ['sidebar'],
-    resolve: context => {
-      if (context?.region === 'terminal' || (context?.modal != null && context.modal !== 'sidebar')
-        || ctx.layout?.panelInfo.getSnapshot().activePanelId != null) return { status: 'pass' }
-      const sessionId = findResolveSession(
-        context?.target, ctx.sessions?.list?.getSnapshot?.()?.byId, findBar.getSnapshot().sessionId,
-      )
-      if (sessionId === undefined) return { status: 'pass' }
-      const target = context?.target
-      const bar = target?.closest?.('[data-dwb-find-bar]')
-      const host = target?.closest?.('[data-conversation-session]')
-        ?? (typeof document !== 'undefined' ? document.querySelector?.('[data-conversation-variant="main"]') : null)
-      const anchor = bar ?? host?.querySelector?.('[data-dwb-find-anchor]')
-      const owner = anchor?.getAttribute('data-dwb-find-owner') ?? undefined
-      if (typeof document !== 'undefined' && !owner) return { status: 'pass' }
-      return { status: 'handled', run: () => { findBar.open(sessionId, owner) } }
-    },
+    resolve,
   }), '@miint-sunny/dsh-workbench/find: shortcut'))
+  // 固定快捷键优先于插件的默认键：DSH 0.4.0 把本功能判为冲突，按下没有反应。焦点在代码查看器里时仍归它，其他位置由这里打开。
+  // 只在与它冲突时接管；用户改过或清除了本功能的快捷键时，照用户的设置。
+  keep(ctx.effect(() => ctx.shortcuts.observeFixedInput(input => {
+    if (input.type !== 'keydown' || input.gesture.composing || input.gesture.defaultPrevented) return
+    const row = ctx.shortcuts.catalog.getSnapshot().find(entry => entry.id === FIND_COMMAND)
+    if (!row?.conflicts.includes(FIND_FIXED_BY_DSH) || !findGestureIs(row.binding, input.gesture)) return
+    if (input.context.target?.closest?.('.cm-editor')) return
+    const resolution = resolve(input.context)
+    if (resolution.status !== 'handled') return
+    input.consume()
+    if (!input.gesture.repeat) resolution.run()
+  }), '@miint-sunny/dsh-workbench/find: shortcut beside the code viewer'))
   keep(ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
     { name: 'conversation.input.dock', id: 'dsh-workbench-find', order: 100, locale: PACKAGE_NAME },
     props => h(FindDock, { ...props, app }))), '@miint-sunny/dsh-workbench/find: dock entry'))

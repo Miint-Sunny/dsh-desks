@@ -51,8 +51,8 @@ By default, DSH runs commands in a sandbox without asking and requests approval 
 
 ## Requirements
 
-- DeepSeek Harness desktop app `>=0.3.0-rc.1 <0.4.0-0`. Other versions do not load the plugins.
-- Verified in isolated test setups on 0.3.0-rc.4 and 0.3.0-rc.5.
+- DeepSeek Harness desktop app `>=0.3.0-rc.1 <0.5.0-0`. Other versions do not load the plugins.
+- Verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1.
 - The current version has not been verified on Windows.
 - **Prevent sleep while running** is macOS only. **Approval rules** need macOS or Linux.
 - Review Desk needs git on your computer.

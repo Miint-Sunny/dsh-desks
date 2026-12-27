@@ -249,6 +249,12 @@ test('noteLines：范围、不在 git 里、.gitignore 改过、过滤器；不�
     { key: 'checkpoints.note.gitignoreChanged', tone: 'info' },
     { key: 'checkpoints.note.lfsOrFilters', tone: 'warning' },
   ])
+  // 会话能写、但不在检查点范围内的文件夹写在一句里。
+  assert.deepEqual(noteLines(previewBody({ cwdInside: true, uncovered: ['/w/docs', '/w/素材'] })), [
+    { key: 'checkpoints.note.ignored', tone: 'info' },
+    { key: 'checkpoints.note.uncovered', params: { folders: '/w/docs · /w/素材' }, tone: 'warning' },
+  ])
+  assert.deepEqual(noteLines(previewBody({ cwdInside: true, uncovered: [] })), [{ key: 'checkpoints.note.ignored', tone: 'info' }])
   // Windows 的路径分隔符也认
   assert.deepEqual(noteLines(previewBody({ root: 'C:\\code\\repo' }), { cwd: 'C:\\code\\repo\\pkg\\a' })[0].params, { repo: 'repo', dir: 'pkg/a' })
 })

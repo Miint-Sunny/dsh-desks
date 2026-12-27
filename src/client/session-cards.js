@@ -300,10 +300,35 @@ function loadCardContext(app, sessionId, fresh = false) {
   return promise
 }
 
+/**
+ * 同名工作区各自能区分开的最短一段路径，写法照 DSH 0.4 的工作区选择器（ui-workspace 的 path-suffix.ts）。纯函数。
+ * @param {Array<{id: string, path?: string}>} workspaces 列出的工作区。
+ * @param {(workspace: object) => string} titleOf 界面上的名称。
+ * @returns {Map<string, string>} 工作区 id 到路径片段；名称不重复的没有。
+ */
+export function workspacePathSuffixes(workspaces, titleOf) {
+  const parts = path => (path ?? '').split(/[\\/]/u).filter(Boolean)
+  const suffixes = new Map()
+  for (const item of workspaces) {
+    const own = parts(item.path)
+    const peers = workspaces.filter(other => other !== item && titleOf(other) === titleOf(item)).map(other => parts(other.path))
+    if (peers.length === 0 || own.length === 0) continue
+    const tail = (list, count) => list.slice(-count).join(item.path.includes('\\') ? '\\' : '/')
+    let count = 1
+    while (count < own.length && peers.some(peer => tail(peer, count) === tail(own, count))) count++
+    suffixes.set(item.id, tail(own, count))
+  }
+  return suffixes
+}
+
 /** 显示名查找：工作区、预设、模型、推理等级、权限。 */
 function cardNamesOf(app, context, showProvider = false) {
   const t = app.t
   const choices = context?.choices
+  // DSH 的默认工作区存的名字是 default-workspace，界面上叫「默认工作区」（照 workspaceDisplayTitle）。
+  const workspaceTitle = item => item?.title === 'default-workspace' ? t('scard.defaultWorkspace')
+    : item?.title || (item?.path ?? '').split(/[\\/]/u).filter(Boolean).at(-1)
+  const suffixes = workspacePathSuffixes(choices?.workspaces ?? [], workspaceTitle)
   const modelNames = new Map()
   for (const item of choices?.models ?? []) {
     const label = item.name ?? item.model
@@ -315,10 +340,8 @@ function cardNamesOf(app, context, showProvider = false) {
   }
   return {
     workspace: id => {
-      const workspace = choices?.workspaces.find(item => item.id === id)
-      // DSH 的默认工作区存的名字是 default-workspace，界面上叫「默认工作区」（照 workspaceDisplayTitle）。
-      if (workspace?.title === 'default-workspace') return t('scard.defaultWorkspace')
-      return workspace?.title || (workspace?.path ?? '').split(/[\\/]/u).filter(Boolean).at(-1) || id
+      const title = workspaceTitle(choices?.workspaces.find(item => item.id === id))
+      return suffixes.has(id) ? `${title} · ${suffixes.get(id)}` : title || id
     },
     worktree: () => t('scard.worktree.new'),
     // 内置预设的名字由 DSH 界面按 id 查词典（照 presetDisplayText），这里一样；自定义预设用它自己的名字。
@@ -691,7 +714,7 @@ function SessionCards(props) {
   if (cards.length === 0) return null
   const rest = cards.length - 1
   const shown = open ? cards : [leadCardOf(cards)]
-  return h('div', { className: 'dwb-scards', 'data-stack': rest > 0 ? '' : undefined },
+  return h('div', { className: 'dwb-scards', 'data-turn-card': '', 'data-stack': rest > 0 ? '' : undefined },
     shown.map(card => h(SessionCard, { key: card.id, app, card, sessionId, latestTurn: view.lastTurn, useSessionStatus, useSessions, useProjection })),
     rest > 0
       ? h('button', { key: 'rest', type: 'button', className: 'dwb-scards-rest', 'aria-expanded': open, onClick: () => { setOpen(!open) } },

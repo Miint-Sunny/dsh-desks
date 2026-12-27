@@ -38,7 +38,7 @@ Select **Configure** on the **Approval rules** row to edit the list of presets e
 
 ## Requirements and limitations
 
-- DSH desktop app `>=0.3.0-rc.1 <0.4.0-0`; verified in isolated test setups on 0.3.0-rc.4 and 0.3.0-rc.5.
+- DSH desktop app `>=0.3.0-rc.1 <0.5.0-0`; verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1.
 - The current version has not been verified on Windows.
 - Approval rules need macOS or Linux.
 - DSH data and workspace protection guards against mistakes; it cannot stop a deliberate bypass.

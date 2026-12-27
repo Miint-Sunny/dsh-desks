@@ -50,6 +50,8 @@ for (const compression of ['zstd', 'none']) {
   test(`核对和迁移保留原工作区及其他工作区的旧日志，不生成新版日志（${compression}）`, needsModules, async () => {
     const { home, targetPath } = await jsonlFixture(compression)
     const appRunning = () => false
+    // 夹具写的是 0.3 的登记；0.4 的模块第一次启动时改写成新格式，之后的核对不再改任何文件。
+    assert.equal((await checkWithNode(home)).ok, true)
     const plan = await planWorkspaceMove({ home, workspaceId: 'source', targetPath, appRunning })
     assert.deepEqual(plan.blockers, [])
     const hashes = () => treeHashes(home, name => basename(name) === 'session.lock')

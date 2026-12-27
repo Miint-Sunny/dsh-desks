@@ -261,7 +261,11 @@ function fakeCtx(byId = {}) {
   const log = { shortcuts: [], slotNames: [], slotDefs: [], disposers: 0 }
   const ctx = {
     effect(fn) { const dispose = fn(); return () => { log.disposers += 1; dispose() } },
-    shortcuts: { register(def) { log.shortcuts.push(def); return () => { log.shortcuts.pop() } } },
+    shortcuts: {
+      register(def) { log.shortcuts.push(def); return () => { log.shortcuts.pop() } },
+      observeFixedInput(listener) { log.fixed = listener; return () => { log.fixed = undefined } },
+      catalog: { getSnapshot: () => log.catalog ?? [] },
+    },
     slots: {
       inject(name, factory) { log.slotNames.push(name); return factory() },
       register(def) { log.slotDefs.push(def); return () => {} },
@@ -294,7 +298,8 @@ test('applyFind：注册 ⌘F 快捷键和停靠条条目，撤销函数全撤',
     dispose()
   }
   assert.equal(log.shortcuts.length, 0)
-  assert.equal(log.disposers, 2) // 快捷键和停靠条条目两个 effect（样式不走 effect，也在同一批撤销里）
+  assert.equal(log.fixed, undefined)
+  assert.equal(log.disposers, 3) // 快捷键、按键监听和停靠条条目三个 effect（样式不走 effect，也在同一批撤销里）
 })
 
 test('applyFind 的 resolve：焦点会话、主对话区回退、没有对话三种情况', async () => {
@@ -391,6 +396,40 @@ test('补充平面大小写和展开小写保持 UTF-16 原文范围', () => {
   const spans = word => findMatches(segments, word).matches.map(m => [m.start, m.end])
   assert.deepEqual(spans('𐐨'), [[1, 3]])
   assert.deepEqual(spans('i\u0307𐐨z'), [[0, 4]])
+})
+
+test('DSH 的代码查看器占用 ⌘F 时，焦点不在代码里仍打开会话内查找', () => {
+  const { ctx, log } = fakeCtx({ main: { id: 'main', retainedBy: { mainView: 1 } } })
+  const dispose = applyFind({ ctx, t: k => k })
+  const row = (extra = {}) => [{ id: 'dsh-workbench.find', binding: { code: 'KeyF', modifiers: ['meta'] }, conflicts: ['codeViewer.find'], ...extra }]
+  const plain = targetOf({})
+  /** 按一次键，返回有没有接管、查找条有没有打开。 */
+  const press = ({ gesture = {}, target = plain, modal = null, region = 'page' } = {}) => {
+    let consumed = false
+    findBar.reset()
+    log.fixed({ type: 'keydown', context: { target, modal, region }, consume: () => { consumed = true },
+      gesture: { code: 'KeyF', control: false, alt: false, shift: false, meta: true, repeat: false, composing: false, defaultPrevented: false, ...gesture } })
+    return [consumed, findBar.getSnapshot().sessionId]
+  }
+  try {
+    log.catalog = row()
+    assert.deepEqual(press(), [true, 'main'])
+    // 长按只拦下，不反复打开。
+    assert.deepEqual(press({ gesture: { repeat: true } }), [true, undefined])
+    const ignored = [false, undefined]
+    assert.deepEqual(press({ target: targetOf({ '.cm-editor': {} }) }), ignored)
+    assert.deepEqual(press({ gesture: { shift: true } }), ignored)
+    assert.deepEqual(press({ gesture: { composing: true } }), ignored)
+    assert.deepEqual(press({ gesture: { defaultPrevented: true } }), ignored)
+    assert.deepEqual(press({ modal: 'other' }), ignored)
+    assert.deepEqual(press({ region: 'terminal' }), ignored)
+    log.fixed({ type: 'reset' })
+    // 没有冲突（0.3，或用户自己改过快捷键）时由 DSH 分派，这里不重复处理。
+    log.catalog = row({ conflicts: [] })
+    assert.deepEqual(press(), ignored)
+    log.catalog = row({ binding: null, conflicts: [] })
+    assert.deepEqual(press(), ignored)
+  } finally { dispose(); findBar.reset() }
 })
 
 test('终端、弹窗和插件页不把查找转给保留的主会话', () => {

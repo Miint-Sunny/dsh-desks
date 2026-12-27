@@ -464,3 +464,41 @@ test('概览读汇率时请求被取消不算上游失败：不进入冷却，�
   assert.equal(calls>=2,true,'取消后没有进入冷却，下一次照常出网')
   assert.equal(again.rmb.rate,6.7)
 })
+
+test('同时到达的相同概览请求只计算一次，不同分组分别计算', async () => {
+  const digest = digestSession(fixture())
+  let scans = 0
+  const data = { ...digest, deleted: false, get rows() { scans++; return digest.rows } }
+  const registered = []
+  routes.applyUsageRoutes({ connection: { fetch: { register: r => registered.push(r) } } }, {
+    store: { refresh: async () => [data], version: () => 1, unreadable: () => 0 }, getConfig: () => config, now: () => now,
+  })
+  const get = async query => (await registered[0].fetch(new Request(`http://localhost${registered[0].path}${query}`))).json()
+  const alone = await get('')
+  const once = scans
+  scans = 0
+  const [a, b, other] = await Promise.all([get('?group=whale'), get('?group=whale'), get('?group=other')])
+  assert.deepEqual(a, b)
+  // 另一组没有会话，只在锁价时读一次记录。
+  assert.equal(scans, once + 1)
+  assert.deepEqual([a.life.tokens, other.life.tokens], [alone.life.tokens, 0])
+})
+
+test('计算概览期间价格文件被替换，下一次请求按新价格重算', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-price-race-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, 'usage-prices.json'), key = new Date(now).toISOString().slice(0, 10) + '\0alpha'
+  const write = rate => fs.writeFileSync(file, JSON.stringify({ version: 2, prices: { [key]: { cur: 'USD', from: 'vendor', rates: [rate, 0, 0] } } }))
+  write(2)
+  const digest = digestSession(fixture()), rows = [{ ...digest.rows[0], t: now, m: 'alpha', input: 1e6, rd: 0, wr: 0, out: 0 }]
+  let access = 0
+  // 第一次读取是锁价，第二次起已经开始计算。
+  const data = { ...digest, deleted: false, get rows() { if (++access === 2) write(3); return rows } }
+  const registered = []
+  routes.applyUsageRoutes({ connection: { fetch: { register: r => registered.push(r) } } }, {
+    dir, store: { refresh: async () => [data], version: () => 1, unreadable: () => 0 }, getConfig: () => config, now: () => now,
+  })
+  const get = async () => (await registered[0].fetch(new Request(`http://localhost${registered[0].path}`))).json()
+  assert.equal((await get()).life.money.USD, 2)
+  assert.equal((await get()).life.money.USD, 3)
+})

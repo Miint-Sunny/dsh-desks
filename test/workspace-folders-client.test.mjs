@@ -52,7 +52,7 @@ test('文案：中英文的键一样，用语照 DSH（重新选择、重命名�
  * 真的宿主路由：替身工作区登记表，临时目录里的 main、main/sub、ext、other，和当 DSH_HOME 用的 srv/dsh。
  * 主目录默认是临时目录本身；`home: 'home'` 时换成里面的 home（主目录不再是主文件夹的上级，才测得到「范围太大」）。
  */
-function host(t, { home: homeName } = {}) {
+function host(t, { home: homeName, directories } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dwb-wf-client-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   for (const dir of ['main/sub', 'main/new', 'ext', 'other', 'data', 'srv/dsh']) mkdirSync(join(root, dir), { recursive: true })
@@ -66,7 +66,14 @@ function host(t, { home: homeName } = {}) {
   const scope = {
     on: (name, handler) => { handlers.set(name, handler); return () => {} },
     sandboxPolicy: { registerWritableRoot: (session, dir) => { const entry = { session: session.id, dir, live: true }; registered.push(entry); return () => { entry.live = false } } },
-    workspaceRegistry: { list: () => workspaces },
+    // directories：DSH 0.4 的登记，工作区没有 path，目录在环境里。
+    workspaceRegistry: directories === undefined ? { list: () => workspaces } : {
+      list: () => workspaces.map(({ path, ...row }) => ({ ...row, defaultEnvironmentId: `env-${row.id}`, sessionIds: [] })),
+      environments: { get: (id) => {
+        const row = workspaces.find(item => `env-${item.id}` === id)
+        return row && { id, resources: [row.path, ...row.id === 'w-main' ? directories(paths) : []].map(path => ({ kind: 'dir', path })) }
+      } },
+    },
     connection: { fetch: { register: (def) => { route = def; return () => {} } } },
     agents: { list: () => [] },
     systemPrompt: { getContextOrder: () => 110, context: () => () => {} },
@@ -148,6 +155,24 @@ test('对话框：主文件夹、子文件夹（默认只读）、外部文件�
   assert.deepEqual(removes.map(node => node.props['aria-label']), ['移除 sub', '移除 ext', '移除 gone'])
 })
 
+test('DSH 0.4：列出「编辑工作区」里的其他目录，不提供移除；改名不检查重名', async (t) => {
+  const server = host(t, { directories: paths => [paths.other, join(paths.root, 'gone')] })
+  const { react, text, button, calls, ctx } = setup(server)
+  ctx.workspaces.environments = { getSnapshot: () => [], subscribe: () => () => {} }
+  await react.settle()
+  assert.equal(text().split(WORKSPACE_FOLDERS_ZH['folders.official']).length - 1, 1)
+  assert.match(text(), /~\/other\/.*~\/gone\/未找到此文件夹/s)
+  assert.deepEqual(react.all(node => node.type === 'button' && /^移除/.test(node.props['aria-label'] ?? '')).map(node => node.props['aria-label']), ['移除 sub'])
+  react.fire(button('重命名'), 'onClick')
+  await react.settle()
+  const editor = () => react.one(node => node.type === 'ui.InlineEditor', '名称输入框')
+  editor().props.onChange('sub')
+  await react.settle()
+  editor().props.onSave()
+  await react.settle()
+  assert.deepEqual(calls, ['rename w-main sub'])
+})
+
 test('上层授权时显示可写和来源路径，开关只调整本层授权，撤销上层授权后恢复只读', async t => {
   const server = host(t)
   server.workspaces.push({ id: 'outer', path: server.paths.root, title: 'outer' })
@@ -178,6 +203,20 @@ test('上层授权时显示可写和来源路径，开关只调整本层授权�
   await react.settle()
   assert.doesNotMatch(text(), /由上层授权可写/)
   assert.equal(react.one(node => node.type === 'ui.SegmentedControl').props.options[0].label, '只读')
+})
+
+test('子工作区自己添加的文件夹包含主文件夹时，写明是它自己的，不说成上层授权', async t => {
+  const server = host(t)
+  const store = createFoldersStore(server.paths.data)
+  store.addExternal('w-sub', server.paths.main)
+  for (const [lang, note, label] of [['zh', '主文件夹可写：“sub”的工作区包含 ~/main/', '不另外授权'], ['en', 'The main folder is writable because the workspace “sub” includes ~/main/', 'No extra grant']]) {
+    const { react, text } = setup(server, { lang })
+    await react.settle()
+    assert.ok(text().includes(note), text())
+    assert.doesNotMatch(text(), /上层|via/)
+    assert.equal(react.one(node => node.type === 'ui.SegmentedControl').props.options[0].label, label)
+    react.unmount()
+  }
 })
 
 test('「只读 / 可写」切换：存到宿主，开着的子文件夹会话马上能写主文件夹', async (t) => {

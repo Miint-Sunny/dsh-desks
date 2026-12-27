@@ -124,7 +124,7 @@ const row = (extra = {}) => ({ entry: { provider: 'p', settingsNs: 'llm-pi-ai', 
 
 test('状态：未运行排在密钥前面；Gemini API 没密钥算缺失', () => {
   assert.deepEqual(rowStatus(row({ entry: { active: false }, apiKeyEnv: 'P_API_KEY', credential: { configured: true } })), { tone: 'err', key: 'statusNotRunning' })
-  assert.deepEqual(rowStatus(row({ entry: { active: false, error: 'bad protocol' } })), { tone: 'err', key: 'statusNotRunningWhy', vars: { message: 'bad protocol' } })
+  assert.deepEqual(rowStatus(row({ entry: { active: false, error: 'bad protocol' } })), { tone: 'err', key: 'statusNotRunning' })
   assert.deepEqual(rowStatus(row({ entry: { declared: true }, api: GEMINI })), { tone: 'warn', key: 'statusKeyMissing' })
   assert.deepEqual(rowStatus(row({ entry: { declared: true }, api: 'openai-completions' })), { tone: 'ok', key: 'statusNoKeyNeeded' })
   assert.deepEqual(rowStatus(row({ entry: { provider: 'deepseek-account', active: true } })), { tone: 'ok', key: 'statusSignedIn' })
@@ -142,7 +142,7 @@ test('密钥框：已保存的显示预览、能清除；不可写或别人在�
 })
 
 test('新加的中英文案键一一对应', () => {
-  const keys = ['statusNotRunning', 'statusNotRunningWhy', 'retryPolicy', 'retryModeDefault', 'retryCodeQuota', 'retryDelayOrder', 'keyReplacePending', 'keyRemovePending', 'keyRemovePendingEnv', 'keyRemoveApplied', 'keyClear', 'keyUndo', 'keyCheckPending', 'protocolNeedsKey', 'modelReasoningLevelsOnly', 'customized', 'customizedSummary', 'sourceCatalogAndLive', 'sourceCatalogOnly', 'sourceLive', 'onlyFromProvider', 'onlyFromProviderBlocked', 'dataIncomplete', 'setDefault', 'moveFirst', 'moveLast', 'defaultSaved', 'modelsCustomizedPending', 'modelsEmpty', 'reorderModel']
+  const keys = ['statusNotRunning', 'retryPolicy', 'retryModeDefault', 'retryCodeQuota', 'retryDelayOrder', 'keyReplacePending', 'keyRemovePending', 'keyRemovePendingEnv', 'keyRemoveApplied', 'keyClear', 'keyUndo', 'keyCheckPending', 'protocolNeedsKey', 'modelReasoningLevelsOnly', 'customized', 'customizedSummary', 'sourceCatalogAndLive', 'sourceCatalogOnly', 'sourceLive', 'onlyFromProvider', 'onlyFromProviderBlocked', 'dataIncomplete', 'setDefault', 'moveFirst', 'moveLast', 'defaultSaved', 'modelsCustomizedPending', 'modelsEmpty', 'reorderModel']
   for (const key of keys) {
     assert.equal(typeof zh[key], 'string', `zh.${key}`)
     assert.equal(typeof en[key], 'string', `en.${key}`)

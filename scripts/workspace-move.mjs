@@ -19,6 +19,7 @@ import { compareAppChecks, runAppCheck } from '../lib/workspace-move-check.js'
 import { dshHomeDir } from '../lib/data-dir.js'
 import { parseMemoryConfig } from '../lib/memory-store.js'
 import { applyWorkspaceMove, planWorkspaceMove, undoWorkspaceMove } from '../lib/workspace-move.js'
+import { mainFolder } from '../lib/workspace-move-registry.js'
 
 const APP_BINARY = join(process.env.DSH_APP ?? '/Applications/DeepSeek Harness.app', 'Contents/MacOS/DeepSeek Harness')
 
@@ -47,13 +48,14 @@ const kb = bytes => `${Math.ceil(bytes / 1024)} KB`
 
 /** --from 可以是工作区 id，也可以是它的文件夹。 */
 function workspaceIdOf(from) {
-  const table = JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8')).tables.workspaces
-  if (table[from] !== undefined) return from
+  const registry = JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
+  if (registry.tables.workspaces[from] !== undefined) return from
   let real
   try { real = realpathSync(from) } catch { real = from } // 旧文件夹可能已经不在了，按原样比
-  const found = Object.entries(table).find(([, record]) => record.path === real || record.path === from)
+  // 0.4 允许几个工作区用同一个主文件夹，取登记顺序中的第一个；要指定另一个时写工作区 id。
+  const found = registry.global.workspaceIds.find(id => [real, from].includes(mainFolder(registry, id)))
   if (found === undefined) throw new Error(`没有这个工作区：${from}`)
-  return found[0]
+  return found
 }
 
 /** 用 App 自己的代码核对；机器上没有 App 时 undefined。 */
@@ -81,7 +83,9 @@ async function main() {
     if (!options.from || !options.to) throw new Error('要 --from 和 --to')
     const supplied = Object.hasOwn(options, 'memory-max-bytes')
     const { maxBytes: memoryMaxBytes } = parseMemoryConfig(supplied ? { maxBytes: Number(options['memory-max-bytes']) } : {})
-    const plan = await planWorkspaceMove({ home, workspaceId: workspaceIdOf(options.from), targetPath: options.to, memoryMaxBytes })
+    const workspaceId = workspaceIdOf(options.from)
+    const preview = () => planWorkspaceMove({ home, workspaceId, targetPath: options.to, memoryMaxBytes })
+    let plan = await preview()
     if (!supplied && plan.workbench.memory.action === 'move') {
       plan.warnings.push({ code: 'memory-limit-default', message: `独立迁移无法读取宿主的记忆上限，按默认 ${memoryMaxBytes} 字节核对。若已自定义，请为 plan 和 apply 指定 --memory-max-bytes。` })
     }
@@ -101,6 +105,8 @@ async function main() {
       say(`没有动手：App 现在就读不了这个 DSH_HOME：${before.error}`)
       return 2
     }
+    // DSH 0.4 第一次读旧数据时会改写工作区登记的格式，核对以后按改写过的登记再预览一次。
+    if (before !== undefined) plan = await preview()
     const { moveId, moveDir } = await applyWorkspaceMove({ home, plan })
     say(`moveId: ${moveId}`)
     say(`备份和记录：${moveDir}`)

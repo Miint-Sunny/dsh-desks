@@ -4,10 +4,10 @@ import { applyUsageRateRoute, ensureUsdCnyRate, readUsdCnyRate } from './usage-r
 import { jsonResponse as json, workbenchDataDir } from './data-dir.js'
 import { calendar, peakPeriod, readUsageConfig } from './usage-config.js'
 import { disabledProviderStore, readActiveCapabilities } from './model-settings/capabilities-store.js'
-import { digestSession } from './usage-digest.js'
 import { createUsageStore } from './usage-store.js'
 import { initializeUsagePrices, lockUsagePrices, usagePriceStateKey } from './usage-prices-store.js'
-import { buildOverview, buildCost, providerNamesOf, usageHourStart } from './usage-overview.js'
+import { costSteps, overviewSteps, providerNamesOf, usageHourStart } from './usage-overview.js'
+import { pacedSteps } from './pacing.js'
 
 export const name = '@miint-sunny/dsh-workbench/usage'
 const error = (code, status) => json({ error: { code } }, status)
@@ -17,7 +17,7 @@ export function apply(ctx, options = {}) {
   const dir = options.dir ?? workbenchDataDir()
   readUsageConfig(dir)
   ctx.inject(['connection', 'sessionQuery', 'sessions', 'sessionPersistence'], scope => {
-    const store = createUsageStore({ dir: join(dir, 'usage'), sessionQuery: scope.sessionQuery, sessionPersistence: scope.sessionPersistence, sessions: scope.sessions, hasSessionData: () => scope.get('sessionData') !== undefined, digest: digestSession })
+    const store = createUsageStore({ dir: join(dir, 'usage'), sessionQuery: scope.sessionQuery, sessionPersistence: scope.sessionPersistence, sessions: scope.sessions, hasSessionData: () => scope.get('sessionData') !== undefined })
     scope.effect(() => applyUsageRoutes(scope, { dir, store, getConfig: () => readUsageConfig(dir), getCapabilities: () => readActiveCapabilities(dir) }), '@miint-sunny/dsh-workbench/usage: routes')
   })
 }
@@ -65,9 +65,36 @@ function priceSnapshot(dir, digests, capabilities, now) {
 /** 注册概览、余额对账和中间价查询路由。概览带 `rmb=1` 时用汇率另算按人民币的统计（当天没有记录就取一次，取不到用最近一次的，见 usage-rate.js）。@param {object} scope 已鉴权的 connection 作用域。@param {object} options store、dir、getConfig 和可选 getCapabilities / now 时钟 / fetchImpl / listProviders 替身；listProviders 返回 DSH 提供商服务的 registered 和 directory，默认问作用域里的 llm 服务。@returns {function():void} 注销函数。 */
 export function applyUsageRoutes(scope, { store, dir, getConfig, getCapabilities, now = Date.now, fetchImpl, listProviders = () => usageProviderDirectory(scope, dir) }) {
   // 同一摘要版本、同一分组、同一小时与同一配置/汇率下复用概览计算结果，仅更新时间戳与当前时段。
+  // 概览分步计算，缓存的是 Promise，同时到达的相同请求只算一次。
   const overviewCache = new Map()
   let rateFailedAt = -Infinity
   const MAX_OVERVIEW_CACHE = 8
+  /** 取一份概览。摘要版本和读取失败数由调用方在刷新完成时取得，与 digests 对应。 */
+  async function readOverview(digests, config, options, activeCapabilities, version) {
+    const clock = calendar(config.timeZone)(options.now)
+    const rmbKey = options.rmb ? `${options.rmb.day}:${options.rmb.rate}:${options.rmb.date}` : ''
+    const cacheKey = `${version}|${options.group}|${usageHourStart(options.now, clock)}|${rmbKey}`
+    const hit = overviewCache.get(cacheKey), priceState = usagePriceStateKey(dir)
+    if (hit !== undefined && priceState !== null && hit.now <= options.now && options.now < hit.nextEvent
+      && hit.config === config && hit.capabilities === activeCapabilities && hit.priceState === priceState) {
+      return { ...hit, data: { ...await hit.data, rmb: options.rmb, generated: options.now, nowHm: clock.hm, period: peakPeriod(options.now, config) } }
+    }
+    const { capabilities, nextEvent } = priceSnapshot(dir, digests, activeCapabilities, options.now)
+    const entry = {
+      config, nextEvent, now: options.now, capabilities: activeCapabilities,
+      // 计算期间价格文件可能再次改变，这里记下计算所用的版本。
+      priceState: usagePriceStateKey(dir),
+      priceHistoryMissing: capabilities?.priceHistoryMissing === true,
+      priceHistoryMissingDates: capabilities?.priceHistoryMissingDates ?? [],
+      data: pacedSteps(overviewSteps(digests, config, { ...options, capabilities })),
+    }
+    if (version !== undefined && !capabilities?.priceWriteFailed) {
+      if (overviewCache.size >= MAX_OVERVIEW_CACHE) overviewCache.clear()
+      overviewCache.set(cacheKey, entry)
+      entry.data.catch(() => { if (overviewCache.get(cacheKey) === entry) overviewCache.delete(cacheKey) })
+    }
+    return { ...entry, data: await entry.data }
+  }
   const disposers = ['overview', 'cost'].map(kind => scope.connection.fetch.register({
     path: `/api/dsh-workbench.usage.${kind}`,
     methods: ['GET'],
@@ -103,43 +130,16 @@ export function applyUsageRoutes(scope, { store, dir, getConfig, getCapabilities
           options = { providers: [...new Set(providers)], since: Number(text), now: now() }
         }
         await initializeUsagePrices(dir, getCapabilities?.(), options.now)
-        const digests = await store.refresh(request.signal)
+        const digests = await store.refresh(request.signal), unreadable = store.unreadable()
         const activeCapabilities = getCapabilities?.()
         if (kind === 'cost') {
           options.capabilities = priceSnapshot(dir, digests, activeCapabilities, options.now).capabilities
-          return json(buildCost(digests, config, options))
+          return json(await pacedSteps(costSteps(digests, config, options)))
         }
-        let data
-        let priceHistoryMissing = false
-        let priceHistoryMissingDates = []
-        if (typeof store.version === 'function') {
-          const clock = calendar(config.timeZone)(options.now)
-          const rmbKey = options.rmb ? `${options.rmb.day}:${options.rmb.rate}:${options.rmb.date}` : ''
-          const cacheKey = `${store.version()}|${options.group}|${usageHourStart(options.now, clock)}|${rmbKey}|${store.unreadable()}`
-          const hit = overviewCache.get(cacheKey)
-          const priceState = usagePriceStateKey(dir)
-          if (hit !== undefined && priceState !== null && hit.data.generated <= options.now && options.now < hit.nextEvent
-            && hit.config === config && hit.capabilities === activeCapabilities && hit.priceState === priceState) {
-            priceHistoryMissing = hit.priceHistoryMissing
-            priceHistoryMissingDates = hit.priceHistoryMissingDates ?? []
-            data = { ...hit.data, rmb: options.rmb, generated: options.now, nowHm: clock.hm, period: peakPeriod(options.now, config) }
-          } else {
-            const { capabilities, nextEvent } = priceSnapshot(dir, digests, activeCapabilities, options.now)
-            options.capabilities = capabilities
-            priceHistoryMissing = capabilities?.priceHistoryMissing === true
-            priceHistoryMissingDates = capabilities?.priceHistoryMissingDates ?? []
-            data = buildOverview(digests, config, options)
-            if (overviewCache.size >= MAX_OVERVIEW_CACHE) overviewCache.clear()
-            if (!capabilities?.priceWriteFailed) overviewCache.set(cacheKey, { config, nextEvent, capabilities: activeCapabilities, priceState: usagePriceStateKey(dir), priceHistoryMissing, priceHistoryMissingDates, data })
-          }
-        } else {
-          options.capabilities = priceSnapshot(dir, digests, activeCapabilities, options.now).capabilities
-          priceHistoryMissing = options.capabilities?.priceHistoryMissing === true
-          priceHistoryMissingDates = options.capabilities?.priceHistoryMissingDates ?? []
-          data = buildOverview(digests, config, options)
-        }
+        const version = store.version === undefined ? undefined : `${store.version()}|${unreadable}`
+        const { data, priceHistoryMissing, priceHistoryMissingDates } = await readOverview(digests, config, options, activeCapabilities, version)
         const breakdown = Object.values(data.breakdown ?? {}).flat()
-        return json({ ...data, priceHistoryMissing, priceHistoryMissingDates, unreadable: store.unreadable(), providerNames: await usageProviderNames([...data.status.map(item => item.p), ...(data.apiCost?.providers ?? []).map(item => item.provider), ...(data.breakdown?.providers ?? []).map(row => row.name), ...breakdown.flatMap(row => row.providers ?? [])], listProviders) })
+        return json({ ...data, priceHistoryMissing, priceHistoryMissingDates, unreadable, providerNames: await usageProviderNames([...data.status.map(item => item.p), ...(data.apiCost?.providers ?? []).map(item => item.provider), ...(data.breakdown?.providers ?? []).map(row => row.name), ...breakdown.flatMap(row => row.providers ?? [])], listProviders) })
       } catch {
         return error(request.signal.aborted ? 'request-aborted' : 'usage-read-failed', request.signal.aborted ? 499 : 500)
       }

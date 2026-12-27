@@ -255,6 +255,8 @@ function WrapUpEntry({ app, sessionId, turnNumber, view, setClosedTurns }) {
     label: app.t('wrap.summary'),
     className: 'dwb-wrapup',
     testId: 'dwb-wrapup-box',
+    // DSH 0.4 用这个标记把轮次末尾的卡片排成同一种间距。
+    'data-turn-card': '',
     icon: entry.ask === undefined ? 'IconChecklistOutlineRegular' : 'IconQuestionOutlineRegular',
     title: entry.ask ?? app.t('wrap.summary'),
     desc: h(ChoiceDesc, { app, text: entry.recap }),

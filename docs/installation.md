@@ -2,7 +2,7 @@
 
 简体中文 | [English](installation.en.md) · [返回首页](../README.md)
 
-支持 DeepSeek Harness 桌面端 `>=0.3.0-rc.1 <0.4.0-0`。已在 0.3.0-rc.4 和 0.3.0-rc.5 的独立测试环境中验证；当前版本尚未在 Windows 上验证。插件从 npm 下载，安装时需要能访问 npm。
+支持 DeepSeek Harness 桌面端 `>=0.3.0-rc.1 <0.5.0-0`。已在 0.3.0-rc.5 和 0.4.0-rc.1 的独立测试环境中验证；当前版本尚未在 Windows 上验证。插件从 npm 下载，安装时需要能访问 npm。
 
 ## 安装
 

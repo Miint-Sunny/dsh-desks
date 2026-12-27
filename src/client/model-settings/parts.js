@@ -113,15 +113,13 @@ function statusOf(app, snapshot, row) {
 }
 
 /**
- * 列表行上用的状态：目录报错的原文太长，行上只写一句短文案，完整报错留在详情页。
- * @param {object} app 插件的共享对象。
+ * 「配置有误」「未运行」的原因，DSH 的原文。
  * @param {object} snapshot 页面快照。
  * @param {object} row 拼好的行。
- * @returns {{ key: string, tone: string, text: string }} 状态。
+ * @returns {string | undefined} 原文；没有报错时 undefined。
  */
-function rowStatusOf(app, snapshot, row) {
-  const status = statusOf(app, snapshot, row)
-  return status.key === 'statusCatalogError' ? { ...status, text: app.t('statusCatalogErrorShort') } : status
+function configErrorOf(snapshot, row) {
+  return row.entry.error ?? catalogFactsOf(row.entry.provider, snapshot.catalog).failure
 }
 
 function State({ status }) {

@@ -198,23 +198,23 @@ test('目录报错的线路：列表行只写一句短状态，不带原文；�
     return ['anthropic', 'moonshotai-cn'].includes(row.entry.provider) ? withError(row) : row
   })
   const snapshot = snapshotOf(rows)
-  const { react, client, app } = openList(t0, snapshot)
+  const { react, client } = openList(t0, snapshot)
   await react.settle()
   const states = id => react.all(node => node.props.className === 'dms-state' && rowOf(react, id).contains(node)).map(textOf)
   const label = id => hit(react, id).props['aria-label']
   // 分类里的单线路一行、多线路一行：看得见的状态和读屏标签都不带原文。
-  assert.deepEqual(states('anthropic'), ['statusCatalogErrorShort'])
-  assert.deepEqual(states('kimi'), ['variantStatus {"label":"国内","status":"statusCatalogErrorShort"}'])
+  assert.deepEqual(states('anthropic'), ['statusCatalogError'])
+  assert.deepEqual(states('kimi'), ['variantStatus {"label":"国内","status":"statusCatalogError"}'])
   assert.ok(!label('anthropic').includes(RAW) && !label('kimi').includes(RAW))
   assert.ok(chips(react, 'kimi').every(chip => !(chip.props['aria-label'] ?? '').includes(RAW)))
   // 「已添加」里的一行同样只写短状态。
   react.fire(category(react, 'added'), 'onClick')
   await react.settle()
-  assert.deepEqual(states('opencode-go'), ['statusCatalogErrorShort'])
+  assert.deepEqual(states('opencode-go'), ['statusCatalogError'])
   assert.ok(!label('opencode-go').includes(RAW))
-  // 详情页用的状态照旧带完整报错。
+  // 完整报错由详情页另取。
   const row = snapshot.rows.find(candidate => candidate.entry.provider === 'opencode-go')
-  assert.ok(client.get('statusOf')(app, snapshot, row).text.includes(RAW))
+  assert.equal(client.get('configErrorOf')(snapshot, row), RAW)
 })
 
 test('几条线路的提供商每条一个按钮：已添加的进那一条的详情，没添加的进填写页并选好那一条；点整行先进已添加的', async (t0) => {
@@ -1057,4 +1057,106 @@ test('停用线路留在原来分类，计入已添加，线路按钮标明停�
   assert.equal(react.all(n => (n.props.className === 'dms-dot' || n.type === 'ui.Switch') && target.contains(n)).length, 0)
   react.fire(hit(react, 'zai-coding-cn'), 'onClick')
   assert.deepEqual(goes, [{ page: 'detail', provider: 'zai-coding-cn' }])
+})
+
+/** 0.4.0 的目录和设置：辅助模型的命名空间在，目录写明有哪些辅助任务和「自动」的结果。 */
+function auxiliarySnapshot({ value = { model: 'automatic' }, automatic = 'primary', writable = true } = {}) {
+  const efforts = [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }]
+  const snapshot = snapshotOf(directory(), { writable, catalog: {
+    default: { provider: 'google', model: 'gemini-pro' }, auxiliarySlots: [], auxiliaryAutomatic: automatic, failures: [],
+    groups: [
+      { id: 'google', name: 'Gemini', models: [{ id: 'gemini-pro', name: 'Gemini Pro', reasoning: { efforts } }, { id: 'gemini-lite', name: 'Gemini Lite' }] },
+      { id: 'relay', name: '中转站', models: [{ id: 'small', name: 'Small', reasoning: { efforts } }] },
+    ],
+  } })
+  snapshot.namespaces.set('auxiliary-model', { ns: 'auxiliary-model', revision: 7, value })
+  return snapshot
+}
+const auxiliary = react => react.all(node => node.props?.className === 'dms-aux')
+const auxiliaryMenus = react => react.all(node => node.type === 'ui.Menu' && String(node.props.className).startsWith('dms-aux-'))
+const optionIds = menu => menu.props.items.filter(item => item.type === undefined).map(item => item.id)
+/** 记下写入的假页面：每次写入按 answers 依次回答。 */
+function auxiliaryApp(snapshot, answers = []) {
+  const writes = []
+  let loads = 0
+  const app = { t, schema, memory: {}, ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } }, store: { async load() { loads++ }, getSnapshot: () => snapshot },
+    ops: { async writeSettings(...args) { writes.push(args); return answers.shift() ?? { kind: 'written', view: {} } } } }
+  return { app, writes, loads: () => loads }
+}
+
+test('辅助模型：DSH 没有这项设置时不显示；有时放在两栏下面', async (t0) => {
+  const old = openList(t0, snapshotOf(directory()))
+  await old.react.settle()
+  assert.equal(auxiliary(old.react).length, 0)
+  const without = auxiliarySnapshot()
+  delete without.catalog.auxiliarySlots
+  const unsupported = openList(t0, without)
+  await unsupported.react.settle()
+  assert.equal(auxiliary(unsupported.react).length, 0)
+  const { react } = openList(t0, auxiliarySnapshot())
+  await react.settle()
+  const [row] = auxiliary(react)
+  assert.ok(row)
+  assert.equal(react.all(node => node.props?.className === 'dms-pick').some(pick => pick.contains(row)), false)
+  // 「自动」落到主模型时，推理等级照主模型列。
+  assert.deepEqual(auxiliaryMenus(react).map(menu => menu.props.selectedId), ['automatic', ''])
+  assert.deepEqual(optionIds(auxiliaryMenus(react)[1]), ['', 'low', 'high'])
+})
+
+test('辅助模型：更换模型时清除推理等级，只改等级时不写模型，写完重读', async (t0) => {
+  const relay = JSON.stringify(['relay', 'small'])
+  const snapshot = auxiliarySnapshot({ value: { model: { provider: 'relay', model: 'small' }, reasoningEffort: 'high' } })
+  const { app, writes, loads } = auxiliaryApp(snapshot)
+  const { react } = openList(t0, snapshot, { app })
+  await react.settle()
+  assert.deepEqual(auxiliaryMenus(react).map(menu => menu.props.selectedId), [relay, 'high'])
+  auxiliaryMenus(react)[0].props.onSelect(JSON.stringify(['google', 'gemini-lite']))
+  await react.settle()
+  auxiliaryMenus(react)[1].props.onSelect('low')
+  await react.settle()
+  auxiliaryMenus(react)[1].props.onSelect('')
+  await react.settle()
+  auxiliaryMenus(react)[0].props.onSelect('automatic')
+  await react.settle()
+  // 再选当前值不写。
+  auxiliaryMenus(react)[0].props.onSelect(relay)
+  await react.settle()
+  const clear = { op: 'unset', path: ['reasoningEffort'] }
+  assert.deepEqual(writes, [
+    ['auxiliary-model', [{ op: 'set', path: ['model'], value: { provider: 'google', model: 'gemini-lite' } }, clear], 7],
+    ['auxiliary-model', [{ op: 'set', path: ['reasoningEffort'], value: 'low' }], 7],
+    ['auxiliary-model', [clear], 7],
+    ['auxiliary-model', [{ op: 'set', path: ['model'], value: 'automatic' }, clear], 7],
+  ])
+  assert.equal(loads(), 4)
+})
+
+test('辅助模型：别处改过或没有写成时写明，重读后仍显示已保存的值', async (t0) => {
+  const snapshot = auxiliarySnapshot()
+  const { app } = auxiliaryApp(snapshot, [{ kind: 'conflict', message: '' }, { kind: 'refused', message: '只读' }])
+  const { react } = openList(t0, snapshot, { app })
+  await react.settle()
+  const alerts = () => react.all(node => node.props?.role === 'alert').map(textOf)
+  auxiliaryMenus(react)[0].props.onSelect(JSON.stringify(['relay', 'small']))
+  await react.settle()
+  assert.deepEqual(alerts(), ['auxiliaryConflict'])
+  assert.equal(auxiliaryMenus(react)[0].props.selectedId, 'automatic')
+  auxiliaryMenus(react)[0].props.onSelect(JSON.stringify(['relay', 'small']))
+  await react.settle()
+  assert.deepEqual(alerts(), ['saveFailed {"message":"只读"}'])
+})
+
+test('辅助模型：保存过的模型和等级已不可用时仍列出，但不能再选；只读时只写当前值', async (t0) => {
+  const gone = { model: { provider: 'relay', model: 'old' }, reasoningEffort: 'max' }
+  const { react } = openList(t0, auxiliarySnapshot({ value: gone }))
+  await react.settle()
+  const [models, levels] = auxiliaryMenus(react)
+  assert.equal(models.props.selectedId, JSON.stringify(['relay', 'old']))
+  assert.equal(models.props.items.find(item => item.id === models.props.selectedId).disabled, true)
+  assert.deepEqual(optionIds(levels), ['', 'max'])
+  assert.equal(levels.props.items.find(item => item.id === 'max').disabled, true)
+  const locked = openList(t0, auxiliarySnapshot({ value: gone, writable: false }))
+  await locked.react.settle()
+  assert.equal(auxiliaryMenus(locked.react).length, 0)
+  assert.match(textOf(auxiliary(locked.react)[0]), /relay\/old.*max/)
 })

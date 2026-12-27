@@ -1,9 +1,10 @@
 /** 提供商详情：API 密钥、检查连接、模型目录、高级设置和删除都在这一页。写入规则照 DSH 内置页：路径操作带 revision，密钥只写。 */
 
 /** 页头只显示这几种状态：密钥状态、检查结果在页面下面各自的位置显示。 */
-const HEADER_STATUS = new Set(['statusSignedIn', 'statusCatalogError', 'statusUnknown', 'statusNotRunning', 'statusNotRunningWhy'])
+const HEADER_STATUS = new Set(['statusSignedIn', 'statusCatalogError', 'statusUnknown', 'statusNotRunning'])
 
-function DetailHeader({ app, snapshot, row, go, saved, notice, action }) {
+/** 标题行只写短状态；配置有误的原因（problems）在标题行下面占满宽度写一次。saved 是保存成功后的一句话。 */
+function DetailHeader({ app, snapshot, row, go, saved, notice, action, problems = [] }) {
   const meta = metaOf(app, row)
   const status = statusOf(app, snapshot, row)
   const keyStatusInField = snapshot.credentialError && status.key === 'statusUnknown'
@@ -12,8 +13,9 @@ function DetailHeader({ app, snapshot, row, go, saved, notice, action }) {
     h(Crumb, { label: app.t('back'), onClick: () => go({ page: 'list' }) }),
     h(HeadRow, { meta, name: meta.name, tags: [meta.tag, row.entry.declared === true ? app.t('customTag') : undefined].filter(Boolean), domain: meta.domain, side: action },
       headerStatus === undefined ? null : h(State, { status: headerStatus })),
+    problems.map(text => h('p', { key: text, className: 'dms-note dms-err', role: 'alert' }, text)),
     snapshot.writable ? null : h('p', { className: 'dms-note dms-warn' }, app.t('readOnly')),
-    saved ? h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, app.t('saved', { provider: meta.name })) : null,
+    saved === undefined ? null : h('p', { className: 'dms-note dms-ok', role: 'status', 'aria-live': 'polite' }, saved),
     notice === undefined ? null : h('p', { className: `dms-note ${notice.ok ? 'dms-ok' : 'dms-err'}`, role: notice.ok ? 'status' : 'alert', 'aria-live': 'polite' }, notice.text))
 }
 
@@ -143,7 +145,7 @@ function CompanionAddresses({ app, provider, providerName, apis, catalogMissing,
 }
 
 /** 开关独立于底栏，确认框保留点开时的默认模型和版本。 */
-function ProviderToggle({ app, row, namespace, meta, dirty, busy, setSwitching, selection, readError }) {
+function ProviderToggle({ app, row, namespace, meta, dirty, busy, setSwitching, selection, readError, onSwitched }) {
   const [confirmation, setConfirmation] = useState()
   const [failure, setFailure] = useState()
   const writing = useRef(false)
@@ -161,8 +163,11 @@ function ProviderToggle({ app, row, namespace, meta, dirty, busy, setSwitching, 
       if (!result.ok) {
         const latest = app.store.getSnapshot().rows.find(item => item.entry.provider === provider)
         const cleanup = request.action === 'enable' && latest?.savedGroup && !latest.disabled
-        setFailure(cleanup ? 'providerCleanupFailed' : result.reason === 'conflict' ? 'providerChanged' : 'providerWriteFailed')
-      } else app.store.setCheck(provider, undefined)
+        setFailure({ key: cleanup ? 'providerCleanupFailed' : { conflict: 'providerChanged', models: 'providerModelsGone' }[result.reason] ?? 'providerWriteFailed', models: result.models })
+      } else {
+        app.store.setCheck(provider, undefined)
+        onSwitched(result.removed ?? [])
+      }
     } finally {
       writing.current = false
       setSwitching(false)
@@ -185,8 +190,8 @@ function ProviderToggle({ app, row, namespace, meta, dirty, busy, setSwitching, 
     h('span', { id: hint, className: 'dms-hint' }, app.t(readError ? 'providerReadFailed' : dirty ? 'providerDirty' : 'providerEnabledHint')),
     readError ? h('div', null, h('button', { type: 'button', className: 'dms-link', onClick: () => { void app.store.load() } }, app.t('retry')))
       : failure ? h('div', { className: 'dms-row' },
-      h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t(failure)),
-      failure === 'providerCleanupFailed' ? h('button', { type: 'button', className: 'dms-link', disabled: blocked,
+      h('span', { className: 'dms-note dms-err', role: 'alert' }, app.t(failure.key, failure.models && { models: failure.models.join(punctuation(app).list) })),
+      failure.key === 'providerCleanupFailed' ? h('button', { type: 'button', className: 'dms-link', disabled: blocked,
         onClick: () => { void write({ ...request, action: 'enable' }) } }, app.t('retry')) : null) : null,
     confirmation ? h(ui.Modal, {
       open: true, title: app.t('providerDisableTitle', { provider: meta.name }), closeLabel: app.t('close'),
@@ -264,6 +269,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   }, [namespace.revision])
 
   const [savedHere, setSavedHere] = useState(saved === provider)
+  const [removedOverrides, setRemovedOverrides] = useState([])
   const [notice, setNotice] = useState(undefined)
   const catalogProvider = family === 'pi-ai' && !declared
   const [catalogAttempt, setCatalogAttempt] = useState(0)
@@ -278,7 +284,10 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     let live = true
     setCatalogResult(undefined)
     void app.ops.discoverModels(namespace.ns, { provider }).then(answer => {
-      if (live) setCatalogResult(answer.kind === 'found' && Array.isArray(answer.models) ? answer.models : null)
+      if (!live) return
+      setCatalogResult(answer.kind === 'found' && Array.isArray(answer.models) ? answer.models : null)
+      // 因为没有读到目录而保存失败的提示，读到以后不再成立。
+      if (answer.models?.length > 0) setSaveState(current => current.catalogUnread ? { busy: false } : current)
     }).catch(() => { if (live) setCatalogResult(null) })
     return () => { live = false }
   }, [provider, row.disabled, catalogProvider, catalogAttempt])
@@ -302,7 +311,12 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   // 恢复默认后，已保存的 value 仍含旧列表。按上级配置和当前草稿计算显示与编辑所用的行。
   const rowsNow = declared ? modelDrafts(draft.models ?? fallback.models)
     : family === 'deepseek' || fixedModels ? modelDrafts(effectiveProfile.models) : catalogRowsWithOverrides(catalogBaseRows, draft.modelOverrides)
-  const missingOverrideIds = Object.keys(draft.modelOverrides ?? {}).filter(id => inherited !== undefined && !inherited.some(model => model.id === id))
+  // DSH 每次只报第一个不在目录中的型号，这里按目录列出全部。单独修改过的随保存移除；上级配置中的不能在这里移除。
+  const configError = configErrorOf(snapshot, row)
+  const reportedMissing = missingCatalogModel(configError)
+  const inheritedStaleIds = staleOverrideIds(inheritedProfile.modelOverrides, inherited)
+  const staleIds = staleOverrideIds(draft.modelOverrides, inherited).filter(id => !inheritedStaleIds.includes(id))
+  const removalPending = staleIds.length > 0 && !readOnly
   const catalogEmpty = !catalogFailed && inherited !== undefined && inherited.length === 0
   const inputDefaults = useMemo(() => new Map((inherited ?? []).map(candidate => [candidate.id, candidate.inputModalities])), [inherited])
   const catalogIds = useMemo(() => (family === 'pi-ai' && !declared && inherited !== undefined ? new Set(inherited.map(candidate => candidate.id)) : undefined), [inherited])
@@ -443,9 +457,10 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   // 自定义的提供商：要清除密钥时不能拿它去问；Gemini API 没有密钥时问也是被拒。
   // 目录里的提供商由宿主端用已保存的密钥和地址去问：密钥或 API 地址有没保存的改动时，问出来的和页面上的对不上，先保存再问（和检查连接一样）。
   const savedUrlChanged = (draft.baseURL ?? '') !== (base.original?.baseURL ?? '')
+  const discoverNeedsSave = !declared && (keyValue.length > 0 || savedUrlChanged)
   const discoverBlocked = stale || (snapshot.credentialError && !keyValue) ? '' : keyDraft !== undefined && typeof keyDraft === 'object' ? app.t('keyRemovePending')
     : declared && !isHttpUrl(urlNow) ? app.t('customBaseUrlInvalid')
-      : !declared && (keyValue.length > 0 || savedUrlChanged) ? app.t('fetchNeedsSave')
+      : discoverNeedsSave ? app.t('fetchNeedsSave')
       : geminiKeyMissing && declared ? '' : undefined
 
   // 伴随条目的显示名 = 这一家的名字接协议名，对话的模型选择器里就显示它。
@@ -507,9 +522,9 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   // 新加的一行先用获取列表时用的协议（LISTING_API），它不能用或被别的条目占着时用第一个能用的；一种都没有时不给加。
   const addableApis = Object.keys(catalogProtocols ?? {}).filter(api => occupied[api] === undefined).sort()
   const newCompanionApi = addableApis.includes(LISTING_API) ? LISTING_API : addableApis[0]
-  const strayIds = needsCompanion && Array.isArray(draft.models)
-    ? modelDrafts(draft.models).map(model => model.id).filter(id => typeof id === 'string' && id.length > 0 && !catalogModelIds.has(id)) : []
-  const strayFailure = strayIds.length === 0 ? undefined : app.t('modelOutsideCatalog', { ids: strayIds.join(punctuation(app).list), provider: meta.name })
+  const strayIds = new Set(modelDrafts(effectiveProfile.models).map(model => model.id).filter(id => typeof id === 'string' && id.length > 0
+    && (needsCompanion ? !catalogModelIds.has(id) : catalogInfo?.ok === false && reportedMissing?.field === 'models' && reportedMissing.id === id)))
+  const onlyStrays = strayIds.size > 0 && rowsNow.every(model => strayIds.has(model.id))
   // 目录外的模型里填了安装包目录本来就有的 ID：能保存，只是重复了，提示改用「获取可用模型」加进这一家的目录。
   const catalogDuplicate = mixedCatalog ? companionDraft.find(model => typeof model.id === 'string' && catalogModelIds.has(model.id)) : undefined
   // 默认模型按「条目 + 模型 ID」认；协议改了还没保存时不能设为默认（条目还没建）。
@@ -555,10 +570,11 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const validateOwn = rows => validateModels(rows) ?? (catalogIds !== undefined ? validateReasoningByRow(rows, ownReasoning)
     : allLevels.length > 0 ? validateReasoningEfforts(rows, reasoning.levelsOnly ? reasoning.levels : undefined) : undefined)
   const modelFailure = validateOwn(rowsNow)
-  /** 区分混合目录无法推断协议与自定义线路未指定协议，其他错误保留原文。 */
+  /** 区分混合目录无法推断协议、没有读到目录因而未能移除失效的修改、自定义线路未指定协议，其他错误保留原文。 */
   const saveFailedText = (message) => {
-    const mixed = /cannot serve model "([^"]+)"; .*?models use more than one API protocol/.exec(message)
-    if (mixed) return app.t('saveNeedsApi', { model: mixed[1], provider: meta.name })
+    const missing = missingCatalogModel(message)
+    if (missing?.field === 'models') return app.t('saveNeedsApi', { model: missing.id, provider: meta.name })
+    if (missing !== undefined && !inheritedStaleIds.includes(missing.id)) return app.t('saveOverridesMissing', { model: missing.id })
     const missingApi = /model "([^"]+)" needs an api/.exec(message)
     return missingApi ? app.t('saveRouteNeedsApi', { model: missingApi[1], provider: meta.name }) : app.t('saveFailed', { message })
   }
@@ -576,9 +592,8 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   }
   const keyConflict = applied => setSaveState({ conflict: true, error: app.t(applied ? 'keyChangedAfterSave' : 'keyChanged') })
   const save = async () => {
-    if (readOnly || replacePending || protocolBlocked || keyReadBlocked || modelWriteBlocked) return
+    if (readOnly || replacePending || protocolBlocked || keyReadBlocked || modelWriteBlocked || strayIds.size > 0 || pendingModelEdit !== undefined) return
     if (modelFailure !== undefined) { setSaveState({ error: app.t('modelRowFailure', { index: modelFailure.index + 1, message: app.t(modelFailure.key) }) }); return }
-    if (strayFailure !== undefined) { setSaveState({ error: strayFailure }); return }
     if (companionFailure !== undefined) { setSaveState({ error: app.t('modelRowFailure', { index: companionFailure.index + 1, message: app.t(companionFailure.key) }) }); return }
     if (companionBlock !== undefined) { setSaveState({ error: companionBlock }); return }
     if (urlInvalid) { setSaveState({ error: app.t('customBaseUrlInvalid') }); return }
@@ -586,7 +601,8 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     const removing = typeof keyDraft === 'object' && keyDraft !== null
     // 清除目录里的提供商存的派生凭据时，一并去掉配置里点名它的 apiKeyEnv，让它回到原生认证（照官方 rc.2 ProviderEditor.tsx:248-249）。
     const clearsDerivedRef = removing && family === 'pi-ai' && !declared && row.entry.nativeAuth !== undefined && draft.apiKeyEnv === deriveKeyRef(provider)
-    let next = clearsDerivedRef ? Object.fromEntries(Object.entries(draft).filter(([key]) => key !== 'apiKeyEnv')) : draft
+    const kept = withoutOverrides(draft, staleIds)
+    let next = clearsDerivedRef ? Object.fromEntries(Object.entries(kept).filter(([key]) => key !== 'apiKeyEnv')) : kept
     // 只换这一家：配置改点名另起的凭据名，新密钥存到它下面；写配置以后快照可能重读或尚未重读，成功后再记住它。
     const keyTarget = separate.replacement ?? (replaceChoice !== undefined && replaceMode === 'only' ? onlyRef : effectiveKeyRef)
     if (keyTarget !== effectiveKeyRef) next = { ...next, apiKeyEnv: keyTarget }
@@ -600,6 +616,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       if (problem !== undefined) { setSaveState({ error: problem }); return }
     }
     setSaveState({ busy: true })
+    setRemovedOverrides([])
     let writeView = namespace, writeRevision = base.revision
     const version = removing || (keyValue && !committedKeyRef && keyTarget === effectiveKeyRef) ? draftVersion : undefined
     if (keyValue || removing) {
@@ -679,25 +696,34 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
         return credentialReplaceSharers(rows, keyTarget, current).filter(id => !Object.hasOwn(companions, id))
       },
     }
+    // 撤回时恢复写入前的配置，但不写回其中失效的修改，否则 DSH 会拒绝撤回。按写入前的配置判断，草稿可能已经改过。
+    const undoStale = staleOverrideIds(userOf(writeView)?.modelOverrides, inherited)
     const newKey = keyTarget !== effectiveKeyRef ? {
       binding,
       ref: keyTarget, value: keyValue,
       refresh: revision => {
-        if (revision !== undefined) setBase(current => ({ ...current, revision }))
+        if (revision !== undefined) {
+          setBase(current => ({ original: withoutOverrides(current.original, undoStale), revision }))
+          setDraft(current => withoutOverrides(current, undoStale))
+          setRemovedOverrides(undoStale)
+        }
         separate.refresh()
       },
     } : undefined
     let keyError
     let savedRevision = writeRevision
     if (ops.length > 0) {
-      const written = await writeProviderSettings(app, writeView, ops, writeRevision, newKey)
+      const undoView = undoStale.length === 0 ? writeView
+        : { ...writeView, user: { ...writeView.user, providers: { ...writeView.user.providers, [provider]: withoutOverrides(userOf(writeView), undoStale) } } }
+      const written = await writeProviderSettings(app, undoView, ops, writeRevision, newKey)
       keyError = written.keyError
       if (written.kind === 'conflict') { setSaveState({ conflict: true }); return }
       if (written.kind !== 'written') {
-        setSaveState({ error: saveFailedText(written.message) })
+        setSaveState({ error: saveFailedText(written.message), catalogUnread: missingCatalogModel(written.message)?.field === 'modelOverrides' })
         return
       }
       savedRevision = written.view.revision
+      setRemovedOverrides(staleIds)
       if (removing) setKeyDraft({ ...keyDraft, revision: written.view.revision, committed: true })
       if (checkChanged) {
         checkVersion.current++
@@ -760,6 +786,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       setCompanionBase(companions)
     }
     setNotice(undefined)
+    setRemovedOverrides([])
     setDraft(structuredClone(original ?? {}))
     setKeyDraft(undefined)
     setReplaceMode(undefined)
@@ -858,10 +885,11 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const [switching, setSwitching] = useState(false)
   const busy = saveState.busy === true || saveState.reloading === true || deleting || switching
   const keyReadBlocked = keyDirty && !credentialSnapshotReady(snapshot)
-  const writingModels = companionModelsChanged || modelsChanged
+  const writingModels = companionModelsChanged || modelsChanged || removalPending
   const modelWriteBlocked = (waitingForCatalog || !!snapshot.catalogError) && writingModels
   const blockedSave = busy || readOnly || modelWriteBlocked || keyReadBlocked || protocolBlocked || saveState.conflict === true || urlInvalid || keyFailure !== undefined || keyTaken !== undefined || replacePending
-    || retryFailure !== undefined || modelFailure !== undefined || strayFailure !== undefined || companionFailure !== undefined || companionBlock !== undefined
+    || retryFailure !== undefined || modelFailure !== undefined || strayIds.size > 0 || companionFailure !== undefined || companionBlock !== undefined
+    || pendingModelEdit !== undefined
   // 输入新密钥时，选项已经说了谁也在用这个凭据名，不再挂「不能在这里清除」。
   const keyError = keyFailure !== undefined ? app.t(keyFailure) : keyTaken ?? (replaceChoice === undefined ? clearBlocked : undefined)
   const shownHint = keyError !== undefined ? { text: keyError, tone: keyFailure !== undefined || keyTaken !== undefined ? 'err' : 'hint' }
@@ -963,6 +991,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const cancelPendingModelEdit = () => setPendingModelEdit(undefined)
   const resetModelDefaults = () => {
     if (waitingForCatalog) return
+    setSaveState(current => current.conflict ? current : { busy: false })
     setDraft(current => {
       const next = { ...current }
       if (family === 'pi-ai') delete next.modelOverrides
@@ -1023,6 +1052,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
   const toggle = row.removable && !readOnly ? h(ProviderToggle, {
     app, row, namespace, meta, busy: busy || !!snapshot.catalogError, setSwitching, readError: snapshot.providerReadError,
     dirty: !row.disabled && (dirty || !!pendingModelEdit || !!saveState.conflict),
+    onSwitched: removed => setNotice(removed.length === 0 ? undefined : { ok: true, text: app.t('providerModelsRemoved', { models: listed(removed) }) }),
     selection: selection?.provider === provider || ownRoutes.has(selection?.provider) ? selection : undefined,
   }) : null
   const deleteButton = row.removable && !readOnly ? h('button', { type: 'button', className: 'dms-danger', style: { marginTop: '8px' }, disabled: busy, onClick: () => { setDeleteError(undefined); setDeletePlan(confirmed) } },
@@ -1031,18 +1061,32 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     app, open: deletePlan !== undefined, deleting, onClose: () => setDeletePlan(undefined), meta, ...confirmed, companionNameFor, confirmDelete, deleteError,
   })
   const readFailure = h(ModelReadFailure, { app, snapshot, providers: !toggle })
+  const sentences = (...parts) => parts.filter(Boolean).join(punctuation(app).sentence)
+  const listed = ids => ids.join(punctuation(app).list)
+  // 没有读到目录时不能确认全部型号，只写 DSH 报出的那一个，也不移除。
+  const reportedOnly = (catalogFailed || catalogEmpty) && reportedMissing?.field === 'modelOverrides' && effectiveProfile.modelOverrides?.[reportedMissing.id] !== undefined
+  const problems = [
+    reportedMissing === undefined ? configError : undefined,
+    strayIds.size > 0 ? sentences(app.t('modelOutsideCatalog', { ids: listed([...strayIds]) }),
+      app.t(onlyStrays ? 'modelOutsideCatalogReplace' : 'modelOutsideCatalogRemove'),
+      needsCompanion && newCompanionApi !== undefined && app.t('modelOutsideCatalogReadd')) : undefined,
+    staleIds.length > 0 || reportedOnly ? sentences(app.t('modelOverridesMissing', { models: listed(reportedOnly ? [reportedMissing.id] : staleIds) }),
+      removalPending && app.t('modelOverridesMissingRemove')) : undefined,
+    inheritedStaleIds.length > 0 ? app.t('modelOverridesInherited', { models: listed(inheritedStaleIds) }) : undefined,
+  ].filter(Boolean)
+  // 配置写入后密钥没有保存成功时，也要写明哪些修改已经移除。
+  const savedText = sentences(savedHere && !dirty && app.t('saved', { provider: meta.name }),
+    removedOverrides.length > 0 && app.t('modelOverridesRemoved', { models: listed(removedOverrides) })) || undefined
   if (row.disabled) return h(Fragment, null,
     h(DetailHeader, { app, snapshot, row, go }), readFailure, toggle, deleteButton, deleteModal)
   return h(Fragment, null,
-    h(DetailHeader, { app, snapshot, row, go, saved: savedHere && !dirty, notice, action: capabilityAction }),
+    h(DetailHeader, { app, snapshot, row, go, saved: savedText, notice, action: capabilityAction, problems }),
     toggle,
     readFailure,
-    row.entry.error === undefined || row.entry.active === false ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, row.entry.error),
     waitingForCatalog && !catalogFailed ? h('p', { className: 'dms-note', role: 'status' }, app.t('catalogLoading')) : null,
     catalogFailed && !fixedModels ? h('div', { className: 'dms-row' },
       h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('followCatalogUnavailable')), catalogRetry) : null,
     catalogEmpty ? h('p', { className: 'dms-note' }, app.t('followCatalogEmpty')) : null,
-    missingOverrideIds.length === 0 ? null : h('p', { className: 'dms-note' }, app.t('modelOverridesMissing', { models: missingOverrideIds.join(punctuation(app).list) })),
     showKey ? h('div', { className: 'dms-field' },
       h(ApiKeyInput, {
         app, id: `dms-key-${provider}`, view: keyView, draft: keyDraft, disabled: readOnly || busy || !!snapshot.credentialError, invalid: keyFailure !== undefined,
@@ -1079,7 +1123,7 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       onPick: editModels,
       onReset: declared ? undefined : family === 'pi-ai' ? (resetAvailable ? resetModelDefaults : undefined) : resetModelDefaults,
       resetLabel: family === 'pi-ai' ? 'resetLocalOverrides' : undefined,
-      reasoningLevels: reasoning.levels, levelsOnly: reasoning.levelsOnly, reasoningOf: catalogIds === undefined ? undefined : ownReasoning, inputDefaults, reasoningIds, defaultModel, catalogIds, savedIds, endpoint: urlNow,
+      reasoningLevels: reasoning.levels, levelsOnly: reasoning.levelsOnly, reasoningOf: catalogIds === undefined ? undefined : ownReasoning, inputDefaults, reasoningIds, defaultModel, catalogIds, outsideIds: strayIds, savedIds, endpoint: urlNow,
       capabilities: snapshot.capabilities,
       catalogFollowStatus: family === 'pi-ai' && !declared && fixedModels
         ? {
@@ -1092,13 +1136,13 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
       onFollowCatalog: openFollowCatalog,
       resetAvailable,
       onSetDefault: readOnly || snapshot.catalogError ? undefined : (model) => { void setDefault(model) },
-      discover, discoverBlocked, discoveryInput,
+      // 模型列表里全是失效型号时，要先获取才能删除最后一个，再要求先保存就互相等待。
+      discover, discoverBlocked: discoverNeedsSave && onlyStrays ? app.t('fetchNeedsCancel') : discoverBlocked, discoveryInput,
       hideAdd: needsCompanion,
       extraRows: companionDraft,
       adoptExtra: candidate => ({ ...adoptCandidate(candidate, 'pi-ai', companionEndpoint(candidate.companionApi), snapshot.capabilities), __api: candidate.companionApi }),
     }),
     followCatalogPlan === undefined ? null : h(FollowCatalogDialog, { app, plan: followCatalogPlan, onCancel: () => setFollowCatalogPlan(undefined), onConfirm: confirmFollowCatalog }),
-    strayFailure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, strayFailure),
     // 为整条线路指定协议后，仍可编辑之前保存的伴随条目。
     companionDraft.length === 0 && !needsCompanion ? null : h(ModelsEditor, {
       app, family: 'pi-ai', rows: companionDraft, inherited: false, showSource: false, disabled: readOnly || busy || waitingForCatalog, endpoint: urlNow, capabilities: snapshot.capabilities,
@@ -1137,8 +1181,11 @@ function ProviderDetail({ app, snapshot, row, namespace, go, saved }) {
     }) : null,
     retryFailure === undefined || customizedOpen ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, retryFailure.message),
     deleteButton,
-    dirty || saveState.conflict ? h(ProviderDetailFooter, {
-      app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, cancel, save,
+    dirty || removalPending || saveState.conflict ? h(ProviderDetailFooter, {
+      app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, save,
+      // 只剩失效的修改要移除时，没有可以取消的内容。
+      cancel: dirty || saveState.conflict || saveState.error !== undefined ? cancel : undefined,
+      blockedText: pendingModelEdit !== undefined ? app.t('pendingEditFirst') : strayIds.size > 0 ? app.t('modelOutsideCatalogLeft', { count: strayIds.size }) : undefined,
     }) : null,
     deleteModal)
 }
@@ -1182,14 +1229,15 @@ function ProviderDetailAdvancedSection({
 }
 
 /** 提供商详情页底部的吸底保存/冲突栏。 */
-function ProviderDetailFooter({ app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, keyDraft, reload, cancel, save }) {
+function ProviderDetailFooter({ app, saveState, replaceChoice, replaceMode, replaceWith, busy, blockedSave, blockedText, keyDraft, reload, cancel, save }) {
   return h('div', { className: 'dms-foot' },
     saveState.conflict ? h('div', { className: 'dms-banner', style: { marginRight: 'auto' } },
       h('p', { className: 'dms-note dms-warn', role: 'alert' }, saveState.error ?? app.t('conflict')),
       h(ui.Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: () => { void reload() } }, app.t('reload')))
       : saveState.error !== undefined ? h('p', { className: 'dms-note dms-err', role: 'alert' }, saveState.error)
-        : replaceChoice !== undefined && replaceMode === undefined ? h('p', { className: 'dms-note' }, spaced(app.t('keyReplaceChoose', { provider: replaceWith }))) : null,
-    h(ui.Button, { variant: 'outline', disabled: busy, onClick: cancel }, keyDraft?.committed ? app.t('close') : app.t('cancel')),
+        : replaceChoice !== undefined && replaceMode === undefined ? h('p', { className: 'dms-note' }, spaced(app.t('keyReplaceChoose', { provider: replaceWith })))
+          : blockedText !== undefined ? h('p', { className: 'dms-note' }, blockedText) : null,
+    cancel === undefined ? null : h(ui.Button, { variant: 'outline', disabled: busy, onClick: cancel }, keyDraft?.committed ? app.t('close') : app.t('cancel')),
     h(ui.Button, { variant: 'primary', disabled: blockedSave, onClick: () => { void save() } }, saveState.busy ? app.t('saving') : app.t('save')))
 }
 
@@ -1219,7 +1267,7 @@ function DetailPage({ app, snapshot, provider, go, saved }) {
   if (row.entry.provider === 'deepseek-account') return h(AccountDetail, { app, snapshot, row, go })
   const namespace = snapshot.namespaces.get(row.entry.settingsNs)
   if (namespace === undefined) {
-    return h(Fragment, null, h(DetailHeader, { app, snapshot, row, go }), h(ModelReadFailure, { app, snapshot }), h('p', { className: 'dms-hint' }, app.t('advancedHint')))
+    return h(Fragment, null, h(DetailHeader, { app, snapshot, row, go, problems: [configErrorOf(snapshot, row)].filter(Boolean) }), h(ModelReadFailure, { app, snapshot }), h('p', { className: 'dms-hint' }, app.t('advancedHint')))
   }
   return h(ProviderDetail, { key: provider, app, snapshot, row, namespace, go, saved })
 }

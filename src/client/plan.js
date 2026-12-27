@@ -41,6 +41,7 @@ export const PLAN_EN = {
 }
 
 const PLAN_CSS = `
+[data-chat-flow-kind=dsh-workbench-plan]:has(>[data-slot="conversation.chat.node"]:empty){display:none}
 .dwb-plan{box-sizing:border-box;width:100%;min-width:0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-card-fill);overflow:hidden}
 .dwb-plan+.dwb-plan{margin-top:10px}
 .dwb-plan-head{display:flex;align-items:center;gap:8px;padding:10px 14px;color:var(--dsw-alias-label-secondary)}

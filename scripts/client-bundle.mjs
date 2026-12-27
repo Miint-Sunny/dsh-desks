@@ -106,6 +106,7 @@ export const CLIENT_ORDER = [
 
   'lib/model-settings/key-ref.js',
   'lib/model-settings/companion.js',
+  'lib/model-settings/missing-models.js',
   'lib/base-url.js',
   'lib/minimax-m-plan.js',
   'src/client/model-settings/keys.js',
@@ -125,6 +126,7 @@ export const CLIENT_ORDER = [
   'src/client/model-settings/capabilities-update.js',
   'src/client/model-settings/api-key-input.js',
   'src/client/model-settings/retry-policy.js',
+  'src/client/model-settings/auxiliary.js',
   'src/client/model-settings/list.js',
   'src/client/model-settings/add.js',
   'src/client/model-settings/models-editor.js',

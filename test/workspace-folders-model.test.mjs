@@ -110,7 +110,7 @@ test('要登记的可写目录：多层子文件夹各按自己的那一对设�
   assert.deepEqual(writableRootsFor({ cwd: '/work/main/sub', workspaces, settings }), ['/ext/s'])
 })
 
-test('中间工作区列出覆盖主文件夹的其他授权，保留本层开关的值', () => {
+test('中间工作区列出覆盖主文件夹的其他授权，分开上层的授权和子工作区自己添加的文件夹，保留本层开关的值', () => {
   const settings = {
     'w-main': { writableSubfolders: ['w-deep'] },
     'w-deep': { externals: ['/work', '/work/main/s', '/work/main/sub/inner'] },
@@ -119,10 +119,10 @@ test('中间工作区列出覆盖主文件夹的其他授权，保留本层开�
     workspace: workspaces[1], workspaces, settings, exists: () => true, ...options,
   }).subfolders[0]
   assert.equal(row().writable, false)
-  assert.deepEqual(row().writableFrom, ['/work', '/work/main'])
+  assert.deepEqual([row().writableFrom, row().writableOwn], [['/work/main'], ['/work']])
   settings['w-sub'] = { writableSubfolders: ['w-deep'] }
   assert.equal(row().writable, true)
-  assert.deepEqual(row({ refuse: () => 'too-broad' }).writableFrom, ['/work/main'])
+  assert.deepEqual([row({ refuse: () => 'too-broad' }).writableFrom, row({ refuse: () => 'too-broad' }).writableOwn], [['/work/main'], undefined])
   assert.equal(row({ exists: dir => dir !== '/work/main', refuse: () => 'too-broad' }).writableFrom, undefined)
   settings['w-main'].writableSubfolders = []
   assert.equal(row({ refuse: () => 'too-broad' }).writableFrom, undefined)
@@ -163,6 +163,29 @@ test('对话框的文件夹列表：主文件夹、嵌在里面的已登记工�
     { id: 'w-deep', path: '/work/main/sub/deep', writable: true, missing: false },
   ])
   assert.deepEqual(list.externals, [{ path: '/ext/b', missing: true }, { path: '/ext/a', missing: false }])
+})
+
+test('DSH 0.4：会话按所属工作区取可写目录，不看会话自己的目录；不属于任何工作区时没有', () => {
+  const settings = { 'w-main': { externals: ['/ext/a'], writableSubfolders: ['w-sub'] }, 'w-sub': { externals: ['/ext/s'], writableSubfolders: [] } }
+  const [main, sub] = workspaces
+  // 主文件夹换过以后，旧会话的目录不再等于主文件夹，仍拿到工作区的授权。
+  assert.deepEqual(writableRootsFor({ cwd: '/old', own: main, workspaces, settings }), ['/ext/a'])
+  assert.deepEqual(writableRootsFor({ cwd: '/old', own: sub, workspaces, settings }), ['/ext/s', '/work/main'])
+  assert.deepEqual(writableRootsFor({ cwd: '/ext/a', own: main, workspaces, settings }), [], '不重复登记会话自己的目录')
+  // 目录相同但没有登记在工作区里的会话，不能因为目录相同就拿到授权。
+  assert.deepEqual(writableRootsFor({ cwd: '/work/main', own: null, workspaces, settings }), [])
+})
+
+test('DSH 0.4：官方添加的目录单独列出；子文件夹的工作区自己列了主文件夹时，写明主文件夹可写', () => {
+  const rows = [
+    { id: 'w-main', path: '/work/main', folders: ['/work/main', '/shared', '/gone'] },
+    { id: 'w-sub', path: '/work/main/sub', folders: ['/work/main/sub', '/shared', '/work/main'] },
+    { id: 'w-inner', path: '/work/main/inner', folders: ['/work/main/inner', '/work/main/docs'] },
+  ]
+  const list = folderList({ workspace: rows[0], workspaces: rows, settings: {}, exists: dir => dir !== '/gone' })
+  assert.deepEqual(list.official, [{ path: '/shared', missing: false }, { path: '/gone', missing: true }])
+  assert.deepEqual(list.subfolders.map(row => [row.id, row.writable, row.writableFrom, row.writableOwn]), [['w-inner', false, undefined, undefined], ['w-sub', false, undefined, ['/work/main']]])
+  assert.deepEqual(folderList({ workspace: workspaces[0], workspaces, settings: {}, exists: () => true }).official, [])
 })
 
 test('显示路径：主目录下的写成 ~ 开头，文件夹末尾带 /', () => {

@@ -27,7 +27,7 @@ This package contains no code of its own. Each desk’s guide lists the addresse
 
 ## Requirements and limitations
 
-- DSH desktop app `>=0.3.0-rc.1 <0.4.0-0`; verified in isolated test setups on 0.3.0-rc.4 and 0.3.0-rc.5.
+- DSH desktop app `>=0.3.0-rc.1 <0.5.0-0`; verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1.
 - The current version has not been verified on Windows.
 - It cannot be enabled together with the older Workbench plugin (the full package or its smaller packages). Uninstall that on the Plugins page first; see the [installation guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/installation.en.md).
 - Checkpoint restore, rollback in the Review tab and changing a workspace’s main folder change files or DSH data. Read the matching guide before using them.

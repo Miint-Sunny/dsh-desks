@@ -100,17 +100,17 @@ test('小进程的参数：桌面 App 用 AppleScript 请它退出、等宿主�
 
 test('预览给界面看的部分：App 在运行不算阻碍；没改的工作台数据按功能归类；只显示用户能据此做决定的提醒', () => {
   const plan = {
-    source: { workspaceId: 'w1', title: 'dsh_work', path: '/u/dsh_work' }, target: { kind: 'workspace', title: 'work', path: '/u/work' },
+    source: { workspaceId: 'w1', title: 'dsh_work', path: '/u/dsh_work' }, target: { kind: 'workspace', title: 'work', path: '/u/work', sessions: 1 },
     result: { title: 'work', sessionIds: ['s-old', 'a', 'b'] }, sessions: [{ id: 'a' }, { id: 'b' }], counts: { sessions: 2, forks: 0, subagents: 0, archived: 1 },
     workbench: { checkpoints: [{}], memory: { action: 'conflict' }, trust: { action: 'replace' }, folders: { action: 'none' }, untouched: [{ file: 'approval-rules.json' }, { file: 'pages/p1/meta.json' }, { file: 'pages/p2/meta.json' }, { file: 'mcp-visibility.json' }] },
     blockers: [{ code: 'app-running', message: 'x' }, { code: 'open-turn', message: 'y', sessionId: 'a' }],
-    warnings: [{ code: 'old-paths-in-history' }, { code: 'memory-conflict' }, { code: 'subfolder-sessions', count: 2 }, { code: 'unmatched-accounted', count: 1 }],
+    warnings: [{ code: 'old-paths-in-history' }, { code: 'memory-conflict' }, { code: 'subfolder-sessions', count: 2 }, { code: 'ungrouped-sessions', count: 1 }, { code: 'unmatched-accounted', count: 1 }],
   }
   const view = planView(plan, ['/u'])
   assert.deepEqual(view.blockers, [{ code: 'open-turn', sessionId: 'a' }])
   assert.deepEqual(view.carries, ['trust'])
   assert.deepEqual(view.untouched, ['rules', 'pages', 'mcp'])
-  assert.deepEqual(view.warnings, [{ code: 'memory-conflict' }, { code: 'subfolder-sessions', count: 2 }])
+  assert.deepEqual(view.warnings, [{ code: 'memory-conflict' }, { code: 'subfolder-sessions', count: 2 }, { code: 'ungrouped-sessions', count: 1 }])
   assert.deepEqual(view.target, { kind: 'workspace', title: 'work', display: '~/work/', sessions: 1 })
   assert.equal(view.source.display, '~/dsh_work/')
   assert.equal(untouchedKind('checkpoints/x/meta.json'), 'other')

@@ -2,7 +2,7 @@
 
 [简体中文](installation.md) | English · [Back to the home page](../README.en.md)
 
-Supports the DeepSeek Harness desktop app `>=0.3.0-rc.1 <0.4.0-0`. Verified in isolated test setups on 0.3.0-rc.4 and 0.3.0-rc.5; the current version has not been verified on Windows. The plugins are downloaded from npm, so installing needs access to npm.
+Supports the DeepSeek Harness desktop app `>=0.3.0-rc.1 <0.5.0-0`. Verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1; the current version has not been verified on Windows. The plugins are downloaded from npm, so installing needs access to npm.
 
 ## Install
 

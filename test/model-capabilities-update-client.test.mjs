@@ -161,10 +161,10 @@ function openList(t0, { snapshot, refresh, current, write, discover, t: translat
   const app = {
     t: translate, schema, ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } },
     ops: {
-      async discoverModels(ns, request) { calls.push(['discover', ns, request.provider]); return discover ?? { kind: 'refused', message: 'offline' } },
+      async discoverModels(ns, request) { calls.push(['discover', ns, request.provider]); return (typeof discover === 'function' ? discover(request.provider) : discover) ?? { kind: 'refused', message: 'offline' } },
       async refreshCapabilities() { calls.push(['refresh']); return refresh },
       async capabilities() { calls.push(['current']); return current ?? { ok: true, data: BUNDLED_DATA } },
-      async writeSettings(ns, ops, revision) { calls.push(['write', ns, ops, revision]); return typeof write === 'function' ? write(ns) : write ?? { kind: 'written', view: {} } },
+      async writeSettings(ns, ops, revision) { calls.push(['write', ns, ops, revision]); return typeof write === 'function' ? write(ns, ops, revision) : write ?? { kind: 'written', view: {} } },
     },
     store: {
       async load() { calls.push(['load']) },
@@ -427,13 +427,13 @@ test('入口 A：写入失败时写明原因；被别处改过时重新读取并
   const failed = openList(t0, { snapshot, refresh: { ok: true, data: LIVE_DATA }, write: { kind: 'refused', message: 'nope' } })
   await failed.open()
   await failed.clickFooter('capApply {"count":3}')
-  const alert = failed.react.one(node => node.props.role === 'alert' && /saveFailed/.test(textOf(node)), '失败提示')
-  assert.equal(textOf(alert), 'saveFailed {"message":"nope"}')
+  const alert = failed.react.one(node => node.props.role === 'alert' && /capNotWritten/.test(textOf(node)), '失败提示')
+  assert.match(textOf(alert), /^capNotWritten \{"failed":"[^"]+","message":"nope"\}$/)
   assert.equal(alert.props.className, 'dms-note dms-err')
   const conflicted = openList(t0, { snapshot, refresh: { ok: true, data: LIVE_DATA }, write: { kind: 'conflict', message: 'changed' } })
   await conflicted.open()
   await conflicted.clickFooter('capApply {"count":3}')
-  assert.equal(textOf(conflicted.react.one(node => node.props.role === 'alert' && /capConflict/.test(textOf(node)), '冲突提示')), 'capConflict')
+  assert.match(textOf(conflicted.react.one(node => node.props.role === 'alert' && /capConflict/.test(textOf(node)), '冲突提示')), /^capNotWritten \{"failed":"[^"]+","message":"capConflict"\}$/)
   assert.ok(conflicted.calls.some(call => call[0] === 'load'))
 })
 
@@ -457,8 +457,102 @@ test('入口 A：两个命名空间里有一边写失败时，写明已写了多
   ])
   await page.clickFooter('capApply {"count":4}')
   assert.deepEqual(page.calls.filter(call => call[0] === 'write').map(call => [call[1], call[3]]), [['llm-pi-ai', 7], ['llm-deepseek', 8]])
-  const alert = page.react.one(node => node.props.role === 'alert' && /capPartial/.test(textOf(node)), '部分写入提示')
-  assert.match(textOf(alert), /^capPartial \{"models":1,"changes":3,"failed":"[^"]+","message":"nope"\}$/)
+  const alert = page.react.one(node => node.props.role === 'alert' && /capNotWritten/.test(textOf(node)), '部分写入提示')
+  assert.match(textOf(alert), /^capDone \{"models":1,"changes":3\}capNotWritten \{"failed":"[^"]+","message":"nope"\}$/)
+})
+
+const CATALOG_OF_ONE = { kind: 'found', models: [{ id: 'relay-chat', contextWindow: 128000, inputModalities: ['text'] }] }
+const noticeOf = page => textOf(page.react.one(node => ['status', 'alert'].includes(node.props.role) && /capDone|capNotWritten|capConflict/.test(textOf(node)), '结果提示'))
+const writesOf = page => page.calls.filter(call => call[0] === 'write')
+const pathsOf = ops => ops.map(op => `${op.op} ${op.path.slice(1).join('.')}`)
+
+test('入口 A：单独修改过的型号已不在目录中时一并移除，更新前后都写明是哪些型号，其他提供商照常写入', async (t0) => {
+  const snapshot = listSnapshot({ rows: [providerRow('deepseek'), providerRow('openrouter')], user: { providers: {
+    deepseek: {}, openrouter: { modelOverrides: { 'gone-a': { contextWindow: 1 }, 'relay-chat': { name: 'Mine' }, 'gone-b': { contextWindow: 2 } } },
+  } } })
+  const page = openList(t0, { snapshot, refresh: { ok: true, data: LIVE_DATA }, discover: CATALOG_OF_ONE })
+  await page.open()
+  assert.deepEqual(page.notes().filter(note => note.startsWith('capOverridesStale')), ['capOverridesStale {"provider":"OpenRouter","models":"gone-a、gone-b"}'])
+  await page.clickFooter('capApply {"count":6}')
+  assert.equal(writesOf(page).length, 1)
+  const paths = pathsOf(writesOf(page)[0][2])
+  assert.deepEqual(paths.filter(path => path.startsWith('unset')), ['unset openrouter.modelOverrides.gone-a', 'unset openrouter.modelOverrides.gone-b'])
+  assert.ok(paths.includes('set deepseek.modelOverrides.relay-chat.contextWindow') && paths.includes('set openrouter.modelOverrides.relay-chat.contextWindow'))
+  assert.match(noticeOf(page), /^capDone \{"models":2,"changes":6\}capOverridesRemoved \{"provider":"[^"]+","models":"gone-a、gone-b"\}$/)
+})
+
+test('入口 A：目录读取失败或为空的提供商不写入，也不移除任何修改', async (t0) => {
+  const user = { providers: { deepseek: {}, openrouter: { modelOverrides: { gone: { contextWindow: 1 } } } } }
+  for (const answer of [{ kind: 'refused', message: 'offline' }, { kind: 'found', models: [] }]) {
+    const page = openList(t0, { snapshot: listSnapshot({ rows: [providerRow('deepseek'), providerRow('openrouter')], user }), refresh: { ok: true, data: LIVE_DATA }, discover: provider => (provider === 'openrouter' ? answer : CATALOG_OF_ONE) })
+    await page.open()
+    assert.equal(page.notes().some(note => note.startsWith('capOverridesStale')), false)
+    await page.clickFooter('capApply {"count":3}')
+    assert.ok(writesOf(page).flatMap(call => call[2]).every(op => op.path[1] === 'deepseek'))
+  }
+})
+
+test('入口 A：一家被 DSH 拒绝时逐家重写，其他提供商照常写入，并写明是哪一家和处理方法', async (t0) => {
+  const refused = { kind: 'refused', rejected: true, message: 'llm-pi-ai: provider "opencode-go" cannot serve model "gone"; the installed catalog does not list it, and this provider\'s models use more than one API protocol, so its protocol cannot be inferred; add the model through a custom model API instead' }
+  const snapshot = listSnapshot({ rows: [providerRow('opencode-go'), providerRow('deepseek'), providerRow('openrouter')], user: { providers: {
+    'opencode-go': { models: [{ id: 'gone' }, { id: 'relay-chat', contextWindow: 128000, input: ['text'] }] }, deepseek: {}, openrouter: {},
+  } } })
+  const page = openList(t0, { snapshot, refresh: { ok: true, data: LIVE_DATA }, discover: CATALOG_OF_ONE,
+    write: (ns, ops, revision) => (ops.some(op => op.path[1] === 'opencode-go') ? refused : { kind: 'written', view: { revision: revision + 1 } }) })
+  await page.open()
+  await page.clickFooter('capApply {"count":9}')
+  // 先一次写入；被拒绝后逐家写，修订号跟着上一次写入走。
+  assert.deepEqual(writesOf(page).map(call => [[...new Set(call[2].map(op => op.path[1]))].join('+'), call[3]]), [
+    ['opencode-go+deepseek+openrouter', 7], ['opencode-go', 7], ['deepseek', 7], ['openrouter', 8]])
+  assert.equal(noticeOf(page), `${t('capDone', { models: 2, changes: 6 })}${t('capNotWritten', { failed: 'OpenCode Go', message: t('capModelOutsideCatalog', { model: 'gone' }) })}`)
+})
+
+test('入口 A：一家的配置本身有冲突时只跳过这一家；被别处改过时不逐家重试', async (t0) => {
+  const user = { providers: { 'opencode-go': { models: [{ id: 'relay-chat' }], modelOverrides: { 'relay-chat': { name: 'Mine' } } }, deepseek: {} } }
+  const rows = [providerRow('opencode-go'), providerRow('deepseek')]
+  const page = openList(t0, { snapshot: listSnapshot({ rows, user }), refresh: { ok: true, data: LIVE_DATA }, discover: CATALOG_OF_ONE })
+  await page.open()
+  await page.clickFooter('capApply {"count":6}')
+  assert.deepEqual(writesOf(page).map(call => [...new Set(call[2].map(op => op.path[1]))]), [['deepseek']])
+  assert.equal(noticeOf(page), `${t('capDone', { models: 1, changes: 3 })}${t('capNotWritten', { failed: 'OpenCode Go', message: 'modelSelectionConflict' })}`)
+  const conflicted = openList(t0, { snapshot: listSnapshot({ rows: [providerRow('deepseek'), providerRow('openrouter')], user: { providers: { deepseek: {}, openrouter: {} } } }), refresh: { ok: true, data: LIVE_DATA }, discover: CATALOG_OF_ONE, write: { kind: 'conflict', message: 'changed' } })
+  await conflicted.open()
+  await conflicted.clickFooter('capApply {"count":6}')
+  assert.equal(writesOf(conflicted).length, 1)
+  assert.equal(noticeOf(conflicted), t('capNotWritten', { failed: 'DeepSeek（pi-ai）、OpenRouter', message: 'capConflict' }))
+})
+
+test('入口 A：只有 DSH 校验后拒绝的才逐家重写；连接中断不重试，逐家写入时遇到冲突就停下', async (t0) => {
+  const ids = ['opencode-go', 'openrouter', 'minimax', 'deepseek']
+  const attempts = async answer => {
+    const seen = []
+    const store = loadClient(CLIENT).get('createModelsStore')({ ...fakeCtx(), remote: { settings: { mutate: async (ns, ops, revision) => {
+      const providers = [...new Set(ops.map(op => op.path[1]))]
+      seen.push(providers.length === 1 ? providers[0] : providers.length)
+      return answer(providers, revision)
+    } } } })
+    const page = openList(t0, { snapshot: listSnapshot({ rows: ids.map(id => providerRow(id)), user: { providers: Object.fromEntries(ids.map(id => [id, {}])) } }), refresh: { ok: true, data: LIVE_DATA }, discover: CATALOG_OF_ONE, write: (...args) => store.operations.writeSettings(...args) })
+    await page.open()
+    await page.clickFooter('capApply {"count":12}')
+    return [seen, noticeOf(page)]
+  }
+  const all = 'OpenCode Go、OpenRouter、MiniMax · 国际、DeepSeek（pi-ai）'
+  assert.deepEqual(await attempts(() => { throw new Error('offline') }), [[4], t('capNotWritten', { failed: all, message: 'offline' })])
+  assert.deepEqual(await attempts(() => ({ ok: false, error: { code: 'rpc/timeout', message: 'late' } })), [[4], t('capNotWritten', { failed: all, message: 'late' })])
+  const rejected = { ok: false, error: { code: 'settings/rejected', message: 'bad' } }
+  assert.deepEqual(await attempts((providers, revision) => (providers.length > 1 || providers[0] === 'opencode-go' ? rejected
+    : providers[0] === 'openrouter' ? { ok: true, value: { revision: revision + 1 } } : { ok: false, error: { code: 'settings/conflict', message: 'changed' } })),
+  [[4, 'opencode-go', 'openrouter', 'minimax'], `${t('capDone', { models: 1, changes: 3 })}${t('capNotWritten', { failed: 'OpenCode Go', message: 'bad' })}；${t('capNotWritten', { failed: 'MiniMax · 国际、DeepSeek（pi-ai）', message: 'capConflict' })}`])
+})
+
+test('入口 A：同一提供商的几条线路，提示中的名称带线路标签', async (t0) => {
+  const user = { providers: Object.fromEntries(['moonshotai-cn', 'moonshotai'].map(id => [id, { modelOverrides: { gone: { maxTokens: 1 } } }])) }
+  const page = openList(t0, { snapshot: listSnapshot({ rows: [providerRow('moonshotai-cn'), providerRow('moonshotai')], user }), refresh: { ok: true, data: LIVE_DATA }, discover: CATALOG_OF_ONE,
+    write: (ns, ops, revision) => (ops.some(op => op.path[1] === 'moonshotai') ? { kind: 'refused', rejected: true, message: 'nope' } : { kind: 'written', view: { revision: revision + 1 } }) })
+  await page.open()
+  assert.deepEqual(page.notes().filter(note => note.startsWith('capOverridesStale')), ['国内', '国际'].map(tag => t('capOverridesStale', { provider: `Kimi · ${tag}`, models: 'gone' })))
+  await page.clickFooter('capApply {"count":6}')
+  assert.equal(noticeOf(page), `${t('capDone', { models: 1, changes: 3 })}${t('capOverridesRemoved', { provider: 'Kimi · 国内', models: 'gone' })}${t('capNotWritten', { failed: 'Kimi · 国际', message: 'nope' })}`)
 })
 
 test('入口 A：设置文档只读时不放这个入口', async (t0) => {

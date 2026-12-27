@@ -1,5 +1,47 @@
 # 更新说明 / Changelog
 
+## 0.4.3
+
+支持 DSH 0.4.0。DSH 更新到 0.4.0 后，DSH Desks 0.4.2 及更早的版本会停用，插件页显示“此插件与当前 DSH 版本不兼容”。在插件页更新到此版本后恢复使用，已保存的数据不受影响。DSH 0.3.0-rc.1 及以上的版本仍然支持。
+
+- **启动**：配置了共享 MCP 时，DSH 不再等代码模式和全开模式连接完成才显示窗口。每个模式有两个 2 秒才能连接的服务器时，启动缩短约 4 秒。连接期间就可以发送消息，智能体会等连接完成再开始，最多等待 15 秒，可以用 `mcpWaitMs` 修改。
+- **多目录工作区**：DSH 0.4 的工作区可以有多个目录。工作区保护现在包含每一个目录，「工作区设置…」会列出在「编辑工作区…」中添加的目录。
+- **更换主文件夹**：支持 DSH 0.4 的工作区数据格式。属于其他工作区的会话和“未分组”中的会话不随迁，工作区的其他目录保留。并入另一个工作区时，这些目录一并加到目标工作区。有自动化任务在原工作区中新建会话时，预览会写明任务数量。在 DSH 0.3 中合并过工作区的，升级到 0.4 后不能撤销该次合并；更换过文件夹的仍可撤销。
+- **检查点**：会话可以写入、但不全在检查点范围内的文件夹，会在恢复前的预览中列出，例如 DSH 0.4 工作区的其他目录、子模块和嵌套仓库。检查点范围以外的改动不会恢复。
+- **工作区文件夹**：子工作区自己添加的文件夹已经包含主文件夹时，会写明是该工作区添加的，不再显示为由上层授权。
+- **模型设置**：在 DSH 0.4 中，「设置」→「模型」增加「默认辅助模型」，用于生成会话标题、自动审查等任务。「重新生成标题」使用为会话标题选择的模型。
+- **失效的型号**：DSH 更新后，模型目录可能去掉一些型号。混用多种协议的提供商（例如 OpenCode、OpenRouter）固定了模型列表时，会因此显示“配置有误”。现在「设置」→「模型」会列出全部失效的型号和处理方法，并在模型列表中标出。全部删除后即可保存，列表中至少要保留一个可用的模型。单独修改过的型号失效时，保存会移除这些型号的全部修改，并写明是哪些型号。停用的提供商重新启用时，也会移除失效的型号。在「模型」列表页更新能力参数时，一家提供商无法写入不再影响其他提供商。较长的报错不再挤压标题右侧的按钮。
+- **会话内查找**：DSH 0.4 的代码查看器也使用 ⌘F。焦点在代码查看器中时查找文件内容，在其他位置时查找会话。
+- **上下文和空闲自动压缩**：压缩线、余量和压缩后的估计按 DSH 0.4 的规则计算。切换模型后原模型压缩失败时，DSH 0.4 会自行改用当前模型重试，插件不再重复请求。由空闲计时触发的压缩仍不会换模型。
+- **新会话提议**：DSH 0.4 允许工作区重名。选择工作区时，同名的工作区会附上路径。
+- **每轮末尾的卡片**：在 DSH 0.4 中可以继续选择卡片中的文字。
+- **删除会话**：在 DSH 0.4 中永久删除会话后，插件会清理该会话的检查点、会话内的审批许可和未读标记。
+- **用量统计**：会话和请求记录很多时，统计用量不再让 DSH 长时间停顿。在 1000 个历史会话加一个 750 轮的进行中会话的测试中，每轮结束后的统计由约 1.2 秒缩短到约 0.3 秒，界面和回复输出的最长停顿由约 0.7 秒降到约 0.01 秒。数字和费用的算法没有改变，已有的统计缓存继续使用。
+- **网页发布**：发布带大图片的网页更快。发布和打开很大的网页时，DSH 的停顿更短。
+- **工作区保护**：登记的工作区很多时，执行删除、移动命令和补丁前的检查更快。每次检查仍会重新核对文件夹和链接的实际位置。
+- **更新后**：桌面端直接使用新版本。用浏览器打开 DSH 的，请刷新页面。
+
+---
+
+DSH 0.4.0 is supported. After DSH updates to 0.4.0, it turns off DSH Desks 0.4.2 and earlier, and the Plugins page says the plugin is incompatible with the current DSH version. Update to this version on the Plugins page to get everything back. Your saved data is not affected. DSH 0.3.0-rc.1 and later still work.
+
+- **Startup**: with shared MCP configured, DSH no longer waits for Code mode and Full mode to connect before showing its window. With two servers per mode that take 2 seconds to connect, startup is about 4 seconds shorter. You can send a message while servers are still connecting. The agent starts once they have connected, or after 15 seconds at most. Use `mcpWaitMs` to change the limit.
+- **Workspaces with several directories**: a DSH 0.4 workspace can have more than one directory. Workspace protection now covers each of them, and **Workspace settings…** lists the directories added in **Edit workspace…**.
+- **Changing a workspace's folder**: works with the DSH 0.4 workspace data. Sessions that belong to other workspaces and sessions under **Ungrouped** stay where they are, and the workspace keeps its other directories. When you merge into another workspace, those directories are added to it. If automation tasks create sessions in the old workspace, the preview says how many. If you merged workspaces in DSH 0.3, that merge can't be undone after you upgrade to 0.4. A folder change can still be undone.
+- **Checkpoints**: before restoring, the preview lists folders the session can write to that are not fully covered by the checkpoint, such as the other directories of a DSH 0.4 workspace, submodules and nested repositories. Changes outside the checkpoint are not restored.
+- **Workspace folders**: if a subfolder's own workspace already includes the main folder, the row now says so instead of attributing the access to a parent workspace.
+- **Model settings**: in DSH 0.4, **Settings → Models** has a **Default auxiliary model** for tasks like naming sessions and running automatic reviews. **Regenerate title** uses the model chosen for session titles.
+- **Models dropped by DSH**: a DSH update can drop models from its catalog. A provider that mixes API protocols, such as OpenCode or OpenRouter, then shows **Configuration error** if its model list is fixed. **Settings → Models** now names every affected model, marks it in the list and says what to do. Remove them all and you can save again, as long as at least one usable model is left. If you had changed settings for a dropped model, saving removes all of those changes and names the models. Enabling a disabled provider also removes dropped models. When you update capability data from the Models page, one provider that can't be written no longer blocks the others. A long error no longer squeezes the button beside the title.
+- **Find in a session**: the DSH 0.4 code viewer also uses ⌘F. With the focus in the code viewer, it searches the file. Anywhere else, it searches the session.
+- **Context and idle compaction**: the compaction line, headroom and the estimate after compaction follow the DSH 0.4 rules. If the previous model fails after you switch models, DSH 0.4 retries with the current model itself, and the plugin no longer sends the request again. Compaction started by the idle timer still never changes models.
+- **New session proposals**: DSH 0.4 allows workspaces with the same name. When you choose a workspace, those with the same name show their path.
+- **Cards at the end of a turn**: you can still select the text on them in DSH 0.4.
+- **Deleted sessions**: after you permanently delete a session in DSH 0.4, the plugin removes its checkpoints, the approvals allowed for that session and its unread mark.
+- **Usage statistics**: calculating usage for a long history no longer freezes DSH. In a test with 1,000 past sessions and one active session of 750 turns, the update after each turn went from about 1.2 seconds to 0.3 seconds, and the longest pause in the interface and in streaming replies went from about 0.7 seconds to 0.01 seconds. Token counts and costs are calculated the same way, and your existing usage cache still works.
+- **Page publishing**: publishing pages with large images is faster, and DSH pauses for less time when you publish or open very large pages.
+- **Workspace protection**: checks before delete commands, move commands and patches are faster when you have many workspaces. Every check still looks up the actual location of folders and links.
+- **After updating**: the desktop app uses the new version right away. If you open DSH in a browser, refresh the page.
+
 ## 0.4.2
 
 建议所有用户更新。0.4.1 恢复检查点或按轮次回退时，可能误删或改错文件，界面仍显示成功；在来源不明的仓库中打开代码评审或自动保存检查点时，可能在沙箱外运行仓库配置的程序。

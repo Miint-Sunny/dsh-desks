@@ -199,7 +199,7 @@ test('样式约束与 8 项分界（Codex #4）：独立前缀 .dwb-tl-、只用
   assert.match(TODO_LIST_CSS, /\.dwb-tl-glyph\b/)
   assert.match(TODO_LIST_CSS, /\.dwb-tl-line\b/)
   assert.doesNotMatch(TODO_LIST_CSS, /\.dwb-todo\b/, '不能沿用旧的 .dwb-todo 前缀')
-  const classes = [...TODO_LIST_CSS.matchAll(/\.([a-zA-Z][\w-]*)/g)].map(m => m[1])
+  const classes = [...TODO_LIST_CSS.replace(/"[^"]*"/g, '').matchAll(/\.([a-zA-Z][\w-]*)/g)].map(m => m[1])
   assert.ok(classes.length > 0)
   for (const cls of classes) assert.match(cls, /^dwb-tl-/, `类名 .${cls} 应使用 .dwb-tl- 前缀`)
   assert.doesNotMatch(TODO_LIST_CSS, /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/, '不能有写死色值')
@@ -215,7 +215,8 @@ test('样式约束与 8 项分界（Codex #4）：独立前缀 .dwb-tl-、只用
 
   // 8 项 × 20px 行高 + 7 × 8px 间距 = 216px：恰好 8 项不滚动，第 9 项起（244px）内部滚动
   assert.match(TODO_LIST_CSS, /\.dwb-tl-list\{[^}]*gap:8px[^}]*max-height:216px[^}]*overflow-y:auto/)
-  assert.match(TODO_LIST_CSS, /\[data-chat-flow-kind=dsh-workbench-todo\]:empty\{display:none\}/)
+  // 节点没有内容时，DSH 只剩下插槽的空锚点，整行不能再占间距。
+  assert.match(TODO_LIST_CSS, /\[data-chat-flow-kind=dsh-workbench-todo\]:has\(>\[data-slot="conversation\.chat\.node"\]:empty\)\{display:none\}/)
   assert.match(TODO_LIST_CSS, /\.dwb-tl-item\{[^}]*line-height:20px/)
   assert.match(TODO_LIST_CSS, /\.dwb-tl-glyph\[data-state=done\][^}]*background:var\(--dsw-alias-label-caption\)/)
   assert.match(TODO_LIST_CSS, /\.dwb-tl-glyph\[data-state=done\][^}]*color:var\(--dsw-alias-bg-base\)/)

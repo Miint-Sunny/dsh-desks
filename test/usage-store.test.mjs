@@ -19,7 +19,7 @@ async function setup(t) {
     async readSession(){reads++;if(gate)await gate;return structuredClone(source)},
   }
   const sessionPersistence={async list(){return exists?[{header:source.session,revision:'opaque',location:{kind:'jsonl',path:log}}]:[]}}
-  const options={dir:join(dir,'cache'),sessionQuery,sessionPersistence,sessions:{get:()=>undefined},digest:digestSession}
+  const options={dir:join(dir,'cache'),sessionQuery,sessionPersistence,sessions:{get:()=>undefined}}
   return {dir,log,source,options,create:()=>mod.createUsageStore(options),reads:()=>reads,delete:()=>{exists=false},undelete:()=>{exists=true},gate:p=>{gate=p}}
 }
 test('大量冷会话只有固定两次持久层列表，未变化时不再读取日志', async t => {
@@ -388,4 +388,85 @@ test('A15 旧版在册摘要补工作区标识，旧版已删除摘要保留用�
       assert.equal(digest.session.ws, 'workspace')
     }
   }
+})
+
+/** 一个进行中的会话：事件只增不改，记下每次读取的区间。 */
+async function liveSession(t) {
+  const s = await setup(t), { events, session: header, inheritedEventCount } = s.source, live = { seq: 0 }, reads = []
+  const state = { events, end: 0, header }
+  s.options.sessions = { get: () => live }
+  s.options.sessionQuery.listSessions = async () => [{ header, live: true, persisted: true }]
+  s.options.sessionQuery.observeSession = async () => ({
+    header: state.header, inheritedEventCount, cursor: state.end - 1, [Symbol.dispose]() {},
+    data: { async readEvents(from, to) { reads.push([from, to]); await state.gate?.(); return state.events.slice(from, to) } },
+  })
+  const grow = end => { state.end = live.seq = end }
+  const full = () => ({ ...digestSession({ session: state.header, inheritedEventCount, events: state.events.slice(0, state.end) }), deleted: false })
+  return { s, store: s.create(), state, reads, grow, full, events }
+}
+
+test('进行中的会话只处理新增的事件，结果与从头处理相同；日志或会话头换了就从头处理', async t => {
+  const { store, state, reads, grow, full, events } = await liveSession(t)
+  const refresh = async () => { reads.length = 0; const [digest] = await store.refresh(); assert.deepEqual(digest, full()); return reads.at(-1) }
+  grow(12)
+  assert.deepEqual(await refresh(), [0, 12])
+  const [first] = await store.refresh(), kept = structuredClone(first)
+  for (const end of [13, 20, events.length]) {
+    const before = state.end
+    grow(end)
+    // 从上次的最后一条读起，用来确认仍是同一份日志。
+    assert.deepEqual(await refresh(), [before - 1, end])
+  }
+  assert.deepEqual(first, kept, '之前返回的摘要不随后面的事件改变')
+  state.events = structuredClone(events)
+  state.events.push({ ...events.at(-1), seq: events.length, type: 'turn/start' })
+  grow(events.length + 1)
+  assert.deepEqual(await refresh(), [0, events.length + 1])
+  state.header = { ...state.header, cwd: '/example/moved' }
+  state.events.push({ ...events.at(-1), seq: events.length + 1, type: 'turn/start' })
+  grow(events.length + 2)
+  assert.deepEqual(await refresh(), [0, events.length + 2])
+})
+
+test('处理新增事件时读取失败或取消，之后的结果仍与从头处理相同', async t => {
+  const { s, store, state, grow, full, events } = await liveSession(t)
+  s.options.logger = { warn() {} }
+  const quiet = s.create()
+  grow(13)
+  await quiet.refresh()
+  grow(15)
+  state.gate = () => { throw new Error('read failed') }
+  assert.equal((await quiet.refresh())[0].rows.length, 2, '失败时保留上次的摘要')
+  const controller = new AbortController()
+  state.gate = () => controller.abort()
+  await assert.rejects(quiet.refresh(controller.signal), { name: 'AbortError' })
+  state.gate = undefined
+  assert.deepEqual((await quiet.refresh())[0], full())
+  // 送入中途抛错的事件会留下处理了一半的状态，不能接着用。
+  const bad = { ...events[18], get type() { throw new Error('broken event') } }
+  state.events = [...events.slice(0, 18), bad, ...events.slice(19)]
+  grow(20)
+  await quiet.refresh()
+  assert.equal(quiet.unreadable(), 1)
+  state.events = events
+  grow(events.length)
+  assert.deepEqual((await quiet.refresh())[0], full())
+  assert.equal(quiet.unreadable(), 0)
+})
+
+test('会话多于一批时，摘要按会话列表的先后返回，重启后按文件名的先后返回', async t => {
+  const s = await setup(t), ids = Array.from({ length: 150 }, (_, i) => `s${(i * 37) % 150}`)
+  const header = id => ({ ...s.source.session, id })
+  s.options.sessionQuery = {
+    listSessions: async () => ids.map(id => ({ header: header(id), formatStatus: 'current' })),
+    readSession: async id => ({ ...s.source, session: header(id) }),
+  }
+  s.options.sessionPersistence = { list: async () => ids.map(id => ({ header: header(id), revision: '1', location: { kind: 'jsonl', path: s.log } })) }
+  const order = digests => digests.map(d => d.session.s)
+  assert.deepEqual(order(await s.create().refresh()), ids)
+  const byFile = [...ids].sort((a, b) => { const [x, y] = [a, b].map(id => createHash('sha256').update(id).digest('hex')); return x < y ? -1 : 1 })
+  const names = (await readdir(s.options.dir)).map(name => name.slice(0, 64))
+  const expected = names.map(name => ids.find(id => createHash('sha256').update(id).digest('hex') === name))
+  assert.deepEqual([...expected].sort(), [...byFile].sort())
+  assert.deepEqual(order(await s.create().refresh()), expected)
 })

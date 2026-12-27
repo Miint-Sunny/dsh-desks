@@ -7,7 +7,7 @@ import {mcpServer,groupMcpTool,mcpDenyNames,McpCounters,parseMcpConfig} from '..
 import {createMcpVisibilityStore} from '../lib/mcp-store.js'
 import {createMcpManager} from '../lib/mcp-manager.js'
 import {policyProject} from '../lib/policy-scope.js'
-import {loadToolDiscoveryRow,loadUpstreamTools,ptcSdkFixtures,upstreamToolsSkipReason} from './helpers/upstream-tools.mjs'
+import {loadToolDiscoveryRow,loadUpstreamTools,ptcSdkRecordings,upstreamToolsSkipReason} from './helpers/upstream-tools.mjs'
 const config=parseMcpConfig()
 const server=(id,name,url='https://example.invalid/mcp')=>mcpServer({entryId:id,moduleName:'@deepseek-ai/dsh-mcp-client',enabled:true,fiberPhase:'active'},{serverName:name,transport:'streamable-http',url})
 async function root(t){const dir=await mkdtemp(join(tmpdir(),'dwb-mcp-'));t.after(()=>rm(dir,{recursive:true,force:true}));return dir}
@@ -451,6 +451,17 @@ test('计数达到上限仍有明确遗漏数，未结束调用不被标成成�
  counters.endSession('two')
  const value=counters.snapshot();assert.equal(value.droppedPending,1);assert.equal(value.rows[0].calls,2);assert.equal(value.rows[0].incomplete,2);assert.equal(value.rows[0].failures,0);assert.equal(value.rows[0].completed,0)
 })
+test('DSH 0.4 永久删除会话：工具的累计次数保留，不再提供打开已删除会话的入口', async t => {
+  const { ctx, routes, agents } = await mcpRowHost(t, { presetRows: {}, agents: [{ id: 'one', preset: 'standard' }, { id: 'two', preset: 'standard' }] })
+  const call = (agent, callId) => ctx.emit('session/event', agent.session, { type: 'tool/call', time: 1, data: { callId, name: 'mcp__global__read' } })
+  const row = async () => (await (await routes.get('/api/dsh-workbench.mcp.state').fetch(new Request('http://localhost/?sessionId=one'))).json()).statistics.rows[0]
+  call(agents[0], 'a')
+  call(agents[1], 'b')
+  ctx.emit('workspace/session-deleted', { sessionIds: ['one'] })
+  assert.deepEqual([(await row()).calls, (await row()).lastSessionId], [2, 'two'])
+  ctx.emit('workspace/session-deleted', { sessionIds: ['two'] })
+  assert.deepEqual([(await row()).calls, (await row()).lastSessionId], [2, null])
+})
 test('两个写入者不能用同一修订覆盖彼此；损坏状态不被默认空规则覆盖',async t=>{
  const dir=await root(t),file=join(dir,'state.json'),a=createMcpVisibilityStore(file,config),b=createMcpVisibilityStore(file,config),s=server('a','alpha')
  const rule={scope:'session',scopeKey:'one',serverKey:s.key,all:true,hidden:[],shown:[]}
@@ -762,8 +773,8 @@ test('PTC preset MCP tools are read from the preset SDK binding table and can be
  assert.equal(host.leases.active,0)
 })
 
-test('recorded mcp-preset SDK names and hide rules work without upstream source',async t=>{
- const fixture=ptcSdkFixtures.find(value=>value.id==='mcp-preset')
+for(const {upstreamVersion,cases} of ptcSdkRecordings)test(`${upstreamVersion}: recorded mcp-preset SDK names and hide rules work without upstream source`,async t=>{
+ const fixture=cases.find(value=>value.id==='mcp-preset')
  const names=['mcp__everything__get-sum','mcp__my-server__read_file']
  const host=await mcpRowHost(t,{
   presetRows:{ptc:names},agents:[{id:'ptc-fixture-session',preset:'ptc'}],ptcSdk:fixture.sdk,

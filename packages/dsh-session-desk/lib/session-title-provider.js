@@ -73,18 +73,24 @@ function finishError(finish) {
   }
 }
 
-/** 配置里固定了 provider 和 model 就用它们，否则用会话日志里最近一次主请求的路由。 */
-function resolveRoute(config, request) {
-  if (config.provider && config.model) return { provider: config.provider, model: config.model }
+/**
+ * 标题请求用哪个模型：配置里固定了 provider 和 model 就用它们；DSH 0.4 起由辅助模型的设置决定；
+ * 都没有时用会话日志里最近一次主请求的路由。
+ * @returns {Promise<{route: {provider: string, model: string}, requestedEffort?: string, configure?: Function}>}
+ *   requestedEffort 是用户为标题指定的推理等级，configure 按模型实际支持的等级核对它。
+ */
+async function resolveModel(config, titleModel, request, signal) {
+  if (config.provider && config.model) return { route: { provider: config.provider, model: config.model } }
+  if (titleModel !== undefined) return titleModel.resolve(request.route, signal)
   if (request.route === undefined) throw new Error('session-title-headtail: no logged request route; set provider and model together')
-  return request.route
+  return { route: request.route }
 }
 
 /**
  * 按首条和最近的对话起一个标题。
  * @param {object} ctx 插件上下文（要有 llm）。
  * @param {object} config 校验过的配置。
- * @param {object} dsh DSH 的构造：BlockAssembler、createUserMessage、deadline、normalizeSessionTitle。
+ * @param {object} dsh DSH 的构造：BlockAssembler、createUserMessage、deadline、normalizeSessionTitle，以及 0.4 的 titleModel。
  * @param {string} providerId 打上标题服务品牌的提供方 id。
  * @param {object} request 本次重算的会话、样本、取消信号和模型路由。
  * @returns {Promise<{title: string, messageSeqs: number[], model: {provider: string, model: string}}>} 标题、用到的用户消息序号和模型路由。
@@ -93,7 +99,6 @@ async function generate(ctx, config, dsh, providerId, request) {
   request.signal.throwIfAborted()
   const { sample } = request
   const messageSeqs = humanSeqsOf(sample)
-  const route = resolveRoute(config, request)
   const system = systemPrompt(config)
   // 这些消息随 session/title-llm-request 写进会话日志，读日志时和 followup 交的消息一样查来源。
   const messages = [
@@ -104,7 +109,9 @@ async function generate(ctx, config, dsh, providerId, request) {
   ]
   const call = dsh.deadline(request.signal, config.timeoutMs, TIMEOUT_CODE)
   try {
-    const effort = titleEffortOf(await ctx.llm.resolveModelInfo(route.provider, route.model, call.signal), config.titleEfforts)
+    const { route, requestedEffort, configure } = await resolveModel(config, dsh.titleModel, request, call.signal)
+    const info = await ctx.llm.resolveModelInfo(route.provider, route.model, call.signal)
+    const effort = requestedEffort === undefined ? titleEffortOf(info, config.titleEfforts) : configure({}, info).reasoningEffort
     call.signal.throwIfAborted()
     request.session.append('session/title-llm-request', {
       titleProvider: providerId,
@@ -113,6 +120,7 @@ async function generate(ctx, config, dsh, providerId, request) {
       system,
       messages,
       maxTokens: config.maxOutputTokens,
+      ...(effort === undefined ? {} : { reasoningEffort: effort }),
     })
     call.signal.throwIfAborted()
     const assembler = new dsh.BlockAssembler()
@@ -157,7 +165,7 @@ function isSubagent(session) {
  * 官方 refresh 会另发模型请求，因此直接生成，写回前核对标题版本和对话。
  * @param {object} ctx 插件上下文（要有 sessionTitle、sessions、llm；界面语言从它的 loader 读）。
  * @param {object} config 校验过的配置。
- * @param {{BlockAssembler: new () => object, createUserMessage: Function, deadline: Function, SessionTitleProviderId: (id: string) => string, normalizeSessionTitle: Function}} dsh DSH 的构造。
+ * @param {{BlockAssembler: new () => object, createUserMessage: Function, deadline: Function, SessionTitleProviderId: (id: string) => string, normalizeSessionTitle: Function, titleModel?: { resolve: Function }}} dsh DSH 的构造；titleModel 是 0.4 的会话标题模型设置，0.3 没有。
  * @throws {Error} provider 和 model 没有同时设置时。
  */
 export function registerSessionTitle(ctx, config, dsh) {

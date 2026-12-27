@@ -1,6 +1,6 @@
 {
   "name": "@miint-sunny/dsh-workbench",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "description": "DSH 桌面端的工作台插件：改动审阅、任务清单和收尾框、系统通知、模型设置、会话标题等桌面端常用功能。一个组合包，每项功能一行，可单独开关；关闭某一行后，恢复被其替换的 DSH 自带界面。",
   "license": "MIT",
@@ -223,7 +223,7 @@
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.5.0-0"
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
@@ -264,20 +264,21 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/cordis": "~4.2.0 || ~4.3.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.5.0-0",
     "@deepseek-ai/dsh-lsp": "*",
     "@deepseek-ai/dsh-lsp-stdio": "*",
     "@deepseek-ai/dsh-tool-lsp": "*",
-    "@deepseek-ai/dsh-scope": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-app-boot": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-session-data": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-session-title": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-timeout": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-scope": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-app-boot": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-session-data": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-session-title": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-session-title-llm": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-timeout": ">=0.3.0-rc.1 <0.5.0-0",
     "@deepseek-ai/schemastery": "^3.18.4",
-    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0-0"
+    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.5.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-lsp": {

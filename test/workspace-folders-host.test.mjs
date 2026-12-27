@@ -514,3 +514,81 @@ test('删除子工作区后立即撤销该会话的父目录和外部目录授�
   assert.deepEqual((await get()).body.subfolders, [])
   assert.deepEqual(scope.live('sub'), [])
 })
+
+/** 把登记换成 DSH 0.4 的样子：工作区不带 path，目录在环境里，会话按 id 归组。 */
+function use040(scope, rows) {
+  const environments = new Map(rows.map(row => [`env-${row.id}`, { id: `env-${row.id}`, resources: row.folders.map(path => ({ kind: 'dir', path })) }]))
+  scope.workspaceRegistry = {
+    list: () => rows.map(row => ({ id: row.id, title: row.title ?? row.id, defaultEnvironmentId: `env-${row.id}`, sessionIds: row.sessions ?? [] })),
+    environments: { get: id => environments.get(id) },
+  }
+  return environments
+}
+const childOf = (id, cwd, parentSession) => ({ id, session: { id, header: { cwd, origin: 'subagent', parentSession } } })
+
+test('DSH 0.4：按登记给会话授权，旧目录的会话照样有，没有登记的会话没有', t => {
+  const paths = fixture(t)
+  const store = createFoldersStore(paths.data)
+  store.addExternal('w-main', paths.ext)
+  store.setWritable('w-main', 'w-sub', true)
+  const scope = fakeScope(paths)
+  const rows = [
+    { id: 'w-main', folders: [paths.main], sessions: ['main-1', 'moved'] }, { id: 'w-sub', folders: [paths.sub], sessions: ['sub-1'] },
+  ]
+  use040(scope, rows)
+  t.after(applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh }))
+  for (const [id, cwd] of [['main-1', paths.main], ['moved', paths.other], ['sub-1', paths.sub], ['loose', paths.main]]) {
+    scope.emit('agent/created', { agent: agentAt(id, cwd), source: 'fresh' })
+  }
+  assert.deepEqual(['main-1', 'moved', 'sub-1', 'loose'].map(scope.live), [[paths.ext], [paths.ext], [paths.main], []])
+  // 新建的会话先创建、后登记：登记以后的第一次请求前补上。
+  rows[0].sessions.push('loose')
+  scope.emit('agent/pre-step', { agent: scope.agents.get('loose') }, () => {})
+  assert.deepEqual(scope.live('loose'), [paths.ext])
+})
+
+test('DSH 0.4：子智能体沿父会话授权，父会话先关闭时不变；工作区删除后收回', t => {
+  const paths = fixture(t)
+  createFoldersStore(paths.data).addExternal('w-main', paths.ext)
+  const scope = fakeScope(paths)
+  const rows = [{ id: 'w-main', folders: [paths.main], sessions: ['parent'] }]
+  use040(scope, rows)
+  t.after(applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh }))
+  const parent = agentAt('parent', paths.main), child = childOf('child', paths.main, 'parent'), grandchild = childOf('grandchild', paths.main, 'child')
+  for (const agent of [parent, child, grandchild]) scope.emit('agent/created', { agent, source: 'fresh' })
+  assert.deepEqual(['child', 'grandchild'].map(scope.live), [[paths.ext], [paths.ext]])
+  scope.emit('agent/disposed', { agent: parent })
+  scope.emit('agent/pre-step', { agent: child }, () => {})
+  assert.deepEqual(scope.live('child'), [paths.ext])
+  rows.pop()
+  scope.emit('domain/changed', { domain: 'workspace', table: 'workspaces', operation: 'deleted', key: 'w-main' })
+  assert.deepEqual(['child', 'grandchild'].map(scope.live), [[], []])
+})
+
+test('DSH 0.4：换掉主文件夹后，子文件夹的会话立即收回原主文件夹的授权', t => {
+  const paths = fixture(t)
+  createFoldersStore(paths.data).setWritable('w-main', 'w-sub', true)
+  const scope = fakeScope(paths)
+  const environments = use040(scope, [{ id: 'w-main', folders: [paths.main] }, { id: 'w-sub', folders: [paths.sub], sessions: ['sub'] }])
+  t.after(applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh }))
+  scope.emit('agent/created', { agent: agentAt('sub', paths.sub), source: 'fresh' })
+  assert.deepEqual(scope.live('sub'), [paths.main])
+  environments.get('env-w-main').resources = [{ kind: 'dir', path: paths.other }]
+  scope.emit('domain/changed', { domain: 'workspace', table: 'environments', operation: 'put', key: 'env-w-main' })
+  assert.deepEqual(scope.live('sub'), [])
+})
+
+test('DSH 0.4：对话框列出官方添加的目录，再选同一个目录报重复', async t => {
+  const paths = fixture(t)
+  const scope = fakeScope(paths)
+  use040(scope, [{ id: 'w-main', title: 'main', folders: [paths.main, paths.other, join(paths.root, 'gone')] }, { id: 'w-sub', title: 'sub', folders: [paths.sub] }])
+  t.after(applyWorkspaceFolders(scope, { dataDir: paths.data, home: paths.root, dshHome: paths.dsh }))
+  const { get, post } = await client(scope, 'w-main')
+  const { body } = await get()
+  assert.deepEqual(body.workspace, { id: 'w-main', title: 'main', path: paths.main, display: '~/main/', missing: false })
+  assert.deepEqual(body.official, [{ path: paths.other, display: '~/other/', missing: false }, { path: join(paths.root, 'gone'), display: '~/gone/', missing: true }])
+  assert.deepEqual(body.subfolders.map(row => row.id), ['w-sub'])
+  for (const action of ['classify', 'add-external']) {
+    assert.equal((await post({ action, workspaceId: 'w-main', path: paths.other })).body.reason, 'duplicate')
+  }
+})

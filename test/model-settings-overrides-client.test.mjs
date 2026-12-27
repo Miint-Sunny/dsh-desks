@@ -19,18 +19,21 @@ const mergeProfile = (base, own) => {
   return value
 }
 
+/** DSH 的原文，0.3.0-rc.5 和 0.4.0-rc.1 相同。 */
+const notDescribed = id => `llm-pi-ai: provider "openai" modelOverrides names "${id}", which the installed catalog does not describe`
+
 async function openProvider(t, profile = {}, options = {}) {
   const client = loadClient(CLIENT)
   const react = client.react
   const calls = []
   const catalog = options.catalog ?? CATALOG
-  const row = { entry: { provider: 'openai', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'openai'], defaultBaseURL: 'https://api.openai.com/v1' }, configured: true, credentialChecks: {} }
+  const row = { entry: { provider: 'openai', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'openai'], defaultBaseURL: 'https://api.openai.com/v1', error: options.error }, configured: true, removable: options.removable, credentialChecks: {} }
   const base = { providers: { openai: options.inherited ?? {} } }
   const user = { providers: { openai: structuredClone(profile), ...options.companions } }
   let namespace = { ns: 'llm-pi-ai', revision: 3, schema: {}, user, value: mergeProfile(base, user), base }
-  let snapshot = { status: 'ready', writable: true, checks: new Map(), rows: [row], catalog: { groups: [] }, capabilities: options.capabilities, namespaces: new Map([['llm-pi-ai', namespace]]) }
+  let snapshot = { status: 'ready', writable: true, checks: new Map(), rows: [row], catalog: { groups: [] }, catalogError: options.catalogError, capabilities: options.capabilities, namespaces: new Map([['llm-pi-ai', namespace]]) }
   const catalogInfo = options.catalogInfo ?? { ok: true, mixed: false, models: catalog.map(model => ({ id: model.id, api: 'openai-completions' })), protocols: { 'openai-completions': { base: 'https://api.openai.com/v1', compat: {} } }, unusable: {} }
-  const mutate = ops => {
+  const applied = ops => {
     const user = structuredClone(namespace.user)
     for (const op of ops) {
       let at = user
@@ -38,6 +41,16 @@ async function openProvider(t, profile = {}, options = {}) {
       if (op.op === 'unset') delete at[op.path.at(-1)]
       else at[op.path.at(-1)] = structuredClone(op.value)
     }
+    return user
+  }
+  /** strict：照 DSH 写入时的校验，单独修改里有目录没有的型号就拒绝，只报第一个。 */
+  const refusal = ops => {
+    const overrides = mergeProfile(base, applied(ops)).providers.openai?.modelOverrides ?? {}
+    const id = options.strict ? Object.keys(overrides).find(id => !catalog.some(model => model.id === id)) : undefined
+    return id === undefined ? undefined : { kind: 'refused', message: notDescribed(id) }
+  }
+  const mutate = ops => {
+    const user = applied(ops)
     namespace = { ...namespace, user, value: mergeProfile(base, user), revision: namespace.revision + 1 }
     snapshot = { ...snapshot, namespaces: new Map([['llm-pi-ai', namespace]]) }
     return namespace
@@ -48,7 +61,7 @@ async function openProvider(t, profile = {}, options = {}) {
       discoverModels: async () => options.discover ?? ({ kind: 'found', models: catalog }),
       catalogProtocols: async () => catalogInfo,
       describeCredentials: async () => ({ ok: true, value: {} }),
-      async writeSettings(ns, ops, revision) { calls.push({ ns, ops, revision }); return { kind: 'written', view: mutate(ops) } },
+      async writeSettings(ns, ops, revision) { calls.push({ ns, ops, revision }); return refusal(ops) ?? { kind: 'written', view: mutate(ops) } },
       async refreshCapabilities() { return { ok: true, data: options.capabilities } },
       async storeCredential() {},
       async removeCredential() {},
@@ -187,13 +200,11 @@ test('目录读取失败只改URL时不写模型路径', async t => {
   assert.ok(page.calls[0].ops.every(op => !op.path.some(part => ['models', 'modelOverrides'].includes(part))))
 })
 
-test('目录消失ID的覆盖在编辑另一模型后原样保留', async t => {
-  const before = { name: 'Keep old', compat: { custom: true }, maxTokens: 4096 }
-  const page = await openProvider(t, { modelOverrides: { before } })
+test('修改其他模型并保存时，一并移除目录中已没有的型号的修改', async t => {
+  const page = await openProvider(t, { modelOverrides: { before: { name: 'Old', maxTokens: 4096 }, beta: { name: 'Keep' } } }, { strict: true, error: notDescribed('before') })
   await page.editContext(0, '200K')
   await page.save()
-  assert.deepEqual(page.profile().modelOverrides.before, before)
-  assert.ok(page.calls[0].ops.every(op => !op.path.includes('before')))
+  assert.deepEqual(page.profile().modelOverrides, { beta: { name: 'Keep' }, alpha: { contextWindow: 200000 } })
 })
 
 test('上级覆盖不能通过用户层清空，删除模型形成有效冲突时不写入', async t => {
@@ -391,6 +402,121 @@ test('未读到目录时不把已有覆盖标为失效，重试前不允许重�
   assert.equal(page.button('resetLocalOverrides').props.disabled, true)
   assert.equal(page.react.all(n => textOf(n).includes('modelOverridesMissing')).length, 0)
   assert.ok(page.button('retry'))
+})
+
+const timesIn = page => text => page.react.all(node => node.parent == null).map(textOf).join('|').split(text).length - 1
+const buttonsIn = (page, key) => page.react.all(node => node.type === 'ui.Button' && textOf(node) === key).length
+
+test('单独修改过的型号已不在目录中：保存前写明会移除哪些型号的修改，没有其他修改也能直接保存，其他型号的修改保留', async t => {
+  const page = await openProvider(t, { modelOverrides: { 'gone-a': { contextWindow: 1000 }, alpha: { contextWindow: 2000 }, 'gone-b': { contextWindow: 3000 } } }, { strict: true, error: notDescribed('gone-a') })
+  const times = timesIn(page)
+  assert.equal(times('modelOverridesMissing {"models":"gone-a、gone-b"}'), 1)
+  assert.equal(times('modelOverridesMissingRemove'), 1)
+  assert.equal(times('which the installed catalog'), 0)
+  assert.equal(page.calls.length, 0)
+  // 没有可以取消的修改，底栏只有「保存」。
+  assert.equal(buttonsIn(page, 'cancel'), 0)
+  assert.equal(page.button('save').props.disabled, false)
+  await page.save()
+  assert.deepEqual(page.profile().modelOverrides, { alpha: { contextWindow: 2000 } })
+  assert.equal(times('modelOverridesRemoved {"models":"gone-a、gone-b"}'), 1)
+  assert.equal(times('modelOverridesMissing'), 0)
+  assert.equal(buttonsIn(page, 'save'), 0)
+})
+
+for (const way of ['重新获取', '修改模型 ID']) test(`等待选择保留哪组参数时不能保存，写明先处理上方；合并后保存保留原来的参数：${way}`, async t => {
+  const page = await openProvider(t, { modelOverrides: { gone: { name: 'Retired', maxTokens: 4096 } } }, { strict: true, error: notDescribed('gone') })
+  page.app.ops.discoverLive = async () => ({ ok: true, acceptsUnlisted: true, models: [{ id: 'gone', name: 'Current' }], at: 0, url: 'https://local.invalid/v1/models' })
+  const click = async key => { page.react.fire(page.button(key), 'onClick'); await page.react.settle() }
+  if (way === '重新获取') { await click('fetchModels'); await click('pickAddAll') }
+  else {
+    page.react.fire(page.react.all(node => node.type === 'button' && node.props.className === 'dms-model')[0], 'onClick')
+    await page.react.settle()
+    page.react.fire(page.react.one(node => node.props.id === 'dms-model-0-id'), 'onChange', { target: { value: 'gone' } })
+    await page.react.settle()
+  }
+  assert.equal(page.button('save').props.disabled, true)
+  assert.equal(timesIn(page)('pendingEditFirst'), 1)
+  page.button('save').props.onClick()
+  await page.react.settle()
+  assert.equal(page.calls.length, 0)
+  for (const choice of page.react.all(node => node.type === 'select' && String(node.props['aria-label']).includes('retiredOverrideChoice'))) choice.props.onChange({ target: { value: 'saved' } })
+  await page.react.settle()
+  await click('retiredOverrideMergeContinue')
+  assert.equal(timesIn(page)('pendingEditFirst'), 0)
+  await page.save()
+  const model = page.profile().models.find(({ id }) => id === 'gone')
+  assert.deepEqual([model.name, model.maxTokens], ['Retired', 4096])
+})
+
+test('读取当前模型目录失败时不移除失效的修改，重试成功前不能保存', async t => {
+  const page = await openProvider(t, { modelOverrides: { gone: { contextWindow: 1000 } } }, { strict: true, catalogError: true, error: notDescribed('gone') })
+  assert.equal(page.button('save').props.disabled, true)
+  page.button('save').props.onClick()
+  await page.react.settle()
+  assert.equal(page.calls.length, 0)
+})
+
+test('取消其他修改后，仍可保存以移除失效型号的修改', async t => {
+  const page = await openProvider(t, { modelOverrides: { gone: { contextWindow: 1000 } } }, { strict: true, error: notDescribed('gone') })
+  await page.editContext(0, '200K')
+  page.react.fire(page.button('cancel'), 'onClick')
+  await page.react.settle()
+  assert.equal(buttonsIn(page, 'cancel'), 0)
+  await page.save()
+  assert.equal(page.profile().modelOverrides, undefined)
+})
+
+test('其他窗口已删除该提供商时，含有失效修改的草稿仍按修订号保存，由 DSH 判断冲突', async t => {
+  const page = await openProvider(t, { modelOverrides: { gone: { contextWindow: 1000 } } })
+  await page.editContext(0, '200K')
+  await page.replaceFromOfficial(undefined)
+  await page.save()
+  assert.deepEqual(page.calls.map(call => call.revision), [3])
+})
+
+for (const [state, discover] of [
+  ['读取失败', { kind: 'refused', message: 'offline' }],
+  ['为空', { kind: 'found', models: [] }],
+  ['正在读取', new Promise(() => {})],
+]) test(`目录${state}时不移除任何修改，也不写会移除`, async t => {
+  const modelOverrides = { gone: { contextWindow: 1000 }, alpha: { contextWindow: 2000 } }
+  const page = await openProvider(t, { modelOverrides }, { discover, error: notDescribed('gone') })
+  const times = timesIn(page)
+  assert.equal(times('modelOverridesMissingRemove'), 0)
+  assert.equal(times('which the installed catalog'), 0)
+  assert.equal(buttonsIn(page, 'save'), 0)
+  await page.editUrl('https://new.invalid/v1')
+  await page.save()
+  assert.deepEqual(page.profile(), { baseURL: 'https://new.invalid/v1', modelOverrides })
+})
+
+test('没有读到目录就保存、被 DSH 拒绝时，写明读取目录后才能移除，不显示原文', async t => {
+  const options = { strict: true, discover: { kind: 'refused', message: 'offline' }, error: notDescribed('gone') }
+  const page = await openProvider(t, { modelOverrides: { gone: { contextWindow: 1000 } } }, options)
+  await page.editUrl('https://new.invalid/v1')
+  await page.save()
+  assert.equal(timesIn(page)('saveOverridesMissing {"model":"gone"}'), 1)
+  assert.equal(timesIn(page)('which the installed catalog'), 0)
+  assert.deepEqual(page.profile(), { modelOverrides: { gone: { contextWindow: 1000 } } })
+  // 目录读取成功后，这条提示不再成立。
+  options.discover = undefined
+  page.react.fire(page.button('retry'), 'onClick')
+  await page.react.settle()
+  assert.equal(timesIn(page)('saveOverridesMissing'), 0)
+  assert.equal(timesIn(page)('modelOverridesMissingRemove'), 1)
+  await page.save()
+  assert.deepEqual(page.profile(), { baseURL: 'https://new.invalid/v1' })
+})
+
+test('上级配置中失效的修改不能在这里移除：写明由上级配置的维护者处理，不出现「保存」', async t => {
+  // 两层都改过同一个型号时，只移除用户这一层没有用，DSH 仍会拒绝。
+  const page = await openProvider(t, { modelOverrides: { alpha: { contextWindow: 2000 }, gone: { name: 'Mine' } } }, { inherited: { modelOverrides: { gone: { contextWindow: 1000 } } }, error: notDescribed('gone') })
+  const times = timesIn(page)
+  assert.equal(times('modelOverridesInherited {"models":"gone"}'), 1)
+  assert.equal(times('modelOverridesMissing'), 0)
+  assert.equal(times('which the installed catalog'), 0)
+  assert.equal(buttonsIn(page, 'save'), 0)
 })
 
 for (const inherited of [true, false]) test('无法读取 App 目录时固定列表仍可编辑 ' + (inherited ? '上级' : '本地'), async t => {

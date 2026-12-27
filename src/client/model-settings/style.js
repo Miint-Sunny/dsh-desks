@@ -125,6 +125,24 @@ const STYLE = `
 .dms-pv .dms-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dms-pv-card .dms-meta, .dms-pv .dms-meta-wrap { white-space: normal; overflow: visible; }
 .dms-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+/* 「默认辅助模型」在两栏下面，不随列表滚动；名称一栏与上面的分类栏同宽，文字左边对齐。 */
+.dms-aux { flex: none; display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 4px 12px; align-items: center; }
+.dms-aux-name { padding-left: 12px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+.dms-aux-picks { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dms-aux-model { flex: 1 1 0; min-width: 0; }
+.dms-aux-effort { flex: 0 1 136px; min-width: 0; }
+.dms-aux > p { grid-column: 2; }
+.dms-aux-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: 32px; min-width: 0; padding: 0 12px;
+  border: .5px solid var(--dsw-alias-border-l4); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+  font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
+.dms-aux-trigger:enabled:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dms-aux-trigger:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.dms-aux-trigger[aria-busy="true"] { cursor: progress; }
+.dms-aux-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dms-aux-trigger > svg { flex: none; color: var(--dsw-alias-label-tertiary); }
+.dms-aux-value { font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+/* 菜单挂在 body 下，不在 .dms 里面。 */
+.dms-aux-menuhint { display: block; margin-top: 2px; max-width: 32ch; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); white-space: normal; }
 .dms-chip { font: inherit; font-size: 12px; line-height: 18px; padding: 0 7px; border: .5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm);
   background: none; color: var(--dsw-alias-label-secondary); cursor: pointer; white-space: nowrap; }
 .dms-chip:enabled:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
@@ -221,11 +239,14 @@ const STYLE = `
 /* 「更新能力数据」：入口在模型页标题行右边、「切换模型时提示」开关左边；详情页在标题行右边。 */
 .dms-head-side { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0; }
 .dms-cap-entry { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
-.dms-cap-entry button { white-space: normal; }
+/* DSH 的小按钮高度固定为 28 像素；文字换行时按钮随之变高，不与下面的日期重叠。 */
+.dms-cap-entry button { white-space: normal; height: auto; min-height: 28px; padding-block: 4px; }
 .dms-cap-count { margin-inline-start: 6px; }
 .dms-cap-date { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
-/* 详情页标题行右边有操作时，名字一块让出位置，按钮靠右。 */
+/* 详情页标题行右边有操作时，按钮靠右，始终保持一行。宽度不足时先把日期移到按钮下面，仍然不足时名称才换行。 */
 .dms-headrow > .dms-main { flex: 1 1 auto; }
+.dms-headrow > .dms-cap-entry { flex: 0 999 auto; min-width: min-content; justify-content: flex-end; }
+.dms-headrow > .dms-cap-entry button { white-space: nowrap; }
 .dms-head-side > :not(.dms-prompt) { flex: none; }
 .dms-head-side > .dms-cap-entry { flex: 0 1 auto; }
 .dms-head-side > .dms-prompt { flex: 0 1 auto; min-width: 0; }
@@ -261,7 +282,8 @@ const STYLE = `
 /* 按这一页实际能用的宽度换排法：rc.5 的设置对话框在窄窗口里仍保留左栏，内容区可能只有一两百像素。 */
 @container (max-width: 460px) {
   .dms-headrow { display: grid; grid-template-columns: auto minmax(0, 1fr); }
-  .dms-headrow > .dms-cap-entry { grid-column: 1 / -1; }
+  .dms-headrow > .dms-cap-entry { grid-column: 1 / -1; min-width: 0; justify-content: flex-start; }
+  .dms-headrow > .dms-cap-entry button { white-space: normal; }
   .dms-pick { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   /* 窄时分类排成一行，照 DSH 设置页自己的窄导航条：放不下的露出半个、横向滑动，不显示滚动条。 */
   .dms-cats { flex-direction: row; max-height: none; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }
@@ -272,6 +294,9 @@ const STYLE = `
   .dms-lv { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .dms-lv > :last-child { grid-column: 1 / -1; justify-self: start; }
   .dms-pv .dms-chev { display: none; }
+  .dms-aux { grid-template-columns: minmax(0, 1fr); }
+  .dms-aux-name { padding-left: 0; }
+  .dms-aux > p { grid-column: 1; }
 }
 `
 

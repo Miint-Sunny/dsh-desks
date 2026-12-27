@@ -18,6 +18,7 @@
  * 不做内联。CSP meta 和拦截上报的注入在同目录 pages-csp.js。
  * 本模块不 import 任何 @deepseek-ai 包。
  */
+import { createPause } from './pacing.js'
 import { PagesError, pagesCopyText } from './pages-error.js'
 
 /** 单个资源的上限。 */
@@ -174,12 +175,13 @@ function carriedAttrs(parsed, target) {
   return ` ${kept.map(([name, value]) => value === undefined ? name : `${name}="${value.replaceAll('"', '&quot;')}"`).join(' ')}`
 }
 
-/** 从左到右跳过完整的注释或原始文本。开始读取正文后只寻找该元素自己的结束标签。 */
-function rawTextSpans(html) {
+/** 从左到右跳过完整的注释或原始文本。开始读取正文后只寻找该元素自己的结束标签。pause 是让出主线程的检查点。 */
+async function rawTextSpans(html, pause) {
   const spans = []
   const start = new RegExp(`<!--(?:>|->|[\\s\\S]*?(?:--!?>|$))|<(script|style)(?=[\\s/>])[^>]{0,${MAX_TAG_ATTRS}}>`, 'gi')
   const ends = { script: /<\/script\s*\/?>/gi, style: /<\/style\s*\/?>/gi }
   for (let match; (match = start.exec(html)) !== null;) {
+    if (spans.length % 1000 === 999) await pause()
     if (!match[1]) {
       spans.push([match.index, start.lastIndex, 'comment'])
       continue
@@ -199,12 +201,14 @@ function rawTextSpans(html) {
  * 把区间里的原文换成同长度的 NUL：偏移量和原文一致，扫描时不看这些内容。
  * @param {string} html 原始 HTML。
  * @param {[number, number][]} ranges 升序、互不重叠的区间。
- * @returns {string} 同长度的占位文本。
+ * @param {() => Promise<void>} pause 让出主线程的检查点。
+ * @returns {Promise<string>} 同长度的占位文本。
  */
-function blankRanges(html, ranges) {
+async function blankRanges(html, ranges, pause) {
   const parts = []
   let at = 0
-  for (const [start, end] of ranges) {
+  for (const [i, [start, end]] of ranges.entries()) {
+    if (i % 1000 === 999) await pause()
     parts.push(html.slice(at, start), '\u0000'.repeat(end - start))
     at = end
   }
@@ -297,8 +301,13 @@ export async function inlineHtml(html, readAsset, options = {}) {
     }
     totals.count += 1
     totals.bytes += byteLength
-    const text = new TextDecoder().decode(bytes)
-    const entry = { mime, text, dataUrl: `data:${mime};base64,${Buffer.from(bytes).toString('base64')}` }
+    // 图片只用 data: 地址，脚本和样式只用文本。大图片按文本解码要占用主线程几十毫秒，用到时才转换。
+    let text, dataUrl
+    const entry = {
+      mime,
+      get text() { return text ??= new TextDecoder().decode(bytes) },
+      get dataUrl() { return dataUrl ??= `data:${mime};base64,${Buffer.from(bytes).toString('base64')}` },
+    }
     cache.set(path, entry)
     return entry
   }
@@ -383,8 +392,13 @@ export async function inlineHtml(html, readAsset, options = {}) {
     return { kind: 'image', mime, path }
   }
 
-  const spans = rawTextSpans(html)
-  const blank = blankRanges(html, spans)
+  // 页面很大时让出主线程：每次整篇扫描之后检查一次，逐个处理匹配项时每 200 个检查一次。
+  const pause = createPause()
+  let handled = 0
+  const due = () => ++handled % 200 === 0
+  const spans = await rawTextSpans(html, pause)
+  await pause()
+  const blank = await blankRanges(html, spans, pause)
 
   if (new RegExp(`<base\\b[^>]{0,${MAX_TAG_ATTRS}}[\\s/]href\\s*=`, 'i').test(blank)) {
     return {
@@ -394,6 +408,8 @@ export async function inlineHtml(html, readAsset, options = {}) {
     }
   }
 
+  await pause()
+
   /** 对原文的编辑（引用和正文区间互不重叠，套用前按位置排序）。 */
   const edits = []
   /** 带 defer 的脚本内联后的文本：按原顺序挪到 </body> 之前（inline 脚本不吃 defer）。 */
@@ -401,6 +417,7 @@ export async function inlineHtml(html, readAsset, options = {}) {
   // 脚本正文是空白时已被换成 NUL 占位，所以空白和 NUL 都算「没有正文」。
   const ref = new RegExp(`<script\\b([^>]{0,${MAX_TAG_ATTRS}})>[\\s\\u0000]*<\\/script\\s*>|<link\\b([^>]{0,${MAX_TAG_ATTRS}})>|<img\\b([^>]{0,${MAX_TAG_ATTRS}})>`, 'gi')
   for (const match of blank.matchAll(ref)) {
+    if (due()) await pause()
     options.signal?.throwIfAborted()
     const parsed = parseAttrs(match[1] ?? match[2] ?? match[3] ?? '')
     const valueOf = (name) => parsed.find(([name_]) => name_ === name)?.[1]
@@ -446,25 +463,36 @@ export async function inlineHtml(html, readAsset, options = {}) {
       const [, , start, end] = parsed.find(([name]) => name === 'src')
       edits.push([match.index + 4 + start, match.index + 4 + end, `src="${entry.dataUrl}"`])
     }
+    await pause()
   }
+  await pause()
+  options.signal?.throwIfAborted()
 
   // 暂不内联的引用各给一条「没有内联」的警告，不能悄悄跳过：行内样式里的 url()、srcset、
   // <source src>、poster（都在占位文本上找，注释和脚本正文里的不算数）。
   for (const match of blank.matchAll(/(?:^|\s)style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi)) {
+    if (due()) await pause()
     for (const inner of (match[1] ?? match[2] ?? match[3] ?? '').matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)) {
       if (!isRemoteUrl(inner[2])) warn('warn-style-attribute', { url: inner[2] })
     }
   }
+  await pause()
   for (const match of blank.matchAll(/(?:^|\s)srcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi)) {
+    if (due()) await pause()
     warn('warn-srcset', { url: match[1] ?? match[2] ?? match[3] ?? '' })
   }
+  await pause()
   for (const match of blank.matchAll(new RegExp(`<source\\b[^>]{0,${MAX_TAG_ATTRS}}>`, 'gi'))) {
+    if (due()) await pause()
     const src = parseAttrs(match[0].replace(/^<source/i, '')).find(([name]) => name === 'src')?.[1]
     if (src !== undefined) warn('warn-source', { url: src })
   }
+  await pause()
   for (const match of blank.matchAll(/(?:^|\s)poster\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi)) {
+    if (due()) await pause()
     warn('warn-poster', { url: match[1] ?? match[2] ?? match[3] ?? '' })
   }
+  await pause()
 
   // <style> 正文里的 url() 也内联（相对 HTML 目录）；<script> 的正文原样放回。
   for (const [start, end, name] of spans) {

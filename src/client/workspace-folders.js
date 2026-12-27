@@ -4,6 +4,7 @@
  * - 子文件夹：主文件夹里面另登记的工作区。添加用官方 workspaces.create，移除用官方 workspaces.delete（先确认，说明照官方删除工作区），
  *   「只读 / 可写」存到宿主端。
  * - 外部文件夹：存到宿主端，由宿主端给这个工作区的会话登记可写目录。
+ * - DSH 0.4 的「编辑工作区」里主目录以外的目录：只列出，添加和移除仍在「编辑工作区」里进行。
  * 选文件夹：桌面端用它的选择文件夹窗口（preload 的 __DSH_DIRECTORY_PICKER__），浏览器里请宿主打开（官方 uiWorkspace.pickDirectory），
  * 和官方「添加工作区」的原生做法一样。选好以后由宿主端解析真实路径并分类（lib/workspace-folders.js）。
  */
@@ -190,8 +191,8 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
       cancelRename()
       return
     }
-    // 和官方重命名一样，先在本地查重名（按工作区 id 排除自己）。
-    if (ctx.workspaces.list.getSnapshot().items.some(item => item.workspaceId !== workspaceId && item.title === title)) {
+    // 0.3 的工作区不能重名，和官方重命名一样先在本地检查（按工作区 id 排除自己）；0.4 起可以重名。
+    if (ctx.workspaces.environments === undefined && ctx.workspaces.list.getSnapshot().items.some(item => item.workspaceId !== workspaceId && item.title === title)) {
       setRenameError(t('folders.renameConflict', { name: title }))
       return
     }
@@ -373,17 +374,28 @@ function WorkspaceFoldersDialog({ app, target, client, moves, close }) {
         onResult: moveFinished, onClose: () => { returnToChange.current = true; setMove(null); void reloadMoves() },
       }))
     }
+    for (const row of data.official ?? []) {
+      rows.push(folderRow({
+        key: `official-${row.path}`, display: row.display, note: t(row.missing ? 'folders.notFound' : 'folders.official'), warn: row.missing,
+        side: tag(t('folders.followsSession')),
+      }))
+    }
     for (const row of data.subfolders) {
-      const inherited = row.writableFrom?.length > 0
-      const note = inherited ? t('folders.writableFrom', { paths: row.writableFrom.join(' · ') }) : t('folders.subfolder')
+      // 即使这里不授权，主文件夹仍可写：来源是上层工作区的授权，或者子工作区自己添加的文件夹，要到不同的地方撤销。
+      const granted = row.writableFrom ?? [], own = row.writableOwn ?? []
+      const covered = granted.length + own.length > 0
+      const note = covered ? [
+        ...granted.length > 0 ? [t('folders.writableFrom', { paths: granted.join(' · ') })] : [],
+        ...own.length > 0 ? [t('folders.writableOwn', { name: row.title, paths: own.join(' · ') })] : [],
+      ].join(t('folders.noteJoin')) : t('folders.subfolder')
       rows.push(folderRow({
         key: `sub-${row.id}`, child: true, display: row.display, note: row.missing ? t('folders.notFound') : note, warn: row.missing,
         side: h(ui.SegmentedControl, {
-          id: `dwb-wf-${row.id}`, className: 'dwb-wf-seg', label: t(inherited ? 'folders.grantHere' : 'folders.writeAccess', { name: row.title }), disabled: busy,
+          id: `dwb-wf-${row.id}`, className: 'dwb-wf-seg', label: t(covered ? 'folders.grantHere' : 'folders.writeAccess', { name: row.title }), disabled: busy,
           value: row.writable ? 'writable' : 'read-only',
           options: [
-            { value: 'read-only', label: t(inherited ? 'folders.inherit' : 'folders.readOnly') },
-            { value: 'writable', label: t(inherited ? 'folders.grant' : 'folders.writable') },
+            { value: 'read-only', label: t(granted.length > 0 ? 'folders.inherit' : covered ? 'folders.noGrant' : 'folders.readOnly') },
+            { value: 'writable', label: t(covered ? 'folders.grant' : 'folders.writable') },
           ],
           onChange: value => { void setWritable(row, value) },
         }),

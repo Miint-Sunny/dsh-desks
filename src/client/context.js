@@ -849,12 +849,13 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
     const allowed = comp ? comp.allowed ?? comp.presets.includes(data.preset ?? comp.defaultPreset) : false
     const subagent = comp ? (comp.root === null ? data.origin === 'subagent' : !comp.root) : false
     const compView = comp ? { ...comp, excluded: !allowed && !subagent, subagent } : null
-    const line = comp?.official?.official
-    const reserve = comp?.official?.output ?? data.maxOutput
-    const headroom = comp?.official?.headroom ?? null
+    // 输出预留和余量由宿主按官方公式算好。会话没有加载或停用闲时压缩时，用按默认策略算的一份，不画压缩线。
+    const line = comp?.official?.official ?? null
+    const { reserve, headroom, quote = 0 } = comp?.official ?? data.threshold
     const settings = comp?.settings
     const reducible = data.display.reducible
-    const after = Math.max(0, used - reducible) + 2000
+    // 摘要按 2000 个 Token 估算；DSH 0.4 另外留下最近的对话原文，不超过现有的对话文字和官方上限。
+    const after = Math.max(0, used - reducible) + 2000 + Math.min(quote, parts.msg)
     const cost = comp?.estimate === undefined ? data.estimate : comp.estimate
     const blue = CONTEXT_BLUE.reduce((n, k) => n + parts[k], 0) + data.display.since
     const g1 = CONTEXT_TOOLS.reduce((n, k) => n + parts[k], 0)
@@ -864,7 +865,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
       ? h(
           'div',
           { className: 'dwb-ctx-meter', 'aria-hidden': true },
-          line !== null && line !== undefined ? h('span', { className: 'dwb-ctx-reserved', style: { left: width(line) } }) : null,
+          line !== null ? h('span', { className: 'dwb-ctx-reserved', style: { left: width(line) } }) : null,
           settings?.idle ? h('span', { className: 'dwb-ctx-tick', style: { left: width(settings.idle) } }) : null,
           h(
             'span',
@@ -969,7 +970,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
         return t('context.toolsNote', { n: data.display.unused[key].n, t: contextTokens(data.display.unused[key].tokens) })
       return null
     }
-    const free = window ? Math.max(0, window - used - (reserve ?? 0) - (headroom ?? 65536)) : null
+    const free = window ? Math.max(0, window - used - (reserve ?? 0) - (headroom ?? 0)) : null
     const maxHistory = Math.max(1, ...data.history.map((x) => x.input))
     const table = h(
       'div',
@@ -984,7 +985,7 @@ function ContextPanel({ sessionId, useTabInfo, app }) {
             'div',
             { className: 'dwb-ctx-tail' },
             reserve ? h(ContextRow, { swatch: 'dim', label: t('context.reserve'), value: reserve, window }) : null,
-            h(ContextRow, { swatch: 'dim', label: t('context.headroom'), value: headroom ?? 65536, window }),
+            headroom ? h(ContextRow, { swatch: 'dim', label: t('context.headroom'), value: headroom, window }) : null,
             h(ContextRow, { label: t('context.free'), value: free, window }),
           )
         : null,

@@ -64,7 +64,7 @@ test('unrelated row toggles keep both presets present and retain MCP processes',
   const original = readFileSync(fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url)), 'utf8')
   writeFileSync(fixture, `import { appendFileSync } from 'node:fs'; appendFileSync(${JSON.stringify(starts)}, JSON.stringify(process.pid)+'\\n');\n` + original)
   const file = mcpExport(dir, { serverName: 'fixture', transport: 'stdio', command: process.execPath, args: [fixture] })
-  const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } },
+  const result = await presetHost({ waitForMcp: true, rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } },
     { insert: [{ id: 'unrelated-row', name: './unrelated.mjs', disabled: true }] }],
     files: { 'unrelated.mjs': `export async function apply() { await new Promise(r => setTimeout(r, 80)) }` }, inspect: `
       ${reconcile}
@@ -153,7 +153,7 @@ for (const [label, fields] of [
 ]) test(`MCP ${label} preserves both modes and reports MCP not loaded`, host, async t => {
   const file = mcpExport(scratch(t), { serverName: 'fixture', transport: 'stdio', command: process.execPath,
     args: [fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url))], startupTimeoutMs: 100, reconnect: { enabled: false }, ...fields })
-  const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } }] })
+  const result = await presetHost({ waitForMcp: true, rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } }] })
   healthy(result)
   for (const id of ids) {
     assert.match(result.roster.find(row => row.id === id).description, /共享 MCP 未加载|Shared MCP not loaded/)
@@ -191,7 +191,7 @@ test('connected MCP disconnects visibly while both base presets stay healthy', h
   writeFileSync(fixture, `import { appendFileSync } from 'node:fs'; appendFileSync(${JSON.stringify(starts)}, JSON.stringify(process.pid)+'\\n');\n` +
     readFileSync(fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url)), 'utf8'))
   const file = mcpExport(dir, { serverName: 'fixture', transport: 'stdio', command: process.execPath, args: [fixture], reconnect: { enabled: false } })
-  const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } }], inspect: `
+  const result = await presetHost({ waitForMcp: true, rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } }], inspect: `
     const { readFileSync } = await import('node:fs')
     const pids = readFileSync(${JSON.stringify(starts)}, 'utf8').trim().split('\\n').map(Number)
     const before = await registry.list()
@@ -211,6 +211,28 @@ test('connected MCP disconnects visibly while both base presets stay healthy', h
     assert(row); assert.equal(row.broken, undefined)
     assert.match(row.description, /Shared MCP not loaded|共享 MCP 未加载/)
   }
+})
+
+test('连接期间发出的消息等共享 MCP 连接后才开始，第一步就有这些工具', host, async t => {
+  const dir = scratch(t), fixture = join(dir, 'slow-mcp.mjs')
+  writeFileSync(fixture, readFileSync(fileURLToPath(new URL('./fixtures/mcp-preset-server.mjs', import.meta.url)), 'utf8')
+    .replace("input.on('line', line =>", "input.on('line', async line =>")
+    .replace("  let result = {}", "  if (request.method === 'initialize') await new Promise(r => setTimeout(r, 1500))\n  let result = {}"))
+  const file = mcpExport(dir, { serverName: 'fixture', transport: 'stdio', command: process.execPath, args: [fixture] })
+  const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: file } }], inspect: `
+    const id = 'dsh-workbench-full'
+    const { agent, dispose } = await ctx.get('agents').create({ sessionId: 'first-message', meta: { cwd: process.cwd(), agentPreset: id },
+      setup: async scope => { await registry.mount(scope, id) } })
+    try {
+      const names = () => tools.getAll(agent).map(tool => tool.name).filter(name => name.startsWith('mcp__'))
+      const before = names(), started = Promise.withResolvers()
+      ctx.on('session/event', (session, event) => { if (session === agent.session && event.type === 'turn/start') started.resolve(names()) })
+      agent.followup({ id: 'first', role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
+      return { before, status: agent.status, first: await started.promise }
+    } finally { await dispose() }
+  ` })
+  healthy(result)
+  assert.deepEqual(result.extra, { before: [], status: 'idle', first: ['mcp__fixture__probe'] })
 })
 
 test('disabling the runtime during MCP handshake leaves no presets or child process', host, async t => {
@@ -240,6 +262,39 @@ test('disabling the runtime during MCP handshake leaves no presets or child proc
   assert.deepEqual(result.extra.alive, [])
   assert.deepEqual(result.extra.finalPids, result.extra.pids)
   assert.deepEqual(result.extra.roster.filter(row => ids.includes(row.id)), [])
+})
+
+test('连接期间已有会话时停用或修改配置，正在连接的服务器进程也会结束', host, async t => {
+  const dir = scratch(t), fixture = join(dir, 'hung-mcp.mjs')
+  // 一直不回答 initialize。每个配置把进程号写到自己的文件。
+  writeFileSync(fixture, `import { appendFileSync } from 'node:fs'; appendFileSync(process.argv[2], process.pid + '\\n'); process.stdin.resume()`)
+  const [first, second] = ['first', 'second'].map(name => {
+    const pids = join(dir, name + '.pids'), folder = join(dir, name)
+    writeFileSync(pids, ''); mkdirSync(folder)
+    return { pids, file: mcpExport(folder, { serverName: 'fixture', transport: 'stdio', command: process.execPath, args: [fixture, pids] }) }
+  })
+  const result = await presetHost({ rows: [{ id: 'dsh-workbench-presets', config: { mcpConfigFile: first.file } }], inspect: `
+    const { readFileSync } = await import('node:fs')
+    const entry = [...loader.entries()].find(row => row.options.id === 'dsh-workbench-presets')
+    const alive = path => readFileSync(path, 'utf8').split('\\n').filter(Boolean).map(Number)
+      .filter(pid => { try { process.kill(pid, 0); return true } catch (e) { if (e.code === 'ESRCH') return false; throw e } }).length
+    const until = async test => { for (const end = Date.now() + 5000; !test() && Date.now() < end;) await new Promise(r => setTimeout(r, 10)); return test() }
+    const open = id => ctx.get('agents').create({ sessionId: id, meta: { cwd: process.cwd(), agentPreset: 'dsh-workbench-full' },
+      setup: async scope => { await registry.mount(scope, 'dsh-workbench-full') } })
+    const sessions = [], seen = {}
+    try {
+      seen.firstStarted = await until(() => alive(${JSON.stringify(first.pids)}) >= 2)
+      sessions.push(await open('uses-first'))
+      await entry.fiber.update({ mcpConfigFile: ${JSON.stringify(second.file)} }, true)
+      seen.firstEnded = await until(() => alive(${JSON.stringify(first.pids)}) === 0)
+      seen.secondStarted = await until(() => alive(${JSON.stringify(second.pids)}) >= 2)
+      sessions.push(await open('uses-second'))
+      await entry.update({ disabled: true })
+      seen.secondEnded = await until(() => alive(${JSON.stringify(second.pids)}) === 0)
+      return seen
+    } finally { for (const session of sessions) await session.dispose() }
+  ` })
+  assert.deepEqual(result.extra, { firstStarted: true, firstEnded: true, secondStarted: true, secondEnded: true }, result.log)
 })
 
 test('预设宿主路径不存在时与未指定一样跳过', async t => {

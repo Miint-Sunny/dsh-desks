@@ -311,6 +311,9 @@ function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled, capabilit
       : h('div', { className: 'dms-cbody' },
         state.failure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('capFetchFailed', { reason: capabilityFailureText(app, state.failure), date: capabilityDate(generatedOf(state.data)) })),
         h('p', { className: 'dms-note' }, capabilitySourceText(app, state.data, state.failure)),
+        // 改动清单可能很长，会移除的修改写在清单上面。
+        plan.groups.filter(group => group.changes.length > 0 && group.target.staleOverrides?.length > 0).map(({ target }) => h('p', { key: target.provider, className: 'dms-note dms-warn' },
+          spaced(app.t('capOverridesStale', { provider: target.title, models: target.staleOverrides.join(punctuation(app).list) })))),
         plan.changes === 0 && plan.unknown.length === 0 && state.unreadable.length === 0
           ? h('div', { className: 'dms-cempty' },
             h('p', { className: 'dms-cempty-title' }, app.t('capNoChanges')),
@@ -375,7 +378,8 @@ async function listCapabilityTargets(app, snapshot, data) {
     const endpoint = (user?.baseURL ?? fallback.baseURL ?? row.entry.defaultBaseURL ?? '').trim()
     const meta = metaOf(app, row)
     const target = {
-      provider: row.entry.provider, name: meta.name, meta, endpoint, family,
+      // title 用在提示中：同一提供商的几条线路名称相同，靠线路标签区分。
+      provider: row.entry.provider, name: meta.name, title: [meta.name, meta.tag].filter(Boolean).join(' · '), meta, endpoint, family,
       ns: namespace.ns, path, revision: namespace.revision, user, inherited, declared,
       tags: companion ? [] : [meta.tag, declared ? app.t('customTag') : undefined].filter(Boolean),
     }
@@ -388,6 +392,7 @@ async function listCapabilityTargets(app, snapshot, data) {
       target.catalogRows = catalogRowsWithOverrides(answer.models.map(candidate => adoptCandidate(candidate, family, endpoint)), inherited.modelOverrides)
       target.fixed = false
       target.rows = catalogRowsWithOverrides(target.catalogRows, user?.modelOverrides)
+      target.staleOverrides = staleOverrideIds(user?.modelOverrides, answer.models)
     }
     if (target.catalogRows === undefined && family === 'pi-ai' && !declared) {
       target.catalogRows = target.rows
@@ -406,66 +411,86 @@ async function listCapabilityTargets(app, snapshot, data) {
   return { list, unreadable }
 }
 
+/** 一家提供商没有写入的原因：固定的模型列表里有目录没有的型号时写明处理方法，其他的保留 DSH 的原文。 */
+function listWriteFailure(app, written) {
+  if (written.kind === 'conflict') return app.t('capConflict')
+  const missing = missingCatalogModel(written.message)
+  return missing?.field === 'models' ? app.t('capModelOutsideCatalog', { model: missing.id }) : written.message
+}
+
 /**
- * 模型页：确认后直接写入，照这一页现有的保存路径（pathOps + writeSettings，带读到的 revision）。
- * 每个命名空间一次写入；有的命名空间写失败时其余照写，结果里写明谁没写进去；被别处改过的重新读一次。
+ * 模型页：确认后直接写入，照这一页现有的保存路径（pathOps + writeSettings，带读到的 revision）。目录中已没有的型号的单独修改一并移除。
+ * 每个命名空间一次写入。DSH 校验整份写入，被拒绝时改为逐家写入，一家的问题不影响其他提供商；连接中断、被别处改过时不再写其余的。写完重新读一次。
  * @param {object} app 插件的共享对象。
  * @param {object} plan planCapabilityUpdate 的结果。
- * @returns {Promise<{ models: number, changes: number, failures: { name: string, message: string }[], conflict: boolean }>} 写进去的模型数和处数、没写进去的。
+ * @returns {Promise<{ models: number, changes: number, removed: { name: string, models: string[] }[], failures: { name: string, message: string }[] }>}
+ *   写进去的模型数和处数、移除了哪些型号的单独修改、没写进去的。
  */
 async function applyListCapabilityPlan(app, plan) {
   const byNamespace = new Map()
+  const removed = []
+  const failures = []
   for (const group of plan.groups) {
     if (group.changes.length === 0) continue
     const target = group.target
     const next = applyCapabilityChanges(target.rows, group.changes)
-    const profile = target.family === 'pi-ai' && target.declared !== true && Array.isArray(target.catalogRows)
+    const profile = withoutOverrides(target.family === 'pi-ai' && target.declared !== true && Array.isArray(target.catalogRows)
       ? modelProfileForRows(target.user ?? {}, next, target.catalogRows, target.fixed === true, target.rows)
-      : { ...(target.user ?? {}), models: next }
+      : { ...(target.user ?? {}), models: next }, target.staleOverrides ?? [])
     const problem = modelProfileProblem(profile, target.inherited)
     if (problem !== undefined) {
-      return { models: 0, changes: 0, failures: [{ name: target.name, message: app.t(problem) }], conflict: false }
-    }
-    const bucket = byNamespace.get(target.ns) ?? { revision: target.revision, ops: [], groups: [] }
-    const ops = target.family === 'pi-ai' && target.declared !== true
-      ? modelProfileOps(target.path, target.user, profile, pathOps) : pathOps(target.path, target.user, profile)
-    bucket.ops.push(...ops)
-    bucket.groups.push(group)
-    byNamespace.set(target.ns, bucket)
-  }
-  const failures = []
-  let conflict = false
-  let models = 0
-  let changes = 0
-  for (const [ns, bucket] of byNamespace) {
-    const written = await app.ops.writeSettings(ns, bucket.ops, bucket.revision)
-    if (written.kind !== 'written') {
-      if (written.kind === 'conflict') conflict = true
-      failures.push({
-        name: bucket.groups.map(group => group.target.name).join(punctuation(app).list),
-        message: written.kind === 'conflict' ? app.t('capConflict') : written.message,
-      })
+      failures.push({ name: target.title, message: app.t(problem) })
       continue
     }
-    for (const group of bucket.groups) {
-      changes += group.changes.length
-      models += new Set(group.changes.map(change => change.model)).size
+    const bucket = byNamespace.get(target.ns) ?? { revision: target.revision, entries: [] }
+    const ops = target.family === 'pi-ai' && target.declared !== true
+      ? modelProfileOps(target.path, target.user, profile, pathOps) : pathOps(target.path, target.user, profile)
+    bucket.entries.push({ group, ops })
+    byNamespace.set(target.ns, bucket)
+  }
+  let models = 0
+  let changes = 0
+  for (const [ns, { revision, entries }] of byNamespace) {
+    let current = revision
+    const write = batch => app.ops.writeSettings(ns, batch.flatMap(entry => entry.ops), current)
+    const done = (batch, written) => {
+      current = written.view.revision
+      for (const { group } of batch) {
+        changes += group.changes.length
+        models += new Set(group.changes.map(change => change.model)).size
+        if (group.target.staleOverrides?.length > 0) removed.push({ name: group.target.title, models: group.target.staleOverrides })
+      }
+    }
+    const failed = (batch, written) => failures.push({ name: batch.map(entry => entry.group.target.title).join(punctuation(app).list), message: listWriteFailure(app, written) })
+    const written = await write(entries)
+    if (written.kind === 'written') done(entries, written)
+    else if (!written.rejected || entries.length === 1) failed(entries, written)
+    else for (const [index, entry] of entries.entries()) {
+      const each = await write([entry])
+      if (each.kind === 'written') done([entry], each)
+      else if (each.rejected) failed([entry], each)
+      else {
+        failed(entries.slice(index), each)
+        break
+      }
     }
   }
   if (byNamespace.size > 0) await app.store.load()
-  return { models, changes, failures, conflict }
+  return { models, changes, removed, failures }
 }
 
 /**
- * 模型页的结果提示：全部写进去写「已更新 N 个模型，共 M 处。」；一处都没写进去写失败原因；写了一部分写明谁没写进去。
+ * 模型页的结果提示，依次写：更新了多少、移除了哪些型号的单独修改、哪一家没有写入和原因。
  * @param {object} app 插件的共享对象。
- * @param {{ models: number, changes: number, failures: { name: string, message: string }[], conflict: boolean }} result applyListCapabilityPlan 的结果。
+ * @param {Awaited<ReturnType<typeof applyListCapabilityPlan>>} result 写入的结果。
  * @returns {{ ok: boolean, text: string }} 提示的文字和颜色。
  */
 function listCapabilityNotice(app, result) {
-  if (result.failures.length === 0) return { ok: true, text: app.t('capDone', { models: result.models, changes: result.changes }) }
-  const message = result.failures.map(failure => failure.message).join(punctuation(app).clause)
-  if (result.changes === 0) return { ok: false, text: result.conflict ? app.t('capConflict') : app.t('saveFailed', { message }) }
-  const failed = [...new Set(result.failures.map(failure => failure.name))].join(punctuation(app).list)
-  return { ok: false, text: spaced(app.t('capPartial', { models: result.models, changes: result.changes, failed, message })) }
+  const { list, clause, sentence } = punctuation(app)
+  const text = [
+    ...result.changes > 0 ? [app.t('capDone', { models: result.models, changes: result.changes })] : [],
+    ...result.removed.map(item => app.t('capOverridesRemoved', { provider: item.name, models: item.models.join(list) })),
+    ...result.failures.length > 0 ? [result.failures.map(({ name, message }) => app.t('capNotWritten', { failed: name, message })).join(clause)] : [],
+  ].join(sentence)
+  return { ok: result.failures.length === 0, text: spaced(text) }
 }

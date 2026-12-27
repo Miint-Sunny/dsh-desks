@@ -2,7 +2,7 @@
  * （../ 越界、绝对路径、符号链接逃出都被拒——这是路由收路径的唯一例外，README 写明）。 */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyPagesRoutes } from '../lib/pages-routes.js'
@@ -107,7 +107,7 @@ test('publish 的路径例外：越界、绝对路径、符号链接逃出、非
     }
     rmSync(join(work, '..', 'dwb-route-escape.html'))
     // 全部被拒：一个页面都没建
-    assert.deepEqual(h.store.listPages(), { pages: [] })
+    assert.deepEqual(await h.store.listPages(), { pages: [] })
     rmSync(outside, { recursive: true, force: true })
   } finally {
     h.dispose()
@@ -131,7 +131,9 @@ test('html：HEAD 核实已登记版本但不读正文，响应头与 GET 一致
     assert.equal(get.headers.get('content-security-policy'), 'sandbox')
     assert.equal(get.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(get.headers.get('x-dns-prefetch-control'), 'off')
-    assert.match(await get.text(), /看板/)
+    const bytes = Buffer.from(await get.arrayBuffer())
+    assert.match(bytes.toString(), /看板/)
+    assert.ok(bytes.equals(readFileSync(join(h.dir, 'pages', page.id, 'v1.html'))), '响应与保存的文件逐字节相同')
     const read = t.mock.method(h.store, 'readVersion')
     const head = await htmlRoute.fetch(new Request(url, { method: 'HEAD' }))
     assert.equal(head.status, 200)

@@ -566,6 +566,23 @@ test('W2-04 文件预览发布答复损坏或缺页面坐标时不打开标签�
   assert.equal(react.all(n => n.props.role === 'alert').length, 0)
 })
 
+test('预览远程主机上的文件时不显示发布按钮，本机文件照常显示', async t => {
+  const { ctx } = fakeCtx()
+  ctx.sessions.list.getSnapshot = () => ({ byId: { s: { cwd: '/workspace' } } })
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  client.set('pagesT', key => key)
+  client.set('pagesCtx', ctx)
+  const { react } = client
+  t.after(() => react.unmount())
+  const action = hostId => react.React.createElement(client.get('PublishPageAction'), { sessionId: 's', absolutePath: '/workspace/x.html', hostId })
+  const buttons = () => react.all(n => n.props.className === 'dwb-pg-publishbtn').length
+  react.mount(action(undefined))
+  assert.equal(buttons(), 1)
+  react.update(action('host-1'))
+  await react.settle()
+  assert.equal(buttons(), 0)
+})
+
 test('W2-04 列表异常不清掉上一份页面，真正的空列表仍有效', async () => {
   let body = { pages: [{ id: 'p' }] }
   const client = loadClient(new URL('../lib/client.js', import.meta.url), { fetch: async () => Response.json(body) })

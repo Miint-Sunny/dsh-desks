@@ -8,7 +8,7 @@ import { cacheLife } from './cache-life.js'
 import { scheduledEstimate } from './context-stats.js'
 import { priceUsageReadOnly } from './usage-prices-store.js'
 import { parseCompactionConfig } from './compaction-config.js'
-import { officialLine } from './compaction-policy.js'
+import { officialQuote, officialSpace } from './compaction-policy.js'
 import { SEVEN_ITEMS } from './compaction-prompt.js'
 import { createCompactionService, createPromptSwap } from './compaction-service.js'
 import { createCompactionState, TIER_MIN, TIER_STEP } from './compaction-state.js'
@@ -29,6 +29,29 @@ const failure = (code, status) => reply({ error: { code } }, status)
  */
 const isRootSession = agent => !['subagent', 'side'].includes(agent.session.header?.origin)
   && (agent.session.header?.delegationDepth ?? 0) === 0
+
+const completeRoute = route => (route?.provider && route.model ? { provider: route.provider, model: route.model } : undefined)
+
+/** 最近一次回复用的模型，照 dsh-compaction-basic 的 answered-route.ts。 */
+function answeredRoute(session) {
+  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+    const event = session.eventAt(seq)
+    if (event?.type === 'assistant/message') return completeRoute(event.data.message.source)
+  }
+  return undefined
+}
+
+/**
+ * 官方对一个模型实际使用的压缩配置，照 dsh-compaction-basic 的 resolveTargetPolicy：modelPolicies 里为它写明的项优先。
+ * @param {object | undefined} config 压缩服务解析过的配置。
+ * @param {{ provider?: string, model?: string } | undefined} target 模型。
+ * @returns {{ policy: object | undefined, override: boolean }} 合并后的配置，以及这个模型有没有单独的配置。
+ */
+function policyFor(config, target) {
+  const own = config?.modelPolicies?.find(item => item.provider === target?.provider && item.model === target?.model)
+  if (own === undefined) return { policy: config, override: false }
+  return { policy: { ...config, ...Object.fromEntries(Object.entries(own).filter(([, value]) => value !== undefined)) }, override: true }
+}
 
 /**
  * 官方服务的适配层。调度器只见到这些函数，测试用假的。
@@ -59,11 +82,11 @@ export function createHost(scope, config) {
     const info = infoFor(target)
     const window = info?.context?.contextWindow ?? pressureOf(agent)?.contextWindow ?? null
     const output = target?.maxTokens ?? info?.defaultMaxTokens ?? null
-    const policy = engineOf(agent)?.config
-    const override = policy?.modelPolicies?.some(p => p.provider === target?.provider && p.model === target?.model)
-    const official = !policy || policy.auto === false || override ? null
-      : officialLine({ window, output, thresholdRatio: policy.thresholdRatio, headroomTokens: policy.headroomTokens })
-    return { window, output, headroom: policy?.headroomTokens ?? null, official }
+    const { policy, override } = policyFor(engineOf(agent)?.config, target)
+    const { line, reserve, headroom } = policy
+      ? officialSpace({ window, output, applies: policy.auto !== false && !override, policy })
+      : { line: null, reserve: output, headroom: null }
+    return { window, reserve, headroom, official: line, quote: policy ? officialQuote({ window, policy }) : 0 }
   }
   return {
     roots: () => scope.agents.list().filter(isRootSession),
@@ -107,6 +130,14 @@ export function createHost(scope, config) {
       return { total: measured.totalTokens, compactable }
     },
     compactNow: (agent, signal) => engineOf(agent).compactNow(agent, signal),
+    // 有 minSummaryTokens 的是 0.4 的压缩服务，原模型失败后它自己改用会话现在选的模型。
+    retriesItself: agent => engineOf(agent)?.config?.minSummaryTokens !== undefined,
+    // 官方为一次压缩先选的模型：另外指定的摘要模型；没有时是最近一次回复用的，再没有时是最近一次请求用的。
+    summaryRoute(agent) {
+      const target = answeredRoute(agent.session) ?? completeRoute(agent.session.requestHeader()?.config)
+      const { policy } = policyFor(engineOf(agent)?.config, target)
+      return completeRoute({ provider: policy?.summarizationProvider, model: policy?.summarizationModel }) ?? target
+    },
   }
 }
 
@@ -283,7 +314,7 @@ export function apply(ctx, options) {
     scope.on('agent/inbox/inserted', ({ agent }) => service.inboxInserted(agent))
     scope.on('llm/stream', createCompactionStream({
       stream: request => scope.llm.stream(request),
-      getAgent: host.get,
+      getAgent: host.get, retriedByDsh: host.retriesItself, summaryRoute: host.summaryRoute,
       swap, warn,
     }), { prepend: true })
     for (const agent of host.roots()) attach(agent)

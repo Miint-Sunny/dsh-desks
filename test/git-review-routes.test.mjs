@@ -580,6 +580,49 @@ for (const customBackups of [false, true]) test(`review discovers only usable wo
   assert.deepEqual(status.repos.map(r => r.name).sort(), ['external', 'repo'])
 })
 
+test('DSH 0.4 的多目录工作区：列出工作区其他目录里的仓库，旧目录的会话也能看到，没有登记的会话只看自己的目录', async t => {
+  const dir = await realpath(await tempDir('dwb-gr-environment-'))
+  const dshHome = join(dir, 'dsh-data')
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dshHome
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  })
+  const at = name => join(dir, name)
+  for (const name of ['main', 'main/nested', 'shared', 'external', 'before', 'tree']) {
+    await mkdir(at(name), { recursive: true })
+    await mustGit(at(name), ['init', '-b', 'main'])
+  }
+  createFoldersStore(join(dshHome, 'dsh-workbench')).addExternal('ws', at('external'))
+  const environments = {
+    env: { id: 'env', resources: [at('main'), at('shared'), at('gone')].map(path => ({ kind: 'dir', path })) },
+    nested: { id: 'nested', resources: [{ kind: 'dir', path: at('main/nested') }] },
+  }
+  const sessions = { now: at('main'), before: at('before'), tree: at('main'), loose: at('main'), moved: at('moved-away'), lost: at('moved-away') }
+  const { ctx, routes } = fakePluginCtx({
+    subprocess: createLocalSubprocess(),
+    workspaceRegistry: {
+      list: () => [
+        { id: 'ws', title: 'main', defaultEnvironmentId: 'env', sessionIds: ['now', 'before', 'tree', 'moved'] },
+        { id: 'sub', title: 'nested', defaultEnvironmentId: 'nested', sessionIds: [] },
+      ],
+      environments: { get: id => environments[id] },
+    },
+    workingDirectory: { get: session => (session.id === 'tree' ? at('tree') : session.header.cwd) },
+    agents: { get: id => sessions[id] && { session: { id, header: { cwd: sessions[id] } } } },
+  })
+  t.after(() => ctx.dispose())
+  applyGitReview(ctx, {})
+  const repos = async id => (await (await routes.get(GIT_REVIEW_ROUTE).fetch(getReq(`?sessionId=${id}`))).json()).repos.map(repo => repo.name).sort()
+  assert.deepEqual(await repos('now'), ['external', 'main', 'nested', 'shared'])
+  assert.deepEqual(await repos('before'), ['before', 'external', 'main', 'shared'], '主文件夹换过以后，旧会话也能写现在的主文件夹')
+  assert.deepEqual(await repos('tree'), ['external', 'shared', 'tree'], '在工作树里工作时不列主检出')
+  assert.deepEqual(await repos('loose'), ['main'])
+  assert.deepEqual(await repos('moved'), ['external', 'main', 'shared'], '会话原来的文件夹已经不在，工作区的其他仓库照常列出')
+  assert.deepEqual(await repos('lost'), [], '不属于任何工作区，自己的文件夹也不在')
+})
+
 test('generation refuses to start after its parent lifetime has ended', async () => {
   let runs = 0
   const manager = createCommitMessageManager({ config: {}, runSession: () => { runs++; return 'description' } })

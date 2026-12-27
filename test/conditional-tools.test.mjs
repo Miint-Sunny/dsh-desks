@@ -5,7 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { hideUnavailablePtcBindingPrompts } from '../lib/preset-prompt-tools.js'
 import { parseToolSdkBindings } from '../lib/tool-sdk-bindings.js'
-import { loadUpstreamTools, ptcSdkFixtures, upstreamToolsSkipReason } from './helpers/upstream-tools.mjs'
+import { loadUpstreamTools, ptcSdkRecordings, upstreamRecording, upstreamToolsSkipReason } from './helpers/upstream-tools.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
 
 test.beforeEach(async t => {
@@ -343,63 +343,73 @@ test('memory tools update before the next ToolStep after preset and workspace ch
   assert.deepEqual(testHost.toolsFor(root).map(tool => tool.name).sort(), ['memory_view', 'memory_write'])
 })
 
-test('recorded PTC guidance ignores nested parameter names and U+2028 inside SDK string literals', () => {
-  const { sdk, expectedBindings } = ptcSdkFixtures.find(fixture => fixture.id === 'nested-literal')
-  assert.deepEqual(parseToolSdkBindings(sdk), expectedBindings)
-  const assembly = { sections: [
-    { name: 'workbench:tasks', text: 'tasks instructions' },
-    { name: 'workbench:memory', text: 'memory instructions' },
-    { name: 'tools:sdk', text: sdk },
-  ] }
-  const result = hideUnavailablePtcBindingPrompts(assembly, { toolStep: { declarations: [{ name: 'run_code' }] } }, {
-    'workbench:tasks': ['wrap_up'], 'workbench:memory': ['memory_view', 'memory_write'],
+for (const { upstreamVersion, cases } of ptcSdkRecordings) {
+  test(`${upstreamVersion}: recorded PTC guidance ignores nested parameter names and U+2028 inside SDK string literals`, () => {
+    const { sdk, expectedBindings } = cases.find(fixture => fixture.id === 'nested-literal')
+    assert.deepEqual(parseToolSdkBindings(sdk), expectedBindings)
+    const assembly = { sections: [
+      { name: 'workbench:tasks', text: 'tasks instructions' },
+      { name: 'workbench:memory', text: 'memory instructions' },
+      { name: 'tools:sdk', text: sdk },
+    ] }
+    const result = hideUnavailablePtcBindingPrompts(assembly, { toolStep: { declarations: [{ name: 'run_code' }] } }, {
+      'workbench:tasks': ['wrap_up'], 'workbench:memory': ['memory_view', 'memory_write'],
+    })
+    assert.equal(result.sections[0].text, '')
+    assert.equal(result.sections[1].text, '')
+    assert.equal(result.sections[2].text, assembly.sections[2].text)
   })
-  assert.equal(result.sections[0].text, '')
-  assert.equal(result.sections[1].text, '')
-  assert.equal(result.sections[2].text, assembly.sections[2].text)
-})
 
-test('a recorded empty single-line PTC argument map cannot borrow bindings from later declarations', () => {
-  const { sdk, expectedBindings } = ptcSdkFixtures.find(fixture => fixture.id === 'empty')
-  assert.deepEqual(parseToolSdkBindings(sdk), expectedBindings)
-  const assembly = { sections: [
-    { name: 'workbench:tasks', text: 'tasks instructions' },
-    { name: 'workbench:memory', text: 'memory instructions' },
-    { name: 'tools:sdk', text: sdk },
-  ] }
-  const result = hideUnavailablePtcBindingPrompts(assembly, { toolStep: { declarations: [{ name: 'run_code' }] } }, {
-    'workbench:tasks': ['wrap_up'], 'workbench:memory': ['memory_view', 'memory_write'],
+  test(`${upstreamVersion}: a recorded SDK without tools cannot borrow bindings from other declarations`, () => {
+    const { sdk, expectedBindings } = cases.find(fixture => fixture.id === 'empty')
+    assert.deepEqual(parseToolSdkBindings(sdk), expectedBindings)
+    const assembly = { sections: [
+      { name: 'workbench:tasks', text: 'tasks instructions' },
+      { name: 'workbench:memory', text: 'memory instructions' },
+      { name: 'tools:sdk', text: sdk },
+    ] }
+    const result = hideUnavailablePtcBindingPrompts(assembly, { toolStep: { declarations: [{ name: 'run_code' }] } }, {
+      'workbench:tasks': ['wrap_up'], 'workbench:memory': ['memory_view', 'memory_write'],
+    })
+    assert.equal(result.sections[0].text, '')
+    assert.equal(result.sections[1].text, '')
+    assert.equal(result.sections[2].text, assembly.sections[2].text)
   })
-  assert.equal(result.sections[0].text, '')
-  assert.equal(result.sections[1].text, '')
-  assert.equal(result.sections[2].text, assembly.sections[2].text)
-})
 
-test('recorded PTC SDK quoted keys survive hyphens and Unicode literal line separators', () => {
-  const { sdk, expectedBindings } = ptcSdkFixtures.find(fixture => fixture.id === 'quoted-literals')
-  assert.deepEqual(parseToolSdkBindings(sdk), expectedBindings)
-  const assembly = { sections: [
-    { name: 'workbench:tasks', text: 'tasks guidance' },
-    { name: 'workbench:memory', text: 'memory guidance' },
-    { name: 'hyphen-guidance', text: 'MCP guidance' },
-    { name: 'phantom-guidance', text: 'phantom guidance' },
-    { name: 'tools:sdk', text: sdk },
-  ] }
-  const result = hideUnavailablePtcBindingPrompts(assembly, { toolStep: { declarations: [{ name: 'run_code' }] } }, {
-    'workbench:tasks': ['wrap_up'], 'workbench:memory': ['memory_view', 'memory_write'],
-    'hyphen-guidance': ['mcp__everything__get-sum', 'mcp__my-server__read_file'],
-    'phantom-guidance': ['phantom'],
+  test(`${upstreamVersion}: recorded PTC SDK quoted keys survive hyphens and Unicode literal line separators`, () => {
+    const { sdk, expectedBindings } = cases.find(fixture => fixture.id === 'quoted-literals')
+    assert.deepEqual(parseToolSdkBindings(sdk), expectedBindings)
+    const assembly = { sections: [
+      { name: 'workbench:tasks', text: 'tasks guidance' },
+      { name: 'workbench:memory', text: 'memory guidance' },
+      { name: 'hyphen-guidance', text: 'MCP guidance' },
+      { name: 'phantom-guidance', text: 'phantom guidance' },
+      { name: 'tools:sdk', text: sdk },
+    ] }
+    const result = hideUnavailablePtcBindingPrompts(assembly, { toolStep: { declarations: [{ name: 'run_code' }] } }, {
+      'workbench:tasks': ['wrap_up'], 'workbench:memory': ['memory_view', 'memory_write'],
+      'hyphen-guidance': ['mcp__everything__get-sum', 'mcp__my-server__read_file'],
+      'phantom-guidance': ['phantom'],
+    })
+    assert.deepEqual(result.sections.slice(0, 4).map(section => section.text), ['tasks guidance', 'memory guidance', 'MCP guidance', ''])
+    assert.ok(parseToolSdkBindings(sdk).includes('mcp__everything__get-sum'))
+    assert.ok(parseToolSdkBindings(sdk).includes('mcp__my-server__read_file'))
   })
-  assert.deepEqual(result.sections.slice(0, 4).map(section => section.text), ['tasks guidance', 'memory guidance', 'MCP guidance', ''])
-  assert.ok(parseToolSdkBindings(sdk).includes('mcp__everything__get-sum'))
-  assert.ok(parseToolSdkBindings(sdk).includes('mcp__my-server__read_file'))
+}
+
+test('text without a generated signature yields no PTC bindings', () => {
+  assert.deepEqual(['', '## Writing code', undefined, null].map(parseToolSdkBindings), [[], [], [], []])
+  // 说明里的一行不是签名，不能当成工具。
+  assert.deepEqual(parseToolSdkBindings('Call tools.memory_view: (args: x)\n```ts\nconst tools.memory_view: (args: 1)\n```'), [])
 })
 
 test('recorded PTC SDK fixtures match the current upstream renderer', { skip: upstreamToolsSkipReason() }, async () => {
   const { renderToolsSdk } = await loadUpstreamTools()
-  for (const fixture of ptcSdkFixtures) {
+  const recording = upstreamRecording()
+  assert.ok(recording, 'No recording for this upstream version. Add one under test/fixtures.')
+  for (const fixture of recording.cases) {
     assert.equal(renderToolsSdk(fixture.schemas), fixture.sdk,
-      `PTC SDK output changed for ${fixture.id}. Re-record test/fixtures/ptc-sdk-bindings.json from the upstream renderer.`)
+      `PTC SDK output changed for ${fixture.id}. Re-record the ${recording.upstreamVersion} file in test/fixtures from the upstream renderer.`)
   }
 })
 

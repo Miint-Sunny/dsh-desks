@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import fs, { mkdir, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { createCheckpointsStore } from '../lib/checkpoints-store.js'
@@ -78,9 +78,38 @@ test('wiring：apply 在假 ctx 上挂钩子、注册路由，卸载全撤', asy
     book.runInjects()
     // 钩子挂上了；connection 的 inject 排在队尾也被驱动，路由注册过。
     assert.deepEqual(book.listeners.map(item => item.event).sort(), [
-      'domain/changed', 'fs/delete-intent', 'fs/edit-intent', 'fs/observed', 'fs/write-intent', 'session/disposed', 'session/event', 'tools/pre-execute', 'tools/result', 'working-directory/access',
+      'domain/changed', 'fs/delete-intent', 'fs/edit-intent', 'fs/observed', 'fs/write-intent', 'session/disposed', 'session/event', 'tools/pre-execute', 'tools/result', 'working-directory/access', 'workspace/session-deleted',
     ])
     // 撤销：全部注销函数跑一遍不抛错。
+    for (const dispose of book.effects.splice(0)) await dispose()
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    rmSync(work, { recursive: true, force: true })
+  }
+})
+
+test('wiring：会话被永久删除后马上清理它的检查点，还在的会话不动', async () => {
+  const work = tempDirSync('dwb-wire-deleted-')
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = join(work, 'dsh-home')
+  const sessions = join(work, 'dsh-home', 'sessions'), checkpoints = join(work, 'dsh-home', 'dsh-workbench', 'checkpoints')
+  try {
+    mkdirSync(sessions, { recursive: true })
+    const existing = new Set(['kept', 'gone'])
+    const { ctx, book } = makeCtx({ ...fakeServices(work), sessionPersistence: {
+      root: sessions, list: async () => [...existing].map(id => ({ header: { id } })), stat: async id => existing.has(id) ? {} : undefined,
+    } })
+    apply(ctx)
+    book.runInjects()
+    for (const id of existing) {
+      const store = createCheckpointsStore(checkpoints)
+      await store.appendEntry(id, { turn: 1, seq: 0, time: Date.now(), kind: 'files', root: work, cwd: work, directoryId: 'd', rootId: 'd', captures: {} })
+    }
+    existing.delete('gone')
+    book.listeners.find(item => item.event === 'workspace/session-deleted').listener({ sessionIds: ['gone'] })
+    for (let i = 0; i < 100 && existsSync(join(checkpoints, 'gone')); i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(['gone', 'kept'].map(id => existsSync(join(checkpoints, id))), [false, true])
     for (const dispose of book.effects.splice(0)) await dispose()
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME

@@ -163,7 +163,7 @@ async function move(request) {
       return { outcome: 'check-failed-undone', checked: false, moveId: moved.moveId, message: `搬后核对不通过，已撤回：${problem}` }
     }
   }
-  return { outcome: 'moved', moveId: moved.moveId, ...before === undefined ? {} : { checked: true }, message: `搬好了，${plan.sessions.length} 个会话。` }
+  return { outcome: 'moved', moveId: moved.moveId, ...before === undefined ? {} : { checked: true }, message: `搬好了，${plan.sessions.filter(item => !item.stays).length} 个会话。` }
 }
 
 let request

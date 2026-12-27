@@ -42,7 +42,7 @@ Each feature has its own row on the Plugins page and can be turned on or off sep
 
 ## Requirements and limitations
 
-- DSH desktop app `>=0.3.0-rc.1 <0.4.0-0`; verified in isolated test setups on 0.3.0-rc.4 and 0.3.0-rc.5.
+- DSH desktop app `>=0.3.0-rc.1 <0.5.0-0`; verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1.
 - The current version has not been verified on Windows.
 - Costs are estimates and can differ from subscription or relay billing.
 - DSH’s own Models page does not show the built-in model overrides saved here; restore the defaults and save before turning **Model settings** off.

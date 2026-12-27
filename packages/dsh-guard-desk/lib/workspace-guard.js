@@ -25,10 +25,12 @@ export const name = '@miint-sunny/dsh-workbench/workspace-guard'
 /**
  * 解析 apply_patch 补丁里的文件增删改移动路径。
  * @param {string} input 补丁文本。
- * @param {object} context 规范化上下文。
+ * @param {object} protectedContext 规范化上下文。
  * @returns {{ kind: 'dsh-data' | 'workspace-root' | 'unverified', target: string, folder: string, workspace?: boolean } | null} 命中目标或 null。
  */
-function inspectApplyPatch(input, context) {
+function inspectApplyPatch(input, protectedContext) {
+  // 同一个补丁里的文件多在相同的目录下，这次检查内共用已解析的路径。
+  const context = { ...protectedContext, physicalPaths: new Map() }
   const files = patchChanges(input)
   for (const [index, file] of files.entries()) {
     const removing = file.operation === 'delete' || files[index + 1]?.operation === 'move'

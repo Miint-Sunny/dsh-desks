@@ -165,7 +165,7 @@ test('状态：检查失败 > 已登录 > 目录出错 > 密钥', () => {
   assert.deepEqual(rowStatus({ ...base, credentialChecks: {} }), { tone: 'warn', key: 'statusKeyMissing' })
   assert.deepEqual(rowStatus({ entry: { provider: 'openai-codex', active: true, nativeAuth: { env: [], oauth: true } } }), { tone: 'ok', key: 'statusNoKeyNeeded' })
   assert.deepEqual(rowStatus({ entry: { provider: 'deepseek-account', active: true } }), { tone: 'ok', key: 'statusSignedIn' })
-  assert.deepEqual(rowStatus({ ...base, apiKeyEnv: 'X', credential: { configured: true, writable: true } }, { catalogFailure: 'boom' }), { tone: 'err', key: 'statusCatalogError', vars: { message: 'boom' } })
+  assert.deepEqual(rowStatus({ ...base, apiKeyEnv: 'X', credential: { configured: true, writable: true } }, { catalogFailure: 'boom' }), { tone: 'err', key: 'statusCatalogError' })
   assert.equal(keyRefOf({ ...base }), 'GOOGLE_API_KEY')
   assert.equal(providerUsable({ ...base, apiKeyEnv: 'GOOGLE_API_KEY', credential: { configured: false } }), false)
   assert.equal(providerUsable({ entry: { provider: 'opencode-go', active: true } }), true)

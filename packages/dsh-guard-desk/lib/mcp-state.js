@@ -53,5 +53,7 @@ export class McpCounters{
   if(data.message?.isError){row.failures++;row.lastFailureAt=time}
  }
  endSession(sessionId){for(const[key,value]of this.pending)if(value.sessionId===sessionId){const row=this.rows.get(value.id);row.inFlight--;row.incomplete++;this.pending.delete(key)}}
+ /** 会话已永久删除：累计次数保留，最近一次调用的来源不再指向它。 */
+ forgetSession(sessionId){this.endSession(sessionId);for(const row of this.rows.values())if(row.lastSessionId===sessionId)row.lastSessionId=null}
  snapshot(){return{startedAt:this.startedAt,rows:[...this.rows.values()].map(r=>({...r})),droppedCalls:this.droppedCalls,droppedPending:this.droppedPending}}
 }

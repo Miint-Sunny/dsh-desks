@@ -22,7 +22,7 @@ export function lspDependencies({ app = process.env.DSH_APP, fixtures = process.
   return Object.fromEntries(lspPackages.map(name => [name, resolve(fixtures, fixture, 'node_modules', name)]))
 }
 
-export async function presetHost({ app = process.env.DSH_APP, rows = [], dependencies = {}, bundles = [], inspect = '', files = {}, packageName = '@miint-sunny/dsh-workbench', source = repository, timeout = 30000 } = {}) {
+export async function presetHost({ app = process.env.DSH_APP, rows = [], dependencies = {}, bundles = [], inspect = '', files = {}, packageName = '@miint-sunny/dsh-workbench', source = repository, timeout = 30000, waitForMcp = false } = {}) {
   if (!app) throw new Error('DSH_APP must point to a disposable App copy')
   const appPath = realpathSync(app)
   for (const root of [source, ...Object.values(dependencies)]) {
@@ -56,6 +56,12 @@ export function apply(ctx) {
   const timer = setTimeout(async () => {
     try {
       await loader.await()
+      if (stopped) return
+      // 共享 MCP 在加载完成后才连接，等两个模式的说明都写出结果。
+      for (const until = Date.now() + 5000; ${waitForMcp} && Date.now() < until; await new Promise(r => setTimeout(r, 10))) {
+        const modes = (await registry.list()).filter(row => ['dsh-workbench-coding', 'dsh-workbench-full'].includes(row.id))
+        if (modes.every(row => /MCP/.test(row.description))) break
+      }
       if (stopped) return
       const roster = await registry.list()
       if (stopped) return

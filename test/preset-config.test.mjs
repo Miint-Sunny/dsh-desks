@@ -297,18 +297,20 @@ test('optional preset MCP observes and disposes a McpClientHost instance', async
     },
     isolate(name) { return { realm: name } },
     emit(...args) { events.push(args) },
+    on() {},
     effect(register) { const dispose = register(); cleanup.push(dispose); return dispose },
   }
   const states = registerPresetMcp(ctx, 'generation', [{ config: { serverName: 'fixture', transport: 'stdio', command: 'local-fixture' } }])
   await applyPresetMcp(ctx, { generation: 'generation', server: { serverName: 'fixture' } })
+  await turns()
   assert.deepEqual(validated[0].path, ['preset', 'fixture'])
   assert.equal(validated[0].config.failOnStartupError, false)
   assert.equal(hostContexts[0].realm, 'mcpClientHost')
-  assert.equal(states.get(ctx.fiber), true)
+  assert.equal(states.get(ctx.fiber), 'connected')
   assert.equal(callbacks.size, 1)
   const notify = callbacks.values().next().value
   notify({ state: 'disconnected' })
-  assert.equal(states.get(ctx.fiber), false)
+  assert.equal(states.get(ctx.fiber), 'unavailable')
   await cleanup[0]()
   // 卸载前排队的通知不能重新登记已释放的实例，否则旧版本的配置无法回收。
   notify({ state: 'connected' })
@@ -349,4 +351,148 @@ test('optional preset MCP does not mount after the row is disposed during import
   await applying
 
   assert.deepEqual(mounted, [])
+})
+
+/** 挂载共享 MCP 的一行，连接何时完成由测试决定。 */
+function pendingServer(ctx, connections) {
+  const ready = Promise.withResolvers(), listeners = new Map(), connection = { disposed: 0, connect: () => ready.resolve({
+    current: () => ({ state: 'connected' }), onChange: () => () => {} }), fail: () => ready.reject(new Error('fixture')) }
+  class McpClientHost {
+    validate(config) { return config }
+    mount() { connections.push(connection); return { ready: ready.promise, async dispose() { connection.disposed++; connection.fail() } } }
+  }
+  const host = { ...ctx, fiber: {}, isolate() {}, loader: { internal: { import: async () => ({ McpClientHost }) } },
+    on: (name, listener) => { listeners.set(name, listener) }, effect(start) { host.close = start() },
+    send: agent => listeners.get('agent/inbox/inserted')?.({ agent, message: {} }) }
+  return host
+}
+
+/** 只实现官方 Agent 的空闲期任务：同时只能有一个，取消时中止信号。 */
+function idleAgent() {
+  const agent = { waiting: undefined, runMaintenance(task) {
+    if (agent.waiting) throw new Error('already has active work')
+    const abort = new AbortController()
+    agent.waiting = { cancel: () => abort.abort() }
+    return task(abort.signal).finally(() => { agent.waiting = undefined })
+  } }
+  return agent
+}
+
+const turns = () => new Promise(resolve => setTimeout(resolve, 5))
+const within = (work, message) => {
+  let timer
+  return Promise.race([work, new Promise((_, reject) => { timer = setTimeout(reject, 1000, new Error(message)) })]).finally(() => clearTimeout(timer))
+}
+
+async function pendingMode(t, options = {}) {
+  const { ctx, dir, registered, patch } = presetFixture(t), connections = [], hosts = [], cleanup = []
+  ctx.effect = start => { cleanup.push(start()) }
+  await applyRuntimePresets(ctx, { ...sharedFile(dir, { config: local }, { config: remote }), ...options })
+  const [mode] = registered
+  for (const row of mode.plugins.slice(1)) {
+    const host = pendingServer(ctx, connections)
+    hosts.push(host)
+    await within(applyPresetMcp(host, structuredClone(row.config)), '挂载在等待 MCP 连接')
+  }
+  return { mode, connections, hosts, disable: () => Promise.all(cleanup.map(dispose => dispose())),
+    reconfigure: () => { sharedFile(dir, { config: { ...local, args: [] } }); return patch() } }
+}
+
+test('共享 MCP 在后台连接：挂载立即完成，连接期间不显示结果，全部连接后显示已加载，有一个失败就显示未加载', async t => {
+  for (const [finish, expected] of [['connect', /；已加载共享 MCP。/], ['fail', /；共享 MCP 未加载。/]]) {
+    const { mode, connections } = await pendingMode(t)
+    assert.equal(connections.length, 2)
+    assert.doesNotMatch(mode.description, /共享 MCP/)
+    connections[0].connect()
+    await turns()
+    assert.doesNotMatch(mode.description, /共享 MCP/)
+    connections[1][finish]()
+    await turns()
+    assert.match(mode.description, expected)
+  }
+  // 已经有一个失败时，不等其他服务器就显示。
+  const { mode, connections } = await pendingMode(t)
+  connections[0].fail()
+  await turns()
+  assert.match(mode.description, /；共享 MCP 未加载。/)
+})
+
+test('会话仍在使用旧预设时停用或修改配置：结束还在连接的服务器，保留已经连接的', async t => {
+  for (const action of ['disable', 'reconfigure']) {
+    const pending = await pendingMode(t), { connections, hosts } = pending
+    connections[0].connect()
+    await turns()
+    // DSH 等最后一个会话释放才卸载这些行，所以这里没有调用 host.close()。
+    await pending[action]()
+    assert.deepEqual(connections.map(connection => connection.disposed), [0, 1], action)
+    const agent = idleAgent()
+    for (const host of hosts) host.send(agent)
+    assert.equal(agent.waiting, undefined)
+    await Promise.all(hosts.map(host => host.close()))
+    assert.deepEqual(connections.map(connection => connection.disposed), [1, 1], '每个服务器只结束一次')
+  }
+})
+
+test('其他插件处理刷新通知时出错，不影响连接结果，也不留下未处理的错误', async t => {
+  const failures = []
+  const record = error => failures.push(error)
+  process.on('unhandledRejection', record)
+  t.after(() => process.off('unhandledRejection', record))
+  for (const [finish, expected] of [['connect', /；已加载共享 MCP。/], ['fail', /；共享 MCP 未加载。/]]) {
+    const { mode, connections, hosts } = await pendingMode(t)
+    for (const host of hosts) Object.assign(host, {
+      get: name => name === 'settings' ? { describe: () => [{ ns: 'agent-preset-registry', revision: 1 }] } : undefined,
+      emit() { throw new Error('fixture') },
+    })
+    for (const connection of connections) connection[finish]()
+    await turns()
+    assert.match(mode.description, expected)
+  }
+  assert.deepEqual(failures, [])
+})
+
+test('连接完成前停用共享 MCP：结束正在连接的服务器，之后的结果不再登记', async t => {
+  const { connections, hosts } = await pendingMode(t)
+  await Promise.all(hosts.map(host => host.close()))
+  assert.deepEqual(connections.map(connection => connection.disposed), [1, 1])
+  await turns()
+  const agent = idleAgent()
+  for (const host of hosts) host.send(agent)
+  assert.equal(agent.waiting, undefined)
+})
+
+test('连接期间收到的消息等全部服务器连接后再开始，失败、取消和到时限也会开始', async t => {
+  const waiting = async (options, act) => {
+    const { connections, hosts } = await pendingMode(t, options), agent = idleAgent()
+    // DSH 把一条消息通知给每一行，只有一行能占住空闲期。
+    for (const host of hosts) host.send(agent)
+    assert.notEqual(agent.waiting, undefined)
+    await act({ connections, agent })
+    await turns()
+    assert.equal(agent.waiting, undefined)
+    return { connections, hosts, agent }
+  }
+  await waiting({}, async ({ connections, agent }) => {
+    connections[0].connect()
+    await turns()
+    assert.notEqual(agent.waiting, undefined, '还有一个服务器没有连接')
+    connections[1].connect()
+  })
+  await waiting({}, async ({ connections }) => { for (const connection of connections) connection.fail() })
+  await waiting({}, async ({ agent }) => agent.waiting.cancel())
+  const { hosts, agent } = await waiting({ mcpWaitMs: 50 }, () => new Promise(resolve => setTimeout(resolve, 80)))
+  // 时限从挂载时算起，之后的消息不再等待。
+  for (const host of hosts) host.send(agent)
+  assert.equal(agent.waiting, undefined)
+})
+
+test('没有正在进行的连接，或 Agent 正在工作时，消息照常处理', async t => {
+  const { connections, hosts } = await pendingMode(t), busy = idleAgent()
+  busy.waiting = {}
+  for (const host of hosts) host.send(busy)
+  for (const connection of connections) connection.connect()
+  await turns()
+  const agent = idleAgent()
+  for (const host of hosts) host.send(agent)
+  assert.equal(agent.waiting, undefined)
 })

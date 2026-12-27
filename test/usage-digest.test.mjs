@@ -106,6 +106,77 @@ test('主请求行的 added：DSH 记下的新增工具，只算给紧接着的�
   assert.equal('added' in d.rows.find(r => r.kind === 'attempt'), false, '失败的尝试不是主请求')
 })
 
+test('估算 token 与逐码点用正则判断汉字的结果完全相同，单独的代理不影响后面的代理对', () => {
+  const plain = text => { let n = 0; for (const c of text) n += /\p{Script=Han}/u.test(c) ? .6 : .3; return n }
+  const chars = []
+  for (let point = 0; point < 0x32000; point++) chars.push(String.fromCodePoint(point))
+  for (let from = 0; from < chars.length; from += 256) {
+    const text = chars.slice(from, from + 256).join('')
+    // 第一遍查正则并记下，第二遍用记下的结果。
+    for (let pass = 0; pass < 2; pass++) assert.equal(mod.tokensOf(text), plain(text), from.toString(16))
+  }
+  for (const text of ['\ud842', '\ud842中', '𠮷', '\udfb7', '中\udfb7文𠮷\ud842', '👩\u200d💻']) assert.equal(mod.tokensOf(text), plain(text), escape(text))
+})
+
+/** 有增有减的日志：普通消息、工具表变化、替换旧结果和压缩，长短不一。 */
+function growingLog(count) {
+  const events = [], shown = []
+  let state = 7
+  const random = max => (state = state * 48271 % 2147483647) % max
+  const content = () => [{ type: 'text', text: ['read the file\n', '先读配置，再检查。', '"a": 0.1, ', '𠮷 '][random(4)].repeat(1 + random(30)) }]
+  const add = (type, data, extra = {}) => events.push({ type, data, seq: events.length, time: 1000 + events.length, ...extra })
+  const append = (type, data) => { shown.push(events.length); add(type, data, { surfaceOp: 'append' }) }
+  const replace = (type, data, from, to) => {
+    const [startSeq, endSeq] = [shown[from], shown[to]]
+    shown.splice(from, to - from + 1, events.length)
+    add(type, data, { surfaceOp: { op: 'replace', startSeq, endSeq } })
+  }
+  while (events.length < count) {
+    const kind = random(20)
+    if (kind < 1) add('request/header', { reason: 'change', header: { tools: content() } })
+    else if (kind < 2) append('developer/message', { message: { content: content() } })
+    else if (kind < 5) append('user/message', { content: content() })
+    else if (kind < 10) append('tool/result', { message: { content: content() } })
+    else if (kind < 12 && shown.length > 2) { const at = random(shown.length); replace('tool/result', { message: { content: content() } }, at, at) }
+    else if (kind < 13 && shown.length > 20) replace('user/message', { source: { kind: 'compact-checkpoint' }, content: content() }, 1, 12)
+    else append('assistant/message', { turn: 1, step: events.length, message: { content: content() }, usage: { inputTokens: 1 } })
+  }
+  return { session: { id: 's', createdAt: 1000 }, inheritedEventCount: 0, events }
+}
+
+test('每次请求的可见内容合计与从头累加逐位相同', () => {
+  const { events } = growingLog(600), visible = [], items = new Map(), expected = []
+  const json = value => mod.tokensOf(JSON.stringify(value))
+  let tools = 0, removed = 0
+  for (const event of events) {
+    const { type, seq, data } = event
+    for (const old of mod.updateVisibleSeqs(visible, event)) { items.delete(old); removed++ }
+    if (type === 'request/header') tools = json(data.header.tools)
+    if (type === 'assistant/message') {
+      const comp = { sys: 0, tools, inject: 0, msg: 0, reas: 0, res: 0, comp: 0 }
+      for (const [cat, n] of items.values()) comp[cat] += n
+      expected.push(comp)
+      items.set(seq, ['msg', mod.tokensOf(data.message.content[0].text)])
+    } else if (type === 'user/message') items.set(seq, [data.source ? 'comp' : 'msg', json(data.content)])
+    else if (type === 'tool/result') items.set(seq, ['res', json(data.message.content)])
+    else if (type === 'developer/message') items.set(seq, ['tools', json(data.message.content)])
+  }
+  assert.ok(removed > 50 && expected.length > 100)
+  assert.deepEqual(mod.digestSession({ session: { id: 's' }, inheritedEventCount: 0, events }).rows.map(row => row.comp), expected)
+})
+
+test('事件分几次送入与一次送完的摘要相同，已取出的摘要不随后面的事件改变', () => {
+  for (const source of [fixture(), growingLog(90)]) for (const size of [1, 4, 25]) {
+    const fold = mod.createSessionFold(source.session, source.inheritedEventCount), taken = []
+    for (let from = 0; from < source.events.length; from += size) {
+      fold.push(source.events.slice(from, from + size))
+      const expected = mod.digestSession({ ...source, events: source.events.slice(0, from + size) })
+      taken.push([fold.result(), expected])
+    }
+    for (const [part, expected] of taken) assert.deepEqual(part, expected)
+  }
+})
+
 test('版本 4 工具结果沿用逐码点累加后的舍入', () => {
   const source = fixture()
   const result = source.events.find(e => e.type === 'tool/result')

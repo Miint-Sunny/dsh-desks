@@ -4,17 +4,25 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const SDK_SOURCE = 'packages/core/tool-registry-ptc/src/ts-types.ts'
-export const ptcSdkFixtures = JSON.parse(readFileSync(new URL('../fixtures/ptc-sdk-bindings.json', import.meta.url), 'utf8')).cases
+const recorded = file => JSON.parse(readFileSync(new URL(`../fixtures/${file}`, import.meta.url), 'utf8'))
+/** Recorded with the 0.3 renderer (one ToolArgsMap interface) and the 0.4 renderer (one signature per tool). */
+export const ptcSdkRecordings = [recorded('ptc-sdk-bindings.json'), recorded('ptc-sdk-bindings-0.4.json')]
 
 /** Node's test runner displays this reason when the optional upstream checkout is unconfigured. */
 export function upstreamToolsSkipReason() {
   const root = process.env.DSH_UPSTREAM_ROOT
   return root
     ? false
-    : 'Set DSH_UPSTREAM_ROOT to a local 0.3.0-rc.1 source checkout to run upstream implementation checks'
+    : 'Set DSH_UPSTREAM_ROOT to a local 0.3.0-rc.1 or 0.4.0-rc.1 source checkout to run upstream implementation checks'
 }
 
-/** Import the 0.3 PTC SDK renderer without activating the App or tool runtime. */
+/** The recording made with the renderer of the configured checkout: 0.3 and 0.4 print different formats. */
+export function upstreamRecording() {
+  const { version } = JSON.parse(readFileSync(resolve(process.env.DSH_UPSTREAM_ROOT, 'packages/core/tool-registry-ptc/package.json'), 'utf8'))
+  return ptcSdkRecordings.find(item => item.upstreamVersion.split('.', 2).join('.') === version.split('.', 2).join('.'))
+}
+
+/** Import the PTC SDK renderer without activating the App or tool runtime. */
 export async function loadUpstreamTools() {
   const skipReason = upstreamToolsSkipReason()
   if (skipReason) throw new Error(skipReason)
@@ -28,7 +36,11 @@ export async function loadUpstreamTools() {
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (specifier === '@deepseek-ai/dsh-tools') return {
-        url: 'data:text/javascript,' + encodeURIComponent('export const assertSupportedJsonSchema = () => {}'),
+        url: 'data:text/javascript,' + encodeURIComponent('export const assertSupportedJsonSchema = () => {}, projectToolSchema = definition => definition'),
+        shortCircuit: true,
+      }
+      if (specifier === '@deepseek-ai/dsh-sandbox') return {
+        url: 'data:text/javascript,' + encodeURIComponent('export const ESCALATION_SCHEMA_FIELDS = {}'),
         shortCircuit: true,
       }
       return next(specifier, context)

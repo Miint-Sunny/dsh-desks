@@ -76,6 +76,10 @@ Each entry's `name` must be `@deepseek-ai/dsh-mcp-client`. `serverName` must be 
 
 For both presets the plugin loads only the enabled servers you list, in order. An invalid file structure, server name or transport prevents the entire file from loading. If one server fails to start, the others can still connect. Both cases show “Shared MCP not loaded” and leave the base presets available. See [shared MCP configuration](guard-desk.en.md#mcp-file) to stop all servers. The file may contain credentials. Keep it out of commits and issue reports.
 
+After DSH starts, the plugin connects to these servers in the background, so the window does not wait for them. While they connect, the preset descriptions show no MCP status. They show “Shared MCP not loaded” as soon as one server fails, or “Shared MCP loaded” once every server has connected.
+
+A message you send while servers are connecting appears in the conversation right away, and the agent starts once every server has connected or failed. The wait ends 15 seconds after connecting began. Servers that connect later become available from the agent's next step. To change the limit, set `mcpWaitMs` in the preset row's `config`, in milliseconds. `0` turns the wait off. **Continue generating** and, in DSH 0.4 and later, **Resume queue** start right away without waiting.
+
 The preset viewer and copied YAML show a summary for enabled and disabled servers. It lists the keys in `env` and `headers`, the number of arguments, and the command filename or the address up to host and port. Servers still start with the full configuration.
 
 ## Excluded Agent presets
@@ -166,7 +170,7 @@ Every option of the `dsh-workbench-session-title` row has a default, and none is
 | `maxOutputTokens` | 2048 | Output token limit of the title request; leaves room for models whose thinking cannot be turned off, while models that can turn it off stop after the title |
 | `titleEfforts` | `off`, `none`, `minimal`, `low` | Reasoning effort of the title request: the first one the model declares; without any, the model default |
 | `timeoutMs` | 60000 | Timeout of one title request in milliseconds, at most 600000 |
-| `provider`, `model` | Not set | Pins the model of the title request; set both together. When not set, the title follows the model of the session's latest request |
+| `provider`, `model` | Not set | Pins the model of the title request; set both together. When not set, DSH 0.4 and later use the auxiliary model chosen for session titles, and earlier versions follow the model of the session's latest request |
 
 Everything sent to the model is first logged as DSH's `session/title-llm-request` event, with the title provider recorded as `dsh-session-title-headtail`. For moving from the standalone plugin, see the [installation guide](installation.en.md#migrating-from-the-standalone-plugins).
 
@@ -206,7 +210,7 @@ Automatic refresh and Update model capability data share the same implementation
 
 Refreshing updates the capability table. Its date appears beside Update model capability data. If a whole source is retained, the date is accompanied by “The last refresh was incomplete and was not adopted”. The host checks both raw sources separately before merging. A source below 70% of its last adopted model count keeps its previous data. The first live refresh uses bundled data as its baseline. A price change of at least 10 times or a context-window change of at least 4 times keeps the previous value until the next successful refresh reports the same new value. The row settings above configure these thresholds. Models missing from upstream retain their last known data. Once real data replaces a provisional entry, the retained real data continues to apply. Entries checked against official documentation keep their priority.
 
-Suggested capability values and effective model settings are shown separately. Opening or refreshing a page leaves model rows intact. Confirming the ordinary change list updates model parameters. Maximum output tokens are entered manually and preserved through refresh, candidate prefill and capability updates. On a provider detail page, confirming updates the draft, and Save writes it.
+Suggested capability values and effective model settings are shown separately. Opening or refreshing a page leaves model rows intact. Confirming the ordinary change list updates model parameters. Maximum output tokens are entered manually and preserved through refresh, candidate prefill and capability updates. Models that are no longer in the App catalog are the exception: all of their changes are removed, as described below. On a provider detail page, confirming updates the draft, and Save writes it.
 
 Usage pricing checks `prices` in `usage.json`, then default rules, then vendor prices in the merged capability table. After an upgrade, estimates can still use prices found only in an older cache. The separate `usage-prices.json` stores only the catalog lookup result (including currency and long-context tiers), or an “unpriced” marker, by UTC date and original model ID. User prices and default rules are applied from the current configuration whenever usage is displayed, so changing or removing a rule uses the new configuration. Existing usage with no recorded price is recorded from the active capability table and then stays fixed. Unpriced dates can be filled when a price becomes available, then stay fixed. If the price file is missing or damaged, readable records and the damaged file are preserved. The plugin estimates missing dates at current prices without listing each date on the Usage page. If a write fails, previously saved prices remain in effect and the plugin retries on the next read.
 
@@ -218,7 +222,15 @@ Before replacing or clearing an API key, the plugin checks its credential name, 
 
 If the list of disabled providers fails to load, Model settings keeps your API key draft. Click **Retry** to check which providers share the key. You can still edit and save the API endpoint separately.
 
-Built-in models save only the IDs and fields the user edited in `modelOverrides`. Saving other settings leaves model overrides intact, including when a catalog cannot be loaded or an ID disappears. Nonempty fixed `models` and nonempty `modelOverrides` are mutually exclusive. Effective inherited settings are checked before writing. An empty `models: []` follows the catalog. Deleting, reordering or renaming models, or adding outside-catalog models, continues to use a fixed list. Conflicts with inherited overrides show a reason and block saving.
+Built-in models save only the IDs and fields the user edited in `modelOverrides`. Saving other settings does not rebuild model overrides. Nonempty fixed `models` and nonempty `modelOverrides` are mutually exclusive. Effective inherited settings are checked before writing. An empty `models: []` follows the catalog. Deleting, reordering or renaming models, or adding outside-catalog models, continues to use a fixed list. Conflicts with inherited overrides show a reason and block saving.
+
+A DSH update can drop models from the App catalog. DSH then rejects `modelOverrides` for those models. If a provider mixes API protocols and the route does not set one, DSH also rejects a fixed list that contains them. Providers with a single protocol, or with a protocol set for the route, can keep using models outside the catalog in a fixed list.
+
+- Models with their own changes: saving the provider removes every override for that ID, including the maximum output tokens, and keeps the others. Updating capability data from the Models page only does this for providers that have data to update. For the others, open the provider page and save.
+- Models in a fixed list: remove them on the provider page. The list needs at least one usable model.
+- Disabled providers: enabling one removes the models DSH rejects and their overrides. If its fixed list has no usable model left, it stays disabled. Delete the provider and add it again.
+
+The removed models are named on the provider page before and after saving, on the Models page before and after updating, and after a provider is enabled. Nothing is removed while the catalog is loading, cannot be loaded or is empty. Enabling a provider removes only the models DSH names when it rejects the write. Overrides from inherited settings are never removed here. Ask the settings owner to remove them.
 
 For providers that follow the App catalog, wait for it to load before editing the model list. If it fails to load, click **Retry** to keep your draft and try again. You can still edit a fixed list.
 
@@ -226,7 +238,7 @@ In the model picker, **Add all** and **Remove all** apply to the filtered result
 
 For a fixed list, the provider’s details page counts models that appear in the current App catalog but are missing from your list. **Restore App catalog** previews the models it will add back (names collapsed by default), the edits it will keep and the order in the App catalog.
 
-The plugin tries to move models outside the App catalog to separate entries for their protocols. If it cannot move a model or the destination already has the same ID, the preview explains why and blocks confirmation. Reopen the preview if settings change. Confirming updates the model draft. Click **Save** at the bottom to apply it.
+The plugin tries to move models outside the App catalog to separate entries for their protocols. If it cannot move a model or the destination already has the same ID, the preview explains why and blocks confirmation. If a model's protocol cannot be determined, remove the model from the list first, then restore the App catalog. Reopen the preview if settings change. Confirming updates the model draft. Click **Save** at the bottom to apply it.
 
 On the DeepSeek API page, **Restore defaults** shows the inherited model list immediately. Further edits start from that list. Saving without further edits removes only the custom model list.
 

@@ -17,6 +17,7 @@ const STUBS = {
   '@deepseek-ai/dsh-llm': 'export const createUserMessage = message => message; export class BlockAssembler {}',
   '@deepseek-ai/dsh-timeout': 'export const deadline = signal => ({ signal, [Symbol.dispose]() {} })',
   '@deepseek-ai/dsh-session-title': 'export const SessionTitleProviderId = id => id; export const normalizeSessionTitle = text => text.trim()',
+  '@deepseek-ai/dsh-session-title-llm': '',
 }
 registerHooks({
   resolve(specifier, context, nextResolve) {

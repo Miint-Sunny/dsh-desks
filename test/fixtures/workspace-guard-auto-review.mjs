@@ -41,13 +41,19 @@ for (const guardFirst of [true, false]) {
       permissionPresets: { current: () => 'auto', registerAuto: () => () => {} },
       workingDirectory: { get: () => home, ensure: async () => home },
       approval: { overrideOf: () => 'ask' },
-      llm: { async *stream() {
-        requests++
-        if (verdict === 'error') throw new Error('fixture reviewer unavailable')
-        const text = JSON.stringify({ risk: 'medium', decision: verdict })
-        yield { type: 'text-delta', index: 0, text }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      } },
+      llm: {
+        async *stream() {
+          requests++
+          if (verdict === 'error') throw new Error('fixture reviewer unavailable')
+          const text = JSON.stringify({ risk: 'medium', decision: verdict })
+          yield { type: 'text-delta', index: 0, text }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+        // DSH 0.4 先选审查用的模型再发请求；没有辅助模型服务时沿用会话的模型。
+        async prepareCall(config) { return { config, stream: options => this.stream(options) } },
+      },
+      fiber: {},
+      inject: () => ({ await: async () => {} }),
     }
     if (guardFirst) apply(ctx)
     createWorkspaceGuard(ctx, { home, dshHome })
