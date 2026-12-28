@@ -1,7 +1,7 @@
 /** 提供商详情：API 密钥、检查连接、模型目录、高级设置和删除都在这一页。写入规则照 DSH 内置页：路径操作带 revision，密钥只写。 */
 
 /** 页头只显示这几种状态：密钥状态、检查结果在页面下面各自的位置显示。 */
-const HEADER_STATUS = new Set(['statusSignedIn', 'statusCatalogError', 'statusUnknown', 'statusNotRunning'])
+const HEADER_STATUS = new Set(['statusSignedIn', 'statusCatalogError', 'statusCatalogUnread', 'statusUnknown', 'statusNotRunning'])
 
 /** 标题行只写短状态；配置有误的原因（problems）在标题行下面占满宽度写一次。saved 是保存成功后的一句话。 */
 function DetailHeader({ app, snapshot, row, go, saved, notice, action, problems = [] }) {
@@ -60,7 +60,7 @@ function modelOverrideValueText(app, field, value) {
       return label + punctuation(app).colon + display
     }).join(punctuation(app).list)
   }
-  if (Array.isArray(value)) return value.map(item => typeof item === 'string' || typeof item === 'number' ? item : app.t('customized')).join(punctuation(app).list)
+  if (Array.isArray(value)) return value.map(item => typeof item === 'string' || typeof item === 'number' ? item : app.t('modelValueCustom')).join(punctuation(app).list)
   return String(value)
 }
 

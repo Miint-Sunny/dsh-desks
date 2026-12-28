@@ -36,7 +36,7 @@ test('阻碍：有会话标题时写标题，找不到时写「1 个会话」；
   assert.equal(moveBlockerText(t, { code: 'open-turn', sessionId: 'session-a' }, titleOf), '会话“整理课程资料”正在运行，结束后可迁移。')
   assert.equal(moveBlockerText(t, { code: 'open-turn', sessionId: 'x' }, titleOf), '1 个会话正在运行，结束后可迁移。')
   assert.equal(moveBlockerText(t, { code: 'open-job', sessionId: 'session-a' }, titleOf), '会话“整理课程资料”中有后台任务正在运行，结束后可迁移。')
-  assert.equal(moveBlockerText(t, { code: 'registry-pending' }, titleOf), '无法读取工作区登记表，暂时无法迁移。')
+  assert.equal(moveBlockerText(t, { code: 'registry-pending' }, titleOf), '工作区登记表的内容异常或有未完成的操作，暂时无法迁移。')
   assert.equal(moveBlockerText(t, { code: 'log-format', sessionId: 'x' }, titleOf), '无法读取会话“x”的记录。')
   assert.equal(moveBlockerText(t, { code: 'new-code' }, titleOf), '无法迁移：new-code')
 })
@@ -62,7 +62,7 @@ test('预览的第一句：改用新文件夹（名字跟着改时写出新名�
 test('迁移的内容和不迁移的内容：没有的项不写', () => {
   assert.deepEqual(moveSummaryLines(t, PREVIEW), {
     moves: ['5 个会话（已归档 1 个、分叉会话 1 个）', '1 个子智能体会话', CARRIES],
-    stays: ['不迁移的项目：MCP 项目规则、审批规则和网页发布。需要时可在迁移后手动修改。'],
+    stays: ['以下数据中可能包含原文件夹的路径，本次迁移不会修改这些数据：MCP 项目规则、审批规则和网页发布。请在迁移后按需核对。'],
     tips: [],
   })
   const bare = moveSummaryLines(t, { ...PREVIEW, counts: { sessions: 2, forks: 0, subagents: 0, archived: 0 }, carries: [], untouched: [], warnings: [{ code: 'subfolder-sessions', count: 3 }, { code: 'memory-conflict' }] })
@@ -87,7 +87,7 @@ test('预览在不迁移的内容中列出留在原目录的检查点数和使�
 
 test('结果：迁移成功带撤销；校验失败、出错、中断带在文件夹显示；撤销和恢复被拒绝的文字不同；不认识的结果按失败', () => {
   const where = { source: { title: 'dsh_work', display: '~/Documents/dsh_work/' }, target: { display: '~/Documents/work/' }, sessions: 6 }
-  assert.deepEqual(moveResultNotice(t, { action: 'move', outcome: 'moved', moveId: 'm1', ...where }), { text: 'dsh_work 已迁移到 ~/Documents/work/，共 6 个会话。', tone: 'success', undo: 'm1' })
+  assert.deepEqual(moveResultNotice(t, { action: 'move', outcome: 'moved', moveId: 'm1', ...where }), { text: 'dsh_work 已迁移到 ~/Documents/work/，共 6 个会话（含子智能体会话）。', tone: 'success', undo: 'm1' })
   assert.deepEqual(moveResultNotice(t, { action: 'undo', outcome: 'undone', ...where }), { text: '已撤销迁移，dsh_work 已回到 ~/Documents/dsh_work/。', tone: 'success' })
   assert.equal(moveResultNotice(t, { action: 'move', outcome: 'not-quit' }).text, '未开始“迁移”：等待 DSH 退出超时。')
   assert.equal(moveResultNotice(t, { action: 'undo', outcome: 'not-quit' }).text, '未开始“撤销”：等待 DSH 退出超时。')
@@ -243,8 +243,8 @@ test('撤销确认：迁移后会话里新写了内容时，写明一起保留',
   t.after(() => { ui.react.unmount() })
   ui.notices.open({ type: 'undo', target: { moveId, sessions: 4 } })
   ui.openNotices()
-  await ui.until(() => ui.text().includes('将退出 DSH，把 4 个会话'))
-  assert.ok(ui.text().includes('迁移后会话里新写的内容一起保留，随会话回到原位置。'))
+  await ui.until(() => ui.text().includes('将退出 DSH，把 4 个会话（含子智能体会话）'))
+  assert.ok(ui.text().includes('迁移后在这些会话中新增的内容会保留，并随会话移回原位置。'))
 })
 
 test('撤销被拒绝：会话没有标题时写数量，不写会话编号', { skip: NEEDS_APP }, async (t) => {
@@ -301,7 +301,7 @@ test('迁移记录那一行：写时间和原位置，点「撤销」关掉工�
   ui.button('撤销').props.onClick()
   assert.deepEqual(ui.closed, ['close'])
   ui.openNotices()
-  await ui.until(() => ui.text().includes('将退出 DSH，把 4 个会话移回原位置'))
+  await ui.until(() => ui.text().includes('将退出 DSH，把 4 个会话（含子智能体会话）移回原位置'))
   assert.ok(ui.text().includes('撤销此次迁移？'))
   ui.button('退出并撤销').props.onClick()
   await ui.until(() => ui.text().includes('正在退出 DSH…'))
@@ -322,7 +322,7 @@ test('DSH 打开时：上次迁移成功的结果用提示条显示（带「撤�
   await ui.notices.start()
   await ui.until(() => ui.text().includes('已迁移到'))
   const toast = ui.react.one(node => node.type === 'ui.Toast', 'toast')
-  assert.match(toast.props.text, /^old 已迁移到 .*work\/，共 4 个会话。$/)
+  assert.match(toast.props.text, /^old 已迁移到 .*work\/，共 4 个会话（含子智能体会话）。$/)
   assert.equal(toast.props.tone, 'success')
   assert.deepEqual(toast.props.actions.map(item => item.label), ['撤销'])
   await ui.until(() => existsSync(join(dir, 'ack.json')))
@@ -766,7 +766,7 @@ test('显示记录查无请求或断线时给出可见反馈', async ctx => {
     throw new Error('offline')
   } }
   ui.mount('MovePanel', { t, client, reveal: true, move: { result: { requestId: 'missing', action: 'move', outcome: 'interrupted' } } })
-  for (const message of [/找不到迁移记录/, /无法显示迁移记录/]) {
+  for (const message of [/未找到迁移记录/, /无法显示迁移记录/]) {
     ui.react.fire(ui.react.one(n => n.type === 'ui.Button' && textOf(n) === '在文件夹显示'), 'onClick')
     await ui.react.settle()
     assert.match(textOf(ui.react.one(n => n.props.role === 'alert')), message)

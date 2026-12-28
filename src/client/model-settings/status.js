@@ -169,7 +169,7 @@ export function keyRefOf(row) {
 
 /**
  * 卡片和详情页头部的状态，只有短文字；DSH 报错的原文写在详情页的标题行下面。
- * 按顺序取第一个成立的：已停用、检查失败、已登录、未运行、目录出错、密钥。
+ * 按顺序取第一个成立的：已停用、检查失败、已登录、未运行、配置有误、模型读取失败、密钥。
  * @param {object} row 拼好的行。
  * @param {{ check?: { ok: boolean, reason?: string, status?: number, message?: string }, catalogFailure?: string, credentialError?: boolean }} [extra] 这次打开设置后的检查结果和模型目录的错误。
  * @returns {{ tone: 'ok' | 'warn' | 'err' | 'idle', key: string, vars?: Record<string, string> }} 颜色和文案键。
@@ -180,7 +180,8 @@ export function rowStatus(row, extra = {}) {
   if (row.entry.provider === 'deepseek-account') return { tone: 'ok', key: 'statusSignedIn' }
   // 配置在、DSH 却没有把它注册成路由：写明没有运行，不再落到下面的密钥状态。
   if (row.entry.active === false) return { tone: 'err', key: 'statusNotRunning' }
-  if (row.entry.error !== undefined || extra.catalogFailure !== undefined) return { tone: 'err', key: 'statusCatalogError' }
+  if (row.entry.error !== undefined) return { tone: 'err', key: 'statusCatalogError' }
+  if (extra.catalogFailure !== undefined) return { tone: 'err', key: 'statusCatalogUnread' }
   if (extra.credentialError) return { tone: 'idle', key: 'statusUnknown' }
   const named = row.apiKeyEnv !== undefined
   const info = named ? row.credential : row.derivedCredential

@@ -145,7 +145,7 @@ test('applyReview：注册三个路由，state 能答；撤销时路由收走、
 test('apply(ctx, config)：行配置传进去——keepDays 不是正整数就报错', async () => {
   const { ctx, disposers } = fakeContext()
   try {
-    assert.throws(() => apply(ctx, { keepDays: 0 }), /keepDays 要是正整数/)
+    assert.throws(() => apply(ctx, { keepDays: 0 }), /keepDays 必须是正整数/)
   } finally {
     for (const dispose of disposers) {
       if (typeof dispose === 'function') await dispose()

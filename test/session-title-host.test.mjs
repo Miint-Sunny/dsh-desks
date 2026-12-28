@@ -214,7 +214,7 @@ test('/retitle：注册成命令；带参数时报用法；成功写出新标题
   row.apply(empty.ctx, config())
   await empty.ready()
   const emptySession = sessionOf('empty', [])
-  assert.deepEqual(await empty.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session: emptySession } }), { kind: 'error', text: '这个会话还没有可用来起标题的消息。' })
+  assert.deepEqual(await empty.commands.get('retitle').handler({ rawInput: '', signal: new AbortController().signal, agent: { session: emptySession } }), { kind: 'error', text: '这个会话还没有可用于生成标题的消息。' })
   await empty.ctx.disposeAll()
   await host.ctx.disposeAll()
 })

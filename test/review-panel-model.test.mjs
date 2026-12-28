@@ -143,17 +143,17 @@ test('评论消息：带范围、文件、行号和那一行的内容，按文�
     '   > b()',
     '   改名',
   ].join('\n'))
-  assert.equal(composeScopeMessage({ scopeText: '未暂存的改动', comments: [] }), undefined)
+  assert.equal(composeScopeMessage({ scopeText: '未暂存的变更', comments: [] }), undefined)
 })
 
 test('消息里的范围说法（给模型看，中文）：Git 范围写清是哪一种，分支写基准，选了提交写提交号', () => {
-  assert.equal(scopeMessageText({ kind: 'unstaged' }, 'feat/x'), '未暂存的改动')
-  assert.equal(scopeMessageText({ kind: 'staged' }, 'feat/x'), '已暂存的改动')
-  assert.equal(scopeMessageText({ kind: 'uncommitted' }, 'feat/x'), '未提交的改动')
-  assert.equal(scopeMessageText({ kind: 'branch', base: 'main' }, 'feat/x'), '分支 feat/x 相对 main 的改动')
-  assert.equal(scopeMessageText({ kind: 'branch', base: 'main', includeUncommitted: true }, 'feat/x'), '分支 feat/x 相对 main 的改动（含未提交的修改）')
-  assert.equal(scopeMessageText({ kind: 'branch', base: 'main', from: 'a1b2c3d4', to: 'a1b2c3d4' }, 'feat/x'), '分支 feat/x 上提交 a1b2c3d 的改动')
-  assert.equal(scopeMessageText({ kind: 'branch', base: 'main', from: 'a1b2c3d4', to: 'f9e8d7c6' }, null), 'HEAD 上提交 a1b2c3d…f9e8d7c 的改动')
+  assert.equal(scopeMessageText({ kind: 'unstaged' }, 'feat/x'), '未暂存的变更')
+  assert.equal(scopeMessageText({ kind: 'staged' }, 'feat/x'), '已暂存的变更')
+  assert.equal(scopeMessageText({ kind: 'uncommitted' }, 'feat/x'), '未提交的变更')
+  assert.equal(scopeMessageText({ kind: 'branch', base: 'main' }, 'feat/x'), '分支 feat/x 相对 main 的变更')
+  assert.equal(scopeMessageText({ kind: 'branch', base: 'main', includeUncommitted: true }, 'feat/x'), '分支 feat/x 相对 main 的变更（含未提交的修改）')
+  assert.equal(scopeMessageText({ kind: 'branch', base: 'main', from: 'a1b2c3d4', to: 'a1b2c3d4' }, 'feat/x'), '分支 feat/x 上提交 a1b2c3d 的变更')
+  assert.equal(scopeMessageText({ kind: 'branch', base: 'main', from: 'a1b2c3d4', to: 'f9e8d7c6' }, null), 'HEAD 上提交 a1b2c3d…f9e8d7c 的变更')
 })
 
 test('相对时间：照官方「变更」页的单位（刚刚、分钟、小时、天、月、年）', () => {

@@ -11,14 +11,14 @@ packages/client/ui-settings-models/src/client/ModelsSection.module.css；src/cli
 dsh-v0.2.2-rc.2（提交 ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c）的 protocol-rules.ts。
 
 src/client/model-settings/api-key-input.js、src/client/model-settings/retry.js、src/client/model-settings/retry-policy.js
-和 src/client/model-settings/account.js 照同一项目对应组件
+和 src/client/model-settings/account.js 参照同一项目的对应组件
 （ApiKeyInput、RetryPolicyEditor.tsx、dsh-client-ui-settings-account）的行为、默认值和文案编写，适用下面同一份 MIT 许可。
 
 额度查询和法定节假日表改写自 @linxin666/dsh-usage（Apache-2.0，https://www.npmjs.com/package/@linxin666/dsh-usage）：
 
 - lib/quota-adapters.js，以及 lib/quota.js 的凭据解析和配置读取，改写自 0.4.15 版的 src/core/adapters.ts 和
-  src/host/usage-service.ts。改动：只保留三家提供方；DeepSeek 读取全部币种；输出字段换成余额与额度一行的响应字段；
-  查询由轮询改为只在收到请求时进行，并加入缓存、并发去重、失败回退和余额下降累计的状态文件。
+  src/host/usage-service.ts。改动：只保留三家提供商；DeepSeek 读取全部币种；输出字段换成“余额与额度”功能行的响应字段；
+  查询由轮询改为只在收到请求时进行，并加入缓存、并发去重、失败回退和记录余额累计减少量的状态文件。
 - lib/usage-holidays.js 的法定节假日表转写自同一个包的 src/core/holidays.ts，其数据取自
   chinese-holidays-node（MIT，https://github.com/bastengao/chinese-holidays-node），只取假日条目；来源说明保留在该文件头。
 

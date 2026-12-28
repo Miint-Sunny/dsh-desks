@@ -409,7 +409,12 @@ test('迁移预览识别目标项目目录和工作台记录中的符号链接',
 test('迁移预览沿用工作区信任对根目录的限制', async () => {
   const { source, data, preview } = await fixture()
   await writeFile(join(data, 'workspace-trust.json'), JSON.stringify({ version: 1, workspaces: [{ path: source }] }))
-  await assert.rejects(preview(parse(process.cwd()).root), { code: 'target-invalid' })
+  await assert.rejects(preview(parse(process.cwd()).root), { code: 'target-trust' })
+})
+
+test('迁移预览拒绝无效的目标路径', async () => {
+  const { preview } = await fixture()
+  await assert.rejects(preview('relative-target'), { code: 'target-invalid' })
 })
 
 test('恢复列表只列迁移目录，忽略访达和用户写入的普通文件', async () => {

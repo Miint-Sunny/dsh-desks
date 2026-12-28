@@ -190,7 +190,7 @@ test('两个选项用方向键切换，Tab 先落在第一项', async (t0) => {
 
 test('详情页换密钥时别的提供商点名了同一个凭据名：先选，两边一起换就存到原来的名字下', async (t0) => {
   const snapshot = snapshotOf([row('foo', { env: ['FOO_API_KEY'] }), row('bar', { declared: true, apiKeyEnv: 'FOO_API_KEY' })])
-  // 这个测试替身让本地 App 模型目录读取失败，详情页会显示目录不可用和固定列表状态。
+  // 这个测试替身让本地 内置模型目录读取失败，详情页会显示目录不可用和固定列表状态。
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row: snapshot.rows[0], namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
   await typeKey(react, 'sk-new')

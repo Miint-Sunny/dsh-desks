@@ -36,7 +36,7 @@ test('命令行：预览出 JSON；不带 --yes 不动手；搬完用 App 的代
 
   const applied = run('apply', '--home', home, '--from', from, '--to', to, '--yes')
   assert.equal(applied.status, 0, applied.stderr + applied.stdout)
-  assert.match(applied.stdout, /App 核对通过/)
+  assert.match(applied.stdout, /DSH 桌面端核对通过/)
   const moveId = /moveId: (\S+)/.exec(applied.stdout)?.[1]
   assert.ok(moveId, applied.stdout)
 
@@ -58,7 +58,7 @@ test('命令行核对发现 App 仍显示原工作区时自动撤销', { skip: p
     encoding: 'utf8', env: { ...process.env, DSH_APP: app },
   })
   assert.equal(applied.status, 1, applied.stdout + applied.stderr)
-  assert.match(applied.stdout, /已自动撤回/)
+  assert.match(applied.stdout, /已自动撤销迁移/)
   assert.deepEqual(treeHashes(home, MOVES), before)
 })
 
@@ -107,6 +107,19 @@ test('慢读管道取到完整迁移清单和末项', async () => {
   setTimeout(() => child.stdout.resume(), 550)
   assert.equal((await closed)[0], 0)
   assert.equal(JSON.parse(json).result.sessionIds.at(-1), ids.at(-1))
+})
+
+test('命令行只提示真正缺少的参数', async () => {
+  const { home, work, id } = await emptyWorkspace()
+  const missingTo = run('plan', '--home', home, '--from', id)
+  assert.equal(missingTo.status, 1)
+  assert.equal(missingTo.stderr.trim(), '缺少参数 --to。')
+  const missingFrom = run('plan', '--home', home, '--to', work)
+  assert.equal(missingFrom.status, 1)
+  assert.equal(missingFrom.stderr.trim(), '缺少参数 --from。')
+  const missingBoth = run('plan', '--home', home)
+  assert.equal(missingBoth.status, 1)
+  assert.equal(missingBoth.stderr.trim(), '缺少参数 --from 和 --to。')
 })
 
 test('显式缺失的目录值不能退回默认数据目录', async () => {

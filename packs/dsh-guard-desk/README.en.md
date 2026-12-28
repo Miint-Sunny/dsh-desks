@@ -2,7 +2,7 @@
 
 [简体中文](https://github.com/Miint-Sunny/dsh-desks/blob/main/packages/dsh-guard-desk/README.md)
 
-Control what the model can do in DSH: approval rules, protection for DSH data and workspaces, writable folders, MCP tools and presets.
+Control what the model can do in DSH: approval rules, protection for DSH data and workspaces, workspace folders and permissions, MCP tools and presets.
 
 ![An approval card with allow, reject and allow-in-this-session buttons and a note field](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-1.en.webp)
 
@@ -14,10 +14,10 @@ In the DSH desktop app, open **Plugins → Add plugin**, enter `dsh-guard-desk`,
 
 Each feature has its own row on the Plugins page and can be turned on or off separately.
 
-- **Approval rules**. By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. **Allow in this session** applies only to this session. If an additional manual check asks about a simple bash command, you can save a verified permission as a permanent rule for the same project and directory across sessions. Old rules for destructive commands now require approval each time.
+- **Approval rules**. By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. **Allow in this session** applies only to this session. If an additional manual check asks about a simple bash command, you can save a verified permission as an approval rule for other sessions in the same project and directory. Old rules for destructive commands now require approval each time.
 
   ![The Approval rules page listing saved rules](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-3.en.webp)
-- **DSH data and workspace protection**: asks before DSH data is changed or a workspace folder is moved or deleted; blocks under Full access and in subagents.
+- **DSH data and workspace protection**: asks before DSH's session and storage data is changed or a workspace folder is moved or deleted; blocks under Full access and in subagents.
 
   ![A command that would delete DSH data is stopped in the conversation, with the reason shown](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-2.en.webp)
 - **Workspace folders and permissions**: add subfolders and external folders, set write access, and change a workspace’s main folder.
@@ -43,7 +43,7 @@ Select **Configure** on the **Approval rules** row to edit the list of presets e
 - Approval rules need macOS or Linux.
 - DSH data and workspace protection guards against mistakes; it cannot stop a deliberate bypass.
 - Folder permissions limit writing, not reading.
-- Changing the main folder requires quitting DSH. A backup is made first and the move can be undone for 30 days, keeping messages added since. It cannot be undone if earlier logs were rewritten or the workspace registry conflicts.
+- Changing the main folder requires quitting DSH. A backup is made first and the move can be undone for 30 days by default, keeping complete messages added since. It may not be possible to undo if earlier logs were rewritten, files were added to a session folder, or the workspace registry or plugin data conflicts with the move record.
 - Sessions that used Code mode or Full mode cannot be opened after Guard Desk is uninstalled, until you install it again. If either is your default preset, switch to Standard mode first.
 - It cannot be enabled together with the older Workbench plugin (the full package or its smaller packages). Uninstall that on the Plugins page first; see the [installation guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/installation.en.md).
 

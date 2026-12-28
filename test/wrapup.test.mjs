@@ -247,7 +247,7 @@ test('同轮同文案换调用时持久投影保留新标识', () => {
   assert.equal(parseWrapUpState(next).entries[0].callId, 'second')
 })
 
-test('新版收尾卡：缺少请求标识、主输入框或别的调用，即使标签或引用完全相同也没有选', () => {
+test('新版本轮总结卡片：缺少请求标识、主输入框或别的调用，即使标签或引用完全相同也没有选', () => {
   const call = wrapUpCall(3, { recap: 'r', ask: '现在发布吗？', actions: ['现在发', '先不发'] })
   const result = { type: 'tool/result', data: { turn: 3, message: {
     toolCallId: 'c3', content: [{ type: 'text', text: '已显示总结和选项，用户也可以输入其他答案。' }],

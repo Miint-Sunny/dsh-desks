@@ -82,14 +82,14 @@ test('添加服务商：点「更改」以后 API 协议是下拉选择，四种
   assert.equal(protocolSelect(react, 'dms-custom-protocol').props.value, 'anthropic-messages', '选中的协议跟着变')
 })
 
-test('详情页：自定义设置里的 API 协议是下拉选择，四种协议都列得出来，不再有分段控件', async (t0) => {
+test('详情页：高级设置里的 API 协议是下拉选择，四种协议都列得出来，不再有分段控件', async (t0) => {
   const row = { entry: { provider: 'relay', displayName: '中转站', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'relay'], declared: true, active: true },
     configured: true, removable: true, credentialChecks: {} }
   const profile = { api: 'openai-responses', baseURL: 'https://relay.example/v1', models: [{ id: 'relay-chat' }] }
   const snapshot = snapshotOf([row], { user: { relay: profile }, value: { relay: profile } })
   const { react } = open(t0, 'ProviderDetail', { snapshot, row, namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
-  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc' && textOf(node).startsWith('customized'), '「自定义设置」'), 'onClick')
+  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc' && textOf(node).startsWith('customized'), '「高级设置」'), 'onClick')
   await react.settle()
   react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-link', '「更改」'), 'onClick')
   await react.settle()

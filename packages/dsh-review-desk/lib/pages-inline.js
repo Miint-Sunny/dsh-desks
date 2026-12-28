@@ -351,7 +351,10 @@ export async function inlineHtml(html, readAsset, options = {}) {
         continue
       }
       const entry = await load(path)
-      if (entry !== undefined) spend(path, entry.dataUrl.length)
+      if (entry !== undefined) {
+        assets.images.push(path)
+        spend(path, entry.dataUrl.length)
+      }
       out += entry === undefined ? match[0] : `url("${entry.dataUrl}")`
     }
     // 展开期间检查峰值；由调用方对包含图片的最终样式计一次。

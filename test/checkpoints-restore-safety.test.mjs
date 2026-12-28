@@ -1602,7 +1602,7 @@ for (const warm of [false, true]) {
     await writeFile(join(scene.cwd, 'big.bin'), randomBytes(2_500_000))
     // 第 3 轮：快照已经写了 2.5 MB 对象，往 jsonl 追加时 EACCES，这一轮没记上。
     await startTurn(scene.service, 's1', 3, scene.cwd)
-    assert.ok(scene.warnLog.some(message => message.includes('没存上')), '追加失败要记一条警告')
+    assert.ok(scene.warnLog.some(message => message.includes('检查点保存失败')), '追加失败要记一条警告')
     await chmod(jsonl, 0o644)
     await startTurn(scene.service, 's1', 4, scene.cwd)
     await startTurn(scene.service, 's1', 5, scene.cwd)

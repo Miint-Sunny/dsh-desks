@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Approval rules",
-    "description": "By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. Those requests cannot be saved as permanent rules. Session permissions apply to one session. If another plugin requests manual approval for a simple bash command, you can save a verified permission as a permanent rule across sessions in the same project and directory. Requires macOS or Linux."
+    "description": "Adds “Allow in this session” to approval cards, and lets you save a verified command permission as an approval rule for other sessions in the same project and directory (only for simple bash commands where another plugin requests manual approval). Also sets how detailed approval explanations are. Needs macOS or Linux."
   }
 }

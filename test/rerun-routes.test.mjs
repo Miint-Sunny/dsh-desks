@@ -63,7 +63,7 @@ test('replayQueuedMessage takes the inherited queued message out of next-turn an
   assert.deepEqual(calls, [])
   // A message whose source the session log would refuse is refused before the queue is touched.
   agent.inbox.nextTurn.push({ id: 'bad', source: { kind: 'plugin' }, content: [] })
-  assert.throws(() => replayQueuedMessage(agents, { sessionId: 'child', messageId: 'bad' }), /source 要写成对象/)
+  assert.throws(() => replayQueuedMessage(agents, { sessionId: 'child', messageId: 'bad' }), /source 必须是对象/)
   assert.deepEqual(calls, [])
 })
 

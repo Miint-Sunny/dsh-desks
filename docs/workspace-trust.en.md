@@ -18,7 +18,7 @@ With the patch and Workspace trust turned on:
 - When you open an HTML file directly, the plugin checks whether its real path is inside the trusted workspace. The main page can run scripts even if the filename or a folder name starts with `.`.
 - Local resources referenced by the page face extra checks. The plugin blocks resources outside the workspace and files or folders whose names start with `.`. The same checks apply after resolving symbolic links.
 - Each resource can be up to 16 MiB; each page up to 256 resources and 64 MiB in total.
-- Root folders, the home folder, and `Downloads`, `Desktop` and `Documents` in it cannot be trusted; folders inside them can.
+- Root folders, the home folder and its parent folders, and `Downloads`, `Desktop` and `Documents` in the home folder cannot be trusted; folders under the home folder and under those three folders can.
 - Scripts on a trusted page can read permitted resources and send their contents elsewhere. Trust only projects you know.
 - To revoke: **Revoke trust** under **Settings → Workspace trust**.
 

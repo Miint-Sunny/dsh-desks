@@ -1,11 +1,11 @@
-# dsh-workbench：一个组合包，一样功能一行。DSH 只在有一行直接以包名挂载时才
-# 加载包的 ./client（网页部分），所以根行 dsh-workbench 的名字是包本身；关掉根行，
+# dsh-workbench：一个组合包，每项功能一行。DSH 只在有一行直接以包名挂载时才
+# 加载包的 ./client（网页部分），所以根行 dsh-workbench 的名字是包本身；停用根行，
 # 网页部分和 /api/dsh-workbench.* 路由一起消失。
-# 各行在自己的 apply 里向根行的功能登记处报到；GET /api/dsh-workbench.features
-# 按当前开着的行回答。
+# 各行在自己的 apply 里向根行的功能登记处登记；GET /api/dsh-workbench.features
+# 按当前已启用的行返回结果。
 # 行 id 在整个 profile 里共用一个命名空间，所以都带 dsh-workbench 前缀：用 web、
-# tasks 这类通用 id 会顶掉官方同 id 的行（2026-11-05 桌面端实测：根行叫 web 时，
-# 官方联网服务没加载，新建会话报 tool-web「waiting for web」）。
+# tasks 这类通用 id 会覆盖官方同 id 的行（2026-11-05 桌面端实测：根行叫 web 时，
+# 官方联网服务未加载，新建会话时报错 tool-web“waiting for web”）。
 # 原生分组等待 bundle-guard 的许可，再挂载原有功能行。行 ID 仍可由 profile 覆盖。
 - insert:
     - id: dsh-workbench-bundle-guard

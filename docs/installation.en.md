@@ -52,8 +52,8 @@ Open the plugin's details page and click **Uninstall**. From the command line, q
 Two things to check first:
 
 - Guard Desk (or the collection): sessions that used Code mode or Full mode cannot be opened after uninstalling, until you install it again. If your default preset is one of these modes, switch back to Standard mode first.
-- Usage Desk (or the collection): DSH's own Models page does not show built-in model fields that you changed in Model settings. To keep editing the same provider there, click **Restore defaults** above that provider's model list and save first.
-  Check your default model and current sessions too. Uninstalling stops the plugin from adding the session ID to requests for OpenCode and OpenCode Go models outside the catalog. Switch models first if yours requires that header. **Restore defaults** leaves [those models](usage-desk.en.md#opencode-session-header) in place.
+- Usage Desk (or the collection): DSH's own Models page does not show built-in model fields that you changed in Model settings. To keep editing the same provider there, first remove the changes saved by the plugin: choose **Restore defaults** on the provider page and save. For a fixed list, review **Restore built-in catalog** first. Changes inherited from the base configuration must be handled there.
+  Check your default model and current sessions too. Uninstalling stops the plugin from adding the session ID to requests for OpenCode and OpenCode Go models outside the catalog. Switch models first if yours requires that header. Removing the changes leaves [those models](usage-desk.en.md#opencode-session-header) in place.
 
 Checkpoints, published pages, project memory, approval rules, labels and settings in `$DSH_HOME/dsh-workbench/` (`~/.dsh/dsh-workbench/` by default) stay after uninstalling.
 

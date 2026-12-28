@@ -18,22 +18,22 @@ import { choicePhaseOf } from './choice-model.js'
 import { sendUserMessage, defineFeature, mountSequence } from './features.js'
 
 const WRAPUP_ZH = {
-  'wrap.summary': '这一轮的总结',
+  'wrap.summary': '本轮总结',
   'wrap.disconnected': '和 DSH 的连接已断开',
   'wrap.openFailed': '打开失败：{reason}',
   'wrap.openFailed.unknown': '未知原因',
-  'wrap.toolRow': '收尾',
+  'wrap.toolRow': '本轮总结',
   'wrap.close': '关闭',
   'wrap.other': '输入其他答案',
   'wrap.send': '发送消息',
   'next.shortcut': '执行推荐的下一步（输入框为空时）',
 }
 const WRAPUP_EN = {
-  'wrap.summary': 'This turn’s summary',
+  'wrap.summary': 'Turn summary',
   'wrap.disconnected': 'the connection to DSH is down',
   'wrap.openFailed': 'Open failed: {reason}',
   'wrap.openFailed.unknown': 'unknown reason',
-  'wrap.toolRow': 'Wrap-up',
+  'wrap.toolRow': 'Turn summary',
   'wrap.close': 'Close',
   'wrap.other': 'Enter another answer',
   'wrap.send': 'Send message',
@@ -288,7 +288,7 @@ function WrapUpEntry({ app, sessionId, turnNumber, view, setClosedTurns }) {
   openFailure === undefined ? null : h('p', { className: 'dwb-wrapup-note', 'data-tone': 'error', role: 'alert' }, app.t('wrap.openFailed', { reason: openFailure }))))
 }
 
-/** wrap_up 工具调用的折叠行：收成一行，标题「收尾」，摘要取总结的第一行。 */
+/** wrap_up 工具调用的折叠行：收成一行，标题「本轮总结」，摘要取总结的第一行。 */
 function WrapUpToolRow(props) {
   const { app, phase, block } = props
   const recap = phase === 'preparing' ? undefined : block?.args?.text('recap')

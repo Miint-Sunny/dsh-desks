@@ -30,33 +30,33 @@ const MODEL_SWITCH_ORDER = 200
 /** 本功能的中文界面文字；键以 `modelSwitch.` 开头。 */
 const MODEL_SWITCH_ZH = {
   'modelSwitch.label': '切换模型提示',
-  'modelSwitch.body': '{model} 没有这段对话的缓存，需要重新读取前面约 {N} Token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。',
-  'modelSwitch.bodyBare': '{model} 没有这段对话的缓存，需要重新读取前面的全部内容，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。',
-  'modelSwitch.compactableTooShort': '前面可压缩的内容短于压缩所需长度，无需压缩。',
+  'modelSwitch.body': '切换到 {model} 后，需要重新读取前面约 {N} Token，下一条消息的用量可能增加。压缩上下文可以减少需要重新读取的内容。',
+  'modelSwitch.bodyBare': '切换到 {model} 后，需要重新读取前面的内容，下一条消息的用量可能增加。压缩上下文可以减少需要重新读取的内容。',
+  'modelSwitch.compactableTooShort': '本次压缩未能减少上下文。',
   'modelSwitch.compact': '压缩',
   'modelSwitch.revert': '换回',
   'modelSwitch.never': '不再提示',
   'modelSwitch.compacting': '正在压缩…',
   'modelSwitch.compactFailed': '压缩失败：{reason}',
-  'modelSwitch.compactFailedBare': '压缩失败',
+  'modelSwitch.compactFailedBare': '无法压缩对话，请重试',
   'modelSwitch.revertFailed': '换回失败：{reason}',
-  'modelSwitch.revertFailedBare': '换回失败',
+  'modelSwitch.revertFailedBare': '无法换回原模型，请重试',
 }
 
 /** 本功能的英文界面文字，键和 MODEL_SWITCH_ZH 一一对应。 */
 const MODEL_SWITCH_EN = {
   'modelSwitch.label': 'Model switch prompt',
-  'modelSwitch.body': '{model} has no cache for this conversation and must re-read the earlier ~{N} tokens, which raises the usage of the first message after switching. Compacting reduces that usage.',
-  'modelSwitch.bodyBare': '{model} has no cache for this conversation and must re-read all earlier content, which raises the usage of the first message after switching. Compacting reduces that usage.',
-  'modelSwitch.compactableTooShort': 'The compactable part of the conversation is shorter than compaction needs, so there is no need to compact.',
+  'modelSwitch.body': 'Switching to {model} may require rereading about {N} tokens and increase usage for the next message. Compacting the context can reduce the amount to reread.',
+  'modelSwitch.bodyBare': 'Switching to {model} may require rereading earlier content and increase usage for the next message. Compacting the context can reduce the amount to reread.',
+  'modelSwitch.compactableTooShort': 'This compaction did not reduce the context size.',
   'modelSwitch.compact': 'Compact',
   'modelSwitch.revert': 'Switch back to',
   'modelSwitch.never': "Don't show again",
   'modelSwitch.compacting': 'Compacting context…',
   'modelSwitch.compactFailed': 'Compact failed: {reason}',
-  'modelSwitch.compactFailedBare': 'Compact failed',
+  'modelSwitch.compactFailedBare': 'Could not compact the conversation. Try again.',
   'modelSwitch.revertFailed': 'Switch back failed: {reason}',
-  'modelSwitch.revertFailedBare': 'Switch back failed',
+  'modelSwitch.revertFailedBare': 'Could not switch back to the previous model. Try again.',
 }
 
 /**

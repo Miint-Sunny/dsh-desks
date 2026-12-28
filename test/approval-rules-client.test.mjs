@@ -13,16 +13,16 @@ const json = value => Response.json(value)
 
 test('审批规则的中英文介绍和页面写明默认何时询问、人工询问及两种许可的范围', () => {
   const client = loadClient(CLIENT)
-  for (const [lang, terms] of [
-    ['zh', [/默认在沙箱中直接运行命令，放宽权限时才请求审批/, /人工/, /bash/, /会话/, /永久/, /项目/]],
-    ['en', [/by default, DSH runs commands in a sandbox without asking/i, /manual/i, /bash/, /session/i, /permanent/i, /project/i]],
+  for (const [lang, metaTerms, pageTerms] of [
+    ['zh', [/当前会话内允许/, /审批规则/, /bash/, /项目/, /macOS 或 Linux/],
+      [/默认在沙箱中直接运行命令，放宽权限时才请求审批/, /人工审批/, /当前会话内允许/, /审批规则/, /bash/, /项目/]],
+    ['en', [/Allow in this session/i, /approval rule/i, /bash/, /project/i, /macOS or Linux/],
+      [/by default, DSH runs commands in a sandbox without asking/i, /manual approval/i, /bash/, /session/i, /approval rule/i, /project/i]],
   ]) {
     const { meta } = JSON.parse(readFileSync(new URL('../locale/approval-rules/' + lang + '.json', import.meta.url)))
     const page = client.get('RULES_' + lang.toUpperCase())['rules.limit']
-    for (const term of terms) {
-      assert.match(meta.description, term)
-      assert.match(page, term)
-    }
+    for (const term of metaTerms) assert.match(meta.description, term)
+    for (const term of pageTerms) assert.match(page, term)
   }
 })
 

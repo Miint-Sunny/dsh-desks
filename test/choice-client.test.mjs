@@ -1,5 +1,5 @@
 /**
- * 选择卡片模块的网页部分：在构建好的 lib/client.js 里单独挂 ChoiceQuestion（不装收尾框），
+ * 选择卡片模块的网页部分：在构建好的 lib/client.js 里单独挂 ChoiceQuestion（不装本轮总结卡片），
  * 核选项行的几种状态、「其余 N 项」收起、⌘↵ 推荐项的登记，以及这一份样式。
  */
 import { test } from 'node:test'

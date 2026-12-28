@@ -85,7 +85,20 @@ test('内联：<script> 正文里的 "<img src=…>" 字符串不当标签；<st
   const { html: out, assets } = await inlineHtml(html, readAsset)
   assert.match(out, /var s = "<img src=\\"photo\.png\\">"/)
   assert.match(out, /<style>div\{background:url\("data:image\/png;base64,/)
-  assert.deepEqual(assets, { scripts: ['a.js'], styles: [], images: [] })
+  assert.deepEqual(assets, { scripts: ['a.js'], styles: [], images: ['b.png'] })
+})
+
+test('内联：样式表和 <style> 里的图片计入 assets.images，同一张图每次引用都计数', async () => {
+  const { readAsset } = fakeAssets({
+    's.css': { bytes: bytesOf('a{background:url(bg.png)} b{background:url("bg.png")}'), mime: 'text/css' },
+    'bg.png': { bytes: bytesOf('bg'), mime: 'image/png' },
+    'img.png': { bytes: bytesOf('img'), mime: 'image/png' },
+  })
+  const html = '<link rel="stylesheet" href="s.css"><style>body{background:url(bg.png)}</style><img src="img.png"><style>i{background:url(img.png)}</style>'
+  const { assets, html: out } = await inlineHtml(html, readAsset)
+  assert.deepEqual(assets.styles, ['s.css'])
+  assert.deepEqual([...assets.images].sort(), ['bg.png', 'bg.png', 'bg.png', 'img.png', 'img.png'])
+  assert.match(out, /url\("data:image\/png/)
 })
 
 test('内联：绝对地址原样保留；相对路径越界、不认识的扩展名给警告', async () => {
@@ -373,7 +386,7 @@ test('内联：type="module" 保留并警告 import 不会被内联；async 去�
   assert.match(out, /<script id="s1" class="c" title="t" data-k="v">A\(\)<\/script>/)
   assert.ok(!/integrity|crossorigin|nonce/.test(out), out)
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /模块脚本.*import.*不会被内联/)
+  assert.match(warnings[0], /模块脚本.*import.*不会内联/)
 })
 
 test('内联：<link rel=stylesheet media="print"> 变成 <style media="print">，其余该带的带、该丢的丢', async () => {

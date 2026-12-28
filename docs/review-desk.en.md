@@ -24,7 +24,7 @@ The **Review** tab in the right sidebar shows unstaged, staged, uncommitted, bra
 
 **Scope.** In the unstaged scope you can roll back everything, one file or one change; in the uncommitted scope, one file at a time. Staged and branch scopes cannot be rolled back. Per-turn rollback supports text changes and the creation or deletion of empty files. It cannot restore binary files, files above the comparison limit, renames or permission changes. When DSH returns a partial file list, the panel shows how many files are listed and how many changed. Review progress covers the listed files only. If the selected lines or their contents change, review the new diff before rolling back. No rollback or undo while the session runs. If files no longer match the diff on screen, the action is refused and the view reloads.
 
-**Git scopes.** In the uncommitted scope, a deletion or rename is read-only if a local file at the original path is missing from the diff. If the repository or the changes differ when you confirm **Roll back all**, review and confirm again. Rolling back an untracked file moves it to the Trash on macOS or to `Trash/files` in the user data directory on other systems. On Windows it skips the Recycle Bin. You can undo only in the current window, before reloading the page. Undo multiple rollbacks of a file in reverse order. If the file has changed, the undo button stays available. You can retry once the file matches its state after the rollback.
+**Git scopes.** In the uncommitted scope, a deletion or rename is read-only if a local file at the original path is missing from the diff. If the repository or the changes differ when you confirm **Roll back all**, review and confirm again. Rolling back an untracked file moves it to the Trash on macOS or to `Trash/files` in the user data directory on other systems. On Windows it skips the Recycle Bin. Undo is available only in this window, before a reload, restart or backup expiry. Undo multiple rollbacks of a file in reverse order. Undo checks the files, the staging area and the rollback backup. If they no longer match, the undo button stays available; you can retry once the files and staging area match their state after the rollback.
 
 Before rollback and undo, the plugin checks the working directory and the file’s parent directory. If either has been replaced or points to another project, return to the original project and review the diff again.
 
@@ -66,7 +66,7 @@ Rolling back a whole file created in that turn removes it from the workspace and
 
 ### Other limits
 
-- Git is required.
+- Staging, committing and pushing are Git features and need Git installed; without Git you can still view and roll back each turn's changes.
 - The Agent preset menu shows "Commit message generation (internal)". It only serves **Generate commit message**; do not select it.
 
 ## Full plan
@@ -95,7 +95,7 @@ The model saves workspace HTML and its local assets as versioned pages with `pub
 - Pages are kept in `$DSH_HOME/dsh-workbench/pages/` and not uploaded.
 - Pages show in a sandbox with scripts off by default. The preview blocks fetch, form submission and external images.
 - The resource policy allows scripts and styles from cdnjs, jsDelivr and unpkg, and styles and fonts from Google Fonts.
-- Once you run scripts, a page can navigate to another site and send its content there. The browser remembers the choice.
+- Once you run scripts, a page can navigate to another site and send its content there. The choice is remembered per version on this device; a new version asks again.
 - Use relative paths for local assets. Site-root paths starting with `/` and local URLs with query strings stay unchanged. After publishing manually, expand the resource warnings in the preview to see the first 10. The model’s tool row shows inline asset counts when the saved result includes them.
 - Retry a temporary load failure on the same version. After deleting a page, you can undo while the preview stays open, even if the list refreshes.
 - Up to 4 MiB per inlined asset, 16 MiB and 64 assets per version. Deleted pages are kept for 30 days.

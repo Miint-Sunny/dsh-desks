@@ -9,7 +9,7 @@ test('问答记录的中英文说明都指向官方面板回答和对话记录',
   const zh = client.get('ASK_ZH')
   const en = client.get('ASK_EN')
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort())
-  assert.match(zh['ask.row.summary'], /官方面板回答/)
+  assert.match(zh['ask.row.summary'], /官方面板中回答/)
   assert.match(zh['ask.row.summary'], /保留问题和答案/)
   assert.match(en['ask.row.summary'], /DSH’s panel/)
   assert.match(en['ask.row.summary'], /keeps the questions and answers/)

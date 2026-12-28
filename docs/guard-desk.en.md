@@ -6,10 +6,10 @@ Each feature of Guard Desk (`dsh-guard-desk`) has its own row on the Plugins pag
 
 ## Approval rules
 
-By default, the DSH desktop app runs commands in a sandbox without asking and requests approval only to widen permissions, so you’ll rarely see a request you can save as a permanent rule. You can’t save rules for requests for broader sandbox permissions, workspace protection prompts or requests that automatic review denied. Automatic review is an experimental DSH feature that you turn on yourself.
+By default, the DSH desktop app runs commands in a sandbox without asking and requests approval only to widen permissions, so you’ll rarely see a request you can save as an approval rule. You can’t save rules for requests for broader sandbox permissions, workspace protection prompts or requests that automatic review denied. Automatic review is an experimental DSH feature that you turn on yourself.
 
-- **Allow in this session** covers matching operations in the current session only. Some session permissions can’t be saved as permanent rules.
-- **Permanent rules** can apply across sessions in the same project and working directory. If an extra plugin or hook requests ordinary manual approval for a simple local bash command, choose **Allow in this session**. While the original session is active, verified commands offer **Save as approval rule** in **Settings → Approval rules**. A saved rule allows a command only when the program, environment, sandbox and arguments match. If automatic review is on, it still runs.
+- **Allow in this session** covers matching operations in the current session only. Some session permissions can’t be saved as approval rules.
+- **Approval rules** can apply across sessions in the same project and working directory. If an extra plugin or hook requests ordinary manual approval for a simple local bash command, choose **Allow in this session**. While the original session is active, verified commands offer **Save as approval rule** in **Settings → Approval rules**. A saved rule allows a command only when the program, environment, sandbox and arguments match. If automatic review is on, it still runs.
 
 Commands that delete data or overwrite previous work, such as `git commit --amend`, require approval each time. Older rules stay in the list with an explanation of why they no longer allow these commands automatically. Right-click a rule to turn it off or remove it.
 
@@ -31,13 +31,13 @@ Before saving, check the working directory, sandbox mode and arguments in the co
 
 ![An approval card with allow, reject and allow-in-this-session buttons and a note field](https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-1.en.webp)
 
-Saving rules requires local bash on macOS or Linux. Permanent rules check the actual working directory, the program path and the name used to invoke it. If a check is inconclusive, DSH asks for approval. You cannot save rules for commands with pipes, redirections or expansions. Windows uses standard approval.
+Saving rules requires local bash on macOS or Linux. Approval rules check the actual working directory, the program path and the name used to invoke it. If a check is inconclusive, DSH asks for approval. You cannot save rules for commands with pipes, redirections or expansions. Windows uses standard approval.
 
-In **Settings → Approval rules**, newly saved permanent rules show the name used to invoke the program and its resolved path. You can search by either one. Older rules without a recorded name still show the program path and match commands as before.
+In **Settings → Approval rules**, newly saved approval rules show the name used to invoke the program and its resolved path. You can search by either one. Older rules without a recorded name still show the program path and match commands as before.
 
 ## DSH data and workspace protection
 
-Asks for approval when an agent may change `$DSH_HOME/sessions` or `$DSH_HOME/storages` (`~/.dsh` when unset), or move, rename or delete a registered workspace root; approval rules never answer for you. In DSH 0.4 and later, a workspace can have several directories, and each one is protected as a root. It also asks when a command names a protected folder but its effect cannot be determined. Under Full access and in subagents the action is blocked.
+Asks for approval when an agent may change `$DSH_HOME/sessions` or `$DSH_HOME/storages` (`~/.dsh` when unset), or move, rename or delete a registered workspace root; approval rules do not allow it automatically. In DSH 0.4 and later, a workspace can have several directories, and each one is protected as a root. It also asks when a command names a protected folder but its effect cannot be determined. Under Full access and in subagents the action is blocked.
 
 Protection checks and approval cards use the same list of patch files and move destinations. Relative paths in a persistent terminal follow its starting directory and subsequent confirmed directory changes. The plugin checks each known output path in a loop. Deleting matched files with `find … -type f … -exec` or restoring specific files with `git restore --staged` or `git checkout --` does not trigger a warning just because another workspace is nested elsewhere in the project.
 
@@ -55,7 +55,7 @@ Suppose `/A`, `/A/B` and `/A/B/C` are workspaces. If A lets sessions in C write 
 
 Removing a subfolder’s workspace immediately revokes the extra write permissions the plugin granted to its sessions. Reading is unrestricted. Background jobs started before a folder was made read-only or removed can still write to it until they exit. A shell command can modify a file in the main folder through an existing hard link in the subfolder. Settings are in `$DSH_HOME/dsh-workbench/workspace-folders.json`. Programs that can run commands on this computer can call DSH’s local API directly. The plugin’s token does not prevent those calls.
 
-### Changes to your data: changing the main folder
+### Operations that rewrite DSH data: changing the main folder
 
 **Scope.** The workspace is pointed at the new folder, or merged into a workspace already there. Sessions, forks, subagent sessions, project memory, workspace trust and folder settings move with it, which rewrites DSH’s session records and workspace registry. No file in either folder is moved or copied, untracked files included.
 
@@ -69,7 +69,7 @@ In DSH 0.4 and later, the workspace registry decides which workspace a session b
 
 When the plugin uses the desktop app’s modules to verify sessions, it reads their contents and checks write locks. Verification leaves older logs in their original format. If a move is interrupted, follow the recovery prompt after reopening DSH before continuing those sessions.
 
-**Undo.** The plugin makes a backup first. Use the prompt after restart or workspace settings to undo the move within 30 days by default (`moveUndoDays`). Records are in `$DSH_HOME/dsh-workbench/workspace-moves/`. If you keep chatting, undo preserves complete entries appended to the log. Rewriting the original log, adding other files to the session folder or creating a conflict in the workspace registry can block undo. A folder change made in DSH 0.3 can still be undone after you upgrade to 0.4, but a workspace merge can’t.
+**Undo.** The plugin makes a backup first. Use the prompt after restart or workspace settings to undo the move within 30 days by default (`moveUndoDays`). Records are in `$DSH_HOME/dsh-workbench/workspace-moves/`. Undo preserves complete messages appended after the move and compatible settings changes. Rewriting the original log, adding files to a session folder, or introducing conflicts in the workspace registry or plugin data can prevent undo. A folder change made in DSH 0.3 can still be undone after you upgrade to 0.4, but a workspace merge can’t.
 
 ## Workspace trust
 
@@ -223,4 +223,4 @@ When you open the plugin’s details page, DSH loads the images from `raw.github
 
 Rules, session permissions, memory and settings stay in `$DSH_HOME/dsh-workbench/`. `approval-rules.json` stores approval rules. `approval-session-allows.json` stores session permissions and can include commands in plain text.
 
-Guard Desk writes audit records for permanent rules to `approval-rules-audit.jsonl` in the same directory. The default limit is 16 MiB per file (`maxAuditBytes`). Before a record would exceed that limit, Guard Desk renames the current file to `approval-rules-audit.jsonl.1`, replacing the previous archive, and writes the record to a new file. It keeps the current file and one archive, up to 32 MiB in total by default. If you still see an audit error, check the free disk space and write permissions for this directory.
+Guard Desk writes audit records for approval rules to `approval-rules-audit.jsonl` in the same directory. The default limit is 16 MiB per file (`maxAuditBytes`). Before a record would exceed that limit, Guard Desk renames the current file to `approval-rules-audit.jsonl.1`, replacing the previous archive, and writes the record to a new file. It keeps the current file and one archive, up to 32 MiB in total by default. If you still see an audit error, check the free disk space and write permissions for this directory.

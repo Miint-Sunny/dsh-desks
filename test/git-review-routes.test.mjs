@@ -364,7 +364,7 @@ test('路由端到端：GET/POST 全套动作通过 Request/Response 驱动真�
     })
     assert.equal(obsolete.body.code, 'stale')
 
-    // 游离 HEAD 建分支
+    // 游离 HEAD 创建分支
     await mustGit(repo, ['checkout', '--detach', 'HEAD'])
     const cbRes = await callPost(token, { action: 'create-branch', sessionId: 's1', repo: repoId, name: 'from-detached',
       expected: { branch: null, detached: true, headOid: commitRes.body.sha } })

@@ -37,7 +37,7 @@ const TURN_NAV_ZH = {
   'turnNav.why.style': 'DSH 轮次导航的样式已变更',
   'turnNav.why.slot': '未找到主区域的对话',
   'turnNav.why.nav': '对话中未找到 DSH 的轮次导航',
-  'turnNav.why.container': '轮次导航不再按宽度显示',
+  'turnNav.why.container': '轮次导航不再随对话宽度显示或隐藏',
   'turnNav.bookmark.add': '添加书签',
   'turnNav.bookmark.remove': '移除书签',
 }

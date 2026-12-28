@@ -20,7 +20,7 @@ test('目录包含全部当前命令与未归档普通会话，搜索也匹配�
 
 function harness() {
   let target = 'a', running = false, inputState = { draft: '', attachmentIds: [], occurrences: [], draftRev: 1, phase: 'plain' }
-  const inserted = [], opened = [], calls = []; let submissions = 0
+  const inserted = [], opened = [], calls = [], refused = []; let submissions = 0
   let load = async () => commands, focus = (_target, input) => { input.focus(); return true }
   const binding = { id: 'a' }
   const deps = {
@@ -33,9 +33,9 @@ function harness() {
       captureInsertion: () => ({ draftRev: inputState.draftRev }),
       insertText: (text, span) => { if (span.draftRev !== inputState.draftRev) return false; inserted.push(text); return true },
     }, focus: () => {} }),
-    openSession: id => opened.push(id), openAction: () => {}, focusInput: (...args) => focus(...args), refused: () => {},
+    openSession: id => opened.push(id), openAction: () => {}, focusInput: (...args) => focus(...args), refused: (input, reason) => refused.push(reason),
   }
-  return { controller: createPaletteController(deps), inserted, opened, calls, submissions: () => submissions,
+  return { controller: createPaletteController(deps), inserted, opened, calls, refused, submissions: () => submissions,
     focus: value => { focus = value }, target: value => { target = value }, running: value => { running = value }, state: value => { inputState = { ...inputState, ...value } }, load: value => { load = value } }
 }
 
@@ -52,9 +52,22 @@ test('选择命令只插入草稿，不执行；选择会话委托官方打开',
 })
 
 test('文字、附件、引用或被占用的输入框均保留原内容', async () => {
-  for (const patch of [{ draft: ' ' }, { attachmentIds: ['image-1'] }, { occurrences: [{}] }, { phase: 'claimed' }]) {
+  for (const patch of [{ draft: ' ' }, { attachmentIds: ['image-1'] }, { occurrences: [{}] }]) {
     const h = harness(); h.state(patch); await h.controller.open(); await h.controller.choose('command:model')
     assert.deepEqual(h.inserted, []); assert.equal(h.controller.getSnapshot().notice, 'draft')
+  }
+  const h = harness(); h.state({ phase: 'claimed' }); await h.controller.open(); await h.controller.choose('command:model')
+  assert.deepEqual(h.inserted, []); assert.equal(h.controller.getSnapshot().notice, 'composerBusy')
+})
+
+test('恢复焦点期间会话开始运行或输入框状态变化时按原因拒绝', async () => {
+  for (const [change, reason] of [[h => h.running(true), 'running'], [h => h.state({ phase: 'claimed' }), 'composerBusy'], [h => h.state({ draft: 'x' }), 'draft']]) {
+    const h = harness(); await h.controller.open(); let resume
+    h.focus(() => new Promise(resolve => { resume = resolve }))
+    const selection = h.controller.choose('command:model'); await new Promise(resolve => setImmediate(resolve))
+    change(h); resume(true); await selection
+    assert.deepEqual(h.inserted, [])
+    assert.deepEqual(h.refused, [reason])
   }
 })
 

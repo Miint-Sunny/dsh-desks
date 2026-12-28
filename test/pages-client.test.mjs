@@ -221,7 +221,7 @@ test('资源的 open：给一帧 { address }，坏地址抛错，信号中止后
       controller.abort()
       const after = await stream.next()
       assert.equal(after.done, true)
-      await assert.rejects(provider.open('dsh-resource://wbpages/page//1', { signal: new AbortController().signal }).next(), /地址不对/)
+      await assert.rejects(provider.open('dsh-resource://wbpages/page//1', { signal: new AbortController().signal }).next(), /地址无效/)
     } finally {
       dispose()
     }
@@ -730,7 +730,7 @@ for (const change of ['session', 'file', 'dispose']) test('手动发布成功后
   assert.equal(log.selectPanel, undefined)
 })
 
-test('工具行不把旧消息缺失的内联计数当成零', t => {
+test('工具行在旧消息或全为 0 时不显示内联统计', t => {
   const client = loadClient(new URL('../lib/client.js', import.meta.url))
   const { react } = client
   t.after(() => react.unmount())
@@ -740,9 +740,29 @@ test('工具行不把旧消息缺失的内联计数当成零', t => {
     const meta = { id: 'report', n: 1, size: 100, assets }
     react.mount(react.React.createElement(client.get('PublishRow'), { phase: 'result', block: { kind: 'tool-result', meta } }))
     const summary = react.one(n => n.type === 'ui.DisclosureRow').props.collapsedContent
-    assert.equal(summary.includes('pages.inline'), !!assets)
-    if (assets) assert.ok(summary.includes('"images":' + assets.images))
+    const any = assets !== undefined && assets.scripts + assets.styles + assets.images > 0
+    assert.equal(summary.includes('pages.inline'), any)
+    assert.equal(summary.includes('pages.inlineNone'), false)
+    if (any) assert.ok(summary.includes('"images":' + assets.images))
   }
+})
+
+test('只有损坏页面时显示记录已损坏，不显示从未发布过页面', async t => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const { react } = client
+  t.after(() => react.unmount())
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ pages: [{ id: 'p-1', corrupt: true, updatedAt: 1 }] }) })
+  t.after(() => { globalThis.fetch = originalFetch })
+  const store = client.get('createPagesClientStore')()
+  await store.load()
+  client.set('pagesT', key => key)
+  client.set('pagesStore', store)
+  react.mount(react.React.createElement(client.get('PagesPanelPage')))
+  await react.settle()
+  const text = react.all(n => n.parent === null).map(textOf).join('|')
+  assert.match(text, /pages\.panel\.corrupt/)
+  assert.doesNotMatch(text, /pages\.panel\.emptyTitle/)
 })
 
 async function pageViews(t, { panel = false, responses = [] } = {}) {

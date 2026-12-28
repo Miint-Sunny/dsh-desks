@@ -77,7 +77,7 @@ const ORGANIZE_ZH = {
   'organize.page.group.yesterday': '昨天',
   'organize.page.group.thisWeek': '本周',
   'organize.page.group.earlier': '更早',
-  'organize.page.rowAria': '打开会话「{name}」',
+  'organize.page.rowAria': '打开会话“{name}”',
   'organize.menu.setLabel': '设置标签',
   'organize.menu.clearLabel': '清除标签',
   'organize.shortcut.unread': '切换已读/未读',

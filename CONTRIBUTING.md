@@ -35,7 +35,7 @@ DSH_APP=/nonexistent/dsh-app DSH_PROTOCOL_APP=/nonexistent/dsh-app node --test -
 - 依赖 App 可执行文件的测试、设了 `DSH_APP_ASAR` 才跑的 `app.asar` 选择器测试、设了 `DWB_APP_MODULES` 才跑的 App 代码核对、设了 `DSH_LSP_CONFIG` 和 `DSH_LSP_FIXTURES` 才跑的 LSP 夹具测试、设了 `DSH_UPSTREAM_ROOT` 才跑的上游源码对照，在条件不满足时都带原因跳过。跳过表示这条环境未覆盖该用例，不等于已验证通过。
 - 界面文字守卫（`test/ui-guard.test.mjs`）使用开发依赖 `dsh-ui-guard`，找不到包时提示先 `npm ci` 并跳过。守卫核对 `ui-guard.json` 后需要 `app.asar` 里的官方词典和图标：没有 `app.asar` 时跳过并写明原因；有 `app.asar` 时只读取归档文件，不启动 App。`DSH_APP_ASAR` 只在指向真实存在的 `app.asar` 时设置（指向不存在的文件会让 `session-status-selector` 测试报错）。
 - 要覆盖需要 App 的测试，先复制一份一次性 DSH App 副本放在链接插件目录之外，再把 `DSH_APP` 和 `DSH_PROTOCOL_APP` 都指向该副本；不要指向正在日常使用的正式 App。
-- 如果当前 shell 注入了 `GIT_EDITOR`、`GIT_TERMINAL_PROMPT`、其他 `GIT_CONFIG_*` 或导出的 bash 函数（`BASH_FUNC_*`），审批规则的可执行文件检查会拒绝这些环境并报 `unverified-environment`。换普通终端运行，或在命令前加 `env -u GIT_EDITOR -u GIT_TERMINAL_PROMPT`（以及其他具体变量名）去掉它们。这是环境校验行为，不要跳过这些测试。
+- 如果当前 shell 注入了 `GIT_EDITOR`、`GIT_TERMINAL_PROMPT`、其他 `GIT_CONFIG_*` 或导出的 bash 函数（`BASH_FUNC_*`），审批规则的可执行文件检查会拒绝这些环境并报 `unverified-environment`。换普通终端运行，或在命令前加 `env -u GIT_EDITOR -u GIT_TERMINAL_PROMPT`（以及其他具体变量名）移除这些变量。这是环境校验行为，不要跳过这些测试。
 
 ## 提交修改
 

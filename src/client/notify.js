@@ -22,7 +22,7 @@ import { cardTurnOutcome } from '../../lib/session-cards-state.js'
 
 const NOTIFY_ZH = {
   'notify.state.completed': '已完成',
-  'notify.state.error': '出错',
+  'notify.state.error': '运行出错',
   'notify.state.ended': '已结束',
   'notify.state.approval': '等待审批',
   'notify.state.question': '等待回答',
@@ -41,8 +41,8 @@ const NOTIFY_ZH = {
   'notify.page.showFirstLine': '在通知里显示回复的第一句',
   'notify.page.showFirstLineHint': 'macOS 通知中心会保留通知里的文字。',
   'notify.page.showFirstLineHintWindows': 'Windows 通知中心会保留通知里的文字。',
-  'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在「系统设置 → 通知 → DeepSeek Harness」中修改。',
-  'notify.page.permissionInfoWindows': '可在「设置 → 系统 → 通知」中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启「请勿打扰」时，通知只进入通知中心，不弹出。',
+  'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在“系统设置 → 通知 → DeepSeek Harness”中修改。',
+  'notify.page.permissionInfoWindows': '可在“设置 → 系统 → 通知”中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启“请勿打扰”时，通知只进入通知中心，不弹出。',
   'notify.page.retry': '重试',
   'notify.form.unavailable': '通知设置暂不可用',
 }
@@ -290,7 +290,7 @@ function startWatcher(app, configStore) {
     void admitUnknownPresets(candidates, config, {
       presetOf: presets.read,
       refreshPresetOf: presets.refresh,
-      onUnknownPreset: (sessionId) => { log.warn(`dsh-workbench/notify: 会话 ${sessionId} 的预设没读到，照常通知`) },
+      onUnknownPreset: (sessionId) => { log.warn(`dsh-workbench/notify: 未读取到会话 ${sessionId} 的预设，仍发送通知`) },
     }).then((batch) => {
       for (const item of batch) {
         const { sessionId, event } = item

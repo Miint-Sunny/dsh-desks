@@ -507,8 +507,11 @@ export function createPaletteController(deps) {
         }
         const input = deps.input(selected),
           snapshot = input.state.getSnapshot()
+        if (snapshot.phase !== 'plain') {
+          publish({ loading: false, notice: 'composerBusy' })
+          return
+        }
         if (
-          snapshot.phase !== 'plain' ||
           snapshot.draft !== '' ||
           snapshot.attachmentIds.length ||
           snapshot.occurrences.length
@@ -525,14 +528,12 @@ export function createPaletteController(deps) {
         )
           return
         const fresh = input.state.getSnapshot()
-        if (
-          deps.target().running ||
-          fresh.phase !== 'plain' ||
-          fresh.draft !== '' ||
-          fresh.attachmentIds.length ||
-          fresh.occurrences.length
-        ) {
-          deps.refused(input, 'draft')
+        const refused = deps.target().running ? 'running'
+          : fresh.phase !== 'plain' ? 'composerBusy'
+            : fresh.draft !== '' || fresh.attachmentIds.length || fresh.occurrences.length ? 'draft'
+              : undefined
+        if (refused !== undefined) {
+          deps.refused(input, refused)
           return
         }
         // Focus restoration must finish before setting the draft, or it restores the old caret at zero.

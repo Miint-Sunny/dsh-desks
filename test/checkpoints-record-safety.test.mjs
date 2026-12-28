@@ -102,7 +102,7 @@ test('记录：数据目录在要快照的仓库里面时，整个仓库不存�
     const listed = await (await scene.service.list('s1')).json()
     assert.deepEqual(listed.entries, [], '整个仓库不存检查点')
     assert.equal(existsSync(join(scene.dataRoot, 's1', 'meta-v2.json')), false)
-    const warned = scene.warnLog.filter(message => message.includes('检查点目录在仓库里面'))
+    const warned = scene.warnLog.filter(message => message.includes('检查点目录在仓库内'))
     assert.equal(warned.length, 1, '每个仓库警告一次，不是每轮一次')
   } finally {
     await rm(work, { recursive: true, force: true })
@@ -166,12 +166,12 @@ test('记录：快照迟迟分不好类时 fs 意图最多等 waitSeconds，迟�
     // 等这一轮的检查点存完、排着的捕获也走完（队列走完），再核对记了什么。
     for (let attempt = 0; attempt < 60; attempt += 1) {
       const entries = await scene.store.readEntries('s1')
-      if (entries.length > 0 && scene.warnLog.some(message => message.includes('没赶上'))) break
+      if (entries.length > 0 && scene.warnLog.some(message => message.includes('文件备份超时'))) break
       await sleep(100)
     }
     const entries = await scene.store.readEntries('s1')
     assert.deepEqual(entries[entries.length - 1].captures, {}, '迟到的捕获不记，不把改过的内容当改动前')
-    assert.ok(scene.warnLog.some(message => message.includes('没赶上')), '跳过时记一条警告')
+    assert.ok(scene.warnLog.some(message => message.includes('文件备份超时')), '跳过时记一条警告')
     const again = { agent: exec.agent }
     await scene.service.onPreExecute(again, () => 'ok')
     await toolWrites(scene.service, again, join(ws, 'a.txt'), '第二次修改')

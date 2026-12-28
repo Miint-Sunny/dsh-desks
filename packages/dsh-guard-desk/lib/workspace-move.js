@@ -105,7 +105,7 @@ export async function dataPath(root, path, directory = false) {
       throw error
     }
     if (!(i < parts.length - 1 || directory ? info.isDirectory() : info.isFile())) {
-      throw new WorkspaceMoveError('data-format', `迁移记录需要普通文件和目录：${rel}`)
+      throw new WorkspaceMoveError('data-format', `迁移记录中的路径应为普通文件或目录：${rel}`)
     }
   }
   return true
@@ -271,7 +271,7 @@ function rewriteCheckpointFile(name, raw, from, to, reverse) {
   }
   const value = JSON.parse(raw)
   const style = jsonStyle(raw, value) ?? (reverse && { indent: raw.match(/\n([ \t]+)"/)?.[1] ?? 2, newline: raw.endsWith('\n') ? '\n' : '' })
-  if (style === undefined) throw new WorkspaceMoveError('data-format', `认不出 ${name} 的写法`)
+  if (style === undefined) throw new WorkspaceMoveError('data-format', `无法识别 ${name} 的格式`)
   fix(value, original && JSON.parse(original))
   return { text: fields ? formatJson(value, style) : raw, fields }
 }
@@ -439,7 +439,7 @@ export async function planWorkspaceMove({ home, workspaceId, targetPath, memoryM
   }
   for (const path of [where.sessions, where.data, where.moves]) await dataPath(home, path, true)
   for (const path of [where.registry, join(where.data, TRUST_FILE), join(where.data, FOLDERS_FILE)]) await dataPath(home, path)
-  if (await appRunning(home)) block('app-running', 'DSH App 正在运行。请先退出 App（菜单里的「退出」），再搬。')
+  if (await appRunning(home)) block('app-running', 'DSH 桌面端正在运行。请先退出 DSH（菜单中的“退出”），再迁移。')
 
   const registryRaw = await readFile(where.registry, 'utf8')
   const registry = JSON.parse(registryRaw)
@@ -447,19 +447,19 @@ export async function planWorkspaceMove({ home, workspaceId, targetPath, memoryM
   if (version === undefined && Number.isInteger(registry?.unit?.version) && ![2, 3].includes(registry.unit.version)) {
     throw new WorkspaceMoveError('registry-unsupported', `不支持第 ${registry.unit.version} 版工作区登记表，没有做任何更改。`)
   }
-  if (jsonStyle(registryRaw, registry) === undefined) block('registry-format', '认不出登记表的写法，不敢改。')
+  if (jsonStyle(registryRaw, registry) === undefined) block('registry-format', '无法识别登记表的格式，未做修改。')
   for (const problem of registryProblems(registry)) block(problem.includes('pendingMutation') ? 'registry-pending' : 'registry-invalid', problem)
   const table = registry.tables?.workspaces ?? {}
   const sourceRecord = table[workspaceId]
-  if (sourceRecord === undefined) throw new WorkspaceMoveError('source-unknown', `没有这个工作区：${workspaceId}`)
+  if (sourceRecord === undefined) throw new WorkspaceMoveError('source-unknown', `未找到工作区：${workspaceId}`)
   const sourceFolders = registeredFolders(registry, workspaceId)
-  if (sourceFolders.length === 0) throw new WorkspaceMoveError('data-format', `读不出工作区 ${workspaceId} 的主文件夹。`)
+  if (sourceFolders.length === 0) throw new WorkspaceMoveError('data-format', `无法读取工作区 ${workspaceId} 的主文件夹。`)
   const source = { id: workspaceId, ...sourceRecord, path: sourceFolders[0] }
 
-  if (typeof targetPath !== 'string' || targetPath.includes('\0') || !isAbsolute(targetPath)) throw new WorkspaceMoveError('target-invalid', '目标文件夹要写绝对路径。')
+  if (typeof targetPath !== 'string' || targetPath.includes('\0') || !isAbsolute(targetPath)) throw new WorkspaceMoveError('target-invalid', '目标文件夹必须使用绝对路径。')
   const targetReal = await realpathOrUndefined(targetPath)
   if (targetReal === undefined || !(await stat(targetReal)).isDirectory()) throw new WorkspaceMoveError('target-missing', `目标文件夹不存在：${targetPath}`)
-  if (targetReal === source.path) throw new WorkspaceMoveError('same-folder', '目标就是这个工作区现在的文件夹。')
+  if (targetReal === source.path) throw new WorkspaceMoveError('same-folder', '目标文件夹与此工作区当前的文件夹相同。')
   // 0.4 允许几个工作区用同一个主文件夹：并入登记顺序中的第一个，和官方按文件夹找工作区的取法一样。
   const others = [...new Set([...registry.global?.workspaceIds ?? [], ...Object.keys(table)])].filter(id => id !== workspaceId)
   const targetId = others.find(id => mainFolder(registry, id) === targetReal)
@@ -537,7 +537,7 @@ export async function planWorkspaceMove({ home, workspaceId, targetPath, memoryM
     }
     await checkSessionTree(item.dir)
     const owner = accountedBy.get(id)
-    if (role !== 'subagent' && owner !== undefined && owner !== workspaceId) block('accounted-elsewhere', `会话 ${id} 的目录在这个文件夹，却记在另一个工作区 ${owner}。`, { sessionId: id })
+    if (role !== 'subagent' && owner !== undefined && owner !== workspaceId) block('accounted-elsewhere', `会话 ${id} 的目录位于此文件夹，但登记在另一个工作区 ${owner}。`, { sessionId: id })
     const to = stays ? item.dir : join(where.sessions, targetProject, item.dirName)
     if (to !== item.dir) try {
       await lstat(to)
@@ -554,18 +554,18 @@ export async function planWorkspaceMove({ home, workspaceId, targetPath, memoryM
       fingerprintFiles[relHome(home, join(item.dir, log.name))] = sha256(buf)
       try {
         const { header, text } = readLog(buf, log.compression)
-        if (header.cwd !== cwd) block('header-mismatch', `会话 ${id} 的旧日志 ${log.name} 记的目录不一样。`, { sessionId: id })
+        if (header.cwd !== cwd) block('header-mismatch', `会话 ${id} 的旧日志 ${log.name} 记录的目录不一致。`, { sessionId: id })
         const root = lastWorkspaceChange(text)?.cwd
         if (!stays && root && (root === cwd || root === source.path || await realpathOrUndefined(root) === source.path)) movedRoots[log.name] = root
         if (log === item.logs[0]) activity = sessionActivity(text)
       } catch {
-        let message = `会话 ${id} 的日志解不开。`
-        try { readHeader(buf, log.compression) } catch { message = `会话 ${id} 的日志 ${log.name} 读不出会话头。` }
+        let message = `无法解析会话 ${id} 的日志。`
+        try { readHeader(buf, log.compression) } catch { message = `无法读取会话 ${id} 的日志 ${log.name} 的会话头。` }
         block('log-format', message, { sessionId: id })
       }
     }
-    if (activity.openTurns.length > 0) block('open-turn', `会话 ${id} 有没结束的轮次（第 ${activity.openTurns.join('、')} 轮）。请在 App 里等它结束或停止后再退出。`, { sessionId: id })
-    if (activity.openJobs.length > 0) block('open-job', `会话 ${id} 有没结束的后台任务。请在 App 里等它结束或停止后再退出。`, { sessionId: id })
+    if (activity.openTurns.length > 0) block('open-turn', `会话 ${id} 有未结束的轮次（第 ${activity.openTurns.join('、')} 轮）。请在 DSH 中等待结束或停止后再退出。`, { sessionId: id })
+    if (activity.openJobs.length > 0) block('open-job', `会话 ${id} 有未结束的后台任务。请在 DSH 中等待结束或停止后再退出。`, { sessionId: id })
     sessions.push({
       id,
       role,
@@ -583,15 +583,15 @@ export async function planWorkspaceMove({ home, workspaceId, targetPath, memoryM
     })
   }
   sessions.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-  if (subfolderSessions > 0) warnings.push({ code: 'subfolder-sessions', message: `有 ${subfolderSessions} 个会话建在旧文件夹的子文件夹里，这次不搬。`, count: subfolderSessions })
+  if (subfolderSessions > 0) warnings.push({ code: 'subfolder-sessions', message: `有 ${subfolderSessions} 个会话建在原文件夹的子文件夹中，本次不迁移。`, count: subfolderSessions })
   const moving = sessions.filter(item => !item.stays)
   const movedIds = new Set(moving.map(item => item.id))
   const unmatched = source.sessionIds.filter(id => !movedIds.has(id))
   if (version === 3) {
-    if (otherFolderSessions > 0) warnings.push({ code: 'other-folder-sessions', message: `这个工作区有 ${otherFolderSessions} 个会话用的是其他文件夹，留在原处，登记原样带过去。`, count: otherFolderSessions })
-    if (ungroupedSessions > 0) warnings.push({ code: 'ungrouped-sessions', message: `有 ${ungroupedSessions} 个未分组的会话也在旧文件夹里，不属于这个工作区，留在原处。`, count: ungroupedSessions })
-  } else if (unmatched.length > 0) warnings.push({ code: 'unmatched-accounted', message: `登记在这个工作区、但目录不在旧文件夹的会话有 ${unmatched.length} 个，App 本来就不显示它们，原样带过去。`, count: unmatched.length })
-  warnings.push({ code: 'old-paths-in-history', message: '旧对话里写死的旧路径不会改，接着聊时模型要按新位置重新找文件。' })
+    if (otherFolderSessions > 0) warnings.push({ code: 'other-folder-sessions', message: `有 ${otherFolderSessions} 个会话使用其他文件夹，会话保留在原处，仍登记在迁移后的工作区中。`, count: otherFolderSessions })
+    if (ungroupedSessions > 0) warnings.push({ code: 'ungrouped-sessions', message: `“未分组”中有 ${ungroupedSessions} 个会话使用原文件夹，不迁移。`, count: ungroupedSessions })
+  } else if (unmatched.length > 0) warnings.push({ code: 'unmatched-accounted', message: `有 ${unmatched.length} 个会话登记在此工作区，但目录不在原文件夹。DSH 原本就不显示这些会话，保持原状。`, count: unmatched.length })
+  warnings.push({ code: 'old-paths-in-history', message: '旧对话中记录的原路径不会更新；继续这些会话时，模型需按新路径查找文件。' })
 
   const createdAt = id => headerOf.get(id)?.createdAt
   const foldersAfter = version !== 3 ? {}
@@ -601,20 +601,20 @@ export async function planWorkspaceMove({ home, workspaceId, targetPath, memoryM
     : { workspaceId, title: source.title === basename(source.path) ? basename(targetReal) : source.title, path: targetReal, ...foldersAfter, sessionIds: [...source.sessionIds] }
   if (environment !== undefined) {
     const count = await scheduledTasks(home, workspaceId)
-    if (count > 0) warnings.push({ code: 'schedules-affected', message: `有 ${count} 个自动化任务在这个工作区里新建会话，合并后要重新选择工作区。`, count })
+    if (count > 0) warnings.push({ code: 'schedules-affected', message: `有 ${count} 个自动化任务在此工作区中新建会话，合并后需要为这些任务重新选择工作区。`, count })
   }
 
   const workbench = await planWorkbench({ data: where.data, source, targetReal, registry, folderShared, warnings, sessionIds: [...movedIds], merge })
   if (workbench.trust.action !== 'none' && [homedir(), await realpathOrUndefined(homedir())].some(dir => dir && trustRefusal(targetReal, dir))) {
-    throw new WorkspaceMoveError('target-invalid', '此目标不能继承工作区信任设置。')
+    throw new WorkspaceMoveError('target-trust', '此目标不能继承工作区信任设置。')
   }
   if (workbench.memory.action === 'move') {
     const memory = workbench.memory
     memory.bytes += Buffer.byteLength(memoryHeader(memory.toProject)) - Buffer.byteLength(memoryHeader(memory.fromProject))
     if (memory.bytes > memoryMaxBytes) block('memory-oversized', `迁移后项目记忆超过 ${memoryMaxBytes} 字节，请先精简项目记忆。`)
   }
-  if (workbench.memory.action === 'conflict') warnings.push({ code: 'memory-conflict', message: '新位置已经有一份项目记忆，旧的那份不合并，原样留着。' })
-  if (workbench.memory.action === 'unreadable') warnings.push({ code: 'memory-unreadable', message: '旧位置的项目记忆开头的项目说明对不上，不搬。' })
+  if (workbench.memory.action === 'conflict') warnings.push({ code: 'memory-conflict', message: '新位置已有项目记忆，原记忆不合并，保持原状。' })
+  if (workbench.memory.action === 'unreadable') warnings.push({ code: 'memory-unreadable', message: '原位置的项目记忆目录含有其他文件，或文件开头的项目说明不符，不迁移。' })
   let retained = 0
   for (const sessionId of movedIds) {
     const files = {}
@@ -1412,7 +1412,7 @@ async function verifyMoved(home, plan, moveDir) {
         if (followed?.id === environment.to) restored = followed.withId(environment.from)
         else problems.push(`${session.id}/${name} 跟随的目录记录不是目标工作区的`)
       }
-      if (restored !== original) problems.push(`${session.id}/${name} 的事件变了`)
+      if (restored !== original) problems.push(`${session.id}/${name} 的事件发生了变化`)
     }
   }
   const scanned = await scanSessions(where.sessions)
@@ -1431,7 +1431,7 @@ async function verifyMoved(home, plan, moveDir) {
     const header = headers.get(sessionId)
     if (header?.cwd === undefined) continue
     const real = await realpathOrUndefined(header.cwd)
-    if (real !== undefined && real !== folders[0]) problems.push(`会话 ${sessionId} 的目录和工作区路径对不上`)
+    if (real !== undefined && real !== folders[0]) problems.push(`会话 ${sessionId} 的目录与工作区路径不一致`)
   }
   if (problems.length > 0) throw new WorkspaceMoveError('verify-failed', problems.slice(0, 5).join('；'), { problems })
 }
@@ -1481,7 +1481,7 @@ export async function applyWorkspaceMove({ home, plan, appRunning = dshAppRunnin
     || Object.entries(fresh.fingerprint.files).some(([rel, hash]) => plan.fingerprint.files[rel] !== hash)
     || JSON.stringify(fresh.workbench) !== JSON.stringify(plan.workbench)
     || JSON.stringify(fresh.result) !== JSON.stringify(plan.result) || sessionTargets(fresh.sessions) !== sessionTargets(plan.sessions)) {
-    throw new WorkspaceMoveError('stale-plan', '预览之后登记表、会话日志或插件数据变了，请重新预览。')
+    throw new WorkspaceMoveError('stale-plan', '预览后登记表、会话日志或插件数据已更改，请重新预览。')
   }
   const where = locations(home)
   const moveId = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '')}-${randomUUID().slice(0, 8)}`
@@ -1565,7 +1565,7 @@ export async function applyWorkspaceMove({ home, plan, appRunning = dshAppRunnin
       const newDir = join(where.data, 'memory', memory.to)
       const text = (await readFile(join(oldDir, 'MEMORY.md'))).toString('utf8')
       const content = memoryHeader(memory.toProject) + text.slice(memoryHeader(memory.fromProject).length)
-      if (Buffer.byteLength(content) > fresh.internal.memoryMaxBytes) throw new WorkspaceMoveError('memory-oversized', '迁移后项目记忆超限，请先精简项目记忆。')
+      if (Buffer.byteLength(content) > fresh.internal.memoryMaxBytes) throw new WorkspaceMoveError('memory-oversized', '迁移后项目记忆超过大小限制，请先精简项目记忆。')
       const staged = join(staging, '.memory')
       await mkdir(staged, { mode: 0o700 })
       await writeAtomically(fsio, join(staged, 'MEMORY.md'), content, 0o600)
@@ -1609,7 +1609,7 @@ export async function applyWorkspaceMove({ home, plan, appRunning = dshAppRunnin
     try {
       await rollback(home, fresh, moveDir, journal, 'rolled-back')
     } catch (rollbackError) {
-      throw new AggregateError([error, rollbackError], `会话迁移失败，倒回原样时也出错了；迁移记录在 ${moveDir}`)
+      throw new AggregateError([error, rollbackError], `会话迁移失败，恢复原状时也出错，部分会话可能已在新位置。请勿继续这些会话，打开 DSH 后按提示恢复。迁移记录：${moveDir}`)
     }
     throw error
   }
@@ -1666,9 +1666,9 @@ export async function workspaceMoveUndoCheck({ home, moveId }) {
  */
 export async function undoWorkspaceMove({ home, moveId, appRunning = dshAppRunning, failedApply = false }) {
   home = resolve(home)
-  if (await appRunning(home)) throw new WorkspaceMoveError('app-running', 'DSH App 正在运行。请先退出 App，再撤回。')
+  if (await appRunning(home)) throw new WorkspaceMoveError('app-running', 'DSH 桌面端正在运行。请先退出 DSH，再撤销。')
   const state = await undoState({ home, moveId, failedApply })
-  if (state.reason === 'not-undoable') throw new WorkspaceMoveError('not-undoable', `这次迁移的状态是 ${state.status}，不能撤回。`)
+  if (state.reason === 'not-undoable') throw new WorkspaceMoveError('not-undoable', `这次迁移的状态是 ${state.status}，不能撤销。`)
   if (state.reason === 'changed-since-move') throw rollbackConflict(state)
   const { moveDir, plan, journalState } = state
   return rollback(home, plan, moveDir, createJournal(moveDir, journalState), failedApply ? 'rolled-back' : 'undone', state.inspection)
@@ -1714,10 +1714,10 @@ export async function pendingWorkspaceMoves(home) {
  */
 export async function recoverWorkspaceMove({ home, moveId, appRunning = dshAppRunning }) {
   home = resolve(home)
-  if (await appRunning(home)) throw new WorkspaceMoveError('app-running', 'DSH App 正在运行。请先退出 App，再倒回。')
+  if (await appRunning(home)) throw new WorkspaceMoveError('app-running', 'DSH 桌面端正在运行。请先退出 DSH，再恢复。')
   const moveDir = await moveRecordDirectory(home, moveId)
   const journalState = await readRecord(home, join(moveDir, 'journal.json'))
-  if (journalState.status !== 'applying') throw new WorkspaceMoveError('not-recoverable', `这次迁移的状态是 ${journalState.status}，不用倒回。`)
+  if (journalState.status !== 'applying') throw new WorkspaceMoveError('not-recoverable', `这次迁移的状态是 ${journalState.status}，无需恢复。`)
   const plan = await readRecord(home, join(moveDir, 'plan.json'))
   return rollback(home, plan, moveDir, createJournal(moveDir, journalState), 'rolled-back')
 }

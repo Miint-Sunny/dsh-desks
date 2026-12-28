@@ -1911,7 +1911,7 @@ function applyReview(app) {
   keep(ctx.effect(() => ctx.resources.register({
     protocol: REVIEW_PANEL_KIND,
     async *open(address, { signal }) {
-      if (parseReviewPanelAddress(address) === undefined) throw new Error(`dsh-workbench/review: 地址不对 ${address}`)
+      if (parseReviewPanelAddress(address) === undefined) throw new Error(`dsh-workbench/review: 地址无效 ${address}`)
       yield { ok: true, value: { address } }
       if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
     },

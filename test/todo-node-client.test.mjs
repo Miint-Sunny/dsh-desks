@@ -696,14 +696,14 @@ test('Codex #2 applyTodoList 中途挂载抛错：逆序撤销已登记的样式
   }
 })
 
-test('Codex #2 任务清单和收尾框一起挂载：后一项失败时逆序撤销前一项', () => {
+test('Codex #2 任务清单和本轮总结卡片一起挂载：后一项失败时逆序撤销前一项', () => {
   const env = createFakeMountEnv()
   try {
     const failingWrapUp = () => { throw new Error('wrapup slot failed') }
     assert.throws(() => mountSequence({ ctx: env.ctx, t: k => k }, applyTodoList, failingWrapUp), /wrapup slot failed/)
-    assert.equal(env.styles.length, 0, '收尾框失败后应回滚任务清单样式')
-    assert.equal(env.definitions.length, 0, '收尾框失败后应回滚任务清单事件定义')
-    assert.equal(env.registered.length, 0, '收尾框失败后应回滚任务清单全部插槽')
+    assert.equal(env.styles.length, 0, '本轮总结卡片失败后应回滚任务清单样式')
+    assert.equal(env.definitions.length, 0, '本轮总结卡片失败后应回滚任务清单事件定义')
+    assert.equal(env.registered.length, 0, '本轮总结卡片失败后应回滚任务清单全部插槽')
   } finally {
     env.restore()
   }

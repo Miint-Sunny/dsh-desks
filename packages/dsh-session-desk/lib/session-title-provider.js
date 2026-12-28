@@ -24,7 +24,7 @@ const COMMAND_COPY = {
   zh: {
     description: '用开头和最近的对话重新生成本会话标题（会替换手动改过的标题）',
     usage: '用法：/retitle（不带参数）',
-    empty: '这个会话还没有可用来起标题的消息。',
+    empty: '这个会话还没有可用于生成标题的消息。',
     done: title => `会话标题：${title}`,
     cancelled: '已取消。',
     failed: reason => `重新生成标题失败：${reason}`,

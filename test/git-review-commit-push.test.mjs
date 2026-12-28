@@ -1,8 +1,8 @@
 /**
- * 审阅面板宿主（提交、推送、建分支与提交信息生成）测试：
+ * 审阅面板宿主（提交、推送、创建分支与提交信息生成）测试：
  * - 提交：空信息/游离 HEAD/冲突/锁/无暂存拒绝；仓库钩子照常运行；钩子失败返回最后 20 行；commit+push 各自返回状态
  * - 推送：本地裸仓库有上游、无上游（pushRemote / pushDefault / 唯一远程 / origin）自动设上游、非快进被拒、绝不传强推参数
- * - 建分支：游离 HEAD 建分支、空仓库改 HEAD 分支、check-ref-format 非法分支名拒绝、重名拒绝
+ * - 创建分支：游离 HEAD 创建分支、空仓库改 HEAD 分支、check-ref-format 非法分支名拒绝、重名拒绝
  * - 生成提交信息：假模型测试、最近 10 条提交标题、超大差异降级为文件清单、取消生成、失败原因、只读内部预设隔离、commitModel 覆盖。
  */
 import { test } from 'node:test'
@@ -218,7 +218,7 @@ test('push 与 commit+push：本地裸仓库有上游、无上游（pushRemote/p
   }
 })
 
-test('create-branch：游离 HEAD 建分支、空仓库建分支、非法名字与重名拒绝', async () => {
+test('create-branch：游离 HEAD 创建分支、空仓库创建分支、非法名字与重名拒绝', async () => {
   const { root, service, setFolders } = await setupCommitEnv()
   const repo = join(root, 'repo')
   const empty = join(root, 'empty')
@@ -962,7 +962,7 @@ test('并发完成后只保留最后完成的结果', async () => {
   await manager.dispose()
 })
 
-test('建分支拒绝确认后游离起点变化及同提交切分支', async () => {
+test('创建分支拒绝确认后游离起点变化及同提交切分支', async () => {
   const { repo, service, request } = await initializedRepo()
   await write(join(repo, 'file'), 'base')
   await commitAll(repo, 'base')

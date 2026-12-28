@@ -156,7 +156,7 @@ test('目录里的提供商：密钥或 API 地址有没保存的改动时，「
   react.fire(keyInput(react), 'onChange', { target: { value: '' } })
   await react.settle()
   assert.equal(button(react, 'fetchModels').props.disabled, false)
-  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc', '自定义设置'), 'onClick')
+  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc', '高级设置'), 'onClick')
   await react.settle()
   react.fire(react.one(node => node.type === 'input' && node.props.id === 'dms-url-google', 'API 地址'), 'onChange', { target: { value: 'http://127.0.0.1:3493/v1beta' } })
   await react.settle()
@@ -223,7 +223,7 @@ test('重试策略：改一个退避字段只写那一个叶子', async (t0) => 
   const snapshot = snapshotOf([row], { google: { apiKeyEnv: 'GOOGLE_API_KEY', retryPolicy: { mode: 'normal', backoff: { initialDelayMs: 500 } } } })
   const { react, calls } = open(t0, 'ProviderDetail', { snapshot, row, namespace: snapshot.namespaces.get('llm-pi-ai') })
   await react.settle()
-  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc', '自定义设置'), 'onClick')
+  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc', '高级设置'), 'onClick')
   await react.settle()
   react.fire(react.one(node => node.type === 'input' && node.props.id === 'dms-retry-google-backoff-maxDelayMs', '最大延迟'), 'onChange', { target: { value: '8000' } })
   await react.settle()
@@ -264,7 +264,7 @@ test('重试策略的整体校验：已保存的策略被 DSH 的 schema 拒绝�
   assert.equal(calls.some(call => call[0] === 'write' || call[0] === 'store'), false)
 })
 
-test('目录里的提供商：宿主端读不到安装包目录或地址不合法时，来源一行写清原因', async (t0) => {
+test('目录里的提供商：宿主端读不到内置模型目录或地址不合法时，来源一行写清原因', async (t0) => {
   for (const [reason, key] of [['noCatalog', 'livenoCatalog'], ['badBaseUrl', 'livebadBaseUrl']]) {
     const { react } = detail(t0, googleRow(), { live: { ok: false, reason } })
     await react.settle()
@@ -422,6 +422,7 @@ for (const action of ['保存', '添加', '取消']) test('DeepSeek 恢复默认
   await click('resetModels')
   assert.deepEqual(editor().rows, base.models)
   assert.equal(editor().inherited, true)
+  assert.ok(react.all(n => textOf(n).includes('modelsInheritedFixed')).length > 0, 'DeepSeek 继承基础配置时显示基础配置中的模型列表')
   assert.deepEqual([...editor().savedIds], ['legacy'])
   if (action === '取消') {
     await click('cancel')

@@ -192,7 +192,7 @@ test('⌘↵ in a plaintext-only editor or while the session runs is left alone'
   assert.deepEqual(runs, [])
 })
 
-test('同一会话的快捷键先选焦点窗格，再按收尾框和卡片顺序执行', async t => {
+test('同一会话的快捷键先选焦点窗格，再按本轮总结卡片和卡片顺序执行', async t => {
   const { press, runs, composer, conversation, client, document, withdraw } = setup(t)
   withdraw()
   const right = page('session-a')

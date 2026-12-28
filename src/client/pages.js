@@ -39,13 +39,13 @@ const PAGES_ZH = {
   'pages.tab.copyFailed': '无法复制 HTML，请重试',
   'pages.tab.reveal': '显示文件位置',
   'pages.tab.revealFailed': '无法显示文件位置，请重试',
-  'pages.tab.delete': '删除',
-  'pages.tab.undoBar': '已删除页面「{title}」（{n} 个版本）。',
+  'pages.tab.delete': '删除页面',
+  'pages.tab.undoBar': '已删除页面“{title}”（{n} 个版本）。离开此页后无法撤销。',
   'pages.tab.undo': '撤销',
   'pages.tab.undoFailed': '撤销失败，请重试',
   'pages.tab.blocked': '已拦截页面对 {blocked} 的访问。页面仅能从 cdnjs、jsDelivr、unpkg 和 Google Fonts 加载内容。',
   'pages.tab.blockedClose': '关闭',
-  'pages.tab.scripts': '此页面包含脚本或自动运行的内容，默认不运行。运行后，页面可跳转到其他网址，并带走页面中的内容。已允许运行的版本在本机记录；新版本需重新允许。',
+  'pages.tab.scripts': '此页面包含脚本或自动运行的内容，默认不运行。运行后，页面可跳转到其他网址，并把页面中的内容发送过去。已允许运行的版本在本机记录；新版本需重新允许。',
   'pages.tab.runScripts': '运行脚本',
   'pages.version': '第 {n} 版',
   'pages.versionOption': '第 {n} 版 · {time}',
@@ -55,7 +55,9 @@ const PAGES_ZH = {
   'pages.row.open': '打开',
   'pages.panel.search': '搜索页面',
   'pages.panel.emptyTitle': '还没有发布过页面',
-  'pages.panel.emptyBody': '由模型调用 publish_page 发布，或在文件预览中点击「发布为页面」。',
+  'pages.panel.corrupt': '已发布页面的记录已损坏，无法显示',
+  'pages.panel.noMatch': '未找到符合条件的页面',
+  'pages.panel.emptyBody': '让智能体发布网页，或在 HTML 文件的预览中点击“发布为页面”。',
   'pages.panel.loadFailed': '加载失败',
   'pages.panel.retry': '重试',
   'pages.panel.versions': '第 {n} 版',
@@ -68,13 +70,13 @@ const PAGES_ZH = {
   'pages.time.date': '{month} 月 {day} 日',
   'pages.time.dateYear': '{year} 年 {month} 月 {day} 日',
   'pages.bytes': '{n} 字节',
-  'pages.err.invalid-page': '页面 id 不合法。',
+  'pages.err.invalid-page': '页面 ID 不合法。',
   'pages.err.trash-missing': '回收目录中不存在页面 {id}。',
   'pages.err.bad-json': '请求体不是 JSON。',
   'pages.err.bad-body': '请求体不是 JSON 对象。',
   'pages.err.unknown-param': '未知参数：{name}。',
   'pages.err.invalid-session': '会话 ID 不合法。',
-  'pages.err.invalid-path': 'path 必须是工作区中的相对路径。',
+  'pages.err.invalid-path': '文件路径必须是工作区中的相对路径。',
   'pages.err.session-not-found': '会话 {sessionId} 不存在。',
   'pages.err.failed': '处理请求时出错，请重试。',
   ...pagesErrorEntries('zh'),
@@ -93,8 +95,8 @@ const PAGES_EN = {
   'pages.tab.copyFailed': 'Could not copy the HTML. Try again',
   'pages.tab.reveal': 'Show file location',
   'pages.tab.revealFailed': 'Could not show the file location. Try again',
-  'pages.tab.delete': 'Delete',
-  'pages.tab.undoBar': 'Deleted page “{title}” ({n} versions).',
+  'pages.tab.delete': 'Delete page',
+  'pages.tab.undoBar': 'Deleted page “{title}” ({n} versions). You cannot undo after leaving this page.',
   'pages.tab.undo': 'Undo',
   'pages.tab.undoFailed': 'Undo failed. Try again',
   'pages.tab.blocked': "Blocked the page's request to {blocked}. Pages can load content only from cdnjs, jsDelivr, unpkg and Google Fonts.",
@@ -109,7 +111,9 @@ const PAGES_EN = {
   'pages.row.open': 'Open',
   'pages.panel.search': 'Search pages',
   'pages.panel.emptyTitle': 'No pages published yet',
-  'pages.panel.emptyBody': 'Publish with the publish_page tool, or click “Publish as page” in a file preview.',
+  'pages.panel.corrupt': 'Published pages could not be displayed because their metadata is damaged.',
+  'pages.panel.noMatch': 'No matching pages',
+  'pages.panel.emptyBody': 'Ask the agent to publish a web page, or click “Publish as page” in the preview of an HTML file.',
   'pages.panel.loadFailed': 'Failed to load',
   'pages.panel.retry': 'Retry',
   'pages.panel.versions': 'Version {n}',
@@ -718,7 +722,12 @@ function PagesPanelPage() {
   useEffect(() => {
     void pagesStore.load()
   }, [])
-  const pages = pagesFilterPages(snapshot.pages.filter(page => page.corrupt !== true), query)
+  const published = snapshot.pages.filter(page => page.corrupt !== true)
+  const pages = pagesFilterPages(published, query)
+  // 搜索没有结果、从未发布和只有损坏记录分开写。
+  const noMatch = published.length > 0 && pages.length === 0
+  const corruptOnly = published.length === 0 && snapshot.pages.some(page => page.corrupt === true)
+  const emptyTitleKey = noMatch ? 'pages.panel.noMatch' : corruptOnly ? 'pages.panel.corrupt' : 'pages.panel.emptyTitle'
   const selected = removed ?? pages.find(page => page.id === selectedId) ?? pages[0]
   return h('div', { className: 'dwb-pg-panel', 'data-dsh-workbench-pages-panel': '' },
     h('div', { className: 'dwb-pg-list' },
@@ -737,8 +746,8 @@ function PagesPanelPage() {
           ? h('div', { className: 'dwb-pg-empty' }, pagesT('pages.tab.loading'))
           : pages.length === 0
             ? h('div', { className: 'dwb-pg-empty' },
-              h('b', null, pagesT('pages.panel.emptyTitle')),
-              h('span', null, pagesT('pages.panel.emptyBody')))
+              h('b', null, pagesT(emptyTitleKey)),
+              noMatch || corruptOnly ? null : h('span', null, pagesT('pages.panel.emptyBody')))
             : h('ul', { className: 'dwb-pg-items' }, pages.map(page => {
               const latest = pagesLatestVersion(page)
               return h('li', { key: page.id },
@@ -756,7 +765,7 @@ function PagesPanelPage() {
                 ].filter(text => text !== '').join(' · '))))
             }))),
     selected === undefined
-      ? h('div', { className: 'dwb-pg-main dwb-pg-empty' }, snapshot.status === 'ready' ? pagesT('pages.panel.emptyTitle') : null)
+      ? h('div', { className: 'dwb-pg-main dwb-pg-empty' }, snapshot.status === 'ready' ? pagesT(emptyTitleKey) : null)
       : h('div', { className: 'dwb-pg-main' },
         h(PagesPreview, {
           key: selected.id,
@@ -808,7 +817,7 @@ function PublishRow({ phase, block }) {
   const summary = [
     meta === undefined ? '' : pagesT('pages.version', { n: meta.n }),
     meta === undefined ? '' : pagesFormatBytes(meta.size ?? 0),
-    meta?.assets ? pagesT('pages.inline', inline) : '',
+    meta?.assets && inline.any ? pagesT('pages.inline', inline) : '',
   ].filter(text => text !== '').join(' · ')
   return h('div', { 'data-tool': 'publish_page', 'data-state': 'ok' },
     h(ui.DisclosureRow, {
@@ -948,7 +957,7 @@ export function applyPages(app) {
     protocol: PAGES_PROTOCOL,
     // 页面不需要 retain 会话：资源给一帧 { address }，标签按地址自己拉内容。
     async *open(address, { signal }) {
-      if (parsePagesAddress(address) === undefined) throw new Error(`dsh-workbench/pages: 地址不对 ${address}`)
+      if (parsePagesAddress(address) === undefined) throw new Error(`dsh-workbench/pages: 地址无效 ${address}`)
       if (signal.aborted) return
       yield { ok: true, value: { address } }
       await pagesWaitForAbort(signal)

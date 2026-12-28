@@ -35,8 +35,9 @@ const CLIENT_SINGULAR = {
   'show exceptions': 'show exception', 'exact tool names': 'exact tool name',
   'new-tool calls': 'new-tool call', 'in-flight correlations': 'in-flight correlation',
   'items cannot be reliably estimated and were': 'item cannot be reliably estimated and was',
-  models: 'model', 'App models': 'App model', 'models in the App catalog are': 'model in the App catalog is',
+  models: 'model', 'App models': 'App model', 'models in the built-in catalog are': 'model in the built-in catalog is',
   differences: 'difference', changes: 'change', 'field changes': 'field change', 'custom values': 'custom value',
+  'comparable days': 'comparable day',
 }
 // 只认数量字段，例如 “{protocol} requests” 里的协议名不作数量处理。
 const CLIENT_COUNT_FIELDS = 'n|N|count|t|skipped|calls|pending|bytes|scripts|styles|images|models|changes|days|minutes|tokens|requests|sessions|value|median'

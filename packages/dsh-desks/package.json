@@ -1,6 +1,6 @@
 {
   "name": "dsh-desks",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "publishConfig": {
     "access": "public"
   },
@@ -47,9 +47,9 @@
     }
   },
   "dependencies": {
-    "dsh-session-desk": "0.4.3",
-    "dsh-review-desk": "0.4.3",
-    "dsh-usage-desk": "0.4.3",
-    "dsh-guard-desk": "0.4.3"
+    "dsh-session-desk": "0.4.4",
+    "dsh-review-desk": "0.4.4",
+    "dsh-usage-desk": "0.4.4",
+    "dsh-guard-desk": "0.4.4"
   }
 }

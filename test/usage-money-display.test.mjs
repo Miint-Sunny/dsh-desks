@@ -306,7 +306,7 @@ for (const rmb of [quote, null]) {
       await selectMetric(react, metric)
       const stats = cls(react, 'dwb-us-hstats')[0]
       assert.equal(textOf(stats.children[0].children[1]), median === 2 ? '+0%' : '+100%')
-      assert.match(textOf(cls(react, 'dwb-us-lg')[0]), new RegExp(n + ' 天'))
+      assert.match(textOf(cls(react, 'dwb-us-lg')[0]), new RegExp(n === 1 ? '1 天' : n + ' 个可比日'))
     }
   })
 }

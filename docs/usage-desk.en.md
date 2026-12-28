@@ -28,11 +28,11 @@ Capability data comes from `models.dev` and `openrouter.ai`. When you open Model
 
 ### Limits of Model settings
 
-- **Custom settings** edits the display name and API protocol (custom providers only), API address and retry policy. Provider ID and credential name are read-only; other fields need the profile’s `cordis.patch.yml`.
+- **Advanced settings** edits the display name and API protocol (custom providers only), API address and retry policy. Provider ID and credential name are read-only; other fields need the profile’s `cordis.patch.yml`.
 - Account-based lines show status only. Only the DeepSeek account has a sign-in entry on the Models page.
 - Deleting the provider of the default model does not choose another default.
-- Only the per-protocol entries created here (named “Provider (protocol)”) are recognised; if renamed, they show as custom providers.
-- DSH’s own Models page does not show built-in model overrides saved here. Restore defaults and save before turning the row off.
+- When a provider mixes protocols and no protocol is set for the route, models outside the catalog are stored separately by protocol. The plugin identifies these entries by provider ID, protocol and the protocol suffix in the display name. Removing or changing that suffix makes the entry appear as a custom provider.
+- DSH’s own Models page does not show built-in model overrides saved here. To remove local changes to individual models, choose Restore defaults on the provider page and save. For a fixed list, review Restore built-in catalog first. Changes inherited from the base configuration must be handled there.
 - Volcengine Ark Coding Plan and Agent Plan are, by their terms, for AI coding tools only.
 
 ## Model switch prompt
@@ -41,7 +41,7 @@ When you switch providers or models mid-session, a prompt above the input offers
 
 **Don’t show again** turns off all model switch prompts. If local storage is available, the setting survives a reload. To turn prompts back on, enable **Prompt when switching models** next to the title in **Settings → Models**. This requires **Model settings**.
 
-If you compacted the context or it was too short to compact, the window remembers that switch between the two models. After a reload, the plugin checks again the next time you switch.
+After you click **Compact** in the prompt and compaction finishes, or when this compaction does not reduce the context size, the prompt is dismissed for this session and this direction of the model switch in the current window. After a reload, it checks again the next time you switch.
 
 ## OpenCode session header
 
@@ -65,7 +65,7 @@ Amounts are converted to CNY, marked “≈” with the rate and its date. When 
 
 ## Balances and quotas
 
-Usage Desk uses your configured keys to check the DeepSeek balance and OpenCode Go, GLM Coding Plan and MiniMax M Plan quotas. Built-in routes must use the official domain for that site and HTTPS on the default port (443). Changing the API path does not affect checks. If you switch to a relay domain, HTTP or a different port, Usage Desk skips that route and hides cached results. MiniMax checks require a subscription key starting with `sk-cp-`. The plugin uses third-party notes to interpret quotas for text models only.
+Usage Desk uses your configured keys to check the DeepSeek balance and OpenCode Go, GLM Coding Plan and MiniMax M Plan quotas. Built-in routes must use the official domain for that site and HTTPS on the default port (443); GLM Coding Plan checks only the China site (open.bigmodel.cn). Changing the API path does not affect checks. If you switch to a relay domain, HTTP or a different port, Usage Desk skips that route and hides cached results. MiniMax checks require a subscription key starting with `sk-cp-`. The plugin uses third-party notes to interpret quotas for text models only.
 
 If the route names a credential, the plugin uses only that credential and skips the check if it’s missing. Otherwise, DeepSeek uses its default key name. Other supported routes use their own API key records. A built-in route falls back to its default key name only if it has no record. The plugin skips sign-in credentials. If the DSH provider directory shows that a separate plugin row has taken over a route, Usage Desk skips quota checks for the original route.
 
@@ -81,7 +81,7 @@ Compaction history shows when compaction started. The cost uses the time the sum
 
 ## Auto-compact when idle
 
-The idle timer is off by default. When enabled, it compacts context once the session exceeds the threshold and stays idle for the selected time. By default this applies to Standard, Code and Full modes. Switching prompts saves only your selection. Click **Save** to store changes to the custom prompt text. For one-time instructions, add them after `/compact`.
+The idle timer is off by default. When enabled, automatic compaction can run once context usage reaches the threshold and the session has been idle for the selected time. By default, at least 20,000 tokens must be compactable. It applies to Standard, Code and Full modes by default. Existing prompt choices are saved immediately. Enter and save the text when first choosing a custom prompt. For one-time instructions, add them after `/compact`.
 
 The compaction command follows the active session preset. If idle compaction hits a rate limit, it pauses across all sessions, including queued sessions, for 30 minutes by default.
 

@@ -68,7 +68,7 @@ Checkpoints are not a backup.
 - A checkpoint covers the session’s working directory, or the whole repository if that directory is in a Git repository. Other folders the session can write to are not covered, such as the other directories of a DSH 0.4 workspace and external folders. Changes in them are not restored. The preview lists these folders.
 - Checkpoints and undo records stay with the original folder, so switch back to that folder under its original name before you restore files or undo a restore. If an older checkpoint’s directory conflicts with the session after a move, you may need to undo the move first.
 - If a Git content filter applies to files in the working tree or the snapshot, you can’t preview or restore files from that snapshot. This includes rules in global settings and ignored `.gitattributes` files. You can still fork the session or undo an earlier restore with per-file backups.
-- Restore and undo are unavailable while the session is running. Two restores or undo operations cannot run at the same time in the same directory or in nested directories. Check the file list first, as a restore can also affect changes you or other sessions made.
+- Restore and undo are unavailable while the session is running. Two restores or undo operations cannot run at the same time in the same directory or in nested directories. Changes made by other sessions or by hand may also be rolled back; check the file list first.
 - If the directory changed during a turn, or a fork would return to a different directory, restore files and fork separately. When the original directory cannot be verified, only forking is offered and files stay unchanged.
 - Restore and undo on a local disk because network drives can handle renames differently. Pause saves and autosaves in other programs during the operation to avoid losing edits that undo can’t recover.
 - If DSH quits unexpectedly during another restore, the previous undo record may be lost. Undo the previous restore first if you need to reverse it.
@@ -82,7 +82,7 @@ Checkpoints are not a backup.
 
 The task list appears at the end of the conversation while a turn runs and collapses to one line afterwards. When a decision is needed, the model can call `wrap_up`. If it calls the tool several times in a turn, the card shows the last successful result. Select an option or type your own answer. Your message quotes the original question. To choose the recommended first option, press Cmd+Enter (Ctrl+Enter on Windows) with an empty input. Closing the card sends nothing. Subagents have no `wrap_up`.
 
-PTC mode also shows wrap-up cards and new session proposals. Reopening a conversation restores the cards without starting any sessions again.
+PTC mode also shows turn summary cards and new session proposals. Reopening a conversation restores the cards without starting any sessions again.
 
 ### New session proposals
 
@@ -130,7 +130,7 @@ DSH shows turn navigation when there’s enough space to the left of the convers
 
 DSH still names new sessions from the first message. `/retitle` or **Regenerate title** in the session menu sends the first message and recent conversation to the model and replaces the current title, including one you edited by hand. Each regeneration makes one model request. DSH 0.4 and later use the auxiliary model chosen for session titles, and earlier versions use the session’s current model. If you pin a model in this row’s configuration, that model is used.
 
-Periodic updates are off by default. If the first attempt yields a temporary title, the plugin still sends the first message and recent conversation to the model for one retry at the end of a turn after a new user message. To prevent the retry, turn off **Session titles** on the Plugins page. See the [configuration guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/configuration.en.md) for the interval and model settings.
+Periodic updates are off by default. They only update automatically generated titles and leave manually edited titles and subagent sessions unchanged. If the first attempt yields a temporary title, the plugin still sends the first message and recent conversation to the model for one retry at the end of a turn after a new user message. To prevent the retry, turn off **Session titles** on the Plugins page. See the [configuration guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/configuration.en.md) for the interval and model settings.
 
 ### Session shortcuts
 
@@ -138,7 +138,7 @@ The session menu can open a session in the right sidebar. Shift+Cmd+[ and Shift+
 
 ### Command palette
 
-Shift+Cmd+P (Ctrl+Shift+P on Windows) searches sessions, actions, both sidebars and commands. Start with `/` to search commands only. Choosing a command adds it to the input without sending it. With the official side conversation plugin, choose **Side conversation** in the right sidebar group to branch from the current session.
+Shift+Cmd+P (Ctrl+Shift+P on Windows) searches sessions, actions, both sidebars and commands. Start with `/` to search commands only. Choosing a command adds it to the input without sending it. With the official side conversation plugin, choose **Side conversation** in the right sidebar group to fork the current session and continue in the right sidebar.
 
 ## Regenerate and edit message
 

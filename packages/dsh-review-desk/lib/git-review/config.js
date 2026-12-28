@@ -26,12 +26,12 @@ export function reviewRowConfig(ctx, config) {
 
 const ERRORS = {
   zh: {
-    positiveInt: (name, got) => `dsh-workbench/review 的 ${name} 要是正整数，收到 ${got}`,
-    path: name => `dsh-workbench/review 的 ${name} 要是非空路径字符串`,
+    positiveInt: (name, got) => `dsh-workbench/review 的 ${name} 必须是正整数，收到 ${got}`,
+    path: name => `dsh-workbench/review 的 ${name} 必须是非空路径字符串`,
     danglingLink: 'gitReviewDataDir 与改动审阅目录不能经过悬空链接',
     object: 'dsh-workbench/review 的配置必须是对象',
     unknownKey: key => `dsh-workbench/review 不支持配置项 ${key}`,
-    commitModel: 'dsh-workbench/review 的 commitModel 要是非空模型名（不超过 128 字符）或 null',
+    commitModel: 'dsh-workbench/review 的 commitModel 必须是非空模型名（不超过 128 字符）或 null',
     locale: 'dsh-workbench/review 的 locale 必须是 zh 或 en',
     overlap: 'gitReviewDataDir 必须与改动审阅的备份目录分开',
   },

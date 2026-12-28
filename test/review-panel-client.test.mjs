@@ -654,7 +654,7 @@ test('取消生成失败时保留提交信息并报告失败', async (t) => {
   assert.match(textOf(view.dialog()), /rp\.commit\.stopFailed \{"reason":"rp\.err\.network"\}/)
   assert.equal(view.react.one(node => node.type === 'textarea', '提交信息框').props.value, '手写的')
 })
-test('游离的 HEAD：写明短提交号，「在此建分支…」校验名字；建了分支以后才能提交', async (t) => {
+test('游离的 HEAD：写明短提交号，“在此创建分支…”校验名字；创建分支以后才能提交', async (t) => {
   const host = reviewHost()
   host.repos = [repoStatus({ branch: null, detached: true, upstream: null, remoteBranchMissing: false, ahead: 0 })]
   host.reply['create-branch'] = body => (body.name === 'bad..name' ? { ok: false, code: 'invalid-branch-name' } : { ok: true, branch: body.name })
@@ -797,7 +797,7 @@ test('Git 范围的评论：点一行出「+」，评论攒在底栏，发出的
   assert.match(view.text(), /review\.footerComments \{"n":1\}/)
   await view.click(view.button('review.send'))
   assert.equal(view.prompts.length, 1)
-  assert.match(view.prompts[0].text, /^请按下面的评论修改未暂存的改动：/)
+  assert.match(view.prompts[0].text, /^请按下面的评论修改未暂存的变更：/)
   assert.match(view.prompts[0].text, /src\/auth\/redirect\.ts 第 14 行\n {3}> {3}sessionStorage\.setItem\(TARGET_KEY, url\)\n {3}先判断 url 是否存在/)
   assert.match(view.text(), /review\.footerComments \{"n":0\}/)
 })
@@ -811,7 +811,7 @@ test('「添加到输入框」插在光标处，末尾带一个换行：输入�
   await view.click(view.button('review.toDraft'))
   assert.equal(inserted.length, 1)
   assert.equal(inserted[0].span, 'cursor')
-  assert.match(inserted[0].text, /^请按下面的评论修改未暂存的改动：[\s\S]*先判断 url 是否存在\n$/)
+  assert.match(inserted[0].text, /^请按下面的评论修改未暂存的变更：[\s\S]*先判断 url 是否存在\n$/)
 })
 
 async function openLineComment(view, line) {
@@ -867,7 +867,7 @@ test('分支评论写明实际基准，默认和同名基准共享草稿', async
   await view.navigate({ scope: 'branch', base: 'main' })
   assert.match(view.text(), /检查目标键/)
   await view.click(view.button('review.send'))
-  assert.match(view.prompts[0].text, /相对 main 的改动/)
+  assert.match(view.prompts[0].text, /相对 main 的变更/)
 })
 test('发送未完成时切范围，保留原范围的新评论', async (t) => {
   let finish

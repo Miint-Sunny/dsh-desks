@@ -374,7 +374,7 @@ export function createQuotaService(options) {
       // HTTP 200 里带错误码的（MiniMax M Plan）：日志只写路由 id 和错误码。
       const refused = adapter.refusal?.(body)
       if (refused !== undefined) {
-        logger.warn?.(`dsh-workbench/quota: ${adapter.id} 答了错误码 ${refused.code}`)
+        logger.warn?.(`dsh-workbench/quota: ${adapter.id} 返回错误码 ${refused.code}`)
         return failed(adapter, account, refused.state)
       }
       const parsed = adapter.parse(response.status, body)
@@ -422,7 +422,7 @@ export function createQuotaService(options) {
         await persist()
       } catch (error_) {
         dirty = true
-        logger.warn?.(`dsh-workbench/quota: 状态没存上：${String(error_?.stack ?? error_)}`)
+        logger.warn?.(`dsh-workbench/quota: 状态保存失败：${String(error_?.stack ?? error_)}`)
       }
     })
     return writing

@@ -400,14 +400,14 @@ function ModelsEditor(props) {
   })
 
   const typeLabel = type => type === 'image' ? app.t('inputImage') : type === 'text' ? app.t('inputText') : type
-  const sourceText = inherited ? app.t('modelsInherited') : overridePending ? app.t('modelsCustomizedPending') : app.t('modelsCustomized')
+  const sourceText = inherited ? app.t(catalogFollowStatus?.fixed || family === 'deepseek' ? 'modelsInheritedFixed' : 'modelsInherited') : overridePending ? app.t('modelsCustomizedPending') : app.t('modelsCustomized')
   return h(Fragment, null,
     heading !== undefined ? h('div', { className: 'dms-sec' }, h('span', null, heading, ' ', h('span', { className: 'dms-meta' }, headingMeta ?? '')))
       : title ? h('div', { className: 'dms-sec' }, h('span', null, app.t('models'), ' ',
         props.waitingForCatalog ? null : h('span', { className: 'dms-meta' }, [app.t('modelsCount', { count: rows.length }), ...showSource ? [sourceText] : []].join(' · ')))) : null,
     catalogFollowStatus?.fixed === true ? h('div', { className: 'dms-fixed-models' },
       h('p', { className: 'dms-note' }, catalogFollowStatus.messageKey === undefined
-        ? app.t('fixedModelsCount', { count: catalogFollowStatus.missing }) : app.t(catalogFollowStatus.messageKey)),
+        ? app.t(catalogFollowStatus.missing === 0 ? 'fixedModelsNoneMissing' : 'fixedModelsCount', { count: catalogFollowStatus.missing }) : app.t(catalogFollowStatus.messageKey)),
       catalogFollowStatus.retry,
       h(ui.Button, { variant: 'outline', size: 'sm', disabled: disabled || catalogFollowStatus.available !== true || onFollowCatalog === undefined, onClick: onFollowCatalog }, app.t('followCatalog')))
       : null,

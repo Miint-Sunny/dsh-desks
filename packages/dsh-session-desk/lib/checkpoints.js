@@ -83,8 +83,8 @@ const newerCheckpoint = (point, entries, damage) => point.damage !== damage || (
  * @returns {string | undefined} 不合法时的原因；合法时 undefined。
  */
 const badCoordinate = (sessionId, turn) => {
-  if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) return '会话 ID 不合法。'
-  if (turn !== undefined && (!Number.isSafeInteger(turn) || turn < 1)) return '轮次号不合法。'
+  if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) return '会话 ID 无效。'
+  if (turn !== undefined && (!Number.isSafeInteger(turn) || turn < 1)) return '轮次号无效。'
   return undefined
 }
 
@@ -100,7 +100,7 @@ async function keepDirsOf(root, cwd) {
 }
 
 /** git 种类的会话工作目录已不在任何 git 仓库里时返回 409 not-in-repo。 */
-const notInRepo = cwd => json({ ok: false, reason: 'not-in-repo', cwd, message: `工作目录 ${cwd} 已不在 git 仓库中。` }, 409)
+const notInRepo = cwd => json({ ok: false, reason: 'not-in-repo', cwd, message: `工作目录 ${cwd} 已不在 Git 仓库中。` }, 409)
 
 const previewVersion = (...fields) => createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 // 跨会话和服务实例共用，同根或互相包含的目录不能同时写回。
@@ -239,7 +239,7 @@ export function createCheckpointsService(options) {
   const runner = () => {
     runnerPromise ??= resolveGitExecutable(subprocess, undefined).then(async executable => {
       if (executable === null) {
-        logger.warn?.('@miint-sunny/dsh-workbench/checkpoints: 找不到可用的 git，只能记文件工具改过的文件')
+        logger.warn?.('@miint-sunny/dsh-workbench/checkpoints: 未找到可用的 git，只能记录文件工具修改过的文件')
         return null
       }
       // 钩子空目录固定放在数据目录下（建好不删），不在系统临时目录里每次启动留一个。
@@ -272,7 +272,7 @@ export function createCheckpointsService(options) {
   }
   const enqueue = (sessionId, task) =>
     chainTask(sessionId, task).catch(error => {
-      logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点没存上：${String(error?.stack ?? error)}`)
+      logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点保存失败：${String(error?.stack ?? error)}`)
     })
   // 轮次开始时记下会话头和实际选用的预设，供列表和恢复判断未存档原因。
   const headers = new Map()
@@ -372,14 +372,14 @@ export function createCheckpointsService(options) {
         // 删掉别的会话的存储。整个仓库不存检查点，警告每个仓库一次。
         if (!warnedRoots.has(workspace.root)) {
           warnedRoots.add(workspace.root)
-          logger.warn?.(`dsh-workbench/checkpoints: 检查点目录在仓库里面（${workspace.root}），这个仓库不存检查点`)
+          logger.warn?.(`dsh-workbench/checkpoints: 检查点目录在仓库内（${workspace.root}），不为此仓库保存检查点`)
         }
         return
       } else if (await hasFilterAttributes(git, workspace)) {
         // 有内容过滤器：git 种类的快照和恢复都会跑仓库里配置的过滤器命令，改按 files 种类存。
         if (!warnedRoots.has(workspace.root)) {
           warnedRoots.add(workspace.root)
-          logger.info?.(`dsh-workbench/checkpoints: 仓库里有内容过滤器（${workspace.root}），按文件工具改过的文件存`)
+          logger.info?.(`dsh-workbench/checkpoints: 仓库使用内容过滤器（${workspace.root}），改为按文件工具修改过的文件保存`)
         }
         kind = 'files'
         root = cwd
@@ -430,7 +430,7 @@ export function createCheckpointsService(options) {
         && (sameTree || kind === 'files') && !fullBy(cached.bytes + addedBytes + MIB, config.maxStoreMB)
       const bytes = incremental ? cached.bytes + addedBytes : await store.sizeBytes(sessionId)
       const full = fullBy(bytes, config.maxStoreMB)
-      if (full) logger.info?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点已满（${bytes} 字节），新的轮次不再存`)
+      if (full) logger.info?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点已达上限（${bytes} 字节），不再保存新轮次的检查点`)
       if (meta === undefined || meta.cwd !== cwd || meta.root !== root || meta.kind !== kind || full !== (meta.full === true)) {
         await store.writeMeta(sessionId, { cwd, root, kind, full })
         // 元信息刚写过，算出来的字节数已经不准：下次现算（第一轮的 meta-v2.json 也在这里才算进去）。
@@ -626,7 +626,7 @@ export function createCheckpointsService(options) {
         if (late) {
           // 工具可以改到同仓其他目录。放行前还没取得的树不能再证明轮前状态。
           for (const dir of active?.directories.values() ?? []) if (dir.pending) dir.released = true
-          logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点 ${waitSeconds} 秒内没存完，先放行工具执行`)
+          logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的检查点在 ${waitSeconds} 秒内未保存完成，先放行工具执行`)
         }
       }
     }
@@ -659,7 +659,7 @@ export function createCheckpointsService(options) {
       path = fs.processPath(target)
     } catch (error) {
       // 非本地目标（远程会话的 fs）解析不出进程路径：不记，也别把异常带进文件工具。
-      logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的文件目标解析不出进程路径，没记：${String(error?.message ?? error)}`)
+      logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的文件目标无法解析为进程路径，未记录：${String(error?.message ?? error)}`)
       return intent
     }
     const waitSeconds = configOf().waitSeconds
@@ -681,7 +681,7 @@ export function createCheckpointsService(options) {
       ])
       if (late) {
         released = true
-        logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的文件备份没赶上 ${waitSeconds} 秒的等待期限，已放行文件工具`)
+        logger.warn?.(`dsh-workbench/checkpoints: ${sessionId} 的文件备份超时（等待上限 ${waitSeconds} 秒），已放行文件工具`)
       }
       if (late || capture) mutation.pending.set(target.targetKey, { relative, capture, event })
     } finally {
@@ -782,7 +782,7 @@ export function createCheckpointsService(options) {
       maxBytes: kind === 'git' ? Infinity : configOf().maxFileMB * MIB }
     if (kind === 'git') {
       const git = await runner()
-      if (!git) return { response: json({ ok: false, reason: 'git-unavailable', message: '未找到可用的 git。' }, 503) }
+      if (!git) return { response: json({ ok: false, reason: 'git-unavailable', message: '未找到可用的 Git。' }, 503) }
       const workspace = await locateWorkspace(git, cwd, store.sessionDir(id), dataRoot)
       if (!workspace || workspace.root !== entry.root || workspace.excludes.length) return { response: notInRepo(cwd) }
       const binding = repositoryAt(workspace)
@@ -1110,7 +1110,7 @@ export function createCheckpointsService(options) {
     }
     if (undo) {
       try { await store.clearRestore(id) }
-      catch (error) { logger.warn?.('检查点已撤销，清理记录失败：' + errorText(error)) }
+      catch (error) { logger.warn?.('恢复已撤销，但清除撤销记录失败：' + errorText(error)) }
     } else if (changed.length) {
       try { await append({ done: true }) }
       catch { result.afterIncomplete = true }
@@ -1374,7 +1374,7 @@ export function createCheckpointsService(options) {
         reconcileArchive(archived, sessions, ids)
         await store.writeArchived(archived)
       } catch (error) {
-        logger.warn?.(`dsh-workbench/checkpoints: 记归档时间没成：${String(error?.stack ?? error)}`)
+        logger.warn?.(`dsh-workbench/checkpoints: 记录归档时间失败：${String(error?.stack ?? error)}`)
       }
     })
   }

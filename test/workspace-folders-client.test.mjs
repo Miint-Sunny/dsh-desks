@@ -42,7 +42,7 @@ test('文案：中英文的键一样，用语照 DSH（重新选择、重命名�
   assert.deepEqual(Object.keys(WORKSPACE_FOLDERS_EN).sort(), Object.keys(WORKSPACE_FOLDERS_ZH).sort())
   assert.equal(WORKSPACE_FOLDERS_ZH['folders.menu'], '工作区设置…')
   assert.equal(WORKSPACE_FOLDERS_ZH['folders.rechoose'], '重新选择')
-  assert.equal(WORKSPACE_FOLDERS_ZH['folders.error.ancestor'], '不能添加主文件夹的上级目录。')
+  assert.equal(WORKSPACE_FOLDERS_ZH['folders.error.ancestor'], '不能添加包含主文件夹的上层文件夹。')
   assert.equal(WORKSPACE_FOLDERS_ZH['folders.error.duplicate'], '此文件夹已在列表中。')
   assert.equal(WORKSPACE_FOLDERS_ZH['folders.renameConflict'], '已存在名为“{name}”的工作区。')
   assert.equal(WORKSPACE_FOLDERS_EN['folders.renameConflict'], 'A workspace named “{name}” already exists.')
@@ -145,7 +145,7 @@ test('对话框：主文件夹、子文件夹（默认只读）、外部文件�
   await react.settle()
   const shown = text()
   for (const part of ['main', '管理此工作区的文件夹，以及工作区的会话可写入哪些文件夹。', '文件夹', '~/main/', '主文件夹', '跟随会话权限',
-    '~/main/sub/', '子文件夹，单独的工作区。该工作区的会话里，主文件夹：', '~/ext/', '外部文件夹，和主文件夹同一档',
+    '~/main/sub/', '子文件夹，单独的工作区。该工作区的会话里，主文件夹：', '~/ext/', '外部文件夹，权限与主文件夹相同',
     '~/gone/', '未找到此文件夹，工作区的会话暂时无法写入', '添加文件夹']) assert.ok(shown.includes(part), part)
   const seg = react.one(node => node.type === 'ui.SegmentedControl', '只读 / 可写')
   assert.equal(seg.props.value, 'read-only')
@@ -245,13 +245,13 @@ test('添加外部文件夹：先选，写明会添加成什么，点「添加�
   await react.settle()
   assert.ok(text().includes('已选择'))
   assert.ok(text().includes('~/other/'))
-  assert.ok(text().includes('在主文件夹外面，会添加为外部文件夹'))
+  assert.ok(text().includes('位于主文件夹外，将添加为外部文件夹'))
   assert.deepEqual(createFoldersStore(server.paths.data).read(), {}, '还没点「添加」')
   react.fire(button('添加'), 'onClick')
   await react.settle()
   assert.deepEqual(createFoldersStore(server.paths.data).read()['w-main'].externals, [server.paths.other])
   assert.ok(!text().includes('已选择'))
-  assert.ok(text().includes('外部文件夹，和主文件夹同一档'))
+  assert.ok(text().includes('外部文件夹，权限与主文件夹相同'))
 })
 
 test('添加子文件夹：用官方的 workspaces.create 登记成工作区，列表里出现、默认只读', async (t) => {
@@ -260,7 +260,7 @@ test('添加子文件夹：用官方的 workspaces.create 登记成工作区，�
   await react.settle()
   react.fire(button('添加文件夹'), 'onClick')
   await react.settle()
-  assert.ok(text().includes('在主文件夹里面，会添加为子文件夹'))
+  assert.ok(text().includes('位于主文件夹内，将添加为子文件夹'))
   react.fire(button('添加'), 'onClick')
   await react.settle()
   assert.deepEqual(calls, ['pick', `create ${server.paths.fresh}`])
@@ -275,12 +275,12 @@ test('添加时的两种拒绝：选了上级目录、选了已经在列表里�
   await react.settle()
   react.fire(button('添加文件夹'), 'onClick')
   await react.settle()
-  assert.ok(text().includes('不能添加主文件夹的上级目录。'))
+  assert.ok(text().includes('不能添加包含主文件夹的上层文件夹。'))
   assert.equal(react.all(node => node.type === 'ui.Button' && textOf(node) === '添加').length, 0)
   react.fire(button('重新选择'), 'onClick')
   await react.settle()
   assert.ok(text().includes('此文件夹已在列表中。'))
-  assert.ok(!text().includes('不能添加主文件夹的上级目录。'))
+  assert.ok(!text().includes('不能添加包含主文件夹的上层文件夹。'))
 })
 
 test('移除外部文件夹：马上移除；移除子文件夹：先确认（照官方删除工作区的说明），确认后用 workspaces.delete', async (t) => {

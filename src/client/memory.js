@@ -4,7 +4,7 @@ import { PACKAGE_NAME } from './package.js'
 
 const MEMORY_ZH = {
   'memory.read': '读取项目记忆', 'memory.write': '写入项目记忆',
-  'memory.empty': '还没有项目记忆', 'memory.size': '{bytes} 字节', 'memory.failed': '无法完成项目记忆操作',
+  'memory.empty': '暂无项目记忆', 'memory.size': '{bytes} 字节', 'memory.failed': '无法完成项目记忆操作',
 }
 const MEMORY_EN = {
   'memory.read': 'Read project memory', 'memory.write': 'Write project memory',

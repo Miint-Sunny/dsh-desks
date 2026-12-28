@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Checkpoints",
-    "description": "Saves a workspace checkpoint before every turn and adds \"Back to before this turn\" under each reply: restore files, fork the session, or both."
+    "description": "Saves a workspace checkpoint before every turn and adds \"Back to before this turn\" under each reply: restore files, fork the session, or both. Outside a Git repository, only files changed by file tools can be restored."
   }
 }

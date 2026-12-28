@@ -87,7 +87,7 @@ test('重试策略的校验：数字、整数、大于 0、上下限、错误码
   assert.deepEqual(fail({ mode: 'normal', retryableCodes: [] }), { message: '至少一项' })
 })
 
-test('获取可用模型的结果：安装包目录和提供商列表合在一起，只在提供商返回里有的标出来', () => {
+test('获取可用模型的结果：内置模型目录和提供商列表合在一起，只在提供商返回里有的标出来', () => {
   const catalog = [{ id: 'a', name: 'A', contextWindow: 1000 }, { id: 'b', name: 'B' }]
   const live = [{ id: 'b', name: 'B live' }, { id: 'c', name: 'c', contextWindow: 2000 }]
   assert.deepEqual(mergeCandidates(catalog, live, true), [
@@ -97,7 +97,7 @@ test('获取可用模型的结果：安装包目录和提供商列表合在一�
   ])
   assert.deepEqual(mergeCandidates(catalog, live, false).at(-1), { id: 'c', name: 'c', contextWindow: 2000, origin: 'provider', blocked: true })
   assert.deepEqual(mergeCandidates(catalog, undefined, true).map(c => c.origin), ['catalog', 'catalog'])
-  // 自定义地址没有安装包目录，列表全是向它请求来的，不标「仅提供商返回」。
+  // 自定义地址没有内置模型目录，列表全是向它请求来的，不标「仅提供商返回」。
   assert.deepEqual(mergeCandidates(undefined, live, true).map(c => c.origin), ['endpoint', 'endpoint'])
 })
 
@@ -152,7 +152,7 @@ test('新加的中英文案键一一对应', () => {
 })
 
 test('协议不统一的提供商里只在提供商返回的行：说明不能添加和原因，不再让人去配置文件里改整家的协议', () => {
-  assert.equal(zh.onlyFromProviderBlocked, '仅提供商返回 · 这一家的模型协议不统一，DSH 无法添加目录外的模型')
+  assert.equal(zh.onlyFromProviderBlocked, '仅提供商返回 · 此提供商的模型协议不统一，DSH 无法添加目录外的模型')
   assert.doesNotMatch(zh.onlyFromProviderBlocked, /cordis\.patch\.yml/)
   assert.doesNotMatch(en.onlyFromProviderBlocked, /cordis\.patch\.yml/)
 })

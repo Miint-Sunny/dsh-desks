@@ -1,5 +1,5 @@
 /**
- * 收尾框的网页部分：在构建好的 lib/client.js 里挂这一轮末尾的收尾框，投影给状态，发消息和
+ * 本轮总结卡片的网页部分：在构建好的 lib/client.js 里挂这一轮末尾的本轮总结卡片，投影给状态，发消息和
  * 打开文件用替身。没有问题时列成果；有问题时待回答是重点，回答以后保留选项，直接发消息时仍收起。
  */
 import { test } from 'node:test'
@@ -12,10 +12,12 @@ const CLIENT = new URL('../lib/client.js', import.meta.url)
 /** 词典替身：带参数时把参数接在键后面。 */
 const t = (key, params) => (params === undefined ? key : `${key}:${Object.values(params).join(',')}`)
 
-test('用语：收尾框卡片的名字保留「这一轮的总结」（DSH 的标签里没有同一个意思的叫法）', () => {
+test('用语：本轮总结卡片标题和工具行使用同一个名称「本轮总结」', () => {
   const client = loadClient(CLIENT)
-  assert.equal(client.get('WRAPUP_ZH')['wrap.summary'], '这一轮的总结')
-  assert.equal(client.get('WRAPUP_EN')['wrap.summary'], 'This turn’s summary')
+  for (const [dict, name] of [['WRAPUP_ZH', '本轮总结'], ['WRAPUP_EN', 'Turn summary']]) {
+    assert.equal(client.get(dict)['wrap.summary'], name)
+    assert.equal(client.get(dict)['wrap.toolRow'], name)
+  }
 })
 
 /** 节点带不带某个类名。 */
@@ -43,7 +45,7 @@ const card = {
 const live = entries => ({ entries, buttonsLive: true })
 
 /**
- * 挂第 3 轮的收尾框。sent 记下发出去的消息，opened 记下请 DSH 打开的路径；prompt 和 open 可以换成
+ * 挂第 3 轮的本轮总结卡片。sent 记下发出去的消息，opened 记下请 DSH 打开的路径；prompt 和 open 可以换成
  * 慢的、会失败的替身。
  */
 async function mount(t0, { state = live([card]), storage = createMemoryStorage(), prompt = async () => ({ ok: true }), open = async () => ({ ok: true }) } = {}) {
@@ -70,7 +72,7 @@ async function mount(t0, { state = live([card]), storage = createMemoryStorage()
   t0.after(() => react.unmount())
   await react.settle()
   const boxes = () => react.all(node => node.props?.['data-testid'] === 'dwb-wrapup-box')
-  const box = () => react.one(node => node.props?.['data-testid'] === 'dwb-wrapup-box', '收尾框')
+  const box = () => react.one(node => node.props?.['data-testid'] === 'dwb-wrapup-box', '本轮总结卡片')
   const question = () => find(box(), node => node.props?.['data-testid'] === 'dwb-ch-question')
   const rows = () => react.all(node => has(node, 'dwb-ch-opt'))
   const opts = () => find(box(), node => has(node, 'dwb-ch-opts'))
@@ -250,7 +252,7 @@ test('成果和问题同时给：成果排在问题上面；只有总结时照�
   assert.equal(both.box().props['data-focus'], '')
 
   const plain = await mount(t0, { state: live([{ turn: 3, recap: '查过了，两台的插件版本一致。' }]) })
-  assert.equal(textOf(find(plain.box(), node => has(node, 'dwb-ch-title'))), 'wrap.summary', '没有问题时标题是「这一轮的总结」')
+  assert.equal(textOf(find(plain.box(), node => has(node, 'dwb-ch-title'))), 'wrap.summary', '没有问题时标题是「本轮总结」')
   assert.equal(textOf(find(plain.box(), node => has(node, 'dwb-ch-desc'))), '查过了，两台的插件版本一致。')
   assert.equal(plain.box().children.length, 1)
   assert.equal(plain.box().props['data-focus'], undefined)
@@ -276,7 +278,7 @@ test('失败后投影已过期，旧重试回调也无法排队', async t0 => {
 })
 
 for (const phase of ['失败后替换', '晚到失败', '晚到成功', '同文案新调用']) {
-  test('收尾卡同轮替换隔离发送和重试 ' + phase, async t0 => {
+  test('本轮总结卡片同轮替换隔离发送和重试 ' + phase, async t0 => {
     const pending = Promise.withResolvers()
     const { react, view, sent, rows, alerts } = await mount(t0, {
       state: live([{ ...card, callId: 'first' }]), prompt: () => pending.promise,

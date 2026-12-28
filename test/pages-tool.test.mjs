@@ -111,7 +111,7 @@ test('readWorkspaceAsset：类型表覆盖脚本、样式、图片；不认识�
       assert.equal((await readWorkspaceAsset(name, dir)).mime, mime)
     }
     writeFileSync(join(dir, 'e.mp4'), 'x')
-    await assert.rejects(readWorkspaceAsset('e.mp4', dir), /类型不认识/)
+    await assert.rejects(readWorkspaceAsset('e.mp4', dir), /无法识别资源.*的类型/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -213,7 +213,7 @@ test('publishHtml：发布、内联、加 CSP；同一个来源文件再发布�
     const first = await publishHtml(store, { sessionId: 's1', path: 'index.html', workspaceRoot: dir })
     assert.equal(first.meta.title, '看板')
     assert.equal(first.version.n, 1)
-    assert.deepEqual(first.version.assets, { scripts: 0, styles: 1, images: 1 })
+    assert.deepEqual(first.version.assets, { scripts: 0, styles: 1, images: 2 })
     // 存下来的 HTML 已内联并叠了 CSP
     const stored = await store.readVersion(first.meta.id, 1)
     assert.match(stored.html, /<style>body\{background:url\("data:image\/png/)
@@ -321,7 +321,7 @@ test('readWorkspaceAsset：先按文件大小拒绝再读；x.constructor 这种
 
 test('publishResultText：没有警告就一句话；有警告把每一条带给模型', () => {
   const base = { title: '看板', n: 2, id: 'kanban-1234' }
-  assert.equal(publishResultText(base), '已发布页面「看板」第 2 版（页面 id kanban-1234）。用户可以在右侧栏的「页面」标签和侧边栏的「页面」里查看。')
+  assert.equal(publishResultText(base), '已发布页面“看板”第 2 版（页面 ID kanban-1234）。用户可以点击本次调用结果行的“打开”在右侧栏查看，也可以在侧边栏的“页面”中查看。')
   const text = publishResultText({ ...base, warnings: ['资源 a.js 读取失败（文件 a.js 不存在。），页面在沙箱里可能加载不了它。', '图片 b.bmp 的类型不在内联范围，没有内联。'] })
   const lines = text.split('\n')
   assert.equal(lines.length, 4)
@@ -354,7 +354,7 @@ test('publishResultText：警告很多时只列前 10 条，写明还有几条',
   const lines = text.split('\n')
   assert.equal(lines.length, 1 + 1 + 10 + 1)
   assert.match(lines[1], /有 80000 处/)
-  assert.match(lines[12], /还有 79990 条/)
+  assert.match(lines[12], /另有 79990 条未列出/)
   assert.ok(text.length < 2000)
 })
 
@@ -440,9 +440,10 @@ test('发布工具的结果和展示数据包含实际的资源计数', async t 
     store, locale: () => 'zh', workspaceRootOf: () => root,
   })
   writeFileSync(join(root, 'report.html'), '<link rel="stylesheet" href="a.css"><script src="a.js"></script><img src="a.png"><img src="a.png">')
-  for (const name of ['a.js', 'a.css', 'a.png']) writeFileSync(join(root, name), 'test')
+  for (const name of ['a.js', 'a.png']) writeFileSync(join(root, name), 'test')
+  writeFileSync(join(root, 'a.css'), 'body{background:url(a.png)}')
   const result = await tool.execute({ path: 'report.html' }, { agent: { session: { id: 's' } } })
-  assert.deepEqual(result.assets, { scripts: 1, styles: 1, images: 2 })
+  assert.deepEqual(result.assets, { scripts: 1, styles: 1, images: 3 })
   assert.deepEqual(tool.output.presentationMeta({}, result).assets, result.assets)
   assert.equal(tool.output.schema.properties.assets.properties.images.type, 'integer')
 })

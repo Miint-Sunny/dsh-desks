@@ -9,14 +9,14 @@ test('预设说明区分默认加载方式与当前 LSP 状态，句间距符合
     const en = presetText('en', kind, status, { mcpRows: [] }).description
     assert.match(zh, /默认/)
     assert.match(en, /by default/i)
-    assert.match(zh, /。已启用 LSP。$/)
+    assert.match(zh, /。LSP 已启用。$/)
     assert.doesNotMatch(zh, /。\s/)
     assert.match(en, /\. LSP enabled\.$/)
   }
 })
 
 const cases = [
-  ['enabled', { ready: true }, {}, { zh: /已启用 LSP/, en: /LSP enabled/ }],
+  ['enabled', { ready: true }, {}, { zh: /LSP 已启用/, en: /LSP enabled/ }],
   ['missing', { missing: ['@deepseek-ai/dsh-tool-lsp'] }, {}, { zh: /未安装/, en: /not installed/ }],
   ['mismatch', { mismatched: [{ name: '@deepseek-ai/dsh-lsp', version: '0.2.2-rc.2' }] }, {}, { zh: /版本.*不一致/, en: /version mismatch/ }],
   ['configuration', { configurationUnavailable: true }, {}, { zh: /未配置语言服务器/, en: /language server not configured/ }],
@@ -34,7 +34,7 @@ for (const locale of ['zh', 'en']) for (const [label, state, config, reason] of 
       assert((text.description.match(/[。.!?]/g) ?? []).length <= 2, text.description)
       assert(text.description.length <= (locale === 'zh' ? 100 : 220), text.description)
       assert.equal(/[\u3400-\u9fff]/.test(text.name), locale === 'zh')
-      if (!status.ready) assert.doesNotMatch(text.description, /已启用 LSP|LSP enabled/)
+      if (!status.ready) assert.doesNotMatch(text.description, /LSP 已启用|LSP enabled/)
       if (config.mcpUnavailable) assert.doesNotMatch(text.description, /已加载共享 MCP|Shared MCP loaded/)
     }
   })

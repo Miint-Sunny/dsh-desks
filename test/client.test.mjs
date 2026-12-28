@@ -40,7 +40,7 @@ test('英文计数按每个数值分别选单复数，切回中文时仍用原�
   assert.equal(t('review.footerComments', { n: 1 }), client.get('REVIEW_PANEL_ZH')['review.footerComments'].replace('{n}', '1'))
 })
 
-// ---------- 收尾框：按轮次找条目、决定这张卡片还能不能回答 ----------
+// ---------- 本轮总结卡片：按轮次找条目、决定这张卡片还能不能回答 ----------
 
 /** turnTail 传进来的 TurnLocation 形状（轮次号在 .turn）。 */
 const location = (turn) => ({ turn, start: undefined, end: undefined, status: 'closed', steps: [], data: {} })

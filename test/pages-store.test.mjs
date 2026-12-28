@@ -187,7 +187,11 @@ test('meta 损坏：那个页面列为 corrupt 排最后，别的页面不受影
     assert.equal(typeof pages[1].updatedAt, 'number')
     // 损坏的文件没被重写，加版报错
     assert.equal(readFileSync(join(dir, bad.meta.id, 'meta.json'), 'utf8'), '{nope')
-    await assert.rejects(store.addVersion(bad.meta.id, { sessionId: 's', path: 'b.html', html: 'x', assets, now: 1 }), /损坏/)
+    await assert.rejects(store.addVersion(bad.meta.id, { sessionId: 's', path: 'b.html', html: 'x', assets, now: 1 }), error => {
+      assert.equal(error.key, 'page-corrupt')
+      assert.equal(error.message, `页面 ${bad.meta.id} 的记录已损坏，无法添加版本。请省略页面 ID 重新发布。已有同来源的可用页面时将添加新版本，否则新建页面。`)
+      return true
+    })
     assert.equal(await store.readVersion(bad.meta.id, 1), undefined)
   } finally {
     rmSync(dir, { recursive: true, force: true })

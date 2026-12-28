@@ -125,7 +125,7 @@ test('M Plan 的错误码：1004 按认证失败，别的非 0 码按返回格�
     assert.deepEqual(response.providers, [{ id: 'my-plan', name: 'MiniMax M Plan 国内', state: 'auth-failed', queriedAt: 5_000_000, stale: false }])
     assert.equal(q.calls[0].url, CN_REMAINS)
     assert.equal(q.calls[0].init.headers.authorization, 'Bearer sk-cp-secret-my-plan')
-    assert.deepEqual(q.warnings, ['dsh-workbench/quota: my-plan 答了错误码 1004'])
+    assert.deepEqual(q.warnings, ['dsh-workbench/quota: my-plan 返回错误码 1004'])
 
     answer = jsonResponse(200, { base_resp: { status_code: 2013, status_msg: 'invalid params' } })
     response = await q.service.overview({ refresh: true })

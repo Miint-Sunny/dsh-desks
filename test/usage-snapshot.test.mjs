@@ -94,7 +94,7 @@ test('A22 A51 速览区分未知和 0%，仅把统计偏离列入指标计数', 
   assert.match(textOf(row), /—.*0%/)
   const label = react.one(n => n.props.className === 'dwb-us-glance-main').props['aria-label']
   assert.match(label, /5 小时 —/)
-  assert.match(label, /1 .*偏离/)
+  assert.match(label, /1 项指标异常/)
 })
 
 test('A54 悬停、固定和返回会话三个操作状态可区分', async t => {
@@ -279,7 +279,7 @@ test('今日用量卡片仅在监控判定异常时显示橙点和偏离提示',
     const head = react.one(n => n.props.className === 'dwb-us-glance-head')
     assert.equal(react.all(n => head.contains(n) && n.props.className === 'dwb-us-dot').length, Number(warning))
     const label = react.one(n => n.props.className === 'dwb-us-glance-main').props['aria-label']
-    assert.equal(label.includes('3 项指标偏离'), warning)
+    assert.equal(label.includes('3 项指标异常'), warning)
   }
 })
 

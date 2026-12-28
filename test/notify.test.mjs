@@ -219,7 +219,7 @@ test('TC-005 关掉「完成」事件并保存后，会话跑完不再通知', a
 
 test('完成和出错共用原开关，通知正文显示本轮结果', async t => {
   for (const [lang, label, error, ended] of [
-    ['zh', '完成或出错', '出错：改好了。', '已结束：改好了。'],
+    ['zh', '完成或出错', '运行出错：改好了。', '已结束：改好了。'],
     ['en', 'Completed or failed', 'Turn failed: 改好了。', 'Ended: 改好了。'],
   ]) {
     for (const [reason, body] of [[{ kind: 'error' }, error], [{ kind: 'interrupted' }, ended]]) {
@@ -240,7 +240,7 @@ const PAGE_TEXT = {
     zh: {
       summary: 'DSH 不在前台时发送 macOS 通知；点击通知打开对应会话。',
       showFirstLineHint: 'macOS 通知中心会保留通知里的文字。',
-      permissionInfo: '首次发送通知时，macOS 会请求通知权限；可在「系统设置 → 通知 → DeepSeek Harness」中修改。',
+      permissionInfo: '首次发送通知时，macOS 会请求通知权限；可在“系统设置 → 通知 → DeepSeek Harness”中修改。',
     },
     en: {
       summary: 'Sends macOS notifications while DSH is not in the foreground. Clicking a notification opens its session.',
@@ -252,7 +252,7 @@ const PAGE_TEXT = {
     zh: {
       summary: 'DSH 不在前台时发送系统通知；点击通知打开对应会话。',
       showFirstLineHint: 'Windows 通知中心会保留通知里的文字。',
-      permissionInfo: '可在「设置 → 系统 → 通知」中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启「请勿打扰」时，通知只进入通知中心，不弹出。',
+      permissionInfo: '可在“设置 → 系统 → 通知”中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启“请勿打扰”时，通知只进入通知中心，不弹出。',
     },
     en: {
       summary: 'Sends system notifications while DSH is not in the foreground. Clicking a notification opens its session.',
@@ -294,7 +294,7 @@ async function notifyPageTexts(platform, lang) {
   }
 }
 
-test('配置页写到操作系统的三句按平台显示：Mac 照原句，Windows 写系统通知和「设置 → 系统 → 通知」，其他平台照 Mac', async () => {
+test('配置页写到操作系统的三句按平台显示：Mac 照原句，Windows 写系统通知和“设置 → 系统 → 通知”，其他平台照 Mac', async () => {
   for (const [platform, kind] of [['MacIntel', 'macos'], ['Win32', 'windows'], ['Linux x86_64', 'macos']]) {
     for (const lang of ['zh', 'en']) {
       const expected = PAGE_TEXT[kind][lang]

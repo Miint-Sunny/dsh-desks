@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Project memory",
-    "description": "Lets the model read and consolidate verified facts about the current project; Git worktrees of the same repository share them. Adds the memory_view and memory_write tools for the model."
+    "description": "Lets the model save verified facts about the current project as project memory and read them later; Git worktrees of the same repository share them. Adds the memory_view and memory_write tools for the model."
   }
 }

@@ -1,6 +1,6 @@
 /** 模型设置。
  * 协议混合的提供商（OpenCode Go）手动添加的模型放进「目录外的模型」，每行选协议，保存进那种协议的伴随条目；
- * 这一家自己的目录里出现安装包目录没有的 ID 时先在页面上写明怎么改、不让保存；DSH 退回「缺协议」时换成中文说明。
+ * 这一家自己的目录里出现内置模型目录没有的 ID 时先在页面上写明怎么改、不让保存；DSH 退回「缺协议」时换成中文说明。
  * 目录数据是 test/fixtures/model-settings-mixed-catalogs.json 里 OpenCode Go 的真实目录（四种协议都能放目录外的模型）。
  */
 import { test } from 'node:test'
@@ -114,7 +114,7 @@ test('协议混合的提供商：OpenAI Chat Completions 的条目被手写的�
   assert.equal(react.one(node => node.type === 'select' && node.props.id === 'dms-model-0-api', '新行的协议').props.value, 'anthropic-messages')
 })
 
-test('协议混合的提供商：这一家自己的目录里改出安装包目录没有的 ID 时，写明怎么改，「保存」不可点', async (t0) => {
+test('协议混合的提供商：这一家自己的目录里改出内置模型目录没有的 ID 时，写明怎么改，「保存」不可点', async (t0) => {
   const own = GO.slice(0, 2).map(model => ({ id: model.id }))
   const { react, calls } = open(t0, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY', models: own } })
   await react.settle()
@@ -132,7 +132,7 @@ test('协议混合的提供商：这一家自己的目录里改出安装包目�
   assert.match(pageText(react), /modelOutsideCatalog/)
 })
 
-test('协议混合的提供商：目录外的模型里填了安装包目录本来就有的 ID，提示改用「获取可用模型」，照样能保存', async (t0) => {
+test('协议混合的提供商：目录外的模型里填了内置模型目录本来就有的 ID，提示改用「获取可用模型」，照样能保存', async (t0) => {
   const { react } = open(t0, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' } })
   await react.settle()
   await addOutside(react, GO[0].id)
@@ -167,7 +167,7 @@ test('整条线路已指定协议时，混合目录的上游新模型可以直�
 })
 
 test('保存混合目录时单独说明无法推断模型协议的错误', async t => {
-  // 读不到安装包目录时页面不知道协议混合，这时「添加模型」还在这一家自己的目录里，保存由 DSH 拒绝。
+  // 读不到内置模型目录时页面不知道协议混合，这时「添加模型」还在这一家自己的目录里，保存由 DSH 拒绝。
   const message = 'llm-pi-ai: provider "opencode-go" cannot serve model "test-model-abc"; the installed catalog does not list it, and this provider\'s models use more than one API protocol, so its protocol cannot be inferred; add the model through a custom model API instead'
   const { react } = open(t, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' } }, { protocols: { ok: false }, written: { kind: 'refused', message } })
   await react.settle()
@@ -284,7 +284,7 @@ const RAW = 'llm-pi-ai: provider "opencode-go" sets compat "supportsStore", but 
 for (const [name, options, state] of [
   ['提供商正在运行', { row: brokenRow({ error: RAW }) }, 'statusCatalogError'],
   ['提供商未运行', { row: brokenRow({ error: RAW, active: false }) }, 'statusNotRunning'],
-  ['读取模型目录失败', { catalog: { groups: [], failures: [{ id: 'opencode-go', message: RAW }] } }, 'statusCatalogError'],
+  ['读取模型目录失败', { catalog: { groups: [], failures: [{ id: 'opencode-go', message: RAW }] } }, 'statusCatalogUnread'],
 ]) test(`认不出的配置错误保留原文，只写一次，标题下只写短状态：${name}`, async (t0) => {
   const { react } = open(t0, { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' } }, options)
   await react.settle()

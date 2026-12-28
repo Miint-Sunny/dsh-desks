@@ -150,7 +150,7 @@ test('A17 无观测和无基线都不能计入正常，真实零仍可比较', (
 test('A17 A53 全部会话读取失败时只列已知故障，标明全库范围', async t => {
   const react = await page(t, { ...empty(), unreadable: 3 })
   assert.doesNotMatch(verdict(react), /正常/)
-  assert.match(cls(react, 'dwb-us-mr').map(textOf).join(''), /全部/)
+  assert.match(cls(react, 'dwb-us-mr').map(textOf).join(''), /所有范围/)
 })
 
 test('A18 A19 首 Token 注明有效样本数，今日未完成数不归到重试区间', async t => {

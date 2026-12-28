@@ -21,7 +21,7 @@ const message = source => ({ id: 'm-1', role: 'user', content: [{ type: 'text', 
 
 test('来源用不了的消息在交给会话之前就被拦下', () => {
   for (const [label, item, reason] of [
-    ['没有 source', message(undefined), /消息 m-1 不能交给会话：消息没有 source/],
+    ['没有 source', message(undefined), /无法将消息 m-1 提交给会话：消息没有 source/],
     ['source 是空对象', message({}), /source 没有 kind/],
     ['kind 是空字符串', message({ kind: '' }), /source\.kind 是空字符串/],
     ['旧的 plugin 包装', message({ kind: 'plugin', plugin: 'dsh-workbench' }), /source\.kind 是 'plugin'/],
@@ -29,13 +29,13 @@ test('来源用不了的消息在交给会话之前就被拦下', () => {
     ['source 是数组', message([{ kind: 'user' }]), /source 是 数组，不是对象/],
     ['source 是字符串', message('user'), /source 是 string，不是对象/],
     ['kind 是数字', message({ kind: 1 }), /source\.kind 是 number，不是字符串/],
-    ['没有消息', undefined, /交来的不是消息对象，是 undefined/],
+    ['没有消息', undefined, /传入的不是消息对象，而是 undefined/],
   ]) assert.throws(() => assertWritableSource(item), reason, label)
 })
 
 test('错误信息写明这样的会话为什么重启后打不开', () => {
-  assert.throws(() => assertWritableSource(message({})), error => error.message.includes('Host 重启后读日志报「format v4 message requires a producer-owned source kind」，整个会话打不开'))
-  assert.throws(() => assertWritableSource(message({ kind: 'plugin' })), /这一轮失败，之后这个会话什么都写不进日志/)
+  assert.throws(() => assertWritableSource(message({})), error => error.message.includes('Host 重启后读取日志时报“format v4 message requires a producer-owned source kind”，整个会话无法打开'))
+  assert.throws(() => assertWritableSource(message({ kind: 'plugin' })), /本轮失败，此后该会话无法再写入日志/)
 })
 
 test('来源合法的消息原样返回同一个对象', () => {

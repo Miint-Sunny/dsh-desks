@@ -20,8 +20,8 @@ These go through DSH to your model, or are run by the model, and use tokens:
 
 - Regenerating a session title (`/retitle`, the session menu, or at an interval you set; periodic updates are off by default). If a session only got a temporary title, it is retried once.
 - Generating a commit message, sending review comments, **Regenerate** and **Edit message**.
-- Sessions started from a new session proposal. If no model is given, they use the one you last picked. When they finish, the start of the reply goes back to the original session, which may continue on its own.
-- Compacting context (by hand, or automatically once you turn on idle compaction; off by default). If you switched models and the earlier one does not respond, the current model is tried once.
+- Sessions started from a new session proposal. For a regular proposal with no model given, the last model selected through a regular proposal is used when available; otherwise the current model is used. Question cards default to the current session’s settings. When the session finishes, the start of the reply goes back to the original session, which may continue on its own.
+- Compacting context (by hand, or automatically once you turn on idle compaction; off by default). After a model switch, manual or mid-turn compaction may send the same messages to the current model for one retry. Idle compaction never switches models for a retry.
 - `/commit`, `/push`, `/pr`, `/fix-ci`: the model runs git or gh commands, with the usual approvals. `/fix-ci` asks it to commit and push the fix.
 
 ## Other network use

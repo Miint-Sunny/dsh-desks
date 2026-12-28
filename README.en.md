@@ -14,7 +14,7 @@ To install only one, enter its name:
 
 | Plugin | Name to enter | What it does |
 |---|---|---|
-| Session Desk | `dsh-session-desk` | Organize and search sessions, restore to before a message, regenerate, get notified when a turn completes or fails |
+| Session Desk | `dsh-session-desk` | Organize and search sessions, restore workspace files to before a turn or fork a session from there, regenerate, get notified when a turn completes or fails |
 | Review Desk | `dsh-review-desk` | Read, comment on, roll back and commit code changes, review plans, publish pages |
 | Usage Desk | `dsh-usage-desk` | Model settings, token and cost statistics, balances and quotas, context breakdown |
 | Guard Desk | `dsh-guard-desk` | Approval rules, protection for DSH data and workspaces, MCP tool management, Code mode and Full mode |
@@ -29,7 +29,7 @@ If you have the older Workbench plugin (`@miint-sunny/dsh-workbench` or one of i
 
 <img src="https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-session-desk/screenshots/session-1.en.webp" alt="Task list, changes, a new session proposal and next-step options at the end of a turn" width="600">
 
-At the end of a turn it lists the tasks and any open decision, and offers a new session proposal for work that belongs elsewhere. Label and search sessions; checkpoints restore files and conversation to before a message. [Details](docs/session-desk.en.md)
+At the end of a turn it lists the tasks and any open decision, and offers a new session proposal for work that belongs elsewhere. Sessions can be labelled and searched; checkpoints restore workspace files to before a turn and can also fork a session from there. [Details](docs/session-desk.en.md)
 
 ## Review Desk
 
@@ -47,7 +47,7 @@ Token and estimated-cost statistics from session logs, balances and quotas for s
 
 <img src="https://raw.githubusercontent.com/Miint-Sunny/dsh-desks/main/packages/dsh-guard-desk/screenshots/guard-1.en.webp" alt="Approval card" width="640">
 
-By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. If an extra manual check asks about a simple bash command, you can save a verified session permission as a permanent rule across sessions in the same project and directory. Guard Desk asks before an agent changes DSH data or moves or deletes a workspace folder. It also provides writable folders, MCP tool management, project memory, Code mode and Full mode. [Details](docs/guard-desk.en.md)
+By default, DSH runs commands in a sandbox without asking and requests approval only to widen permissions. If another plugin requests manual approval for a simple bash command, you can save a verified command permission as an approval rule for other sessions in the same project and directory. Guard Desk asks before an agent changes DSH's session or storage data or moves or deletes a workspace folder; under Full access and in subagents the action is blocked. It also provides Workspace folders and permissions, MCP tool management, project memory, Code mode and Full mode. [Details](docs/guard-desk.en.md)
 
 ## Requirements
 
@@ -55,7 +55,7 @@ By default, DSH runs commands in a sandbox without asking and requests approval 
 - Verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1.
 - The current version has not been verified on Windows.
 - **Prevent sleep while running** is macOS only. **Approval rules** need macOS or Linux.
-- Review Desk needs git on your computer.
+- Viewing Git changes, staging, committing and pushing require Git. You can still view and roll back per-turn changes without it.
 
 ## Network and local data
 

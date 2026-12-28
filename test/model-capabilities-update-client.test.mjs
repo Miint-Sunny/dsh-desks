@@ -151,7 +151,7 @@ const LIVE_DATA = {
 const BUNDLED_DATA = { ...LIVE_DATA, generated: '2026-12-10', source: 'bundled', modelsDev: { source: 'https://models.dev/api.json', models: { 'relay-chat': { contextWindow: 200000, input: ['text'] } } } }
 
 /**
- * 打开模型页。refresh、current 是两个接口的回答（可以是 Promise）；write 是写入的回答；discover 是读安装包目录的回答；
+ * 打开模型页。refresh、current 是两个接口的回答（可以是 Promise）；write 是写入的回答；discover 是读内置模型目录的回答；
  * t 是翻译函数，省略时只回键名和参数。
  */
 function openList(t0, { snapshot, refresh, current, write, discover, t: translate = t }) {
@@ -301,32 +301,32 @@ test('入口 A：现抓失败的原因按界面语言写——超时、HTTP 状�
   }
   const cases = [
     ['models.dev request timed out after 100ms',
-      '获取失败：models.dev 在 100 毫秒内没有响应。改用 12-10 的数据。',
+      '获取失败：models.dev 在 100 毫秒内没有响应。改用 12月10日 的数据。',
       'Fetch failed: models.dev did not respond within 100 ms. Using the data from 12-10 instead.'],
     ['models.dev request timed out after 20000ms',
-      '获取失败：models.dev 在 20,000 毫秒内没有响应。改用 12-10 的数据。',
+      '获取失败：models.dev 在 20,000 毫秒内没有响应。改用 12月10日 的数据。',
       'Fetch failed: models.dev did not respond within 20,000 ms. Using the data from 12-10 instead.'],
     ['OpenRouter returned HTTP 503',
-      '获取失败：OpenRouter 返回 HTTP 503。改用 12-10 的数据。',
+      '获取失败：OpenRouter 返回 HTTP 503。改用 12月10日 的数据。',
       'Fetch failed: OpenRouter returned HTTP 503. Using the data from 12-10 instead.'],
     ['models.dev fetch failed: fetch failed (getaddrinfo ENOTFOUND models.dev)',
-      '获取失败：连接 models.dev 失败（fetch failed (getaddrinfo ENOTFOUND models.dev)）。改用 12-10 的数据。',
-      'Fetch failed: Connection to models.dev failed (fetch failed (getaddrinfo ENOTFOUND models.dev)). Using the data from 12-10 instead.'],
+      '获取失败：无法从 models.dev 获取完整数据（fetch failed (getaddrinfo ENOTFOUND models.dev)）。改用 12月10日 的数据。',
+      'Fetch failed: Could not retrieve the complete data from models.dev (fetch failed (getaddrinfo ENOTFOUND models.dev)). Using the data from 12-10 instead.'],
     ['OpenRouter stream read failed: terminated',
-      '获取失败：连接 OpenRouter 失败（terminated）。改用 12-10 的数据。',
-      'Fetch failed: Connection to OpenRouter failed (terminated). Using the data from 12-10 instead.'],
+      '获取失败：无法从 OpenRouter 获取完整数据（terminated）。改用 12月10日 的数据。',
+      'Fetch failed: Could not retrieve the complete data from OpenRouter (terminated). Using the data from 12-10 instead.'],
     ['models.dev returned invalid JSON: Unexpected token < in JSON at position 0',
-      '获取失败：models.dev 返回的内容不是合法 JSON（Unexpected token < in JSON at position 0）。改用 12-10 的数据。',
+      '获取失败：models.dev 返回的内容不是合法 JSON（Unexpected token < in JSON at position 0）。改用 12月10日 的数据。',
       'Fetch failed: The response from models.dev is not valid JSON (Unexpected token < in JSON at position 0). Using the data from 12-10 instead.'],
     ['models.dev JSON root must be an object',
-      '获取失败：models.dev 返回的 JSON 顶层不是对象。改用 12-10 的数据。',
+      '获取失败：models.dev 返回的 JSON 顶层不是对象。改用 12月10日 的数据。',
       'Fetch failed: The JSON returned by models.dev is not an object at the top level. Using the data from 12-10 instead.'],
     ['OpenRouter response exceeds size limit (16777216 bytes)',
-      '获取失败：OpenRouter 返回的内容超过大小上限（16,777,216 字节）。改用 12-10 的数据。',
+      '获取失败：OpenRouter 返回的内容超过大小上限（16,777,216 字节）。改用 12月10日 的数据。',
       'Fetch failed: The response from OpenRouter exceeds the size limit (16,777,216 bytes). Using the data from 12-10 instead.'],
     // 少见的照后端原话。
     ['models.dev response contained no tracked models',
-      '获取失败：models.dev response contained no tracked models。改用 12-10 的数据。',
+      '获取失败：models.dev response contained no tracked models。改用 12月10日 的数据。',
       'Fetch failed: models.dev response contained no tracked models. Using the data from 12-10 instead.'],
   ]
   for (const [message, zh, en] of cases) {
@@ -339,17 +339,18 @@ test('入口 A：来源标签写明这次用的是哪一份——现抓成功才
   const snapshot = listSnapshot({ rows: [providerRow('deepseek')], user: { providers: { deepseek: { models: [{ id: 'relay-chat', contextWindow: 128000, input: ['text'] }] } } } })
   const date = capabilityDate(LIVE_DATA.generated)
   const bundledDate = capabilityDate(GENERATED_CAPABILITIES.generated)
+  const zhDate = value => value.replace(/^0?(\d+)-0?(\d+)$/, '$1月$2日')
   const failure = { ok: false, message: 'models.dev request timed out after 100ms' }
   const source = async (refresh, current, dict = MODEL_SETTINGS_ZH) => {
     const page = openList(t0, { snapshot, t: dictT(dict), refresh, current })
     await page.open()
     return page.notes()
   }
-  assert.ok((await source({ ok: true, data: LIVE_DATA })).includes(`模型能力参数 · ${date} · 实时获取`))
-  assert.ok((await source(failure, { ok: true, data: LIVE_DATA })).includes(`${date} 实时数据的缓存`))
-  assert.ok((await source(failure, { ok: true, data: BUNDLED_DATA })).includes('安装包内的版本（12-10）'))
+  assert.ok((await source({ ok: true, data: LIVE_DATA })).includes(`模型能力数据 · ${zhDate(date)} · 实时获取`))
+  assert.ok((await source(failure, { ok: true, data: LIVE_DATA })).includes(`${zhDate(date)} 实时数据的缓存`))
+  assert.ok((await source(failure, { ok: true, data: BUNDLED_DATA })).includes('安装包内的版本（12月10日）'))
   // 连当前生效的数据都读不到：照随包的那一份算。
-  assert.ok((await source(failure, { ok: false, message: 'HTTP 500' })).includes(`安装包内的版本（${bundledDate}）`))
+  assert.ok((await source(failure, { ok: false, message: 'HTTP 500' })).includes(`安装包内的版本（${zhDate(bundledDate)}）`))
   assert.ok((await source({ ok: true, data: LIVE_DATA }, undefined, MODEL_SETTINGS_EN)).includes(`Model capability data · ${date} · fetched live`))
   assert.ok((await source(failure, { ok: true, data: LIVE_DATA }, MODEL_SETTINGS_EN)).includes(`Cache of live data from ${date}`))
   assert.ok((await source(failure, { ok: true, data: BUNDLED_DATA }, MODEL_SETTINGS_EN)).includes('Included with the installation (12-10)'))
@@ -564,7 +565,7 @@ test('入口 A：设置文档只读时不放这个入口', async (t0) => {
 // ---- 入口 B：提供商详情页标题行 ----
 
 /**
- * 打开提供商详情页（DeepSeek，llm-pi-ai）。user、value 是设置里的用户层和生效值；discover 是读安装包目录的回答；
+ * 打开提供商详情页（DeepSeek，llm-pi-ai）。user、value 是设置里的用户层和生效值；discover 是读内置模型目录的回答；
  * catalogProtocols 是目录协议的回答；refresh 是现抓的回答；write 是写入的回答。
  */
 function openDetail(t0, { user = {}, value = {}, discover, catalogProtocols, capabilities, refresh, writable = true, write }) {
@@ -748,7 +749,7 @@ test('入口 B：目录外的模型（伴随条目）也算这一家，单独一
     'relay-chatmodelReasoningcapUnsetlow',
   ])
   assert.ok(page.notes().includes('companionModels'), page.notes().join(' / '))
-  // 安装包目录里的模型查不到能力数据：单列、未变更。
+  // 内置模型目录里的模型查不到能力数据：单列、未变更。
   assert.ok(page.notes().includes('capUnknownMeta {"count":1}'))
   assert.match(textOf(page.react.one(node => node.props.className === 'dms-cunk', '查不到数据的行')), /catalog-model/)
   await page.clickFooter('capApply {"count":3}')
@@ -824,7 +825,7 @@ test('Gemini API 的目录外模型只采用协议与设置都支持的同名推
   }])
 })
 
-test('入口 B：安装包目录还没读到时入口先不亮；设置文档只读时不放入口', async (t0) => {
+test('入口 B：内置模型目录还没读到时入口先不亮；设置文档只读时不放入口', async (t0) => {
   let release
   const pending = new Promise(resolve => { release = resolve })
   const loading = openDetail(t0, { discover: pending })

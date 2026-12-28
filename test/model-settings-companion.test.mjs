@@ -109,7 +109,7 @@ test('只继承各协议允许写入且目录内一致的兼容开关', () => {
   assert.deepEqual(flags('anthropic-messages'), threads)
 })
 
-test('伴随条目的地址只在两个里选：原提供商在自定义设置里写的地址、目录里这种协议的地址；存的不是其中之一就算过时，改成第一个', () => {
+test('伴随条目的地址只在两个里选：原提供商在高级设置里写的地址、目录里这种协议的地址；存的不是其中之一就算过时，改成第一个', () => {
   assert.deepEqual(addressChoices('http://relay/router/v1', 'https://openrouter.ai/api'), ['http://relay/router/v1', 'https://openrouter.ai/api'])
   assert.deepEqual(addressChoices(undefined, 'https://openrouter.ai/api'), ['https://openrouter.ai/api'])
   assert.deepEqual(addressChoices('https://openrouter.ai/api', 'https://openrouter.ai/api'), ['https://openrouter.ai/api'])
@@ -247,7 +247,7 @@ test('补会话头是单独的一行插件：apply 把监听注册到 llm-pi-ai/
   assert.equal(pkg.exports['./opencode-session'].default, './lib/model-settings/opencode-session.js')
 })
 
-test('宿主端「目录协议」：读安装包目录给出每个模型的协议和每种协议的地址，不发请求', async () => {
+test('宿主端「目录协议」：读内置模型目录给出每个模型的协议和每种协议的地址，不发请求', async () => {
   const deps = {
     describeSettings: () => [{ ns: 'llm-pi-ai', value: { providers: { 'opencode-go': {} } } }],
     listDirectory: () => [{ provider: 'opencode-go', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'opencode-go'], defaultBaseURL: 'https://opencode.ai/inference/go/v1', nativeAuth: { env: ['OPENCODE_API_KEY'], oauth: false } }],
@@ -682,7 +682,7 @@ test('页面：原提供商写了自定义地址时，伴随条目的地址能�
   assert.deepEqual(calls.find(call => call[0] === 'write')[1], [{ op: 'set', path: ['providers', 'opencode-go--anthropic', 'baseURL'], value: 'https://opencode.ai/inference/go' }])
 })
 
-test('页面：读不到安装包目录时写明，不沿用旧地址，有伴随条目时不让保存', async (t0) => {
+test('页面：读不到内置模型目录时写明，不沿用旧地址，有伴随条目时不让保存', async (t0) => {
   const providers = { 'opencode-go': { apiKeyEnv: 'OPENCODE_GO_API_KEY' }, 'opencode-go--openai': companionProfile('openai-completions', [{ id: 'kimi-k3.1-pro' }]) }
   const snapshot = snapshotOf(providers, [companionRow('openai-completions', [{ id: 'kimi-k3.1-pro' }])])
   let available = false
@@ -761,7 +761,7 @@ test('页面：在这一页给原提供商写上自定义地址时，用着默�
   const snapshot = snapshotOf(providers, [companionRow('anthropic-messages', [{ id: 'minimax-m3.1-flash' }]), companionRow('openai-completions', [{ id: 'kimi-k3.1-pro' }])])
   const { react, calls } = open(t0, snapshot)
   await react.settle()
-  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc', '自定义设置'), 'onClick')
+  react.fire(react.one(node => node.type === 'button' && node.props.className === 'dms-disc', '高级设置'), 'onClick')
   await react.settle()
   react.fire(react.one(node => node.type === 'input' && node.props.id === 'dms-url-opencode-go', 'API 地址'), 'onChange', { target: { value: 'http://relay.example/go/v1' } })
   await react.settle()

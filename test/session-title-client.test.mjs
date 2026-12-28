@@ -116,7 +116,7 @@ test('/retitle 被拒绝、没注册、报错或连接出错时 reject，菜单�
   for (const answer of [
     { ok: false, error: { code: 'RPC_REFUSED', message: 'no access' } },
     { ok: true, value: undefined },
-    { ok: true, value: { commandId: 'c2', result: { kind: 'error', text: '这个会话还没有可用来起标题的消息。' } } },
+    { ok: true, value: { commandId: 'c2', result: { kind: 'error', text: '这个会话还没有可用于生成标题的消息。' } } },
     new Error('socket closed'),
   ]) {
     const { record, dispose } = mount(answer)

@@ -97,6 +97,13 @@ export function capabilityDate(generated) {
   return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
+/** 页面上显示的数据日期：中文写“M月D日”，英文保留 MM-DD。 */
+function shownDate(app, generated) {
+  const text = capabilityDate(generated)
+  const match = /^(\d{2})-(\d{2})$/.exec(text)
+  return match === null || app.t('catalogLang') !== 'zh' ? text : `${Number(match[1])}月${Number(match[2])}日`
+}
+
 /** 清单里字段的叫法（copy.js 的键）。 */
 const CAPABILITY_FIELD_KEYS = { contextWindow: 'contextWindow', input: 'inputTypes', inputModalities: 'inputTypes', reasoningEfforts: 'modelReasoning' }
 
@@ -158,7 +165,7 @@ function capabilityValueText(app, field, value) {
  * @returns {string} 一行字。
  */
 function capabilitySourceText(app, data, failure) {
-  const date = capabilityDate(generatedOf(data))
+  const date = shownDate(app, generatedOf(data))
   if (failure === undefined) return app.t('capSourceLive', { date })
   return app.t(data?.source === 'live' ? 'capSourceCache' : 'capSourceBundled', { date })
 }
@@ -300,7 +307,7 @@ function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled, capabilit
   const entry = h('span', { className: 'dms-cap-entry' },
     h(ui.Button, { variant: 'outline', size: 'sm', disabled, onClick: () => { void open() } }, app.t('capUpdate'),
       changes > 0 ? h('span', { className: 'dms-cap-count' }, app.t('capChangeCount', { count: changes })) : null),
-    h('span', { className: 'dms-cap-date' }, app.t('capDataDate', { date: capabilityDate(generatedOf(capabilities)) }),
+    h('span', { className: 'dms-cap-date' }, app.t('capDataDate', { date: shownDate(app, generatedOf(capabilities)) }),
       capabilities?.incompleteRefresh === true ? ` · ${app.t('capIncompleteRefresh')}` : null))
   if (state === undefined) return entry
   const plan = state.plan
@@ -309,7 +316,7 @@ function CapabilitiesUpdate({ app, targets, onApply, onDone, disabled, capabilit
     : state.planFailed !== undefined
       ? h('div', { className: 'dms-cbody' }, h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('capPlanFailed', { message: state.planFailed })))
       : h('div', { className: 'dms-cbody' },
-        state.failure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('capFetchFailed', { reason: capabilityFailureText(app, state.failure), date: capabilityDate(generatedOf(state.data)) })),
+        state.failure === undefined ? null : h('p', { className: 'dms-note dms-err', role: 'alert' }, app.t('capFetchFailed', { reason: capabilityFailureText(app, state.failure), date: shownDate(app, generatedOf(state.data)) })),
         h('p', { className: 'dms-note' }, capabilitySourceText(app, state.data, state.failure)),
         // 改动清单可能很长，会移除的修改写在清单上面。
         plan.groups.filter(group => group.changes.length > 0 && group.target.staleOverrides?.length > 0).map(({ target }) => h('p', { key: target.provider, className: 'dms-note dms-warn' },

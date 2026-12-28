@@ -455,8 +455,9 @@ window.__ModuleLoader__.load({
     'show exceptions': 'show exception', 'exact tool names': 'exact tool name',
     'new-tool calls': 'new-tool call', 'in-flight correlations': 'in-flight correlation',
     'items cannot be reliably estimated and were': 'item cannot be reliably estimated and was',
-    models: 'model', 'App models': 'App model', 'models in the App catalog are': 'model in the App catalog is',
+    models: 'model', 'App models': 'App model', 'models in the built-in catalog are': 'model in the built-in catalog is',
     differences: 'difference', changes: 'change', 'field changes': 'field change', 'custom values': 'custom value',
+    'comparable days': 'comparable day',
   }
   // 只认数量字段，例如 “{protocol} requests” 里的协议名不作数量处理。
   const CLIENT_COUNT_FIELDS = 'n|N|count|t|skipped|calls|pending|bytes|scripts|styles|images|models|changes|days|minutes|tokens|requests|sessions|value|median'
@@ -1280,8 +1281,11 @@ window.__ModuleLoader__.load({
           }
           const input = deps.input(selected),
             snapshot = input.state.getSnapshot()
+          if (snapshot.phase !== 'plain') {
+            publish({ loading: false, notice: 'composerBusy' })
+            return
+          }
           if (
-            snapshot.phase !== 'plain' ||
             snapshot.draft !== '' ||
             snapshot.attachmentIds.length ||
             snapshot.occurrences.length
@@ -1298,14 +1302,12 @@ window.__ModuleLoader__.load({
           )
             return
           const fresh = input.state.getSnapshot()
-          if (
-            deps.target().running ||
-            fresh.phase !== 'plain' ||
-            fresh.draft !== '' ||
-            fresh.attachmentIds.length ||
-            fresh.occurrences.length
-          ) {
-            deps.refused(input, 'draft')
+          const refused = deps.target().running ? 'running'
+            : fresh.phase !== 'plain' ? 'composerBusy'
+              : fresh.draft !== '' || fresh.attachmentIds.length || fresh.occurrences.length ? 'draft'
+                : undefined
+          if (refused !== undefined) {
+            deps.refused(input, refused)
             return
           }
           // Focus restoration must finish before setting the draft, or it restores the old caret at zero.
@@ -1352,16 +1354,17 @@ window.__ModuleLoader__.load({
     'palette.interface': '界面',
     'palette.recent': '最近更新',
     'palette.right': '右侧栏',
-    'palette.panel': '侧栏',
+    'palette.panel': '侧边栏',
     'palette.loading': '正在读取…',
     'palette.error': '命令读取失败，可以重试；其他组仍可使用。',
     'palette.retry': '重试',
     'palette.empty': '无匹配结果',
     'palette.clear': '清除搜索',
-    'palette.draft': '输入框已有内容或正在处理输入，请先处理草稿和附件。',
+    'palette.draft': '输入框中有草稿、附件或引用，请发送或清除后再选择命令。',
+    'palette.composerBusy': '输入框正在处理其他操作，请完成后再选择命令。',
     'palette.target': '当前会话已变化，请重新选择。',
     'palette.unavailable': '此入口已不可用，请重新选择。',
-    'palette.running': '会话正在运行，请结束后再添加命令。',
+    'palette.running': '会话进行中，请在结束后添加命令。',
     'palette.more': '显示全部 {n} 项',
     'palette.select': '选择',
     'palette.open': '打开',
@@ -1402,7 +1405,8 @@ window.__ModuleLoader__.load({
     'palette.empty': 'No matching results',
     'palette.clear': 'Clear search',
     'palette.draft':
-      'The composer has content or is processing input. Finish the draft and attachments first.',
+      'The composer has a draft, attachments or references. Send or clear them before choosing a command.',
+    'palette.composerBusy': 'The composer is handling another action. Finish it before choosing a command.',
     'palette.target': 'The current session changed. Select an item again.',
     'palette.unavailable': 'This entry is no longer available. Select another item.',
     'palette.running': 'The session is running. Wait for it to finish before adding a command.',
@@ -3810,22 +3814,22 @@ window.__ModuleLoader__.load({
    */
 
   const WRAPUP_ZH = {
-    'wrap.summary': '这一轮的总结',
+    'wrap.summary': '本轮总结',
     'wrap.disconnected': '和 DSH 的连接已断开',
     'wrap.openFailed': '打开失败：{reason}',
     'wrap.openFailed.unknown': '未知原因',
-    'wrap.toolRow': '收尾',
+    'wrap.toolRow': '本轮总结',
     'wrap.close': '关闭',
     'wrap.other': '输入其他答案',
     'wrap.send': '发送消息',
     'next.shortcut': '执行推荐的下一步（输入框为空时）',
   }
   const WRAPUP_EN = {
-    'wrap.summary': 'This turn’s summary',
+    'wrap.summary': 'Turn summary',
     'wrap.disconnected': 'the connection to DSH is down',
     'wrap.openFailed': 'Open failed: {reason}',
     'wrap.openFailed.unknown': 'unknown reason',
-    'wrap.toolRow': 'Wrap-up',
+    'wrap.toolRow': 'Turn summary',
     'wrap.close': 'Close',
     'wrap.other': 'Enter another answer',
     'wrap.send': 'Send message',
@@ -4080,7 +4084,7 @@ window.__ModuleLoader__.load({
     openFailure === undefined ? null : h('p', { className: 'dwb-wrapup-note', 'data-tone': 'error', role: 'alert' }, app.t('wrap.openFailed', { reason: openFailure }))))
   }
 
-  /** wrap_up 工具调用的折叠行：收成一行，标题「收尾」，摘要取总结的第一行。 */
+  /** wrap_up 工具调用的折叠行：收成一行，标题「本轮总结」，摘要取总结的第一行。 */
   function WrapUpToolRow(props) {
     const { app, phase, block } = props
     const recap = phase === 'preparing' ? undefined : block?.args?.text('recap')
@@ -4168,7 +4172,7 @@ window.__ModuleLoader__.load({
 
   const NOTIFY_ZH = {
     'notify.state.completed': '已完成',
-    'notify.state.error': '出错',
+    'notify.state.error': '运行出错',
     'notify.state.ended': '已结束',
     'notify.state.approval': '等待审批',
     'notify.state.question': '等待回答',
@@ -4187,8 +4191,8 @@ window.__ModuleLoader__.load({
     'notify.page.showFirstLine': '在通知里显示回复的第一句',
     'notify.page.showFirstLineHint': 'macOS 通知中心会保留通知里的文字。',
     'notify.page.showFirstLineHintWindows': 'Windows 通知中心会保留通知里的文字。',
-    'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在「系统设置 → 通知 → DeepSeek Harness」中修改。',
-    'notify.page.permissionInfoWindows': '可在「设置 → 系统 → 通知」中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启「请勿打扰」时，通知只进入通知中心，不弹出。',
+    'notify.page.permissionInfo': '首次发送通知时，macOS 会请求通知权限；可在“系统设置 → 通知 → DeepSeek Harness”中修改。',
+    'notify.page.permissionInfoWindows': '可在“设置 → 系统 → 通知”中修改通知权限；DeepSeek Harness 发出第一条通知后才会出现在列表中。开启“请勿打扰”时，通知只进入通知中心，不弹出。',
     'notify.page.retry': '重试',
     'notify.form.unavailable': '通知设置暂不可用',
   }
@@ -4436,7 +4440,7 @@ window.__ModuleLoader__.load({
       void admitUnknownPresets(candidates, config, {
         presetOf: presets.read,
         refreshPresetOf: presets.refresh,
-        onUnknownPreset: (sessionId) => { log.warn(`dsh-workbench/notify: 会话 ${sessionId} 的预设没读到，照常通知`) },
+        onUnknownPreset: (sessionId) => { log.warn(`dsh-workbench/notify: 未读取到会话 ${sessionId} 的预设，仍发送通知`) },
       }).then((batch) => {
         for (const item of batch) {
           const { sessionId, event } = item
@@ -4639,8 +4643,8 @@ window.__ModuleLoader__.load({
     'rerun.edit': '编辑消息：编辑后在分叉出的新会话中重发',
     'rerun.working': '正在分叉…',
     'rerun.reason.running': '会话进行中，结束后才能重发',
-    'rerun.reason.attachments': '此轮消息包含图片、文件、@ 引用或技能，只能重新生成，不能编辑',
-    'rerun.reason.steered': '此轮中途插入过消息，无法重发',
+    'rerun.reason.attachments': '这一轮的消息包含图片、文件、@ 引用或技能，只能重新生成，不能编辑',
+    'rerun.reason.steered': '这一轮中途插入过消息，无法重发',
     'rerun.reason.noFork': '当前会话不支持分叉，无法重发',
     'rerun.forkFailed': '分叉失败：{reason}',
     'rerun.retry': '重试',
@@ -4651,19 +4655,19 @@ window.__ModuleLoader__.load({
     'rerun.notice.sendFailed': '消息未发送：{reason}。原文已恢复到输入框。',
     'rerun.notice.replayFailed': '重新生成失败：{reason}',
     'rerun.queueTimeout': '排队消息加载超时，请核对新会话中的队列后重试。',
-    'rerun.replay.notLoaded': '分叉出的会话没有载入',
-    'rerun.replay.notIdle': '分叉出的会话正在运行',
+    'rerun.replay.notLoaded': '分叉出的会话未加载',
+    'rerun.replay.notIdle': '分叉出的会话进行中',
     'rerun.replay.notQueued': '排队消息里没有原消息',
     'rerun.replay.queueChanged': '无法确认原消息，请检查新会话中的排队消息',
     'rerun.childCreated': '已创建新会话，未发送消息。重试时将使用该会话。',
-    'rerun.notice.forked': '已从「{title}」第 {turn} 轮之前分叉，原会话保留。',
+    'rerun.notice.forked': '已从“{title}”第 {turn} 轮之前分叉，原会话保留。',
     'rerun.notice.forkedNoTitle': '已从第 {turn} 轮之前分叉，原会话保留。',
     'rerun.disconnected': '和 DSH 的连接已断开',
     'rerun.editor.label': '编辑消息',
     'rerun.editor.hint': '从此消息之前分叉出新会话并在其中发送；原会话保留。',
     'rerun.editor.cancel': '取消',
     'rerun.editor.send': '发送消息',
-    'rerun.page.summary': '「重新生成」和「编辑消息」均分叉出新会话。',
+    'rerun.page.summary': '“重新生成”和“编辑消息”均分叉出新会话。',
     'rerun.page.after': '分叉会话',
     'rerun.page.archive': '分叉后归档原会话',
     'rerun.page.archiveHint': '重新生成或编辑重发成功后归档原会话；可在侧边栏取消归档。',
@@ -5011,7 +5015,7 @@ window.__ModuleLoader__.load({
           input?.notify('error', deps.t('rerun.notice.replayFailed', { reason }))
         } catch (error) {
           // 输入框提示不了（conversation 服务没装上之类）：子会话已经打开，没有别的界面可用。
-          deps.warn?.(`dsh-workbench/rerun: 显示重放失败提示失败：${error instanceof Error ? error.message : String(error)}`)
+          deps.warn?.(`dsh-workbench/rerun: 无法显示重放失败的提示：${error instanceof Error ? error.message : String(error)}`)
         }
         return { outcome: 'replay-failed', childId }
       }
@@ -5487,8 +5491,8 @@ window.__ModuleLoader__.load({
     'reply.sending': '发送中…',
     'reply.textFailed': '回复暂时无法添加到输入框，请稍后重试',
     'reply.reviewChanged': '原计划已结束或已更换，请检查排队中的回复。',
-    'reply.reviewQueued': '回复已排队，模型尚未收到。请重新发送，或点击「要求修改」发送',
-    'reply.reviewBlocked': '当前计划无法通过回复要求修改，回复未发送',
+    'reply.reviewQueued': '回复已排队，模型尚未收到。请重新发送，或点击“要求修改”发送。',
+    'reply.reviewBlocked': '当前无法用回复要求修改此计划，回复未发送。',
   }
 
   /** 本功能的英文界面文字，键和 REPLY_ZH 一一对应。 */
@@ -6730,7 +6734,7 @@ window.__ModuleLoader__.load({
     'organize.page.group.yesterday': '昨天',
     'organize.page.group.thisWeek': '本周',
     'organize.page.group.earlier': '更早',
-    'organize.page.rowAria': '打开会话「{name}」',
+    'organize.page.rowAria': '打开会话“{name}”',
     'organize.menu.setLabel': '设置标签',
     'organize.menu.clearLabel': '清除标签',
     'organize.shortcut.unread': '切换已读/未读',
@@ -8054,14 +8058,14 @@ window.__ModuleLoader__.load({
   const CHECKPOINTS_ZH = {
     'checkpoints.action': '回到这一轮开始前',
     'checkpoints.reason.running': '会话进行中，结束后才能回到这一轮开始前',
-    'checkpoints.reason.noCheckpoint': '此轮没有检查点',
+    'checkpoints.reason.noCheckpoint': '这一轮没有检查点',
     'checkpoints.configChanged': '此设置已在其他位置修改，请重新打开设置并核对。',
-    'checkpoints.reason.expired': '此轮的检查点已失效：仓库中的对应内容已被清理',
-    'checkpoints.reason.full': '当前会话的检查点已达上限，不再保存新的轮次',
-    'checkpoints.reason.gitUnavailable': '未找到 Git，此目录无法使用检查点',
+    'checkpoints.reason.expired': '这一轮的检查点已失效：仓库中的对应内容已被清理',
+    'checkpoints.reason.full': '当前会话的检查点已达上限，新的轮次不再保存检查点',
+    'checkpoints.reason.gitUnavailable': '未找到 Git，无法恢复此检查点中的文件',
     'checkpoints.reason.previewChanged': '文件已变化，请重新预览',
     'checkpoints.reason.busy': '正在处理另一个检查点，请稍后重试',
-    'checkpoints.reason.undoStale': '恢复后工作区已有改动，无法撤销',
+    'checkpoints.reason.undoStale': '无法核对此次恢复的撤销记录，不能撤销',
     'checkpoints.reason.disconnected': '和 DSH 的连接已断开',
     'checkpoints.reason.loading': '正在读取检查点…',
     'checkpoints.reason.noUndo': '没有可撤销的恢复',
@@ -8081,14 +8085,14 @@ window.__ModuleLoader__.load({
     'checkpoints.subtitle': '第 {turn} 轮 · {question}',
     'checkpoints.subtitleTurn': '第 {turn} 轮',
     'checkpoints.option.files': '只恢复文件',
-    'checkpoints.option.filesHint': '将工作区文件恢复到此轮开始前的状态；对话不变。',
+    'checkpoints.option.filesHint': '将工作区文件恢复到这一轮开始前的状态；对话不变。',
     'checkpoints.option.filesAt': '在 {cwd} 恢复文件，对话不变。',
     'checkpoints.option.repoAt': '恢复整个仓库 {cwd} 中的文件，对话不变。',
     'checkpoints.option.fork': '只分叉会话',
     'checkpoints.option.forkHint': '从此消息之前分叉，文件不变。新会话的工作目录尚未确认。',
     'checkpoints.option.forkAt': '从此消息之前分叉，新会话的工作目录为 {cwd}。文件不变。',
     'checkpoints.option.both': '恢复文件并分叉会话',
-    'checkpoints.option.bothHint': '恢复文件，并在新会话中从此轮之前继续。',
+    'checkpoints.option.bothHint': '恢复文件，并在新会话中从这一轮之前继续。',
     'checkpoints.option.noFork': '当前会话不支持分叉',
     'checkpoints.button.files': '恢复文件',
     'checkpoints.button.fork': '分叉会话',
@@ -8121,7 +8125,7 @@ window.__ModuleLoader__.load({
     'checkpoints.tag.unverifiedBytes': '无法核对原始编码和换行，跳过此文件',
     'checkpoints.tag.oversized': '无法恢复：文件超过 {mb} MB',
     'checkpoints.tag.oversizedNoLimit': '无法恢复：文件超过大小上限',
-    'checkpoints.tag.unsafePath': '无法恢复：目录符号链接指向工作区外',
+    'checkpoints.tag.unsafePath': '无法恢复：路径经过符号链接，或无法安全定位',
     'checkpoints.tag.changedAfter': '无法恢复：保存的文件副本缺失或损坏',
     'checkpoints.tag.skip': '不恢复',
     'checkpoints.issue.sparse': '此文件不在稀疏检出范围内，已跳过。',
@@ -8149,8 +8153,7 @@ window.__ModuleLoader__.load({
     'checkpoints.undoTag.submodule': '子模块，不撤销',
     'checkpoints.undoTag.oversized': '无法撤销：文件超过 {mb} MB',
     'checkpoints.undoTag.oversizedNoLimit': '无法撤销：文件超过大小上限',
-    'checkpoints.undoTag.unsafePath': '无法撤销：目录符号链接指向工作区外',
-    'checkpoints.undoTag.changedAfter': '撤销后仍与恢复前不一致',
+    'checkpoints.undoTag.unsafePath': '无法撤销：路径经过符号链接，或无法安全定位',
     'checkpoints.undoTag.skip': '不撤销',
     'checkpoints.note.scope': '范围为整个仓库 {repo}（当前会话目录位于 {dir}）。被 .gitignore 忽略的文件不受影响。',
     'checkpoints.note.scopeRepo': '范围为整个仓库 {repo}。被 .gitignore 忽略的文件不受影响。',
@@ -8165,8 +8168,8 @@ window.__ModuleLoader__.load({
     'checkpoints.undoLine.yesterday': '已于昨天 {time} 恢复文件，',
     'checkpoints.undoLine.date': '已于 {month} 月 {day} 日 {time} 恢复文件，',
     'checkpoints.result.restored': '已恢复 {n} 个文件。',
-    'checkpoints.result.partial': '已恢复 {n} 个文件，{skipped} 项没有恢复。',
-    'checkpoints.result.undoHint': '恢复前的状态已保存为检查点，可撤销。',
+    'checkpoints.result.partial': '已恢复 {n} 个文件，{skipped} 项未恢复。',
+    'checkpoints.result.undoHint': '已保存恢复前的状态。只能撤销最近一次恢复。保存新检查点后无法撤销，恢复后又有改动的文件将跳过。',
     'checkpoints.result.afterIncomplete': '恢复后的状态未能完整记录。只能撤销可核对的改动。',
     'checkpoints.result.skippedTitle': '未恢复的文件',
     'checkpoints.result.undone': '已撤销',
@@ -8204,7 +8207,7 @@ window.__ModuleLoader__.load({
     'checkpoints.listSeparator': '、',
     'checkpoints.notice.forked': '已从第 {turn} 轮之前分叉，原会话保留。',
     'checkpoints.notice.restoredForked': '已恢复 {n} 个文件，并从第 {turn} 轮之前分叉，原会话保留。',
-    'checkpoints.notice.partialForked': '已恢复 {n} 个文件（{skipped} 项没有恢复），并从第 {turn} 轮之前分叉，原会话保留。',
+    'checkpoints.notice.partialForked': '已恢复 {n} 个文件（{skipped} 项未恢复），并从第 {turn} 轮之前分叉，原会话保留。',
     'checkpoints.notice.missingOriginal': '因缺少改动前的备份，已跳过“{paths}”。',
     'checkpoints.notice.pendingWrite': '无法核实文件工具是否已写入或删除“{paths}”，已保留现状。',
     'checkpoints.notice.missingTurn': '此目录缺少中间轮次的检查点，无法核实“{paths}”的原件，已保留现状。',
@@ -8214,12 +8217,12 @@ window.__ModuleLoader__.load({
     'checkpoints.notice.queueUnknown': '已从第 {turn} 轮之前分叉。无法确认排队消息的状态（{reason}），请在发送前核对新会话的队列。',
     'checkpoints.page.summary': '配置检查点的保留时长、存储上限和排除的会话。',
     'checkpoints.page.keepDays': '保留天数',
-    'checkpoints.page.keepDaysHint': '超过保留天数的检查点会被清理；已归档会话在归档满此天数后清理。',
+    'checkpoints.page.keepDaysHint': '会话的全部检查点和存储目录均超过保留天数未更新，或会话连续归档满此天数后，清理该会话的检查点。会话本身保留。',
     'checkpoints.page.maxStoreMB': '每个会话的检查点占用上限（MB）',
     'checkpoints.page.maxStoreMBHint': '达到上限后，新的轮次不再保存检查点。',
     'checkpoints.page.maxFileMB': '每个文件的检查点保存上限（MB）',
-    'checkpoints.page.maxFileMBHint': '仅用于不在 Git 仓库中的目录：超出的文件不保存内容，恢复时跳过。',
-    'checkpoints.page.presets': '不保存这些预设的会话',
+    'checkpoints.page.maxFileMBHint': '仅用于按文件保存的检查点（不在 Git 仓库中、仓库使用内容过滤器或未找到 Git）：超出上限的文件不保存内容，恢复时跳过。',
+    'checkpoints.page.presets': '不为这些预设的会话保存检查点',
     'checkpoints.page.positiveInteger': '请输入大于 0 的整数',
     'checkpoints.form.unavailable': '检查点设置暂不可用',
     'checkpoints.configUnreadable': '无法读取检查点设置，已暂停按保留天数清理。请检查 checkpoints.json 的读取权限后重试。',
@@ -8234,10 +8237,10 @@ window.__ModuleLoader__.load({
     'checkpoints.configChanged': 'This setting changed elsewhere. Reopen settings and review the change.',
     'checkpoints.reason.expired': "This turn's checkpoint has expired: its contents were removed from the repository",
     'checkpoints.reason.full': "This session's checkpoints have reached the limit; new turns are not saved",
-    'checkpoints.reason.gitUnavailable': 'Git was not found; checkpoints are unavailable for this directory',
+    'checkpoints.reason.gitUnavailable': 'Git was not found; files in this checkpoint cannot be restored',
     'checkpoints.reason.previewChanged': 'Files changed. Preview the changes again',
     'checkpoints.reason.busy': 'Another checkpoint is being processed. Try again later',
-    'checkpoints.reason.undoStale': 'The workspace changed after the restore; it cannot be undone',
+    'checkpoints.reason.undoStale': 'The undo record for this restore could not be verified',
     'checkpoints.reason.disconnected': 'The connection to DSH is down',
     'checkpoints.reason.loading': 'Reading checkpoints…',
     'checkpoints.reason.noUndo': 'There is no restore to undo',
@@ -8297,7 +8300,7 @@ window.__ModuleLoader__.load({
     'checkpoints.tag.unverifiedBytes': 'Skipped because the original encoding and line endings could not be verified.',
     'checkpoints.tag.oversized': 'Cannot restore: file exceeds {mb} MB',
     'checkpoints.tag.oversizedNoLimit': 'Cannot restore: file exceeds the size limit',
-    'checkpoints.tag.unsafePath': 'Cannot restore: a directory symlink points outside the workspace',
+    'checkpoints.tag.unsafePath': 'Cannot restore: the path goes through a symbolic link or cannot be located safely',
     'checkpoints.tag.changedAfter': 'Cannot restore: the saved copy is missing or damaged',
     'checkpoints.tag.skip': 'Not restored',
     'checkpoints.issue.sparse': 'Skipped because this file is outside the sparse checkout.',
@@ -8325,8 +8328,7 @@ window.__ModuleLoader__.load({
     'checkpoints.undoTag.submodule': 'Submodule, not undone',
     'checkpoints.undoTag.oversized': 'Cannot undo: file exceeds {mb} MB',
     'checkpoints.undoTag.oversizedNoLimit': 'Cannot undo: file exceeds the size limit',
-    'checkpoints.undoTag.unsafePath': 'Cannot undo: a directory symlink points outside the workspace',
-    'checkpoints.undoTag.changedAfter': 'Still differs from the pre-restore state after undoing',
+    'checkpoints.undoTag.unsafePath': 'Cannot undo: the path goes through a symbolic link or cannot be located safely',
     'checkpoints.undoTag.skip': 'Not undone',
     'checkpoints.note.scope': "Scope: the whole repository {repo} (this session's directory is in {dir}). Files ignored by .gitignore are not affected.",
     'checkpoints.note.scopeRepo': 'Scope: the whole repository {repo}. Files ignored by .gitignore are not affected.',
@@ -8342,7 +8344,7 @@ window.__ModuleLoader__.load({
     'checkpoints.undoLine.date': 'Files restored on {month}/{day} at {time}. ',
     'checkpoints.result.restored': 'Restored {n} files.',
     'checkpoints.result.partial': 'Restored {n} files; {skipped} items were not restored.',
-    'checkpoints.result.undoHint': 'The pre-restore state was saved as a checkpoint and can be undone.',
+    'checkpoints.result.undoHint': 'The pre-restore state was saved. You can undo only the latest restore, until a new checkpoint is saved. Files changed since the restore will be skipped.',
     'checkpoints.result.afterIncomplete': 'The restore record is incomplete. Only verified changes can be undone.',
     'checkpoints.result.skippedTitle': 'Files not restored',
     'checkpoints.result.undone': 'Undone',
@@ -8390,11 +8392,11 @@ window.__ModuleLoader__.load({
     'checkpoints.notice.queueUnknown': 'Forked from before turn {turn}. Queue status is unknown ({reason}). Check the new session’s queue before sending.',
     'checkpoints.page.summary': 'Configure checkpoint retention, storage limits and excluded sessions.',
     'checkpoints.page.keepDays': 'Days to keep',
-    'checkpoints.page.keepDaysHint': 'Checkpoints older than this are cleared; archived sessions are cleared once archived this many days.',
+    'checkpoints.page.keepDaysHint': 'Checkpoints are cleared when all checkpoints and their storage folder have remained unchanged for this many days, or when the session has been archived for this long. The session itself is kept.',
     'checkpoints.page.maxStoreMB': 'Checkpoint storage limit per session (MB)',
     'checkpoints.page.maxStoreMBHint': 'Once the limit is reached, new turns no longer save checkpoints.',
     'checkpoints.page.maxFileMB': 'Checkpoint storage limit per file (MB)',
-    'checkpoints.page.maxFileMBHint': 'Only for directories outside Git repositories: oversized files are not saved and are skipped during restore.',
+    'checkpoints.page.maxFileMBHint': 'Applies to file-based checkpoints (outside a Git repository, with content filters, or without Git): oversized files are not saved and are skipped during restore.',
     'checkpoints.page.presets': 'Skip checkpoints for sessions on these agent presets',
     'checkpoints.page.positiveInteger': 'Enter a whole number greater than 0',
     'checkpoints.form.unavailable': 'Checkpoint settings are unavailable',
@@ -8754,7 +8756,8 @@ window.__ModuleLoader__.load({
         ? { path, tag: { key: tags + 'oversized', params: { mb: String(maxFileMB) } } }
         : { path, tag: { key: tags + 'oversizedNoLimit' } }
     }
-    const reasons = { submodule: 'submodule', 'changed-after': 'changedAfter', 'unsafe-path': 'unsafePath' }
+    // 撤销不会产生 changed-after：撤销列表里没有它的词条。
+    const reasons = { submodule: 'submodule', ...(undo ? {} : { 'changed-after': 'changedAfter' }), 'unsafe-path': 'unsafePath' }
     return { path, tag: { key: tags + (Object.hasOwn(reasons, file?.reason) ? reasons[file.reason] : 'skip') } }
   }
 
@@ -10429,7 +10432,7 @@ window.__ModuleLoader__.load({
     'turnNav.why.style': 'DSH 轮次导航的样式已变更',
     'turnNav.why.slot': '未找到主区域的对话',
     'turnNav.why.nav': '对话中未找到 DSH 的轮次导航',
-    'turnNav.why.container': '轮次导航不再按宽度显示',
+    'turnNav.why.container': '轮次导航不再随对话宽度显示或隐藏',
     'turnNav.bookmark.add': '添加书签',
     'turnNav.bookmark.remove': '移除书签',
   }
@@ -11931,10 +11934,10 @@ window.__ModuleLoader__.load({
     'links.title': '关联会话',
     'links.from': '来自：{title}',
     'links.fromUnknown': '来自：找不到会话',
-    'links.fromAria': '回到来源会话「{name}」',
+    'links.fromAria': '回到来源会话“{name}”',
     'links.openSource': '打开来源会话',
-    'links.openInSidebarAria': '在右侧栏打开「{name}」',
-    'links.childMark': '由其他会话开出',
+    'links.openInSidebarAria': '在右侧栏打开“{name}”',
+    'links.childMark': '由其他会话创建',
     'links.compact.answer': '待回答',
     'links.compact.approval': '待审批',
     'links.compact.plan': '计划待审',
@@ -12709,7 +12712,7 @@ window.__ModuleLoader__.load({
     'scard.state.approval': '等待审批',
     'scard.state.plan': '计划待审',
     'scard.state.done': '已完成',
-    'scard.state.error': '错误',
+    'scard.state.error': '运行出错',
     'scard.state.stopped': '已停止',
     'scard.state.interrupted': '已中断',
     'scard.state.inactive': '未运行',
@@ -12720,19 +12723,19 @@ window.__ModuleLoader__.load({
     'scard.presetName.ptc': 'PTC 模式',
     'scard.presetName.minimal': '极简模式',
     'scard.presetName.cordis': '创造模式',
-    'scard.dismissedNote': '已关闭，未开新会话。',
-    'scard.withdrawnNote': '已撤回，未开新会话。',
+    'scard.dismissedNote': '已关闭，未新建会话。',
+    'scard.withdrawnNote': '已撤回，未新建会话。',
     'scard.reportDelayed': '回报尚未送达。请打开新会话查看进度。',
-    'scard.expiredNote': '已过期，未开新会话。',
+    'scard.expiredNote': '已过期，未新建会话。',
     'scard.failed': '操作未完成：{reason}',
-    'scard.error.invalid-options': '选项「{field}」已不可用，请重新选择。',
+    'scard.error.invalid-options': '选项“{field}”已不可用，请重新选择。',
     'scard.error.card-decided': '此卡片已处理。',
     'scard.error.target-changed': '当前会话的设置已更改。请核对选项后再新建会话。',
     'scard.error.busy': '这张卡片正在处理中。',
     'scard.error.card-not-found': '找不到这张卡片，请刷新后重试。',
     'scard.error.session-unavailable': '当前会话不可用。',
-    'scard.error.send-failed': '消息没有发出。',
-    'scard.error.start-failed': '新建会话失败。',
+    'scard.error.send-failed': '消息未发送，请重试。',
+    'scard.error.start-failed': '无法新建会话，请重试。',
     'scard.error.record-pending': '已处理，未能写入会话记录。再次选择同一操作可补写记录，不会重复处理。',
     'scard.error.worktreeLeft': '新建会话失败；新建的工作树未能删除，仍在 {path}。',
     'scard.error.unknown': '和 DSH 的连接出错',
@@ -12749,18 +12752,18 @@ window.__ModuleLoader__.load({
     'scard.confirm.cancel': '取消',
     'scard.confirm.enable': '启用完全权限',
     'scard.toolRow': '提议新会话',
-    'ask.question': '要另开一个会话吗？',
+    'ask.question': '是否在新会话中处理此任务？',
     'ask.new': '新建会话',
     'ask.dontAsk': '不再询问',
-    'ask.alwaysNew': '总是新建会话',
-    'ask.alwaysHere': '总是在当前会话处理',
+    'ask.alwaysNew': '始终新建会话',
+    'ask.alwaysHere': '始终在当前会话处理',
     'ask.settings': '设置',
-    'ask.notSaved': '「总是……」没有保存，以后仍按原来的设置处理。',
-    'ask.error.notInheritable': '没有新建：新会话不能原样沿用当前会话的设置（{reason}）。可以在「选项」里更改。',
+    'ask.notSaved': '“始终……”未保存，以后仍按原来的设置处理。',
+    'ask.error.notInheritable': '未新建会话：新会话不能完全沿用当前会话的设置（{reason}）。可以在“选项”里更改。',
     'ask.reason.options': '有选项已不可用',
     'ask.reason.workspace': '工作区不一致',
     'ask.reason.permission': '权限不能原样沿用',
-    'ask.settingsUnavailable': '无法打开插件页。请在「插件」页的「已安装插件」中打开本插件，修改「新会话提议」这一行。',
+    'ask.settingsUnavailable': '无法打开插件页。请在“插件”页的“已安装插件”中打开本插件，修改“新会话提议”这一行。',
     'ask.row.asking': '询问是否另开会话',
     'ask.row.new': '已新建会话',
     'ask.row.here': '已选择在当前会话处理',
@@ -12768,9 +12771,9 @@ window.__ModuleLoader__.load({
     'ask.row.hereOther': '在当前会话处理',
     'ask.setting.label': '模型提议另开会话时',
     'ask.setting.ask': '询问',
-    'ask.setting.always-new': '总是新建会话',
-    'ask.setting.always-here': '总是在当前会话处理',
-    'ask.setting.summary': '模型提议另开会话时怎么办：询问、总是新建会话或总是在当前会话处理。',
+    'ask.setting.always-new': '始终新建会话',
+    'ask.setting.always-here': '始终在当前会话处理',
+    'ask.setting.summary': '模型提议另开会话时的处理方式：询问、始终新建会话或始终在当前会话处理。',
     'ask.setting.loadFailed': '未能读取设置。',
     'ask.setting.saveFailed': '设置未保存，请重试',
   }
@@ -12824,8 +12827,8 @@ window.__ModuleLoader__.load({
     'scard.error.busy': 'This card is being handled.',
     'scard.error.card-not-found': 'This card was not found. Refresh and try again.',
     'scard.error.session-unavailable': 'This session is unavailable.',
-    'scard.error.send-failed': 'The message was not sent.',
-    'scard.error.start-failed': 'New session failed.',
+    'scard.error.send-failed': 'The message was not sent. Try again.',
+    'scard.error.start-failed': 'Could not create a new session. Try again.',
     'scard.error.record-pending': 'It was handled, but the session record was not updated. Choose the same action again to record it; it will not run twice.',
     'scard.error.worktreeLeft': 'New session failed; the new worktree could not be removed and is still at {path}.',
     'scard.error.unknown': 'the connection to DSH failed',
@@ -13618,7 +13621,7 @@ window.__ModuleLoader__.load({
     'sessionKeys.openRight': '在右侧栏打开',
     'sessionKeys.sideChat': '侧边对话',
     'sessionKeys.sideSource': '请在主区域打开此会话后再创建侧边对话',
-    'sessionKeys.sideChatHint': '从当前位置分支，在右侧栏继续',
+    'sessionKeys.sideChatHint': '从当前位置分叉，在右侧栏继续',
   }
 
   /** 本功能的英文界面文字，键和 SESSION_KEYS_ZH 一一对应。 */
@@ -14151,12 +14154,12 @@ window.__ModuleLoader__.load({
 
   /** 本功能的中文界面文字。 */
   const ASK_ZH = {
-    'ask.row.summary': '提问由 DSH 官方面板回答，对话中保留问题和答案。',
-    'ask.status.on': '提问由 DSH 官方面板回答，对话中保留问题和答案。',
+    'ask.row.summary': '提问在 DSH 官方面板中回答，对话中保留问题和答案。',
+    'ask.status.on': '提问在 DSH 官方面板中回答，对话中保留问题和答案。',
     'ask.status.waitingAnswer': '等待回答',
     'ask.status.continued': '模型已继续，仍等待回答',
-    'ask.status.failed': '没有收到回答',
-    'ask.answer.skipped': '没有选择',
+    'ask.status.failed': '未收到回答',
+    'ask.answer.skipped': '未选择',
     'ask.answer.separator': '、',
     'ask.card.label': '提问记录',
   }

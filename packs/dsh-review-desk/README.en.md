@@ -26,10 +26,10 @@ Each feature has its own row on the Plugins page and can be turned on or off sep
 
 ## Network and files
 
-- **Push** pushes the current branch with your local git and remote credentials, never with force. `pre-push` hooks do not run; use the command line for repositories with Git LFS or pre-push checks.
+- **Push** pushes the current branch with your local Git and remote credentials, never with force. `pre-push` hooks do not run; use the command line for repositories with Git LFS or pre-push checks.
 - **Generate commit message** sends the staged diff and recent commit subjects to your model. Credentials are skipped by file name and content rules; anything the rules miss is sent, so check what is staged first.
 - Line comments are sent to the model with the lines they refer to and the file path.
-- Staging, rollback and commit change your repository and workspace; rolling back an untracked file from a Git scope moves it to the Trash; rolling back a file created in a turn keeps the original in the plugin data folder.
+- Staging, rollback and commit change your repository and workspace; rolling back an untracked file from a Git scope moves it to the Trash on macOS and to Trash/files under the user data directory on other systems; rolling back a file created in a turn keeps the original in the plugin data folder.
 - Published pages are kept in `$DSH_HOME/dsh-workbench/` and are not uploaded. Viewing a page may load scripts, styles and fonts from cdnjs, jsDelivr, unpkg and Google Fonts, without any key.
 - Page publishing adds the `publish_page` tool for the model.
 - When you open this page, DSH loads its images from `raw.githubusercontent.com`, without any key.
@@ -38,8 +38,8 @@ Each feature has its own row on the Plugins page and can be turned on or off sep
 
 - DSH desktop app `>=0.3.0-rc.1 <0.5.0-0`; verified in isolated test setups on 0.3.0-rc.5 and 0.4.0-rc.1.
 - The current version has not been verified on Windows.
-- Review needs git; `/pr` and `/fix-ci` usually need gh.
-- Rollback needs an idle session. A rollback of Git changes can only be undone in the same window, not after a page reload; undo a per-turn rollback before you restart DSH.
+- Staging, committing and pushing need Git installed; without Git you can still view and roll back each turn's changes; `/pr` and `/fix-ci` usually need gh.
+- Rollback needs an idle session. A rollback of Git changes can only be undone in the same window, before a reload, restart or backup expiry, and files and the staging area are checked before undo; undo a per-turn rollback before you restart DSH.
 - Published pages do not run scripts by default. Once you run them, a page can navigate to another site and send its content there.
 - It cannot be enabled together with the older Workbench plugin (the full package or its smaller packages). Uninstall that on the Plugins page first; see the [installation guide](https://github.com/Miint-Sunny/dsh-desks/blob/main/docs/installation.en.md).
 

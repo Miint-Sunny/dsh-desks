@@ -8,12 +8,12 @@ import { mountModuleStyle } from './style.js'
 
 /** 本功能的中文界面文字。 */
 export const ASK_ZH = {
-  'ask.row.summary': '提问由 DSH 官方面板回答，对话中保留问题和答案。',
-  'ask.status.on': '提问由 DSH 官方面板回答，对话中保留问题和答案。',
+  'ask.row.summary': '提问在 DSH 官方面板中回答，对话中保留问题和答案。',
+  'ask.status.on': '提问在 DSH 官方面板中回答，对话中保留问题和答案。',
   'ask.status.waitingAnswer': '等待回答',
   'ask.status.continued': '模型已继续，仍等待回答',
-  'ask.status.failed': '没有收到回答',
-  'ask.answer.skipped': '没有选择',
+  'ask.status.failed': '未收到回答',
+  'ask.answer.skipped': '未选择',
   'ask.answer.separator': '、',
   'ask.card.label': '提问记录',
 }

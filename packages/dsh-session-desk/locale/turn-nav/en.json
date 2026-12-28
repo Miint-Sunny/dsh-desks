@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Turn navigation",
-    "description": "DSH shows turn navigation when there’s enough space to the left of the conversation. Hover to enlarge a mark, drag to jump between turns, use the arrow keys to move up or down, or bookmark a turn."
+    "description": "Enhances DSH’s turn navigation: hover to enlarge a mark, drag to jump between turns continuously, use the up and down arrow keys to move turn by turn, and bookmark a turn. DSH still decides whether to show it, based on the space to the left of the conversation."
   }
 }

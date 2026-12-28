@@ -38,8 +38,8 @@ const RERUN_ZH = {
   'rerun.edit': '编辑消息：编辑后在分叉出的新会话中重发',
   'rerun.working': '正在分叉…',
   'rerun.reason.running': '会话进行中，结束后才能重发',
-  'rerun.reason.attachments': '此轮消息包含图片、文件、@ 引用或技能，只能重新生成，不能编辑',
-  'rerun.reason.steered': '此轮中途插入过消息，无法重发',
+  'rerun.reason.attachments': '这一轮的消息包含图片、文件、@ 引用或技能，只能重新生成，不能编辑',
+  'rerun.reason.steered': '这一轮中途插入过消息，无法重发',
   'rerun.reason.noFork': '当前会话不支持分叉，无法重发',
   'rerun.forkFailed': '分叉失败：{reason}',
   'rerun.retry': '重试',
@@ -50,19 +50,19 @@ const RERUN_ZH = {
   'rerun.notice.sendFailed': '消息未发送：{reason}。原文已恢复到输入框。',
   'rerun.notice.replayFailed': '重新生成失败：{reason}',
   'rerun.queueTimeout': '排队消息加载超时，请核对新会话中的队列后重试。',
-  'rerun.replay.notLoaded': '分叉出的会话没有载入',
-  'rerun.replay.notIdle': '分叉出的会话正在运行',
+  'rerun.replay.notLoaded': '分叉出的会话未加载',
+  'rerun.replay.notIdle': '分叉出的会话进行中',
   'rerun.replay.notQueued': '排队消息里没有原消息',
   'rerun.replay.queueChanged': '无法确认原消息，请检查新会话中的排队消息',
   'rerun.childCreated': '已创建新会话，未发送消息。重试时将使用该会话。',
-  'rerun.notice.forked': '已从「{title}」第 {turn} 轮之前分叉，原会话保留。',
+  'rerun.notice.forked': '已从“{title}”第 {turn} 轮之前分叉，原会话保留。',
   'rerun.notice.forkedNoTitle': '已从第 {turn} 轮之前分叉，原会话保留。',
   'rerun.disconnected': '和 DSH 的连接已断开',
   'rerun.editor.label': '编辑消息',
   'rerun.editor.hint': '从此消息之前分叉出新会话并在其中发送；原会话保留。',
   'rerun.editor.cancel': '取消',
   'rerun.editor.send': '发送消息',
-  'rerun.page.summary': '「重新生成」和「编辑消息」均分叉出新会话。',
+  'rerun.page.summary': '“重新生成”和“编辑消息”均分叉出新会话。',
   'rerun.page.after': '分叉会话',
   'rerun.page.archive': '分叉后归档原会话',
   'rerun.page.archiveHint': '重新生成或编辑重发成功后归档原会话；可在侧边栏取消归档。',
@@ -410,7 +410,7 @@ export async function forkAndReplay(deps, request) {
         input?.notify('error', deps.t('rerun.notice.replayFailed', { reason }))
       } catch (error) {
         // 输入框提示不了（conversation 服务没装上之类）：子会话已经打开，没有别的界面可用。
-        deps.warn?.(`dsh-workbench/rerun: 显示重放失败提示失败：${error instanceof Error ? error.message : String(error)}`)
+        deps.warn?.(`dsh-workbench/rerun: 无法显示重放失败的提示：${error instanceof Error ? error.message : String(error)}`)
       }
       return { outcome: 'replay-failed', childId }
     }

@@ -109,7 +109,7 @@ test('OpenRouter（pi-ai 1.3.0 的真实组合：Anthropic Messages 15 个在 /a
   // 目录的提供商默认地址不是 OpenAI 兼容模型的地址时，用 OpenAI 兼容模型自己的地址问。
   const other = fakeDeps({ provider: 'openrouter', credentials: { OPENROUTER_API_KEY: KEY }, catalogApi, entry: { defaultBaseURL: 'https://openrouter.ai/api', nativeAuth: { env: ['OPENROUTER_API_KEY'], oauth: false } } })
   assert.equal((await runDiscover(other.deps, { provider: 'openrouter' })).url, 'https://openrouter.ai/api/v1/models')
-  // 用户在自定义设置里改过地址，就用用户的。
+  // 用户在高级设置里改过地址，就用用户的。
   const custom = fakeDeps({ provider: 'openrouter', profile: { baseURL: 'http://127.0.0.1:3493/v1' }, credentials: { OPENROUTER_API_KEY: KEY }, catalogApi })
   assert.equal((await runDiscover(custom.deps, { provider: 'openrouter' })).url, 'http://127.0.0.1:3493/v1/models')
 })
@@ -187,7 +187,7 @@ test('读目录里的协议：统一、不统一、这一家不在目录里、�
   assert.deepEqual(await catalogApiOf('google', { locate: async () => 'file:///x.js', load: async () => { throw new Error('boom') } }), { missing: true })
 })
 
-test('读不到安装包目录：单独的原因 noCatalog，不并进「协议不提供模型列表」；配置写了协议就不用目录', async () => {
+test('读不到内置模型目录：单独的原因 noCatalog，不并进「协议不提供模型列表」；配置写了协议就不用目录', async () => {
   assert.deepEqual(await runDiscover(fakeDeps({ catalogApi: { missing: true } }).deps, { provider: 'google' }), { ok: false, reason: 'noCatalog' })
   assert.equal((await runDiscover(fakeDeps({ catalogApi: { missing: true }, profile: { api: 'google-generative-ai' } }).deps, { provider: 'google' })).ok, true)
 })

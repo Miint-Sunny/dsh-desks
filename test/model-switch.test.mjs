@@ -308,7 +308,7 @@ test('抽屉：换了模型才出现；点「不再提示」记下键并收回',
   assert.ok(harness.drawer(), '换了模型应当出现抽屉')
   assert.equal(harness.drawer().props['data-open'], '')
   // 正文里是模型菜单里显示的名字；「换回」后面是上一个模型。
-  assert.match(harness.text(), /MiniMax-M4 没有这段对话的缓存，需要重新读取前面的全部内容，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。/)
+  assert.match(harness.text(), /切换到 MiniMax-M4 后，需要重新读取前面的内容，下一条消息的用量可能增加。压缩上下文可以减少需要重新读取的内容。/)
   assert.match(harness.text(), /换回 deepseek-chat/)
   assert.deepEqual(harness.buttons().map(node => node.props.disabled), [false, false, false])
 
@@ -484,7 +484,7 @@ test('抽屉：压缩失败显示红字「压缩失败：{原因}」，按钮恢
   await unknown.react.settle()
   unknown.react.fire(unknown.buttons()[0], 'onClick')
   await unknown.react.settle()
-  assert.equal(textOf(unknown.status()), '压缩失败')
+  assert.equal(textOf(unknown.status()), '无法压缩对话，请重试')
   assert.ok(unknown.drawer())
 
   const thrown = mountDock({
@@ -907,19 +907,19 @@ test('正文：中英两份词典和 locale/model-switch/{zh,en}.json 逐字一�
     }
     assert.ok(file['modelSwitch.body'] !== undefined && file['modelSwitch.bodyBare'] !== undefined && file['modelSwitch.compactableTooShort'] !== undefined, `${lang} 语言文件里要有两份正文和压缩不了的说明`)
   }
-  assert.equal(zh['modelSwitch.body'], '{model} 没有这段对话的缓存，需要重新读取前面约 {N} Token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。')
-  assert.equal(zh['modelSwitch.bodyBare'], '{model} 没有这段对话的缓存，需要重新读取前面的全部内容，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。')
-  assert.equal(en['modelSwitch.body'], '{model} has no cache for this conversation and must re-read the earlier ~{N} tokens, which raises the usage of the first message after switching. Compacting reduces that usage.')
-  assert.equal(en['modelSwitch.bodyBare'], '{model} has no cache for this conversation and must re-read all earlier content, which raises the usage of the first message after switching. Compacting reduces that usage.')
+  assert.equal(zh['modelSwitch.body'], '切换到 {model} 后，需要重新读取前面约 {N} Token，下一条消息的用量可能增加。压缩上下文可以减少需要重新读取的内容。')
+  assert.equal(zh['modelSwitch.bodyBare'], '切换到 {model} 后，需要重新读取前面的内容，下一条消息的用量可能增加。压缩上下文可以减少需要重新读取的内容。')
+  assert.equal(en['modelSwitch.body'], 'Switching to {model} may require rereading about {N} tokens and increase usage for the next message. Compacting the context can reduce the amount to reread.')
+  assert.equal(en['modelSwitch.bodyBare'], 'Switching to {model} may require rereading earlier content and increase usage for the next message. Compacting the context can reduce the amount to reread.')
   // 压缩不了时只显示这一句。
-  assert.equal(zh['modelSwitch.compactableTooShort'], '前面可压缩的内容短于压缩所需长度，无需压缩。')
-  assert.equal(en['modelSwitch.compactableTooShort'], 'The compactable part of the conversation is shorter than compaction needs, so there is no need to compact.')
+  assert.equal(zh['modelSwitch.compactableTooShort'], '本次压缩未能减少上下文。')
+  assert.equal(en['modelSwitch.compactableTooShort'], 'This compaction did not reduce the context size.')
   // 「正文 + 中性一行 + 去掉压缩按钮」那一版取消。
   assert.equal(zh['modelSwitch.alreadyShort'], undefined)
   assert.equal(en['modelSwitch.alreadyShort'], undefined)
 })
 
-test('抽屉正文：有数字时写「约 {N} Token」（中文按万、英文按 K），没有数字时写「全部内容」', async () => {
+test('抽屉正文：有数字时写约 {N} Token（中文按万、英文按 K），没有数字时不写数量', async () => {
   const view = { lastUsed: DEEPSEEK, next: MINIMAX }
   const catalog = { groups: [{ id: 'minimax', name: 'MiniMax', models: [{ id: 'minimax-m4', name: 'MiniMax-M4' }] }] }
   const shown = async (options) => {
@@ -928,20 +928,20 @@ test('抽屉正文：有数字时写「约 {N} Token」（中文按万、英文�
     assert.ok(harness.drawer(), '应当出现抽屉')
     return harness.text()
   }
-  assert.ok((await shown({ pressure: { projectedTokens: 290000 } })).includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面约 29 万 Token，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。'))
+  assert.ok((await shown({ pressure: { projectedTokens: 290000 } })).includes('切换到 MiniMax-M4 后，需要重新读取前面约 29 万 Token，下一条消息的用量可能增加。压缩上下文可以减少需要重新读取的内容。'))
   assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0) })).includes('需要重新读取前面约 2.9 万 Token'))
   assert.ok((await shown({ pressure: { projectedTokens: 2500 }, fetch: configFetch(0) })).includes('需要重新读取前面约 2,500 Token'))
   // 读不到估算量：不带数字的那句。
-  assert.ok((await shown({})).includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面的全部内容，会导致切换后的第一条消息用量增加，压缩能减少这部分用量。'))
+  assert.ok((await shown({})).includes('切换到 MiniMax-M4 后，需要重新读取前面的内容，下一条消息的用量可能增加。压缩上下文可以减少需要重新读取的内容。'))
   // 英文。
-  assert.ok((await shown({ pressure: { projectedTokens: 290000 }, lang: 'en' })).includes('MiniMax-M4 has no cache for this conversation and must re-read the earlier ~290K tokens, which raises the usage of the first message after switching. Compacting reduces that usage.'))
-  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: 'en' })).includes('must re-read the earlier ~29K tokens'))
-  assert.ok((await shown({ lang: 'en' })).includes('MiniMax-M4 has no cache for this conversation and must re-read all earlier content, which raises the usage of the first message after switching. Compacting reduces that usage.'))
+  assert.ok((await shown({ pressure: { projectedTokens: 290000 }, lang: 'en' })).includes('Switching to MiniMax-M4 may require rereading about 290K tokens and increase usage for the next message. Compacting the context can reduce the amount to reread.'))
+  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: 'en' })).includes('rereading about 29K tokens'))
+  assert.ok((await shown({ lang: 'en' })).includes('Switching to MiniMax-M4 may require rereading earlier content and increase usage for the next message. Compacting the context can reduce the amount to reread.'))
   // zh-CN 也按中文写数字。
   assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: 'zh-CN' })).includes('约 2.9 万 Token'))
   // 宿主没有 locale：按词典里「压缩」按钮的字认。
   assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: null })).includes('约 2.9 万 Token'))
-  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: null, dictionary: 'en' })).includes('~29K tokens'))
+  assert.ok((await shown({ pressure: { projectedTokens: 29000 }, fetch: configFetch(0), lang: null, dictionary: 'en' })).includes('about 29K tokens'))
 })
 
 // ---------- 压缩不了（总结不比原文短） ----------
@@ -977,8 +977,8 @@ const NOT_SMALLER = 'summary is not smaller than the shadowed content (1241 esti
 const SUMMARY_REFUSED = { ok: true, value: { result: { kind: 'error', text: 'Compaction could not produce a useful summary. The attempt is recorded in the session log.' } } }
 const REFUSED_TEXT = '压缩失败：Compaction could not produce a useful summary. The attempt is recorded in the session log.'
 /** 压缩不了时抽屉只显示这一句。 */
-const TOO_SHORT = '前面可压缩的内容短于压缩所需长度，无需压缩。'
-const TOO_SHORT_EN = 'The compactable part of the conversation is shorter than compaction needs, so there is no need to compact.'
+const TOO_SHORT = '本次压缩未能减少上下文。'
+const TOO_SHORT_EN = 'This compaction did not reduce the context size.'
 
 test('会话事件：读最近一次 compaction/end 的 seq 和 error；没有事件、读不到窗口、形状不对时是 undefined', () => {
   const source = eventSource([
@@ -1241,7 +1241,7 @@ test('抽屉：压缩后还没发消息时正文用校正后的数字；拿不�
   const shown = mountDock({ view, catalog, pressure, breakdown: SAMPLE.breakdown, binding: { eventSource: eventSource(events) } })
   await shown.react.settle()
   assert.ok(shown.drawer(), '应当出现抽屉')
-  assert.ok(shown.text().includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面约 3.6 万 Token，'), shown.text())
+  assert.ok(shown.text().includes('切换到 MiniMax-M4 后，需要重新读取前面约 3.6 万 Token，'), shown.text())
   assert.ok(!shown.text().includes('37.4 万'), '不写虚高的数字')
 
   // 校正后低于门槛：不出抽屉（虚高的 37.4 万本来会出）。
@@ -1253,7 +1253,7 @@ test('抽屉：压缩后还没发消息时正文用校正后的数字；拿不�
   const bare = mountDock({ view, catalog, pressure, binding: { eventSource: eventSource(events) }, fetch: configFetch(1000000) })
   await bare.react.settle()
   assert.ok(bare.drawer(), '拿不到估算时照旧出现')
-  assert.ok(bare.text().includes('MiniMax-M4 没有这段对话的缓存，需要重新读取前面的全部内容，'), bare.text())
+  assert.ok(bare.text().includes('切换到 MiniMax-M4 后，需要重新读取前面的内容，'), bare.text())
 
   // 压缩之后已经有带用量的请求：照旧用 projectedTokens。
   const after = mountDock({ view, catalog, pressure, breakdown: SAMPLE.breakdown, binding: { eventSource: eventSource([usageEvent(10), compactionEvent(20, SAMPLE.shadowed), usageEvent(30)]) } })

@@ -1036,7 +1036,7 @@ test('W-O02 撤销做了一部分：弹窗写已经撤销了几个，列出没�
     { kind: 'result', tone: 'error', text: { key: 'checkpoints.error.undoPartial', params: { n: '2', skipped: '6' } } },
     {
       kind: 'skipped', title: { key: 'checkpoints.result.notUndoneTitle' }, rows: [
-        { path: 'src/locked/config.json', tag: { key: 'checkpoints.undoTag.changedAfter' } },
+        { path: 'src/locked/config.json', tag: { key: 'checkpoints.undoTag.skip' } },
         { path: 'assets/big.bin', tag: { key: 'checkpoints.undoTag.oversized', params: { mb: '2' } } },
         { path: 'lib/link/a.js', tag: { key: 'checkpoints.undoTag.unsafePath' } },
         { path: 'packages/legacy', tag: { key: 'checkpoints.undoTag.submodule' } },
@@ -1055,7 +1055,7 @@ test('W-O02 撤销做了一部分：弹窗写已经撤销了几个，列出没�
   const lists = checkpointsDialogView(both, CONTEXT).body.filter(block => block.kind === 'skipped')
   assert.deepEqual(lists.map(list => [list.title.key, list.rows.slice(0, 2).map(row => row.tag.key)]), [
     ['checkpoints.result.skippedTitle', ['checkpoints.tag.oversized', 'checkpoints.tag.unsafePath']],
-    ['checkpoints.result.notUndoneTitle', ['checkpoints.undoTag.changedAfter', 'checkpoints.undoTag.oversized']],
+    ['checkpoints.result.notUndoneTitle', ['checkpoints.undoTag.skip', 'checkpoints.undoTag.oversized']],
   ])
 })
 
@@ -1132,7 +1132,7 @@ test('中文界面：恢复、撤销中途失败，工作目录不在 git 仓库
   }
   assert.deepEqual(await say('restore', HOST_FAILURES.restoreInterrupted), [
     '恢复中途失败：没有读写权限（/w/locked/x.txt）。已修改：a.txt、src/b.txt。',
-    '恢复前的状态已保存为检查点，可撤销。',
+    '已保存恢复前的状态。只能撤销最近一次恢复。保存新检查点后无法撤销，恢复后又有改动的文件将跳过。',
   ])
   assert.deepEqual(await say('undo', HOST_FAILURES.undoInterrupted), [
     '撤销中途失败：没有读写权限（/w/locked/x.txt）。',
@@ -1162,7 +1162,7 @@ test('英文界面：同样的失败写成英文句子，不夹中文', async ()
   }
   assert.deepEqual(await say('restore', HOST_FAILURES.restoreInterrupted), [
     'Restore failed partway through: Permission denied (/w/locked/x.txt). Modified: a.txt, src/b.txt.',
-    'The pre-restore state was saved as a checkpoint and can be undone.',
+    'The pre-restore state was saved. You can undo only the latest restore, until a new checkpoint is saved. Files changed since the restore will be skipped.',
   ])
   assert.deepEqual(await say('undo', HOST_FAILURES.undoInterrupted), [
     'Undo failed partway through: Permission denied (/w/locked/x.txt).',
@@ -1189,12 +1189,12 @@ test('中英文界面：宿主不知道改了哪些（changed 为 null）——�
   })
   assert.deepEqual(await failureLines('restore', answer('restore'), CHECKPOINTS_ZH), [
     '恢复中途失败：没有读写权限（/w/locked/x.txt）。部分文件可能已修改。',
-    '恢复前的状态已保存为检查点，可撤销。',
+    '已保存恢复前的状态。只能撤销最近一次恢复。保存新检查点后无法撤销，恢复后又有改动的文件将跳过。',
   ])
   assert.deepEqual(await failureLines('undo', answer('undo'), CHECKPOINTS_ZH), ['撤销中途失败：没有读写权限（/w/locked/x.txt）。部分文件可能已修改。'])
   assert.deepEqual(await failureLines('restore', answer('restore'), CHECKPOINTS_EN), [
     'Restore failed partway through: Permission denied (/w/locked/x.txt). Some files may have been modified.',
-    'The pre-restore state was saved as a checkpoint and can be undone.',
+    'The pre-restore state was saved. You can undo only the latest restore, until a new checkpoint is saved. Files changed since the restore will be skipped.',
   ])
   assert.deepEqual(await failureLines('undo', answer('undo'), CHECKPOINTS_EN), ['Undo failed partway through: Permission denied (/w/locked/x.txt). Some files may have been modified.'])
 })
@@ -1226,7 +1226,7 @@ test('中英文界面：恢复后的状态没记全、撤销进度没存上时�
     assert.equal(lines.length, 3)
     assert.match(lines[0], /1/)
     assert.match(lines[1], /未能完整记录|incomplete/iu)
-    assert.match(lines[2], /撤销|undone/iu)
+    assert.match(lines[2], /撤销|\bundo\b/iu)
   }
   assert.deepEqual(await failureLines('undo', unsaved, CHECKPOINTS_ZH), [
     '撤销中途失败：没有读写权限（/w/locked/x.txt）。已修改：a.txt。',

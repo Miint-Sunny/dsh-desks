@@ -39,7 +39,7 @@ const SESSION_KEYS_ZH = {
   'sessionKeys.openRight': '在右侧栏打开',
   'sessionKeys.sideChat': '侧边对话',
   'sessionKeys.sideSource': '请在主区域打开此会话后再创建侧边对话',
-  'sessionKeys.sideChatHint': '从当前位置分支，在右侧栏继续',
+  'sessionKeys.sideChatHint': '从当前位置分叉，在右侧栏继续',
 }
 
 /** 本功能的英文界面文字，键和 SESSION_KEYS_ZH 一一对应。 */

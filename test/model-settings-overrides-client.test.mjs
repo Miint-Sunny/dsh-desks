@@ -519,7 +519,7 @@ test('上级配置中失效的修改不能在这里移除：写明由上级配�
   assert.equal(buttonsIn(page, 'save'), 0)
 })
 
-for (const inherited of [true, false]) test('无法读取 App 目录时固定列表仍可编辑 ' + (inherited ? '上级' : '本地'), async t => {
+for (const inherited of [true, false]) test('无法读取 内置模型目录时固定列表仍可编辑 ' + (inherited ? '上级' : '本地'), async t => {
   const profile = { models: [{ id: 'fixed' }] }
   const page = await openProvider(t, inherited ? {} : profile, { inherited: inherited ? profile : {}, discover: { kind: 'refused', message: 'offline' } })
   assert.equal(page.button('addModel').props.disabled, false)

@@ -134,12 +134,12 @@ async function run(request) {
     : async () => await treeRunning() || await dshAppRunning(home)
   if (!(await waitForExit(deadline, processesRunning))) {
     mayRelaunch = desktop
-    return { phase: 'gave-up', outcome: 'not-quit', message: 'DSH 没有在限定时间里退出，什么都没改。' }
+    return { phase: 'gave-up', outcome: 'not-quit', message: '等待 DSH 退出超时，未做任何更改。' }
   }
   mayRelaunch = true
   await report({ phase: 'moving' })
-  if (request.action === 'recover') return rollBack(request, recoverWorkspaceMove, { outcome: 'recovered', message: '做到一半的迁移已经倒回原样。' })
-  if (request.action === 'undo') return rollBack(request, undoWorkspaceMove, { outcome: 'undone', message: '已经撤回到搬之前的样子。' })
+  if (request.action === 'recover') return rollBack(request, recoverWorkspaceMove, { outcome: 'recovered', message: '未完成的迁移已撤销。' })
+  if (request.action === 'undo') return rollBack(request, undoWorkspaceMove, { outcome: 'undone', message: '已撤销迁移。' })
   return move(request)
 }
 
@@ -148,7 +148,7 @@ async function move(request) {
   const fresh = await planWorkspaceMove({ home, workspaceId: plan.source.workspaceId, targetPath: plan.target.path, memoryMaxBytes: plan.internal?.memoryMaxBytes })
   if (fresh.blockers.length > 0) return { outcome: 'blocked', blockers: fresh.blockers, message: fresh.blockers[0].message }
   const before = await checkBeforeMove(request)
-  if (before !== undefined && !before.ok) return { outcome: 'app-cannot-read', checked: false, message: `搬前 App 就读不了这个 DSH_HOME：${before.error ?? JSON.stringify(before.writeOpen)}` }
+  if (before !== undefined && !before.ok) return { outcome: 'app-cannot-read', checked: false, message: `迁移前 DSH 桌面端无法读取此 DSH_HOME：${before.error ?? JSON.stringify(before.writeOpen)}` }
   let moved
   try {
     moved = await applyWorkspaceMove({ home, plan, onRecord: moveId => report({ moveId }) })
@@ -160,10 +160,10 @@ async function move(request) {
     const problem = compareAppChecks(before, await runAppCheck({ home, appBinary: request.appBinary }), plan.sessions.map(item => item.id), plan)
     if (problem !== undefined) {
       await undoWorkspaceMove({ home, moveId: moved.moveId, failedApply: true })
-      return { outcome: 'check-failed-undone', checked: false, moveId: moved.moveId, message: `搬后核对不通过，已撤回：${problem}` }
+      return { outcome: 'check-failed-undone', checked: false, moveId: moved.moveId, message: `迁移后核对未通过，已自动撤销迁移：${problem}` }
     }
   }
-  return { outcome: 'moved', moveId: moved.moveId, ...before === undefined ? {} : { checked: true }, message: `搬好了，${plan.sessions.filter(item => !item.stays).length} 个会话。` }
+  return { outcome: 'moved', moveId: moved.moveId, ...before === undefined ? {} : { checked: true }, message: `已迁移 ${plan.sessions.filter(item => !item.stays).length} 个会话（含子智能体会话）。` }
 }
 
 let request

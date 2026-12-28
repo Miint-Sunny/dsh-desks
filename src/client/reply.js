@@ -25,8 +25,8 @@ export const REPLY_ZH = {
   'reply.sending': '发送中…',
   'reply.textFailed': '回复暂时无法添加到输入框，请稍后重试',
   'reply.reviewChanged': '原计划已结束或已更换，请检查排队中的回复。',
-  'reply.reviewQueued': '回复已排队，模型尚未收到。请重新发送，或点击「要求修改」发送',
-  'reply.reviewBlocked': '当前计划无法通过回复要求修改，回复未发送',
+  'reply.reviewQueued': '回复已排队，模型尚未收到。请重新发送，或点击“要求修改”发送。',
+  'reply.reviewBlocked': '当前无法用回复要求修改此计划，回复未发送。',
 }
 
 /** 本功能的英文界面文字，键和 REPLY_ZH 一一对应。 */

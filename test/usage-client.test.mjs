@@ -944,7 +944,7 @@ test('读不了的会话算一项异常：顶部多一项，监控表多一行�
   t.after(() => bad.react.unmount())
   const count = react => Number(textOf(react.one(node => node.props.className === 'dwb-us-verdict')).match(/(\d+) 项异常/)?.[1] ?? 0)
   assert.equal(count(bad.react), count(normal.react) + 1)
-  const row = react => react.all(node => node.props.className === 'dwb-us-mr hot' && textOf(node).includes('会话读取失败'))
+  const row = react => react.all(node => node.props.className === 'dwb-us-mr hot' && textOf(node).includes('无法读取的会话'))
   assert.equal(row(normal.react).length, 0)
   assert.equal(row(bad.react).length, 1)
   assert.ok(textOf(row(bad.react)[0]).includes('3'))
@@ -1008,8 +1008,8 @@ test('全部会话都读不了时顶部异常和监控里的「会话读取失�
   t.after(() => react.unmount())
   const verdict = textOf(react.one(node => node.props.className === 'dwb-us-verdict'))
   assert.match(verdict, /1 项异常/)
-  assert.ok(react.all(node => node.props.className === 'dwb-us-mr hot' && textOf(node).includes('会话读取失败')).length === 1)
-  assert.ok(textOf(react.one(node => node.props.className === 'dwb-us-state')).includes('还没有用量记录'))
+  assert.ok(react.all(node => node.props.className === 'dwb-us-mr hot' && textOf(node).includes('无法读取的会话')).length === 1)
+  assert.ok(textOf(react.one(node => node.props.className === 'dwb-us-state')).includes('暂无用量记录'))
 })
 
 test('额度百分比读不出来是未知，不是 0%：只有每个窗口都明确是 0 才写未使用', async t => {
@@ -1039,12 +1039,12 @@ test('提供方状态块写明近 30 天；模型行带请求数和 Token；上�
   t.after(() => react.unmount())
   const providers = react.one(node => node.type === 'section' && node.children[0]?.children[0]?.type === 'h5' && textOf(node.children[0]).startsWith('提供方'))
   assert.ok(textOf(providers.children[0]).includes(`近 ${data.windowN} 天`))
-  const sonnet = react.all(node => node.props.className?.includes('dwb-us-pc-v') && textOf(node).includes('1,901 模型请求'))
+  const sonnet = react.all(node => node.props.className?.includes('dwb-us-pc-v') && textOf(node).includes('1,901 次模型请求'))
   assert.equal(sonnet.length, 1, '模型那一行下面有它自己的模型请求和 Token')
   assert.ok(textOf(sonnet[0]).includes('258.40M Token'))
   const context = react.one(node => node.type === 'section' && node.children[0]?.type === 'h5' && textOf(node.children[0]).startsWith('上下文与缓存'))
   const summary = textOf(context.children[1])
-  assert.ok(summary.includes(usageCount(data.T.main) + ' 模型请求') && summary.includes('缓存命中') && summary.includes('缓存节省'))
+  assert.ok(summary.includes(usageCount(data.T.main) + ' 次模型请求') && summary.includes('缓存命中') && summary.includes('缓存节省'))
 })
 
 // ---------- 额度读取失败算异常 ----------
@@ -1082,7 +1082,7 @@ test('全部会话都读不了（空状态）时，额度读取失败也在顶�
   assert.equal(issueCount(react), 1)
   assert.equal(quotaRow(quiet.react).length, 0)
   assert.equal(quotaRow(react).length, 1)
-  assert.ok(textOf(react.one(node => node.props.className === 'dwb-us-state')).includes('还没有用量记录'), '确实是空状态')
+  assert.ok(textOf(react.one(node => node.props.className === 'dwb-us-state')).includes('暂无用量记录'), '确实是空状态')
 })
 
 test('用「 · 」隔开的说明行：每一项是一个不拆开的整体，只在分隔号处换行', async t => {
@@ -1101,7 +1101,7 @@ test('用「 · 」隔开的说明行：每一项是一个不拆开的整体，�
 test('会话读取失败、额度读取失败两行没有历史数据可比：中位数和 z 都写破折号，只有今日一格是个数', async t => {
   const { react } = await pageWith({ unreadable: 2 }, { quota: quotaWithFailures(1) })
   t.after(() => react.unmount())
-  for (const label of ['会话读取失败', '额度读取失败']) {
+  for (const label of ['无法读取的会话', '额度读取失败']) {
     const row = react.all(node => node.props.className === 'dwb-us-mr hot' && textOf(node).includes(label))[0]
     const cells = row.children.filter(child => typeof child !== 'string' && child.props.className?.startsWith('dwb-us-n')).map(textOf)
     assert.equal(cells.length, 3, label)
@@ -1136,7 +1136,7 @@ test('A61 英文数量按各自的数值变形，标题原文不参与替换', a
   const line = en('usage.months.summary', { days: 1, requests: '1', sessions: 2, tokens: '1', cost: '$2' })
   assert.match(line, /1 token\b.*1 request\b.*2 sessions\b.*1 active day\b/)
   assert.ok(en('usage.chart.cell', { label: '1 days 1 requests', tokens: '2', n: 1, cost: '$1' }).startsWith('1 days 1 requests'))
-  assert.match(en('usage.chart.band', { n: 1 }), /1 day\b/)
+  assert.match(en('usage.chart.band', { n: 1 }), /1 comparable day\b/)
   assert.match(en('usage.chart.aria', { n: 1 }), /1 active day\b/)
   assert.match(en('usage.chart.totalRequests', { value: '1' }), /1 request\b/)
   assert.match(en('usage.sessions.open', { name: 'Quota 1 days' }), /1 days/)

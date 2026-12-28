@@ -64,7 +64,7 @@ export function registryProblems(data) {
   const problems = []
   const table = data.tables.workspaces
   const state = data.global
-  if (state.pendingMutation !== undefined) problems.push('登记表有没做完的操作（pendingMutation）')
+  if (state.pendingMutation !== undefined) problems.push('登记表有未完成的操作（pendingMutation）')
   const order = new Set()
   for (const id of state.workspaceIds) {
     if (order.has(id)) problems.push(`顺序里重复出现工作区 ${id}`)
@@ -85,7 +85,7 @@ export function registryProblems(data) {
       paths.set(record.path, id)
     }
     for (const sessionId of record.sessionIds) {
-      if (accounted.has(sessionId)) problems.push(`会话 ${sessionId} 同时记在 ${accounted.get(sessionId)} 和 ${id}`)
+      if (accounted.has(sessionId)) problems.push(`会话 ${sessionId} 同时记录在 ${accounted.get(sessionId)} 和 ${id}`)
       accounted.set(sessionId, id)
     }
   }
