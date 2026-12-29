@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { paletteItems, paletteFilter, createPaletteController } from '../src/client/command-palette-model.js'
+import { createWindow, loadClient } from './react-harness.mjs'
 
 const sessions = [
   { id: 'a', displayTitle: '当前项目', cwd: '/work/a', origin: 'user' },
@@ -140,4 +141,102 @@ test('侧边对话通过创建命令分支，普通右侧栏项目仍按页面�
   await controller.open()
   await controller.choose('right:native:open')
   assert.deepEqual(calls, [['invoke', 'sidechat.new'], ['open', 'files']])
+})
+
+
+test('命令面板：搜索区聚焦有边框，列表的选项在 listbox 里，分组标题不是标题元素且空状态按钮在外面', async t => {
+  const { textOf } = await import('./react-harness.mjs')
+  const items = paletteItems({
+    commands: [{ name: 'model' }, { name: 'compact' }],
+    sessions: [],
+    actions: [{ id: 'session.new', label: '新建会话' }, { id: 'sidebar.left.toggle', label: '展开 / 收起左侧栏' }],
+  })
+  const snapshot = {
+    open: true, kind: 'all', recording: false, captured: undefined, held: undefined, loading: false, error: false,
+    notice: undefined, noticeDetail: undefined, hasSession: true, fixed: [], shortcuts: [], items,
+  }
+  const mountDialog = async (data) => {
+    const window = createWindow()
+    window.innerHeight = 800
+    const client = loadClient(new URL('../lib/client.js', import.meta.url), { window })
+    const { react } = client
+    const controller = {
+      getSnapshot: () => data, subscribe: () => () => {}, close: () => {}, setKind: () => {}, choose: async () => {},
+      compose: () => {}, setRecording: () => {},
+    }
+    const app = { t: (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`), ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } } }
+    react.mount(react.React.createElement(client.get('PaletteDialog'), { controller, app }))
+    t.after(() => react.unmount())
+    await react.settle()
+    return { client, react }
+  }
+  const inside = (node, ancestor) => {
+    for (let at = node; at; at = at.parent) if (at === ancestor) return true
+    return false
+  }
+  const { client, react } = await mountDialog(snapshot)
+  const results = react.one(node => node.props.id === 'dwb-cmd-results')
+  assert.equal(results.props.role, 'tabpanel')
+  const listbox = react.one(node => node.props.role === 'listbox')
+  assert.equal(listbox.parent, results)
+  assert.equal(listbox.props.id, 'dwb-cmd-listbox')
+  const input = react.one(node => node.props['aria-controls'] !== undefined, '搜索输入框')
+  assert.equal(input.props['aria-controls'], listbox.props.id, '输入框指向内层 listbox')
+  assert.notEqual(input.props['aria-controls'], results.props.id, '不再指向外层标签页面板')
+  const tabs = react.one(node => node.type === 'ui.SegmentedTabs')
+  assert.ok(tabs.props.items.every(item => item.panelId === 'dwb-cmd-results'), '标签页仍指向外层')
+  assert.ok(react.all(node => node.props.role === 'group').every(node => node.parent === listbox), '分组在 listbox 里')
+  assert.ok(react.all(node => node.props.role === 'option').every(node => inside(node, listbox)), '选项在 listbox 里')
+  assert.equal(react.all(node => node.type === 'h3').length, 0, 'listbox 里不再嵌套标题元素')
+  assert.ok(react.all(node => node.props.className === 'dwb-cmd-group-title').every(node => node.type === 'div'))
+  const css = client.get('PALETTE_CSS')
+  assert.doesNotMatch(css, /\.dwb-cmd-entry:focus-within/, '命令面板打开时不常亮外框')
+  assert.match(css, /\.dwb-cmd-more:focus-visible[^}]*--dsw-focus-ring-color/)
+  // 没有匹配：清除按钮在 listbox 外，不在选项列表里。
+  const empty = await mountDialog({ ...snapshot, items: [] })
+  const emptyListbox = empty.react.one(node => node.props.role === 'listbox')
+  const clear = empty.react.one(node => node.type === 'ui.Button' && textOf(node) === 'palette.clear')
+  assert.equal(inside(clear, emptyListbox), false, '清除搜索按钮不在 listbox 里')
+})
+
+test('命令面板：“显示全部”能用方向键选中，回车展开后选中项停在原位置', async t => {
+  const window = createWindow()
+  window.innerHeight = 720
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), { window })
+  const { react } = client
+  const items = paletteItems({
+    commands: Array.from({ length: 20 }, (_, i) => ({ name: 'test' + i })),
+    actions: Array.from({ length: 20 }, (_, i) => ({ id: 'test' + i, label: 'test' + i })),
+  })
+  const snapshot = { open: true, kind: 'all', recording: false, loading: false, hasSession: true, fixed: [], shortcuts: [], items }
+  const chosen = []
+  const controller = {
+    getSnapshot: () => snapshot, subscribe: () => () => {}, close: () => {}, setKind: () => {},
+    choose: async id => { chosen.push(id) }, compose: () => {}, setRecording: () => {},
+  }
+  const app = { t: key => key, ctx: { locale: { getSnapshot: () => ({ active: 'zh' }) } } }
+  react.mount(react.React.createElement(client.get('PaletteDialog'), { controller, app }))
+  t.after(() => react.unmount())
+  await react.settle()
+  const input = () => react.one(node => node.props.role === 'combobox')
+  const fire = async (node, handler, init) => { react.fire(node, handler, init); await react.settle() }
+  await fire(input(), 'onChange', { target: { value: 'test' } })
+  const options = () => react.all(node => node.props.role === 'option')
+  const active = () => react.one(node => node.props.id === input().props['aria-activedescendant'])
+  const more = () => react.all(node => node.props.className === 'dwb-cmd-more')
+  const total = more().length
+  assert.equal(total, 2)
+  const before = options()
+  const at = before.indexOf(more()[0])
+  assert.ok(at > 0, '“显示全部”是选项之一')
+  for (let i = 0; i < at; i++) await fire(input(), 'onKeyDown', { key: 'ArrowDown' })
+  assert.equal(active(), more()[0])
+  assert.equal(active().props['aria-selected'], true)
+  const lastShown = before[at - 1].props['data-dwb-cmd-id']
+  await fire(input(), 'onKeyDown', { key: 'Enter' })
+  assert.equal(more().length, total - 1)
+  assert.deepEqual(chosen, [])
+  const ids = options().map(node => node.props['data-dwb-cmd-id'])
+  assert.equal(ids.indexOf(active().props['data-dwb-cmd-id']), ids.indexOf(lastShown) + 1, '选中第一个新出现的结果')
+  assert.match(client.get('PALETTE_CSS'), /\.dwb-cmd-more\[aria-selected="true"\]/)
 })

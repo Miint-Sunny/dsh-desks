@@ -1,5 +1,5 @@
 import { paletteSessionRows, paletteGroups, paletteDefaultSelection, paletteShortcutEnabled, paletteHasMainSession, createPaletteController } from './command-palette-model.js'
-import { PALETTE_FILTERS, paletteCapacity, paletteKeyCapture, paletteSearchableCommands, paletteShortcutInvocation, paletteShortcutItems } from './command-palette-model.js'
+import { PALETTE_FILTERS, paletteCapacity, paletteFilter, paletteKeyCapture, paletteSearchableCommands, paletteShortcutInvocation, paletteShortcutItems } from './command-palette-model.js'
 import { USAGE_PALETTE_SLOT, sessionStatusKey, defineFeature } from './features.js'
 import { mountModuleStyle } from './style.js'
 
@@ -131,6 +131,7 @@ function paletteIcon(row) {
 }
 
 function paletteActionLabel(row, t) {
+  if (row?.kind === 'more') return t('palette.execute')
   if (row?.kind === 'shortcut') return t('palette.execute')
   if (row?.kind === 'command') return t('palette.insert')
   if (row?.kind === 'right') return t('palette.openRight')
@@ -230,7 +231,10 @@ function PaletteDialog({ controller, app, editShortcuts }) {
     [searchable, snapshot.shortcuts, snapshot.fixed, shortcut, captured, held, query, kind, expanded],
   )
   const { rows, indices, defaultId } = useMemo(() => {
-    const rows = groups.flatMap(group => group.items)
+    // “显示全部”按钮在键盘导航里也算一项，排在所属分组末尾。
+    const rows = groups.flatMap(group => group.total > group.items.length
+      ? [...group.items, { id: `more:${group.id}`, kind: 'more', group }]
+      : group.items)
     return { rows, indices: new Map(rows.map((row, index) => [row.id, index])), defaultId: paletteDefaultSelection(groups, query, kind) }
   }, [groups, query, kind])
   const activeId = indices.has(selected) ? selected : defaultId
@@ -292,6 +296,10 @@ function PaletteDialog({ controller, app, editShortcuts }) {
     setExpanded(new Set())
     input.current?.focus()
   }
+  const expand = (group) => {
+    setExpanded((old) => new Set([...old, group.id]))
+    input.current?.focus()
+  }
   const choose = (row) => {
     void controller.choose(row.id)
   }
@@ -318,7 +326,11 @@ function PaletteDialog({ controller, app, editShortcuts }) {
       !(active.kind === 'command' && loading)
     ) {
       event.preventDefault()
-      choose(active)
+      if (active.kind === 'more') {
+        // 展开会重新分配其他分组的行数，按 id 记下本组第一个新出现的结果。
+        setSelected(paletteFilter(searchable, query, kind).filter(row => row.kind === active.group.id)[active.group.items.length].id)
+        expand(active.group)
+      } else choose(active)
     } else if (!shortcut && event.key === 'Tab' && !event.shiftKey && query.trim()) {
       event.preventDefault()
       controller.compose(query)
@@ -356,7 +368,7 @@ function PaletteDialog({ controller, app, editShortcuts }) {
             onKeyDown: key,
             role: 'combobox',
             'aria-expanded': true,
-            'aria-controls': 'dwb-cmd-results',
+            'aria-controls': 'dwb-cmd-listbox',
             'aria-autocomplete': 'list',
             'aria-activedescendant': active ? `dwb-cmd-result-${indices.get(active.id)}` : undefined,
           }),
@@ -438,41 +450,45 @@ function PaletteDialog({ controller, app, editShortcuts }) {
           ref: list,
           id: 'dwb-cmd-results',
           className: 'dwb-cmd-results',
-          role: 'listbox',
+          role: 'tabpanel',
           'aria-label': t('palette.title'),
         },
-        groups.map((group) =>
-          h(
-            'section',
-            { key: group.id, role: 'group', 'aria-label': shortcut ? t('palette.shortcut') : undefined,
-              'aria-labelledby': shortcut ? undefined : `dwb-cmd-group-${group.id}` },
-            shortcut ? null : h(
-              'h3',
-              { id: `dwb-cmd-group-${group.id}`, className: 'dwb-cmd-group-title' },
-              t(`palette.${group.id === 'session' && !query ? 'recent' : group.id}`),
-              h('span', { className: 'dwb-cmd-count' }, group.total),
-            ),
-            group.items.map((row) =>
-              h(ResultRow, {
-                key: row.id, row, index: indices.get(row.id), selected: activeId === row.id, shortcut,
-                disabled: row.kind === 'command' && loading, point, controller, t, locale,
-              }),
-            ),
-            group.total > group.items.length
-              ? h(
-                  ui.Button,
-                  {
-                    variant: 'ghost',
-                    className: 'dwb-cmd-more',
-                    onClick: () => {
-                      setExpanded((old) => new Set([...old, group.id]))
-                      input.current?.focus()
+        h(
+          'div',
+          { id: 'dwb-cmd-listbox', className: 'dwb-cmd-list', role: 'listbox', 'aria-label': t('palette.title') },
+          groups.map((group) =>
+            h(
+              'section',
+              { key: group.id, role: 'group', 'aria-label': shortcut ? t('palette.shortcut') : undefined,
+                'aria-labelledby': shortcut ? undefined : `dwb-cmd-group-${group.id}` },
+              shortcut ? null : h(
+                'div',
+                { id: `dwb-cmd-group-${group.id}`, className: 'dwb-cmd-group-title' },
+                t(`palette.${group.id === 'session' && !query ? 'recent' : group.id}`),
+                h('span', { className: 'dwb-cmd-count' }, group.total),
+              ),
+              group.items.map((row) =>
+                h(ResultRow, {
+                  key: row.id, row, index: indices.get(row.id), selected: activeId === row.id, shortcut,
+                  disabled: row.kind === 'command' && loading, point, controller, t, locale,
+                }),
+              ),
+              group.total > group.items.length
+                ? h(
+                    ui.Button,
+                    {
+                      variant: 'ghost',
+                      id: `dwb-cmd-result-${indices.get(`more:${group.id}`)}`,
+                      className: 'dwb-cmd-more',
+                      role: 'option',
+                      'aria-selected': activeId === `more:${group.id}`,
+                      onClick: () => expand(group),
                     },
-                  },
-                  h(ui.IconChevronDownOutlineRegular, { size: 14 }),
-                  t('palette.more', { n: group.total }),
-                )
-              : null,
+                    h(ui.IconChevronDownOutlineRegular, { size: 14 }),
+                    t('palette.more', { n: group.total }),
+                  )
+                : null,
+            ),
           ),
         ),
         !rows.length && !loading
@@ -667,7 +683,7 @@ const PALETTE_CSS = `
   margin: 10px 8px 2px;
   line-height: 18px;
 }
-.dwb-cmd-results > section:first-child > .dwb-cmd-group-title {
+.dwb-cmd-list > section:first-child > .dwb-cmd-group-title {
   margin-top: 4px;
 }
 .dwb-cmd-count {
@@ -695,8 +711,15 @@ const PALETTE_CSS = `
 .dwb-cmd-row:hover {
   background: transparent !important;
 }
+.dwb-cmd-row:focus-visible,
+.dwb-cmd-more:focus-visible,
+.dwb-cmd-edit:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
 .dwb-cmd-row[aria-selected="true"],
-.dwb-cmd-row[aria-selected="true"]:hover {
+.dwb-cmd-row[aria-selected="true"]:hover,
+.dwb-cmd-more[aria-selected="true"] {
   background: var(--dsw-alias-interactive-bg-hover) !important;
 }
 .dwb-cmd-icon {

@@ -136,6 +136,81 @@ test('findMatches：总数封顶 5000 并标 capped', () => {
   assert.equal(under.matches.length, 3000)
 })
 
+/** 改前的逐字符折叠和查找，用作对照的基准实现。 */
+function oldFindFold(text) {
+  let folded = ''
+  const map = []
+  let at = 0
+  for (const point of text) {
+    const lower = point.toLowerCase()
+    folded += lower
+    for (let i = 0; i < lower.length; i++) map.push(at + Math.min(i, point.length - 1))
+    at += point.length
+  }
+  return { folded, map }
+}
+function oldFindMatches(segments, query) {
+  if (!Array.isArray(segments) || typeof query !== 'string' || query === '') return { matches: [], capped: false }
+  const needle = oldFindFold(query).folded
+  const matches = []
+  let capped = false
+  for (let segmentIndex = 0; segmentIndex < segments.length && !capped; segmentIndex += 1) {
+    const segment = segments[segmentIndex]
+    if (!segment || typeof segment.text !== 'string' || segment.text === '') continue
+    const { folded, map } = oldFindFold(segment.text)
+    let at = folded.indexOf(needle)
+    while (at !== -1) {
+      matches.push({ segmentIndex, start: map[at], end: map[at + needle.length - 1] + 1, node: segment.node })
+      if (matches.length >= 5000) {
+        capped = true
+        break
+      }
+      at = folded.indexOf(needle, at + needle.length)
+    }
+  }
+  return { matches, capped }
+}
+
+test('findMatches：批量小写快路径与改前逐字符折叠结果一致（≥ 2000 组随机文字）', () => {
+  const pool = [
+    'İ', 'I', 'i', 'ß', 'ẞ', 'SS', 'ς', 'Σ', 'σ', 'Ａ', 'ｂ', '😀', '👩‍👩‍👧‍👦', '\u0301', '\u0307',
+    '校', '验', '会', '话', 'ひ', 'ら', 'が', 'な', 'カ', '漢', '字', 'a', 'B', 'z', '0', ' ', '-', '한', '글', 'é', 'É',
+  ]
+  let seed = 0x9E3779B9
+  const next = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed
+  }
+  const pick = () => pool[next() % pool.length]
+  const makeText = () => {
+    const parts = []
+    const length = 1 + (next() % 9)
+    for (let i = 0; i < length; i += 1) parts.push(pick())
+    return parts.join('')
+  }
+  for (let round = 0; round < 2400; round += 1) {
+    const count = 1 + (next() % 4)
+    const segments = []
+    for (let i = 0; i < count; i += 1) {
+      const value = makeText()
+      segments.push({ node: text(`r${round}-${i}`), text: value })
+    }
+    const query = round % 5 === 0 ? pick() + pick() : makeText()
+    const expected = oldFindMatches(segments, query)
+    const actual = findMatches(segments, query)
+    assert.deepEqual(actual, expected, `第 ${round} 组：query=${JSON.stringify(query)} segments=${JSON.stringify(segments.map(s => s.text))}`)
+  }
+})
+
+test('findMatches：上下文相关的词尾 ς 保持逐字符折叠的判定', () => {
+  // 整串小写会把词尾 Σ 折成 ς，逐字符折叠折成 σ。
+  assert.equal('ΟΣ'.toLowerCase(), 'ος')
+  const segment = { node: text('g'), text: 'ΟΣ' }
+  assert.deepEqual(findMatches([segment], 'σ').matches.map(match => [match.start, match.end]), [[1, 2]])
+  assert.equal(findMatches([segment], 'ς').matches.length, 0)
+  assert.equal(findMatches([{ node: text('s'), text: 'ς' }], 'ς').matches.length, 1)
+})
+
 // ---------- pickCurrent ----------
 
 /** 造一个匹配。 */
@@ -482,4 +557,88 @@ test('加载全部正常返回但历史快照仍报错时显示重试提示', as
   d.react.fire(d.react.one(n => n.props.className === 'dwb-linklike'), 'onClick')
   await d.react.settle()
   assert.equal(d.react.one(n => n.props.role === 'alert').children[0], 'find.failed')
+})
+
+
+test('查找条：焦点在输入框、翻页和关闭按钮、加载全部上按 Esc 都关闭并把焦点还回去', async t => {
+  const { loadClient } = await import('./react-harness.mjs')
+  // 焦点随操作变化：查找条里的控件取得焦点后，activeElement 就是那个控件。
+  const previous = { focused: 0, options: undefined, focus(options) { this.focused++; this.options = options; client.react.focused = null } }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document: { body: {}, get activeElement() { return client.react.focused ?? previous } },
+  })
+  const { react } = client
+  const store = client.get('findBar')
+  const app = { t: k => k, ctx: { sessions: { binding: () => ({ session: { loadThrough: async () => {}, getSnapshot: () => ({ hasMore: true }) } }) } } }
+  react.mount(react.React.createElement(client.get('FindDock'), { app, sessionId: 'A', useSession: select => select({ hasMore: true }) }))
+  t.after(() => { react.unmount(); store.reset() })
+  // 有对话容器才能量出位置；量好以前查找条是隐藏的，拿不到焦点。
+  const host = { getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }), querySelector: () => null }
+  react.one(node => node.props['data-dwb-find-anchor'] !== undefined).closest = selector => selector === '[data-conversation-session]' ? host : null
+  store.open('A')
+  await react.settle()
+  const bar = () => react.one(node => node.props.role === 'search')
+  const controls = () => [
+    react.one(node => node.type === 'input', '输入框'),
+    react.one(node => node.type === 'button' && node.props['aria-label'] === 'find.prev', '上一处'),
+    react.one(node => node.type === 'button' && node.props['aria-label'] === 'find.next', '下一处'),
+    react.one(node => node.type === 'button' && node.props['aria-label'] === 'find.close', '关闭'),
+    react.one(node => node.type === 'button' && node.props.className === 'dwb-linklike', '加载全部'),
+  ]
+  for (let index = 0; index < 5; index++) {
+    if (store.getSnapshot().sessionId === undefined) {
+      store.open('A')
+      await react.settle()
+    }
+    assert.equal(bar().props.role, 'search')
+    assert.equal(react.focused, controls()[0], `第 ${index + 1} 次打开：焦点在输入框`)
+    const control = controls()[index]
+    control.focus()
+    const before = previous.focused
+    const event = react.fire(control, 'onKeyDown', { key: 'Escape' })
+    await react.settle()
+    assert.equal(event.defaultPrevented, true, `第 ${index + 1} 个控件：Esc 被拦下`)
+    assert.equal(store.getSnapshot().sessionId, undefined, `第 ${index + 1} 个控件：查找条关闭`)
+    assert.equal(previous.focused, before + 1, `第 ${index + 1} 个控件：焦点还给打开前的元素`)
+    assert.deepEqual(previous.options, { preventScroll: true }, `第 ${index + 1} 个控件：归还焦点时不滚动对话`)
+    assert.equal(react.all(node => node.props.role === 'search').length, 0)
+  }
+  const css = client.get('FIND_CSS')
+  assert.doesNotMatch(css, /\.dwb-find-bar:focus-within/, '查找条打开时不常亮外框')
+  assert.match(css, /\.dwb-find-btn:focus-visible[^}]*--dsw-focus-ring-color/)
+})
+
+test('查找条关闭时，打开前的元素已不在页面上就不归还焦点', async t => {
+  const { loadClient } = await import('./react-harness.mjs')
+  const previous = { isConnected: false, focused: 0, focus() { this.focused++ } }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document: { body: {}, activeElement: previous, contains: () => false },
+  })
+  const { react } = client
+  const store = client.get('findBar')
+  store.open('A')
+  store.setQuery('word')
+  const app = { t: k => k, ctx: { sessions: { binding: () => ({ session: { loadThrough: async () => {}, getSnapshot: () => ({}) } }) } } }
+  react.mount(react.React.createElement(client.get('FindDock'), { app, sessionId: 'A', useSession: select => select({ hasMore: false }) }))
+  t.after(() => { react.unmount(); store.reset() })
+  await react.settle()
+  const input = react.one(node => node.type === 'input')
+  react.fire(input, 'onKeyDown', { key: 'Escape' })
+  await react.settle()
+  assert.equal(store.getSnapshot().sessionId, undefined)
+  assert.equal(previous.focused, 0, '原元素已不在页面上，不归还焦点')
+
+  // 没有 isConnected 的替身按 document.contains 判断。
+  const gone = { focused: 0, focus() { this.focused++ } }
+  const client2 = loadClient(new URL('../lib/client.js', import.meta.url), {
+    document: { body: {}, activeElement: gone, contains: target => target !== gone },
+  })
+  const store2 = client2.get('findBar')
+  store2.open('A')
+  client2.react.mount(client2.react.React.createElement(client2.get('FindDock'), { app, sessionId: 'A', useSession: select => select({ hasMore: false }) }))
+  t.after(() => { client2.react.unmount(); store2.reset() })
+  await client2.react.settle()
+  client2.react.fire(client2.react.one(node => node.type === 'input'), 'onKeyDown', { key: 'Escape' })
+  await client2.react.settle()
+  assert.equal(gone.focused, 0, 'document.contains 报不在页面时不归还焦点')
 })

@@ -5,8 +5,9 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import fs, { chmod, mkdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { COMMIT_IDENTITY, createLocalSubprocess, runGit } from './checkpoints-spawn.mjs'
 import { tempDir } from './helpers/temp-dir.mjs'
@@ -16,7 +17,7 @@ import {
   gitReviewTrashDir,
   parseGitReviewConfig,
 } from '../lib/git-review/config.js'
-import { assertPathInsideRepo, createGitReviewGit, safeRelativePath } from '../lib/git-review/git.js'
+import { assertPathInsideRepo, createGitReviewGit, createPathVerifier, safeRelativePath } from '../lib/git-review/git.js'
 import { parseDiffRaw, parseUnifiedDiff, readUntrackedFileDiff, stripInternalFields } from '../lib/git-review/diff.js'
 import { discoverRepos } from '../lib/git-review/repos.js'
 import { createGitReviewService } from '../lib/git-review/service.js'
@@ -578,13 +579,70 @@ for (const [label, tracked, size] of [
   })
 }
 
-test('untracked file contents share the response diff budget', async () => {
-  const { repo, diff } = await reviewRepo({ maxDiffBytes: 80 })
-  for (const file of ['a', 'b', 'c']) await write(join(repo, file), 'x'.repeat(40) + '\n')
+test('未跟踪文件并行读取，按路径顺序分配预览字节，过大和二进制文件不占用额度', async t => {
+  const { repo, diff } = await reviewRepo({ maxDiffBytes: 8 })
+  const dir = join(await realpath(repo), 'src')
+  await mkdir(dir)
+  const data = ['abcd\n', Buffer.from([0, 1]), 'xyz\n', Buffer.alloc(5), 'ok\n', ...Array(30).fill('x')]
+  const names = data.map((_, i) => String(i).padStart(2, '0'))
+  for (const [i, name] of names.entries()) await write(join(dir, name), data[i])
+  const expected = await diff('unstaged')
+  const { open, lstat } = fs
+  let active = 0, peak = 0, parents = 0
+  t.mock.method(fs, 'lstat', async (path, options) => {
+    if (path === dir && !options?.bigint) parents++
+    return lstat(path, options)
+  })
+  t.mock.method(fs, 'open', async (path, ...args) => {
+    if (!path.startsWith(dir + '/')) return open(path, ...args)
+    peak = Math.max(peak, ++active)
+    try {
+      if (path === join(dir, '00')) await new Promise(resolve => setTimeout(resolve, 30))
+      return await open(path, ...args)
+    } finally { active-- }
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
   const result = await diff('unstaged')
-  assert.equal(result.totals.files, 3)
-  assert.ok(result.files.some(file => file.added === 1))
-  assert.ok(result.files.some(file => file.tooLarge && file.hunks.length === 0))
+  assert.ok(peak > 1 && peak <= 16, `同时打开 ${peak} 个文件`)
+  assert.ok(parents > 0 && parents < names.length)
+  assert.deepEqual(result, expected)
+  assert.deepEqual(result.files.map(f => f.path), names.map(name => 'src/' + name))
+  assert.deepEqual(result.files.slice(0, 5).map(f => [f.added, f.binary, f.tooLarge]), [
+    [1, false, false], [0, true, false], [0, false, true], [0, false, true], [1, false, false],
+  ])
+  assert.ok(result.files.slice(5).every(f => f.tooLarge && !f.hunks.length))
+})
+
+test('工作区读取中途取消后不再打开下一批文件', async t => {
+  const { repo, service, params } = await reviewRepo()
+  const dir = join(await realpath(repo), 'src')
+  await mkdir(dir)
+  for (let i = 0; i < 40; i++) await write(join(dir, String(i)), 'x')
+  const controller = new AbortController(), { open } = fs
+  let opened = 0
+  t.mock.method(fs, 'open', async (path, ...args) => {
+    if (path.startsWith(dir + '/') && ++opened === 2) controller.abort()
+    return open(path, ...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  await assert.rejects(service.diff({ ...params, scope: 'unstaged' }, controller.signal), { name: 'AbortError' })
+  assert.ok(opened >= 2 && opened <= 16)
+})
+
+test('并行检查后上级目录换成符号链接，后续读取和写入都拒绝经过该目录', async () => {
+  const root = await tempDir('dwb-gr-parent-'), repo = join(root, 'repo')
+  const dir = join(repo, 'src'), outside = join(root, 'outside')
+  await mkdir(dir, { recursive: true })
+  await write(join(dir, 'a'), 'sample')
+  const verify = createPathVerifier(repo)
+  await Promise.all([verify('src/a'), verify('src/b')])
+  await fs.rename(dir, outside)
+  await symlink(outside, dir)
+  await assert.rejects(verify('src/a', { allowEscapingLeafSymlink: true }), { code: 'bad-path' })
+  await assert.rejects(createPathVerifier(repo)('src/a'), { code: 'bad-path' })
+  await assert.rejects(assertPathInsideRepo(repo, 'src/a'), { code: 'bad-path' })
 })
 
 test('tracked file names with spaces retain actionable hunks', async () => {

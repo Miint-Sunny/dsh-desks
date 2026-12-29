@@ -131,6 +131,16 @@ export function sessionStatusKey(entry, sessionStatus) {
   return undefined
 }
 
+/**
+ * 方向键、Home、End 是否由本插件处理。已处理过的事件、输入法组合输入和带修饰键的组合留给宿主、系统和输入法。
+ * @param {object} event 键盘事件。
+ * @returns {boolean} 是不带修饰键的普通按键时为 true。
+ */
+export function isPlainKey(event) {
+  return !(event.defaultPrevented || event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229
+    || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
+}
+
 /** 两个 id 集合是否相同（顺序无关）。 */
 function sameIds(left, right) {
   if (left.size !== right.size) return false

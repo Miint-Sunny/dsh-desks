@@ -294,9 +294,10 @@ export function parseUnifiedDiff(text, rawEntries = []) {
 }
 
 /** 从同一个文件描述符计算摘要，仅在文件未超预览上限时保留内容。 */
-async function readWorktreeState(repoRoot, path, previewBytes, signal) {
+export async function inspectWorktreeFile(repoRoot, path, signal, { verify = assertPathInsideRepo.bind(null, repoRoot), previewBytes = -1 } = {}) {
   signal?.throwIfAborted()
-  const { absolutePath, leafEscapes } = await assertPathInsideRepo(repoRoot, path, { allowEscapingLeafSymlink: true })
+  const { absolutePath, leafEscapes } = await verify(path, { allowEscapingLeafSymlink: true })
+  signal?.throwIfAborted()
   let info
   try {
     info = await lstat(absolutePath)
@@ -304,6 +305,7 @@ async function readWorktreeState(repoRoot, path, previewBytes, signal) {
     if (error.code === 'ENOENT') return { fingerprint: 'absent', size: 0 }
     throw error
   }
+  signal?.throwIfAborted()
   if (info.isSymbolicLink()) {
     const bytes = await readlink(absolutePath, { encoding: 'buffer' })
     const fingerprint = `link:${createHash('sha256').update(bytes).digest('hex')}`
@@ -313,6 +315,7 @@ async function readWorktreeState(repoRoot, path, previewBytes, signal) {
   const handle = await open(absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const opened = await handle.stat()
+    signal?.throwIfAborted()
     if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino) {
       throw Object.assign(new Error('worktree file changed during read'), { code: 'stale' })
     }
@@ -333,20 +336,20 @@ async function readWorktreeState(repoRoot, path, previewBytes, signal) {
 }
 
 /** 写入前复核工作区内容和权限；缺失路径使用固定标记。 */
-export async function fingerprintWorktreePath(root, path, signal) {
-  return (await readWorktreeState(root, path, -1, signal)).fingerprint
-}
-
-/** 已跟踪文件仅需大小和摘要，正文由 Git 取得。 */
-export async function inspectWorktreeFile(root, path, signal) {
-  return readWorktreeState(root, path, -1, signal)
+export async function fingerprintWorktreePath(root, path, signal, options) {
+  return (await inspectWorktreeFile(root, path, signal, options)).fingerprint
 }
 
 /** 为未跟踪文件生成差异，超出剩余预览预算时只返回元数据和摘要。 */
 export async function readUntrackedFileDiff(repoRoot, relPath, maxFileBytes, signal) {
-  const { bytes, size, newMode, leafEscapes, fingerprint } = await readWorktreeState(repoRoot, relPath, maxFileBytes, signal)
+  const state = await inspectWorktreeFile(repoRoot, relPath, signal, { previewBytes: maxFileBytes })
+  return buildUntrackedFileDiff(relPath, maxFileBytes, state)
+}
+
+/** 同批文件可能先读完、后展示。轮到这个文件时，再按剩余额度决定是否生成补丁。 */
+export function buildUntrackedFileDiff(relPath, maxFileBytes, { bytes, size, newMode, leafEscapes, fingerprint }) {
   if (fingerprint === 'absent') throw Object.assign(new Error('file disappeared during review'), { code: 'stale' })
-  if (!newMode || leafEscapes || !bytes) {
+  if (!newMode || leafEscapes || !bytes || size > maxFileBytes) {
     return {
       file: { path: relPath, status: 'untracked', binary: !newMode || Boolean(leafEscapes), tooLarge: size > maxFileBytes, added: 0, deleted: 0, hunks: [], newMode },
       fingerprint, size,

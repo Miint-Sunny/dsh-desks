@@ -164,6 +164,16 @@ window.__ModuleLoader__.load({
     return undefined
   }
 
+  /**
+   * 方向键、Home、End 是否由本插件处理。已处理过的事件、输入法组合输入和带修饰键的组合留给宿主、系统和输入法。
+   * @param {object} event 键盘事件。
+   * @returns {boolean} 是不带修饰键的普通按键时为 true。
+   */
+  function isPlainKey(event) {
+    return !(event.defaultPrevented || event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229
+      || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
+  }
+
   /** 两个 id 集合是否相同（顺序无关）。 */
   function sameIds(left, right) {
     if (left.size !== right.size) return false
@@ -5492,6 +5502,17 @@ window.__ModuleLoader__.load({
     const corruptOnly = published.length === 0 && snapshot.pages.some(page => page.corrupt === true)
     const emptyTitleKey = noMatch ? 'pages.panel.noMatch' : corruptOnly ? 'pages.panel.corrupt' : 'pages.panel.emptyTitle'
     const selected = removed ?? pages.find(page => page.id === selectedId) ?? pages[0]
+    const itemRefs = useRef([])
+    const onListKeyDown = (event) => {
+      const keys = ['ArrowDown', 'ArrowUp', 'Home', 'End']
+      if (!keys.includes(event.key) || pages.length === 0 || !isPlainKey(event)) return
+      const at = itemRefs.current.findIndex(node => node === event.target)
+      if (at < 0) return
+      event.preventDefault()
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? pages.length - 1
+        : (at + (event.key === 'ArrowDown' ? 1 : -1) + pages.length) % pages.length
+      itemRefs.current[next]?.focus?.()
+    }
     return h('div', { className: 'dwb-pg-panel', 'data-dsh-workbench-pages-panel': '' },
       h('div', { className: 'dwb-pg-list' },
         h('div', { className: 'dwb-pg-search' },
@@ -5511,11 +5532,12 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'dwb-pg-empty' },
                 h('b', null, pagesT(emptyTitleKey)),
                 noMatch || corruptOnly ? null : h('span', null, pagesT('pages.panel.emptyBody')))
-              : h('ul', { className: 'dwb-pg-items' }, pages.map(page => {
+              : h('ul', { className: 'dwb-pg-items', onKeyDown: onListKeyDown }, pages.map((page, pageIndex) => {
                 const latest = pagesLatestVersion(page)
                 return h('li', { key: page.id },
                   h('button', {
                     type: 'button', className: 'dwb-pg-item',
+                    ref: node => { if (node) itemRefs.current[pageIndex] = node; else delete itemRefs.current[pageIndex] },
                     'data-selected': selected?.id === page.id || undefined,
                     'aria-current': selected?.id === page.id ? 'true' : undefined,
                     onClick: () => { setRemoved(undefined); setSelectedId(page.id) },
@@ -5701,6 +5723,8 @@ window.__ModuleLoader__.load({
   .dwb-pg-publishbtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
   .dwb-pg-publishbtn:disabled{opacity:.5;cursor:default}
   .dwb-pg-docerror{font-size:12px;color:var(--dsw-alias-state-error-primary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dwb-pg-search:focus-within{border-color:var(--dsw-alias-state-business-primary)}
+  .dwb-pg-version:focus-visible,.dwb-pg-ghost:focus-visible,.dwb-pg-linkbtn:focus-visible,.dwb-pg-item:focus-visible,.dwb-pg-openbtn:focus-visible,.dwb-pg-publishbtn:focus-visible,.dwb-pg-warnings summary:focus-visible,.dwb-pg-preview:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}
   `
 
   /**
@@ -6051,7 +6075,7 @@ window.__ModuleLoader__.load({
   .dwb-bv-fields{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:var(--dsw-alias-label-secondary);font-size:12px}
   .dwb-bv-fields label{display:flex;align-items:center;gap:4px}
   .dwb-bv-input{box-sizing:border-box;width:56px;height:26px;padding:0 6px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;font-variant-numeric:tabular-nums}
-  .dwb-bv-input:focus{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
+  .dwb-bv-input:focus{outline:1px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-1px}
   .dwb-bv-input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}
   .dwb-bv-input[aria-invalid=true]:focus{outline-color:var(--dsw-alias-state-error-primary)}
   .dwb-bv-apply{flex:none;white-space:nowrap}
@@ -6400,6 +6424,11 @@ window.__ModuleLoader__.load({
     const orientation = browserViewportOrientation(customOpen ? browserViewportCustom(draft.width, draft.height).state : state)
     const [errors, setErrors] = useState({})
     const [place, setPlace] = useState(() => browserViewportPlaceNow(anchor))
+    const presetRefs = useRef([])
+    const orientRefs = useRef([])
+    const checkedId = customOpen ? 'custom' : browserViewportMenuItems(state).find(item => item.checked)?.id
+    const [presetFocus, setPresetFocus] = useState(checkedId)
+    const [orientFocus, setOrientFocus] = useState(undefined)
 
     // 摆放：窗口缩放、页面滚动时重摆。
     useEffect(() => {
@@ -6426,16 +6455,7 @@ window.__ModuleLoader__.load({
           event.stopPropagation()
           event.preventDefault?.()
           onClose(true)
-          return
         }
-        const active = document.activeElement
-        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || active?.dataset?.dwbBvItem === undefined) return
-        const list = [...(root.current?.querySelectorAll?.('[data-dwb-bv-item]') ?? [])]
-        if (list.length === 0) return
-        event.preventDefault()
-        const at = list.indexOf(active)
-        const next = event.key === 'Home' ? 0 : event.key === 'End' ? list.length - 1 : (at + (event.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length
-        list[next]?.focus?.()
       }
       document.addEventListener('pointerdown', pressedAway, true)
       document.addEventListener('focusin', focusedAway, true)
@@ -6451,8 +6471,9 @@ window.__ModuleLoader__.load({
 
     // 打开时把焦点放到选中的那一项。
     useEffect(() => {
-      const checked = root.current?.querySelector?.('[data-dwb-bv-item][aria-checked="true"]') ?? root.current?.querySelector?.('[data-dwb-bv-item]')
-      checked?.focus?.()
+      const items = browserViewportMenuItems(state)
+      const at = items.findIndex(item => item.id === checkedId)
+      presetRefs.current[at >= 0 ? at : 0]?.focus?.()
     }, [])
     // 点了「自定义…」才把焦点交给宽的输入框。
     useEffect(() => {
@@ -6474,33 +6495,54 @@ window.__ModuleLoader__.load({
       const first = failed.width === undefined ? heightInput : widthInput
       first.current?.focus?.()
     }
-    const checkedId = customOpen ? 'custom' : browserViewportMenuItems(state).find(item => item.checked)?.id
-    const row = (item) => {
+    const choose = (item) => {
+      if (item.id === 'custom') {
+        focusInput.current = !customOpen
+        if (!customOpen && fixed) setDraft({ width: String(state.width), height: String(state.height) })
+        setCustomOpen(true)
+      } else {
+        onPick(item.id)
+      }
+    }
+    const presetKey = (event) => {
+      const items = browserViewportMenuItems(state)
+      if (items.length === 0 || !isPlainKey(event)) return
+      const at = Math.max(0, items.findIndex(item => item.id === (presetFocus ?? checkedId)))
+      let next
+      if (event.key === 'ArrowDown' || event.key === 'ArrowRight') next = (at + 1) % items.length
+      else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') next = (at - 1 + items.length) % items.length
+      else if (event.key === 'Home') next = 0
+      else if (event.key === 'End') next = items.length - 1
+      else return
+      event.preventDefault()
+      const item = items[next]
+      setPresetFocus(item.id)
+      presetRefs.current[next]?.focus?.()
+    }
+    const row = (item, itemIndex) => {
       const checked = item.id === checkedId
       const label = t(`browserViewport.${item.id}`)
       const hint = item.id === 'auto' ? t('browserViewport.autoHint') : item.width === undefined ? undefined : t('browserViewport.size', { width: String(item.width), height: String(item.height) })
       return h('button', {
         key: item.id, type: 'button', role: 'radio', className: 'dwb-bv-item', 'data-dwb-bv-item': item.id, 'aria-checked': checked,
-        onClick: () => {
-          if (item.id === 'custom') {
-            focusInput.current = !customOpen
-            if (!customOpen && fixed) setDraft({ width: String(state.width), height: String(state.height) })
-            setCustomOpen(true)
-          } else {
-            onPick(item.id)
-          }
-        },
+        tabIndex: item.id === (presetFocus ?? checkedId) ? 0 : -1,
+        ref: node => { if (node) presetRefs.current[itemIndex] = node; else delete presetRefs.current[itemIndex] },
+        onFocus: () => { setPresetFocus(item.id) },
+        onKeyDown: presetKey,
+        onClick: () => { setPresetFocus(item.id); choose(item) },
       },
       browserViewportRowIcon(item.id),
       h('span', null, label),
       hint === undefined ? null : h('span', { className: 'dwb-bv-size' }, hint),
       checked ? h(ui.IconCheckOutlineRegular, { size: 16, className: 'dwb-bv-check' }) : h('span', { className: 'dwb-bv-check', 'aria-hidden': true }))
     }
+    const errorId = name => `${labelId}-${name}-error`
     const field = (name, input) => h('label', { key: name },
       h('span', { 'aria-hidden': true }, t(`browserViewport.${name}`)),
       h('input', {
         ref: input, type: 'text', inputMode: 'numeric', autoComplete: 'off', spellCheck: false, className: 'dwb-bv-input', value: draft[name],
         'aria-label': t(`browserViewport.${name}Name`), 'aria-invalid': errors[name] === undefined ? undefined : true,
+        'aria-describedby': errors[name] === undefined ? undefined : errorId(name),
         onChange: (event) => {
           setDraft(previous => ({ ...previous, [name]: event.target.value }))
           setErrors(previous => { const { [name]: _removed, ...rest } = previous; return rest })
@@ -6516,13 +6558,32 @@ window.__ModuleLoader__.load({
     customOpen ? h('div', { className: 'dwb-bv-custom', role: 'group', 'aria-label': t('browserViewport.custom') },
       h('div', { className: 'dwb-bv-fields' }, field('width', widthInput), field('height', heightInput),
         h(ui.Button, { variant: 'outline', size: 'sm', className: 'dwb-bv-apply', onClick: submit }, t('browserViewport.apply'))),
-      ['width', 'height'].filter(name => errors[name] !== undefined).map(name => h('div', { key: name, className: 'dwb-bv-error', role: 'alert' }, t(`browserViewport.error.${name}.${errors[name]}`, range)))) : null,
+      ['width', 'height'].filter(name => errors[name] !== undefined).map(name => h('div', { key: name, id: errorId(name), className: 'dwb-bv-error', role: 'alert' }, t(`browserViewport.error.${name}.${errors[name]}`, range)))) : null,
     h('div', { className: 'dwb-bv-sep', role: 'separator' }),
     h('div', { className: 'dwb-bv-label', id: labelId }, t('browserViewport.orientation')),
-    h('div', { className: 'dwb-bv-seg', role: 'radiogroup', 'aria-labelledby': labelId, 'aria-disabled': orientation === undefined ? true : undefined },
-      ['portrait', 'landscape'].map(kind => h('button', {
+    h('div', { className: 'dwb-bv-seg', role: 'radiogroup', 'aria-labelledby': labelId, 'aria-disabled': orientation === undefined ? true : undefined,
+      // 焦点离开方向组后丢掉记录，Tab 停靠点重新跟着当前方向。
+      onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOrientFocus(undefined) } },
+      ['portrait', 'landscape'].map((kind, kindIndex) => h('button', {
         key: kind, type: 'button', role: 'radio', 'aria-checked': orientation === kind, 'data-on': (orientation ?? 'portrait') === kind ? '' : undefined,
-        disabled: orientation === undefined, onClick: () => { orient(kind) },
+        disabled: orientation === undefined,
+        tabIndex: kind === (orientFocus ?? orientation ?? 'portrait') ? 0 : -1,
+        ref: node => { if (node) orientRefs.current[kindIndex] = node; else delete orientRefs.current[kindIndex] },
+        onFocus: () => { setOrientFocus(kind) },
+        onKeyDown: (event) => {
+          if (orientation === undefined || !isPlainKey(event)) return
+          let next
+          if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = 'landscape'
+          else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = 'portrait'
+          else if (event.key === 'Home') next = 'portrait'
+          else if (event.key === 'End') next = 'landscape'
+          else return
+          event.preventDefault()
+          setOrientFocus(next)
+          orientRefs.current[next === 'portrait' ? 0 : 1]?.focus?.()
+          orient(next)
+        },
+        onClick: () => { orient(kind) },
       }, t(`browserViewport.${kind}`)))))
   }
 

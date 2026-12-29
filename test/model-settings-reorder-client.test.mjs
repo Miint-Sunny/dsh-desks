@@ -72,3 +72,50 @@ test('删除一行后，其余行的键不变；新加的行拿新键', async (t
   await react.settle()
   assert.deepEqual(rowNodes(react).map(node => node.props['data-row-key']), [keyOf.bravo])
 })
+
+
+test('行菜单：点击拖动把手打开同一个菜单，上移下移按位置启用，选中就移动一行', async (t0) => {
+  const { react } = mountEditor(t0, [{ id: 'alpha' }, { id: 'bravo' }, { id: 'gamma' }])
+  await react.settle()
+  const handles = () => react.all(node => node.type === 'button' && node.props.className === 'dms-iconbtn dms-handle')
+  const handleOf = id => react.one(node => node.type === 'button' && node.props['aria-label'] === `reorderModel ${id}`, `${id} 的把手`)
+  const menu = () => react.one(node => node.type === 'ui.Menu', '行菜单')
+  const items = () => menu().props.items.filter(item => item.type !== 'separator')
+  assert.ok(handles().every(node => node.props['aria-haspopup'] === 'menu' && node.props['aria-expanded'] === 'false'))
+  react.fire(handleOf('alpha'), 'onClick')
+  await react.settle()
+  assert.equal(handleOf('alpha').props['aria-expanded'], 'true')
+  assert.equal(handleOf('bravo').props['aria-expanded'], 'false')
+  assert.equal(typeof menu().props.anchorPoint.x, 'number')
+  assert.equal(typeof menu().props.anchorPoint.y, 'number')
+  assert.deepEqual(items().map(item => [item.id, item.label, item.disabled]), [
+    ['up', 'moveUp', true],
+    ['down', 'moveDown', false],
+    ['first', 'moveFirst', true],
+    ['last', 'moveLast', false],
+    ['remove', 'removeModel', false],
+  ])
+  menu().props.onSelect('down')
+  await react.settle()
+  assert.deepEqual(rowNodes(react).map(node => textOf(node).slice(0, 5)), ['bravo', 'alpha', 'gamma'], '下移一位')
+  assert.equal(handleOf('alpha').props['aria-expanded'], 'false', '选完菜单关闭')
+
+  react.fire(handleOf('alpha'), 'onClick')
+  await react.settle()
+  assert.deepEqual(items().slice(0, 2).map(item => [item.id, item.disabled]), [['up', false], ['down', false]])
+  menu().props.onSelect('up')
+  await react.settle()
+  assert.deepEqual(rowNodes(react).map(node => textOf(node).slice(0, 5)), ['alpha', 'bravo', 'gamma'], '上移一位')
+
+  react.fire(handleOf('gamma'), 'onClick')
+  await react.settle()
+  assert.deepEqual(items().slice(0, 2).map(item => [item.id, item.disabled]), [['up', false], ['down', true]], '最后一行不能下移')
+  menu().props.onSelect('up')
+  await react.settle()
+  assert.deepEqual(rowNodes(react).map(node => textOf(node).slice(0, 5)), ['alpha', 'gamma', 'bravo'])
+
+  // 方向键的用法不变。
+  react.fire(handleOf('alpha'), 'onKeyDown', { key: 'ArrowDown' })
+  await react.settle()
+  assert.deepEqual(rowNodes(react).map(node => textOf(node).slice(0, 5)), ['gamma', 'alpha', 'bravo'])
+})

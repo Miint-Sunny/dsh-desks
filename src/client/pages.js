@@ -14,7 +14,7 @@
  * 模块之间共用同一个作用域，所以本模块的顶层名字都带 Pages/PAGES 标记，不能和别的模块重名。
  */
 import { PACKAGE_NAME } from './package.js'
-import { workbenchPathBelow, defineFeature } from './features.js'
+import { workbenchPathBelow, defineFeature, isPlainKey } from './features.js'
 import { mountModuleStyle } from './style.js'
 import { formatBytes, PAGES_ERRORS, PUBLISH_WARNINGS_SHOWN } from '../../lib/pages-error.js'
 import { allowPagesScripts, pagesActiveContent, pagesPreviewHtml, pagesPreviewSandbox, pagesScriptsAllowed } from '../../lib/pages-scripts.js'
@@ -729,6 +729,17 @@ function PagesPanelPage() {
   const corruptOnly = published.length === 0 && snapshot.pages.some(page => page.corrupt === true)
   const emptyTitleKey = noMatch ? 'pages.panel.noMatch' : corruptOnly ? 'pages.panel.corrupt' : 'pages.panel.emptyTitle'
   const selected = removed ?? pages.find(page => page.id === selectedId) ?? pages[0]
+  const itemRefs = useRef([])
+  const onListKeyDown = (event) => {
+    const keys = ['ArrowDown', 'ArrowUp', 'Home', 'End']
+    if (!keys.includes(event.key) || pages.length === 0 || !isPlainKey(event)) return
+    const at = itemRefs.current.findIndex(node => node === event.target)
+    if (at < 0) return
+    event.preventDefault()
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? pages.length - 1
+      : (at + (event.key === 'ArrowDown' ? 1 : -1) + pages.length) % pages.length
+    itemRefs.current[next]?.focus?.()
+  }
   return h('div', { className: 'dwb-pg-panel', 'data-dsh-workbench-pages-panel': '' },
     h('div', { className: 'dwb-pg-list' },
       h('div', { className: 'dwb-pg-search' },
@@ -748,11 +759,12 @@ function PagesPanelPage() {
             ? h('div', { className: 'dwb-pg-empty' },
               h('b', null, pagesT(emptyTitleKey)),
               noMatch || corruptOnly ? null : h('span', null, pagesT('pages.panel.emptyBody')))
-            : h('ul', { className: 'dwb-pg-items' }, pages.map(page => {
+            : h('ul', { className: 'dwb-pg-items', onKeyDown: onListKeyDown }, pages.map((page, pageIndex) => {
               const latest = pagesLatestVersion(page)
               return h('li', { key: page.id },
                 h('button', {
                   type: 'button', className: 'dwb-pg-item',
+                  ref: node => { if (node) itemRefs.current[pageIndex] = node; else delete itemRefs.current[pageIndex] },
                   'data-selected': selected?.id === page.id || undefined,
                   'aria-current': selected?.id === page.id ? 'true' : undefined,
                   onClick: () => { setRemoved(undefined); setSelectedId(page.id) },
@@ -938,6 +950,8 @@ body[data-ds-dark-theme] .dwb-pg-frame{background:#fff}
 .dwb-pg-publishbtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .dwb-pg-publishbtn:disabled{opacity:.5;cursor:default}
 .dwb-pg-docerror{font-size:12px;color:var(--dsw-alias-state-error-primary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dwb-pg-search:focus-within{border-color:var(--dsw-alias-state-business-primary)}
+.dwb-pg-version:focus-visible,.dwb-pg-ghost:focus-visible,.dwb-pg-linkbtn:focus-visible,.dwb-pg-item:focus-visible,.dwb-pg-openbtn:focus-visible,.dwb-pg-publishbtn:focus-visible,.dwb-pg-warnings summary:focus-visible,.dwb-pg-preview:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}
 `
 
 /**

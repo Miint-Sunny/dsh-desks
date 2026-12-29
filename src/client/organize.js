@@ -20,7 +20,7 @@
  * 重名（test/client-bundle.test.mjs 查这一条）。
  */
 import { PACKAGE_NAME } from './package.js'
-import { listedSessions, mainViewSessionId, mountWindowFocusReload, sessionStatusKey, sessionWorkspaceName, defineFeature } from './features.js'
+import { listedSessions, mainViewSessionId, mountWindowFocusReload, sessionStatusKey, sessionWorkspaceName, defineFeature, isPlainKey } from './features.js'
 import { ORGANIZE_DEFAULT_NAMES, ORGANIZE_LABEL_IDS, defaultOrganizeState } from '../../lib/organize-defaults.js'
 import { mountModuleStyle } from './style.js'
 import { createOrganizeStatusStore } from './organize-unread.js'
@@ -77,7 +77,6 @@ const ORGANIZE_ZH = {
   'organize.page.group.yesterday': '昨天',
   'organize.page.group.thisWeek': '本周',
   'organize.page.group.earlier': '更早',
-  'organize.page.rowAria': '打开会话“{name}”',
   'organize.menu.setLabel': '设置标签',
   'organize.menu.clearLabel': '清除标签',
   'organize.shortcut.unread': '切换已读/未读',
@@ -144,7 +143,6 @@ const ORGANIZE_EN = {
   'organize.page.group.yesterday': 'Yesterday',
   'organize.page.group.thisWeek': 'This week',
   'organize.page.group.earlier': 'Earlier',
-  'organize.page.rowAria': 'Open session "{name}"',
   'organize.menu.setLabel': 'Set label',
   'organize.menu.clearLabel': 'Clear label',
   'organize.shortcut.unread': 'Toggle read/unread',
@@ -860,6 +858,18 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
   const [batchFailed, setBatchFailed] = useState(undefined)
   const [batchRetry, setBatchRetry] = useState(undefined)
   const [labelMenuOpen, setLabelMenuOpen] = useState(false)
+  const [labelMenuFocus, setLabelMenuFocus] = useState(0)
+  const labelButtonRef = useRef(null)
+  const labelItemRefs = useRef([])
+  const searchRef = useRef(null)
+  const rowChecks = useRef(new Map())
+  // 批量操作栏移除时浏览器不派发可用的 blur，所以事先记下焦点是否在栏里。
+  const batchFocused = useRef(false)
+  const batchReturn = useRef(undefined)
+  useEffect(() => {
+    if (!labelMenuOpen) return
+    labelItemRefs.current[labelMenuFocus]?.focus?.()
+  }, [labelMenuOpen, labelMenuFocus])
   const extraFilters = React.useSyncExternalStore(organizeFilterSource.subscribe, organizeFilterSource.getSnapshot)
   const attentionFilter = extraFilters.find(item => item.id === 'attention')
   const attentionSnapshot = attentionFilter?.store.getSnapshot()
@@ -910,6 +920,19 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
   const groups = useMemo(() => (
     by === 'label' ? groupByLabel(visible, state.labels) : groupByDate(visible, Date.now())
   ), [by, visible, state.labels])
+  const orderedIds = groups.flatMap(group => group.entries).map(entry => entry.id).filter(id => selectable.has(id))
+  useEffect(() => {
+    if (labelMenuOpen && (selected.size === 0 || managing)) closeLabelMenu(false)
+    const pending = batchReturn.current
+    if (pending === undefined || selected.size > 0) return
+    batchReturn.current = undefined
+    if (!batchFocused.current) return
+    batchFocused.current = false
+    const id = orderedIds[Math.min(pending.index, orderedIds.length - 1)]
+    ;(rowChecks.current.get(id) ?? searchRef.current)?.focus?.()
+  })
+  /** 批量操作栏可能随操作消失：记下这些会话中第一条所在的行，消失后焦点移到那一行。 */
+  const keepBatchPlace = ids => { batchReturn.current = { index: Math.max(0, orderedIds.findIndex(id => ids.includes(id))) } }
   const openManage = () => {
     setDrafts({})
     setNameProblems({})
@@ -967,14 +990,17 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
     if (!op.sessionIds.every(id => selectable.has(id))) return
     setBatchFailed(undefined)
     setBatchRetry(undefined)
+    keepBatchPlace(op.sessionIds)
     const result = await organizeStore.apply(op)
     if (result.ok !== true) {
+      batchReturn.current = undefined
       setBatchFailed(organizeFailureText(t, result))
       setBatchRetry(op)
     }
   }
   const toggle = (id) => {
     if (!selectable.has(id)) return
+    batchReturn.current = undefined
     setSelected(current => {
       const next = new Set(current)
       if (next.has(id)) next.delete(id)
@@ -984,6 +1010,17 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
   }
   const openSession = (id) => {
     organizeCtx.uiWorkspace?.openSession(id)
+  }
+  const openLabelMenu = (focusIndex = 0) => {
+    setLabelMenuFocus(focusIndex)
+    setLabelMenuOpen(true)
+    // 菜单已经打开时两个状态可能都不变，聚焦效果不会重跑。
+    labelItemRefs.current[focusIndex]?.focus?.()
+  }
+  const closeLabelMenu = (restoreFocus) => {
+    setLabelMenuOpen(false)
+    setLabelMenuFocus(0)
+    if (restoreFocus) labelButtonRef.current?.focus?.()
   }
   const row = (entry) => {
     const labelId = entry.labelId
@@ -1007,15 +1044,13 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
         : time.kind === 'yesterday' ? t('organize.time.yesterday')
           : t('organize.time.date', { month: String(time.month), day: String(time.day) })
     return h('div', {
-      key: entry.id, className: 'dwb-og-row', role: 'button', tabIndex: 0,
-      'aria-label': t('organize.page.rowAria', { name: entry.displayTitle }),
-      'aria-disabled': entry.attentionUnavailable || undefined,
+      key: entry.id, className: 'dwb-og-row',
       onClick: () => { if (!entry.attentionUnavailable) openSession(entry.id) },
-      onKeyDown: (event) => { if (!entry.attentionUnavailable && event.key === 'Enter') openSession(entry.id) },
     },
     h('input', {
       type: 'checkbox', className: 'dwb-og-check', checked: selected.has(entry.id), disabled: !selectable.has(entry.id),
-      'aria-label': entry.displayTitle, tabIndex: -1,
+      'aria-label': entry.displayTitle,
+      ref: node => { if (node) rowChecks.current.set(entry.id, node); else rowChecks.current.delete(entry.id) },
       onClick: (event) => { event.stopPropagation() },
       onChange: () => { toggle(entry.id); setBatchFailed(undefined) },
     }),
@@ -1024,7 +1059,10 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
         kind: entry.panelDotKind,
         labelColor: labelId === null ? null : ORGANIZE_LABEL_COLORS[labelId],
       })),
-    h('span', { className: 'dwb-og-title' }, entry.displayTitle),
+    h('button', {
+      type: 'button', className: 'dwb-og-title', disabled: entry.attentionUnavailable || undefined,
+      onClick: (event) => { event.stopPropagation(); if (!entry.attentionUnavailable) openSession(entry.id) },
+    }, entry.displayTitle),
     h('span', { className: 'dwb-og-ws' }, sessionWorkspaceName(entry.cwd)),
     h('span', { className: 'dwb-og-statuses' }, ...statusTags),
     h('span', { className: 'dwb-og-time' }, timeText))
@@ -1049,7 +1087,7 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
       h('div', { className: 'dwb-og-search' },
         h(ui.IconSearchOutlineRegular, { size: 14 }),
         h('input', {
-          type: 'text', value: query, placeholder: t('organize.page.search'), 'aria-label': t('organize.page.search'),
+          ref: searchRef, type: 'text', value: query, placeholder: t('organize.page.search'), 'aria-label': t('organize.page.search'),
           onChange: (event) => { setQuery(event.target.value) },
         })),
       h('div', { className: 'dwb-og-seg', role: 'group', 'aria-label': t('organize.page.byDate') },
@@ -1099,22 +1137,69 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
       attentionSnapshot?.phase === 'syncing' && filter.kind === 'waiting'
         ? h('button', { type: 'button', className: 'dwb-og-chip', onClick: () => { window.location.reload() } }, t('attention.reload'))
         : null) : null,
-    selected.size > 0 && !managing ? h('div', { className: 'dwb-og-batch' },
+    selected.size > 0 && !managing ? h('div', {
+      className: 'dwb-og-batch',
+      onFocus: () => { batchFocused.current = true },
+      onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) batchFocused.current = false },
+    },
       h('input', {
         type: 'checkbox', className: 'dwb-og-check', checked: selectable.size === selected.size,
         'aria-label': t('organize.selectAll'),
-        onChange: (event) => { setSelected(event.target.checked ? new Set(selectable) : new Set()) },
+        onChange: (event) => {
+          if (event.target.checked) batchReturn.current = undefined
+          else keepBatchPlace([...selected])
+          setSelected(event.target.checked ? new Set(selectable) : new Set())
+        },
       }),
       h('span', null, t('organize.page.selected', { n: String(selected.size) })),
       h('span', { className: 'dwb-og-grow' }),
       h('span', { className: 'dwb-og-batch-labels' },
-        h(ui.Button, { variant: 'outline', size: 'sm', 'aria-expanded': labelMenuOpen, onClick: () => { setLabelMenuOpen(!labelMenuOpen) } },
+        h(ui.Button, {
+          ref: labelButtonRef, variant: 'outline', size: 'sm', 'aria-haspopup': 'menu', 'aria-expanded': labelMenuOpen,
+          // 收起菜单时不让按下鼠标先移走焦点，否则菜单失焦关闭后，随后的点击又把它打开。
+          onMouseDown: (event) => { if (labelMenuOpen) event.preventDefault() },
+          onClick: () => { if (labelMenuOpen) closeLabelMenu(true); else openLabelMenu(0) },
+          onKeyDown: (event) => {
+            if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && isPlainKey(event)) {
+              event.preventDefault()
+              openLabelMenu(event.key === 'ArrowUp' ? Math.max(0, state.labels.length - 1) : 0)
+            } else if (event.key === 'Escape' && labelMenuOpen) {
+              event.preventDefault()
+              closeLabelMenu(true)
+            }
+          },
+        },
           t('organize.page.setLabel'), h(ui.IconChevronDownOutlineRegular, { size: 12 })),
-        labelMenuOpen ? h('div', { className: 'dwb-og-labelmenu', role: 'menu' },
-          state.labels.map(label => h('button', {
+        labelMenuOpen ? h('div', {
+          className: 'dwb-og-labelmenu', role: 'menu', 'aria-label': t('organize.page.setLabel'),
+          onMouseDown: (event) => { event.preventDefault() },
+          onBlur: (event) => {
+            if (event.currentTarget.contains(event.relatedTarget)) return
+            // 整个窗口失去焦点时焦点元素不变，菜单保持打开。
+            if (typeof document !== 'undefined' && document.activeElement === event.target) return
+            closeLabelMenu(false)
+          },
+          onKeyDown: (event) => {
+            const count = state.labels.length
+            if (count === 0) return
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              closeLabelMenu(true)
+            } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') && isPlainKey(event)) {
+              event.preventDefault()
+              const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1
+                : (labelMenuFocus + (event.key === 'ArrowDown' ? 1 : -1) + count) % count
+              setLabelMenuFocus(next)
+            }
+          },
+        },
+          state.labels.map((label, itemIndex) => h('button', {
             key: label.id, type: 'button', role: 'menuitem', className: 'dwb-og-labelmenu-item',
+            tabIndex: itemIndex === labelMenuFocus ? 0 : -1,
+            ref: node => { if (node) labelItemRefs.current[itemIndex] = node; else delete labelItemRefs.current[itemIndex] },
             onClick: () => {
-              setLabelMenuOpen(false)
+              closeLabelMenu(true)
               void runBatch({ op: 'setLabel', sessionIds: [...selected], labelId: label.id })
             },
           }, h(OrganizeDot, { color: ORGANIZE_LABEL_COLORS[label.id] }), h('span', null, organizeLabelText(t, label))))) : null),
@@ -1122,7 +1207,7 @@ function OrganizePage({ useSessions, useSessionStatus, useWorkspaces }) {
         variant: 'outline', size: 'sm',
         onClick: () => { void runBatch({ op: 'setLabel', sessionIds: [...selected], labelId: null }) },
       }, t('organize.page.clearLabel')),
-      h(ui.Button, { variant: 'ghost', size: 'sm', onClick: () => { setSelected(new Set()) } }, t('organize.page.clearSelection')),
+      h(ui.Button, { variant: 'ghost', size: 'sm', onClick: () => { keepBatchPlace([...selected]); setSelected(new Set()) } }, t('organize.page.clearSelection')),
       batchFailed === undefined || !batchRetry?.sessionIds.every(id => selected.has(id)) ? null : h('span', { className: 'dwb-og-batch-fail', role: 'alert' },
         t('organize.page.writeFailed', { message: batchFailed }),
         h(ui.Button, { variant: 'ghost', size: 'sm', onClick: () => { void runBatch(batchRetry) } }, t('organize.page.retry')))) : null,
@@ -1183,7 +1268,9 @@ const ORGANIZE_CSS = `
 .dwb-og-row:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dwb-og-rowdot{display:inline-flex;width:16px;justify-content:center}
 .dwb-og-check{margin:0;accent-color:var(--dsw-alias-brand-primary)}
-.dwb-og-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary)}
+.dwb-og-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary);border:none;background:transparent;padding:0;font:inherit;text-align:left;min-width:0;cursor:pointer}
+.dwb-og-search:focus-within{border-color:var(--dsw-alias-state-business-primary)}
+.dwb-og-chip:focus-visible,.dwb-og-seg button:focus-visible,.dwb-og-title:focus-visible,.dwb-og-labelmenu-item:focus-visible,.dwb-og-manage-input:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}
 .dwb-og-ws{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--dsw-alias-label-tertiary)}
 .dwb-og-statuses{display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;flex-wrap:wrap}
 .dwb-og-status{font-size:12px;line-height:16px;padding:1px 6px;border-radius:var(--dsw-radius-xs);border:.5px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}

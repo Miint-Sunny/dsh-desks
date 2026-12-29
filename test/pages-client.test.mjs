@@ -842,3 +842,55 @@ test('正文临时失败后在原版本重试，404 仍显示缺失，重试不�
   await page.react.settle()
   assert.match(page.text(), /pages\.tab\.missing/)
 })
+
+
+test('页面列表：方向键移动焦点，搜索框和自绘控件有键盘焦点样式', async t => {
+  const { ctx } = fakeCtx()
+  const originalFetch = globalThis.fetch
+  const pages = [
+    { id: 'p1', title: 'First', dir: '/p1', versions: [{ n: 1, createdAt: 1, size: 10, assets: [] }] },
+    { id: 'p2', title: 'Second', dir: '/p2', versions: [{ n: 1, createdAt: 2, size: 20, assets: [] }] },
+  ]
+  globalThis.fetch = async (url) => String(url).includes('pages.list')
+    ? Response.json({ ok: true, pages })
+    : new Response('<html>ok</html>', { status: 200 })
+  let client
+  try {
+    const { loadClient } = await import('./react-harness.mjs')
+    client = loadClient(new URL('../lib/client.js', import.meta.url))
+    const dispose = client.get('applyPages')({ ctx, store: {}, t: key => key })
+    const { react } = client
+    t.after(() => { react.unmount(); dispose(); globalThis.fetch = originalFetch })
+    react.mount(react.React.createElement(client.get('PagesPanelPage')))
+    await react.settle()
+    const items = () => react.all(node => node.props.className === 'dwb-pg-item')
+    assert.equal(items().length, 2)
+    const first = items()[0], second = items()[1]
+    react.fire(first, 'onKeyDown', { key: 'ArrowDown' })
+    assert.equal(react.focused, second)
+    react.fire(second, 'onKeyDown', { key: 'ArrowUp' })
+    assert.equal(react.focused, first)
+    react.fire(first, 'onKeyDown', { key: 'End' })
+    assert.equal(react.focused, second)
+    react.fire(second, 'onKeyDown', { key: 'ArrowDown' })
+    assert.equal(react.focused, first, '末尾回绕到开头')
+    for (const extra of [{ metaKey: true }, { altKey: true }, { ctrlKey: true }, { shiftKey: true }, { isComposing: true }, { defaultPrevented: true }]) {
+      react.fire(first, 'onKeyDown', { key: 'ArrowDown', ...extra })
+      assert.equal(react.focused, first, JSON.stringify(extra))
+    }
+    const css = client.get('PAGES_CSS')
+    assert.match(css, /\.dwb-pg-item:focus-visible[^}]*--dsw-focus-ring-color/)
+    assert.match(css, /\.dwb-pg-ghost:focus-visible[^}]*--dsw-focus-ring-color/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+
+test('页面列表搜索框聚焦时只改边框颜色，不画外框', () => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const css = client.get('PAGES_CSS')
+  assert.match(css, /\.dwb-pg-search\{[^}]*border:\.5px solid var\(--dsw-alias-border-l4\)/)
+  assert.match(css, /\.dwb-pg-search:focus-within\{border-color:var\(--dsw-alias-state-business-primary\)\}/)
+  assert.doesNotMatch(css, /\.dwb-pg-search:focus-within\{[^}]*outline/)
+})

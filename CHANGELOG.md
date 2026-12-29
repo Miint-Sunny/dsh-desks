@@ -1,5 +1,27 @@
 # 更新说明 / Changelog
 
+## 0.4.5
+
+此版本加快会话内查找和代码评审，并让更多操作可以只用键盘完成。设置和已保存的数据不变。
+
+- **会话内查找**：在长会话中输入查找内容时，停顿缩短。在 30,000 段文字的测试会话中，查找一次由约 45 毫秒减至约 4 毫秒；包含希腊文字母 ς 或土耳其文字母 İ 的内容仍然逐字比对，速度与之前相近。焦点在查找条的任意按钮上时都可以按 Esc 关闭，关闭后焦点回到打开之前的位置，会话不会滚动。
+- **代码评审**：改动的文件较多时，读取差异和整组暂存更快。在有 700 个改动文件的测试仓库中，读取差异由约 260 毫秒减至约 190 毫秒，整组暂存由约 1.0 秒减至约 0.9 秒。
+- **“会话”页**：可以只用键盘选择会话、打开会话和设置标签。“设置标签”菜单支持方向键，按 Esc 关闭后焦点回到“设置标签”按钮。批量操作栏在操作后消失时，焦点移到会话列表。
+- **命令面板**：搜索结果中的“显示全部”可以用上下方向键选中，按回车展开。
+- **模型设置**：模型的右键菜单增加“上移”和“下移”。点击拖动手柄也会打开这个菜单，不拖动也能调整顺序。
+- **其他键盘操作**：“页面”中的已发布页面列表可以用方向键移动。浏览器的“视口尺寸”菜单可以用方向键切换横向和竖向，不再需要逐个按 Tab。用键盘选中按钮和列表项时，显示焦点边框。
+
+---
+
+This version speeds up find in conversation and code review, and lets you do more from the keyboard. Settings and saved data are unchanged.
+
+- **Find in conversation**: pauses while typing in long conversations are shorter. In a test conversation with 30,000 blocks of text, one search takes about 4 ms instead of about 45 ms. Text with the Greek letter ς or the Turkish letter İ is still compared character by character, at about the same speed as before. You can press Esc on any button in the find bar to close it. Focus then returns to where it was, and the conversation doesn't scroll.
+- **Code review**: loading diffs and staging a whole group are faster when many files have changed. In a test repository with 700 changed files, loading the diffs takes about 190 ms instead of about 260 ms, and staging the group takes about 0.9 seconds instead of about 1.0 second.
+- **Sessions page**: you can select sessions, open them and set labels with only the keyboard. The **Set label** menu supports the arrow keys, and pressing Esc returns focus to the **Set label** button. If the bulk action bar goes away after an action, focus moves to the session list.
+- **Command palette**: use the up and down arrow keys to reach **Show all** in the search results, and press Enter to expand it.
+- **Model settings**: a model's context menu now has **Move up** and **Move down**. Clicking the drag handle opens the same menu, so you can reorder models without dragging.
+- **More keyboard support**: use the arrow keys to move through the published pages listed under **Pages**, and to switch between portrait and landscape in the browser's **Viewport size** menu. Buttons and list items show a focus outline when you reach them with the keyboard.
+
 ## 0.4.4
 
 此版本修改界面文字，并更正几处与实际情况不符的提示。功能、设置和已保存的数据不变。

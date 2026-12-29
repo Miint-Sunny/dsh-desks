@@ -1254,3 +1254,224 @@ test('读取相同标签的两份 JSON 不重新通知全部行', async () => {
   await store.load()
   assert.equal(notified, before)
 })
+
+
+test('会话页：行内复选框和打开按钮可用键盘操作，搜索框和自绘控件有键盘焦点样式', async t => {
+  const { ctx } = fakeCtx()
+  const opened = []
+  ctx.uiWorkspace = { openSession: id => opened.push(id) }
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async () => Response.json({ ok: true, state: organizeDefaultClientState() }),
+  })
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  const { react } = client
+  t.after(() => { react.unmount(); dispose() })
+  const sessions = list(entry('alpha'), entry('beta'))
+  react.mount(react.React.createElement(client.get('OrganizePage'), {
+    useSessions: fn => fn(sessions), useSessionStatus: fn => fn(new Map()), useWorkspaces: fn => fn({ archivedSessionIds: [] }),
+  }))
+  await react.settle()
+  const row = react.all(node => node.props.className === 'dwb-og-row')[0]
+  assert.equal(row.props.role, undefined, '行本身不再充当按钮')
+  assert.equal(row.props['aria-label'], undefined, '不用整行 aria-label 盖掉工作区、状态和时间')
+  assert.equal(row.props.tabIndex, undefined)
+  const checkbox = () => react.one(node => node.type === 'input' && node.props['aria-label'] === 'alpha')
+  assert.equal(checkbox().props.tabIndex, undefined, '复选框是自然的 Tab 停靠点')
+  react.fire(checkbox(), 'onChange')
+  await react.settle()
+  assert.equal(checkbox().props.checked, true)
+  assert.equal(react.all(node => node.props.className === 'dwb-og-batch').length, 1)
+  const openButton = react.one(node => node.type === 'button' && node.props.className === 'dwb-og-title' && textOf(node) === 'alpha')
+  react.fire(openButton, 'onClick')
+  assert.deepEqual(opened, ['alpha'])
+  const css = client.get('ORGANIZE_CSS')
+  assert.match(css, /\.dwb-og-title:focus-visible[^}]*--dsw-focus-ring-color/)
+  assert.match(css, /\.dwb-og-chip:focus-visible[^}]*--dsw-focus-ring-color/)
+})
+
+test('会话页搜索框聚焦时只改边框颜色，不画外框', () => {
+  const client = loadClient(new URL('../lib/client.js', import.meta.url))
+  const css = client.get('ORGANIZE_CSS')
+  assert.match(css, /\.dwb-og-search\{[^}]*border:\.5px solid var\(--dsw-alias-border-l4\)/)
+  assert.match(css, /\.dwb-og-search:focus-within\{border-color:var\(--dsw-alias-state-business-primary\)\}/)
+  assert.doesNotMatch(css, /\.dwb-og-search:focus-within\{[^}]*outline/)
+})
+
+test('会话页批量标签菜单：方向键移动，Esc 关闭并把焦点还给按钮', async t => {
+  const { ctx } = fakeCtx()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async () => Response.json({ ok: true, state: organizeDefaultClientState() }),
+  })
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  const { react } = client
+  t.after(() => { react.unmount(); dispose() })
+  const sessions = list(entry('alpha'), entry('beta'))
+  react.mount(react.React.createElement(client.get('OrganizePage'), {
+    useSessions: fn => fn(sessions), useSessionStatus: fn => fn(new Map()), useWorkspaces: fn => fn({ archivedSessionIds: [] }),
+  }))
+  await react.settle()
+  react.fire(react.one(node => node.type === 'input' && node.props['aria-label'] === 'alpha'), 'onChange')
+  await react.settle()
+  const trigger = () => react.one(node => node.props['aria-haspopup'] === 'menu', '设置标签按钮')
+  assert.equal(trigger().props['aria-expanded'], false)
+  react.fire(trigger(), 'onClick')
+  await react.settle()
+  assert.equal(trigger().props['aria-expanded'], true)
+  const menu = react.one(node => node.props.role === 'menu')
+  assert.equal(menu.props['aria-label'], 'organize.page.setLabel')
+  const items = () => react.all(node => node.props.role === 'menuitem')
+  assert.equal(items().length, 6)
+  assert.deepEqual(items().map(node => node.props.tabIndex), [0, -1, -1, -1, -1, -1])
+  assert.equal(react.focused, items()[0], '打开后焦点在第一项')
+  react.fire(items()[0], 'onKeyDown', { key: 'ArrowDown' })
+  await react.settle()
+  assert.equal(react.focused, items()[1])
+  assert.deepEqual(items().map(node => node.props.tabIndex), [-1, 0, -1, -1, -1, -1])
+  react.fire(items()[1], 'onKeyDown', { key: 'End' })
+  await react.settle()
+  assert.equal(react.focused, items()[5])
+  react.fire(items()[5], 'onKeyDown', { key: 'ArrowDown' })
+  await react.settle()
+  assert.equal(react.focused, items()[0], '方向键回绕')
+  react.fire(items()[0], 'onKeyDown', { key: 'Escape' })
+  await react.settle()
+  assert.equal(react.all(node => node.props.role === 'menu').length, 0)
+  assert.equal(react.focused, trigger(), 'Esc 关闭后焦点回到打开菜单的按钮')
+  // 在按钮上按方向键也能打开菜单。
+  react.fire(trigger(), 'onKeyDown', { key: 'ArrowDown' })
+  await react.settle()
+  assert.equal(react.all(node => node.props.role === 'menu').length, 1)
+  assert.equal(react.focused, items()[0])
+  // 在菜单里选中一个标签后，焦点回到设置标签按钮。
+  react.fire(items()[0], 'onClick')
+  await react.settle()
+  assert.equal(react.all(node => node.props.role === 'menu').length, 0)
+  assert.equal(react.focused, trigger(), '选中标签后焦点回到设置标签按钮')
+})
+
+async function mountLabelPage(t, sessions) {
+  const state = organizeDefaultClientState()
+  const { ctx } = fakeCtx()
+  const client = loadClient(new URL('../lib/client.js', import.meta.url), {
+    fetch: async (_, init) => {
+      if (init?.method === 'POST') {
+        const op = JSON.parse(init.body)
+        for (const id of op.sessionIds) state.assignments[id] = op.labelId
+      }
+      return Response.json({ ok: true, state: structuredClone(state) })
+    },
+  })
+  const dispose = client.get('applyOrganize')({ ctx, t: key => key })
+  const { react } = client
+  t.after(() => { react.unmount(); dispose() })
+  react.mount(react.React.createElement(client.get('OrganizePage'), {
+    useSessions: fn => fn(sessions), useSessionStatus: fn => fn(new Map()), useWorkspaces: fn => fn({ archivedSessionIds: [] }),
+  }))
+  await react.settle()
+  const page = {
+    react,
+    box: name => react.one(node => node.type === 'input' && node.props['aria-label'] === name, name),
+    button: label => react.one(node => (node.type === 'button' || node.type === 'ui.Button') && textOf(node).startsWith(label), label),
+    trigger: () => react.one(node => node.props['aria-haspopup'] === 'menu', '设置标签按钮'),
+    items: () => react.all(node => node.props.role === 'menuitem'),
+    fire: async (node, handler, init) => { const event = react.fire(node, handler, init); await react.settle(); return event },
+  }
+  return page
+}
+
+for (const [name, picked, expected] of [['原位置的下一条', 'a', 'b'], ['列表变短时的最后一条', 'c', 'b']]) {
+  test(`设置标签后批量操作栏消失：焦点移到${name}`, async t => {
+    const page = await mountLabelPage(t, list(entry('a', { updatedAt: 3 }), entry('b', { updatedAt: 2 }), entry('c', { updatedAt: 1 })))
+    await page.fire(page.button('organize.none'), 'onClick')
+    await page.fire(page.box(picked), 'onChange')
+    await page.fire(page.trigger(), 'onFocus')
+    await page.fire(page.trigger(), 'onClick')
+    if (picked === 'c') await page.fire(page.box('b'), 'onChange')
+    await page.fire(page.items()[0], 'onClick')
+    assert.equal(page.react.all(node => node.props.className === 'dwb-og-batch').length, 0)
+    assert.equal(page.react.focused, page.box(picked === 'c' ? 'a' : expected))
+  })
+}
+
+test('设置标签后列表为空：焦点移到搜索框；焦点已在别处时不移动', async t => {
+  const page = await mountLabelPage(t, list(entry('a'), entry('b')))
+  await page.fire(page.button('organize.none'), 'onClick')
+  await page.fire(page.box('a'), 'onChange')
+  await page.fire(page.trigger(), 'onFocus')
+  await page.fire(page.trigger(), 'onClick')
+  await page.fire(page.items()[0], 'onBlur', { relatedTarget: null })
+  const moved = page.react.focused
+  await page.fire(page.trigger(), 'onClick')
+  page.react.fire(page.items()[0], 'onClick')
+  page.react.fire(page.trigger(), 'onBlur', { relatedTarget: null })
+  await page.react.settle()
+  assert.notEqual(page.react.focused, page.box('b'), '焦点已经离开操作栏时不抢')
+  assert.ok(moved)
+  await page.fire(page.box('b'), 'onChange')
+  await page.fire(page.trigger(), 'onFocus')
+  await page.fire(page.trigger(), 'onClick')
+  await page.fire(page.items()[0], 'onClick')
+  assert.equal(page.react.focused, page.box('organize.page.search'))
+})
+
+test('取消全选、取消勾选全选框后批量操作栏消失：焦点回到原来选中的第一条会话', async t => {
+  const page = await mountLabelPage(t, list(entry('a', { updatedAt: 3 }), entry('b', { updatedAt: 2 }), entry('c', { updatedAt: 1 })))
+  await page.fire(page.box('b'), 'onChange')
+  await page.fire(page.box('c'), 'onChange')
+  await page.fire(page.button('organize.page.clearSelection'), 'onFocus')
+  await page.fire(page.button('organize.page.clearSelection'), 'onClick')
+  assert.equal(page.react.focused, page.box('b'))
+  for (const name of ['a', 'b', 'c']) await page.fire(page.box(name), 'onChange')
+  await page.fire(page.box('organize.selectAll'), 'onFocus')
+  await page.fire(page.box('organize.selectAll'), 'onChange', { target: { checked: false } })
+  assert.equal(page.react.all(node => node.props.className === 'dwb-og-batch').length, 0)
+  assert.equal(page.react.focused, page.box('a'))
+})
+
+test('批量标签菜单：焦点离开、选中清零、进入管理标签时关闭；按钮方向键直接聚焦菜单项', async t => {
+  const page = await mountLabelPage(t, list(entry('a'), entry('b')))
+  const open = async () => { await page.fire(page.trigger(), 'onClick') }
+  const menus = () => page.react.all(node => node.props.role === 'menu').length
+  await page.fire(page.box('a'), 'onChange')
+  await open()
+  await page.fire(page.items()[0], 'onBlur', { relatedTarget: page.items()[1] })
+  assert.equal(menus(), 1, '菜单内移动焦点不关闭')
+  page.trigger().focus()
+  await page.fire(page.trigger(), 'onKeyDown', { key: 'ArrowDown' })
+  assert.equal(page.react.focused, page.items()[0])
+  page.trigger().focus()
+  await page.fire(page.trigger(), 'onKeyDown', { key: 'ArrowUp' })
+  assert.equal(page.react.focused, page.items()[5])
+  await page.fire(page.items()[5], 'onBlur', { relatedTarget: page.trigger() })
+  assert.equal(menus(), 0, 'Shift+Tab 回到按钮后关闭')
+  await open()
+  await page.fire(page.items()[0], 'onBlur', { relatedTarget: page.button('organize.page.clearLabel') })
+  assert.equal(menus(), 0, 'Tab 到清除标签后关闭')
+  await open()
+  const down = await page.fire(page.trigger(), 'onMouseDown')
+  assert.equal(down.defaultPrevented, true, '点按钮收起时不先让菜单失焦')
+  await open()
+  assert.equal(menus(), 0)
+  assert.equal(page.react.focused, page.trigger())
+  await open()
+  await page.fire(page.box('a'), 'onChange')
+  await page.fire(page.box('b'), 'onChange')
+  assert.equal(menus(), 0, '重新选择后菜单不再出现')
+  await open()
+  await page.fire(page.button('organize.page.manage'), 'onClick')
+  await page.fire(page.button('organize.page.manageDone'), 'onClick')
+  assert.equal(menus(), 0)
+})
+
+test('批量标签菜单和按钮不处理带修饰键、组合输入或已处理过的方向键', async t => {
+  const page = await mountLabelPage(t, list(entry('a')))
+  await page.fire(page.box('a'), 'onChange')
+  const ignored = [{ metaKey: true }, { altKey: true }, { ctrlKey: true }, { shiftKey: true }, { isComposing: true }, { nativeEvent: { isComposing: true } }, { defaultPrevented: true }]
+  for (const extra of ignored) await page.fire(page.trigger(), 'onKeyDown', { key: 'ArrowDown', ...extra })
+  assert.equal(page.items().length, 0)
+  await page.fire(page.trigger(), 'onClick')
+  for (const extra of ignored) {
+    for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End']) await page.fire(page.items()[0], 'onKeyDown', { key, ...extra })
+    assert.equal(page.react.focused, page.items()[0], JSON.stringify(extra))
+  }
+})

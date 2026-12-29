@@ -164,6 +164,16 @@ window.__ModuleLoader__.load({
     return undefined
   }
 
+  /**
+   * 方向键、Home、End 是否由本插件处理。已处理过的事件、输入法组合输入和带修饰键的组合留给宿主、系统和输入法。
+   * @param {object} event 键盘事件。
+   * @returns {boolean} 是不带修饰键的普通按键时为 true。
+   */
+  function isPlainKey(event) {
+    return !(event.defaultPrevented || event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229
+      || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
+  }
+
   /** 两个 id 集合是否相同（顺序无关）。 */
   function sameIds(left, right) {
     if (left.size !== right.size) return false
@@ -10459,7 +10469,7 @@ window.__ModuleLoader__.load({
     onlyFromProvider: '仅提供商返回', onlyFromProviderBlocked: '仅提供商返回 · 此提供商的模型协议不统一，DSH 无法添加目录外的模型', dataIncomplete: '数据不全',
     modelsCustomizedPending: '已自定义模型目录（保存后不再随内置目录更新）',
     modelsEmpty: '模型选择器中将不显示任何模型；目录外 ID 仍可直接发送。',
-    setDefault: '设为默认模型', setDefaultNeedsSave: '保存后才能设为默认模型', moveFirst: '移到最前', moveLast: '移到最后',
+    setDefault: '设为默认模型', setDefaultNeedsSave: '保存后才能设为默认模型', moveUp: '上移', moveDown: '下移', moveFirst: '移到最前', moveLast: '移到最后',
     reorderModel: '调整模型顺序', reorderModelHelp: '拖动排序，或使用上下方向键调整顺序。', rowMenu: '{model} 的操作',
     defaultSaved: '已将 {model} 设为默认模型。', defaultFailed: '设为默认模型失败：{reason}',
     defaultnotSavable: '当前部署不能保存默认模型', defaultunknownModel: 'DSH 找不到此模型', defaultother: '{message}',
@@ -10726,7 +10736,7 @@ window.__ModuleLoader__.load({
     onlyFromProvider: 'Only from the provider', onlyFromProviderBlocked: 'Only from the provider · this provider mixes API protocols, so DSH cannot add models outside its catalog', dataIncomplete: 'Incomplete data',
     modelsCustomizedPending: 'Model catalog customized (stops following installation updates once saved)',
     modelsEmpty: 'The model picker will show no models; IDs outside the catalog can still be sent directly.',
-    setDefault: 'Set as default model', setDefaultNeedsSave: 'Save before setting as default', moveFirst: 'Move to top', moveLast: 'Move to bottom',
+    setDefault: 'Set as default model', setDefaultNeedsSave: 'Save before setting as default', moveUp: 'Move up', moveDown: 'Move down', moveFirst: 'Move to top', moveLast: 'Move to bottom',
     reorderModel: 'Reorder model', reorderModelHelp: 'Drag to reorder, or use the up and down arrow keys.', rowMenu: 'Actions for {model}',
     defaultSaved: '{model} is now the default model.', defaultFailed: 'Could not set the default model: {reason}',
     defaultnotSavable: 'this deployment cannot save the default model', defaultunknownModel: 'DSH cannot find this model', defaultother: '{message}',
@@ -14167,6 +14177,8 @@ window.__ModuleLoader__.load({
         }, { type: 'separator', id: 'sep-default' })
       }
       items.push(
+        { id: 'up', label: app.t('moveUp'), disabled: disabled || index === group[0] },
+        { id: 'down', label: app.t('moveDown'), disabled: disabled || index === group.at(-1) },
         { id: 'first', label: app.t('moveFirst'), disabled: disabled || index === group[0] },
         { id: 'last', label: app.t('moveLast'), disabled: disabled || index === group.at(-1) },
         { type: 'separator', id: 'sep-remove' },
@@ -14179,7 +14191,11 @@ window.__ModuleLoader__.load({
       setMenu(undefined)
       if (index < 0 || disabled) return
       if (id === 'default') onSetDefault?.(rows[index].id, rows[index])
-      else if (id === 'first' || id === 'last') {
+      else if (id === 'up' || id === 'down') {
+        const group = groupAt(index)
+        const at = group.indexOf(index)
+        move(group, at, at + (id === 'up' ? -1 : 1))
+      } else if (id === 'first' || id === 'last') {
         const group = groupAt(index)
         move(group, group.indexOf(index), id === 'first' ? 0 : group.length - 1)
       } else if (id === 'remove') removeRow(index)
@@ -14197,10 +14213,15 @@ window.__ModuleLoader__.load({
         setMenu({ key: keys.current[index], x: rect?.left ?? 0, y: rect?.bottom ?? 0 })
       },
     })
-    /** 拖动把手：一直看得见；拖动或聚焦后用上下方向键移动。 */
+    /** 拖动把手：一直看得见；点击打开行菜单，拖动或聚焦后用上下方向键移动。 */
     const handle = (index, idText) => h('button', {
       type: 'button', className: 'dms-iconbtn dms-handle', draggable: !disabled, disabled,
       'aria-label': `${app.t('reorderModel')} ${idText}`, 'aria-description': app.t('reorderModelHelp'), 'aria-keyshortcuts': 'ArrowUp ArrowDown',
+      'aria-haspopup': 'menu', 'aria-expanded': menuIndex === index ? 'true' : 'false',
+      onClick: (event) => {
+        const rect = event.currentTarget?.getBoundingClientRect?.()
+        setMenu({ key: keys.current[index], x: rect?.left ?? 0, y: rect?.bottom ?? 0 })
+      },
       onDragStart: (event) => {
         event.dataTransfer?.setData?.('application/x-dms-model-order', String(index))
         if (event.dataTransfer !== undefined) event.dataTransfer.effectAllowed = 'move'

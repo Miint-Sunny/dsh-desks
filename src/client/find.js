@@ -143,11 +143,28 @@ function findFold(text) {
 export function findMatches(segments, query) {
   if (!Array.isArray(segments) || typeof query !== 'string' || query === '') return { matches: [], capped: false }
   const needle = findFold(query).folded
+  // 整串 toLowerCase 与逐字符折叠一致、且不含词尾 ς 时，段的 lowercase 长度不变就能直接用偏移量；
+  // 长度会变（如 İ）或出现上下文规则造成的词尾 ς 时退回逐字符折叠。
+  const loweredQuery = query.toLowerCase()
+  const bulk = loweredQuery === needle && !loweredQuery.includes('\u03C2')
   const matches = []
   let capped = false
   for (let segmentIndex = 0; segmentIndex < segments.length && !capped; segmentIndex += 1) {
     const segment = segments[segmentIndex]
     if (!segment || typeof segment.text !== 'string' || segment.text === '') continue
+    const lowered = bulk ? segment.text.toLowerCase() : undefined
+    if (lowered !== undefined && lowered.length === segment.text.length && !lowered.includes('\u03C2')) {
+      let at = lowered.indexOf(needle)
+      while (at !== -1) {
+        matches.push({ segmentIndex, start: at, end: at + needle.length, node: segment.node })
+        if (matches.length >= FIND_MATCH_CAP) {
+          capped = true
+          break
+        }
+        at = lowered.indexOf(needle, at + needle.length)
+      }
+      continue
+    }
     const { folded, map } = findFold(segment.text)
     let at = folded.indexOf(needle)
     while (at !== -1) {
@@ -368,6 +385,8 @@ function FindDock(props) {
   const loadingOlder = useSession(value => value.loadingOlder === true)
   const anchorRef = useRef(null)
   const inputRef = useRef(null)
+  const returnFocusRef = useRef(undefined)
+  const wasOpen = useRef(false)
   const [view, setView] = useState({ total: 0, capped: false })
   const [index, setIndex] = useState(0)
   const [place, setPlace] = useState(undefined)
@@ -461,7 +480,14 @@ function FindDock(props) {
       goTo(direction < 0 ? matchesRef.current.length - 1 : 0)
     } else goTo(stepIndex(indexRef.current, matchesRef.current.length, direction))
   }
-  const closeBar = () => { findBar.close() }
+  const closeBar = () => {
+    findBar.close()
+    const target = returnFocusRef.current
+    returnFocusRef.current = undefined
+    if (typeof target?.focus !== 'function' || target.isConnected === false) return
+    if (target.isConnected === undefined && typeof document !== 'undefined' && typeof document.contains === 'function' && !document.contains(target)) return
+    target.focus({ preventScroll: true })
+  }
   const changeQuery = value => { findBar.setQuery(value) }
   const loadAll = async () => {
     if (loadingAll || loadingOlder) return
@@ -512,6 +538,15 @@ function FindDock(props) {
     }
   }, [open])
 
+  // 记下打开查找条前焦点在哪，关闭时还回去。
+  useEffect(() => {
+    if (open && !wasOpen.current) {
+      const active = typeof document !== 'undefined' ? document.activeElement : undefined
+      returnFocusRef.current = active && typeof active.focus === 'function' ? active : undefined
+    }
+    wasOpen.current = open
+  }, [open])
+
   // 打开或再按 ⌘F：聚焦输入框并全选。查找条量好位置前是隐藏的，隐藏的元素拿不到焦点，所以等 place 有值。
   const placed = place !== undefined
   useEffect(() => {
@@ -549,6 +584,13 @@ function FindDock(props) {
     h('span', { ref: anchorRef, 'aria-hidden': true, style: { display: 'none' }, 'data-dwb-find-anchor': '', 'data-dwb-find-owner': owner }),
     open && typeof document !== 'undefined' ? ReactDOM.createPortal(h('div', {
       className: 'dwb-find', 'data-dwb-find-bar': '', 'data-dwb-find-owner': owner, role: 'search', 'aria-label': t('find.label'),
+      onKeyDown: (event) => {
+        if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return
+        if (event.key !== 'Escape') return
+        event.preventDefault()
+        event.stopPropagation?.()
+        closeBar()
+      },
       style: {
         right: place === undefined ? undefined : place.right,
         top: place === undefined ? undefined : place.top,
@@ -559,15 +601,13 @@ function FindDock(props) {
     h('div', { className: 'dwb-find-bar' },
       h(ui.IconSearchOutlineRegular, { size: 14, className: 'dwb-find-lead' }),
       h('input', {
-        ref: inputRef, type: 'text', value: query, autoFocus: true,
+        // 不用 autoFocus：它在副作用之前取得焦点，记下的“打开前的焦点”就成了输入框自己。
+        ref: inputRef, type: 'text', value: query,
         'aria-label': t('find.label'), spellCheck: false,
         onChange: event => { changeQuery(event.target.value) },
         onKeyDown: event => {
           if (event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229) return
-          if (event.key === 'Escape') {
-            event.preventDefault()
-            closeBar()
-          } else if (event.key === 'Enter') {
+          if (event.key === 'Enter') {
             event.preventDefault()
             step(event.shiftKey ? -1 : 1)
           }
@@ -605,6 +645,7 @@ const FIND_CSS = `
 .dwb-find-bar{display:flex;align-items:center;gap:6px;height:38px;box-sizing:border-box;padding:0 8px 0 12px;border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-menu-surface-fill);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);font-size:13px}
 .dwb-find-lead{flex:none;color:var(--dsw-alias-label-tertiary)}
 .dwb-find-bar input{flex:1 1 auto;min-width:60px;width:190px;border:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;outline:none}
+.dwb-find-btn:focus-visible,.dwb-find-note .dwb-linklike:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}
 .dwb-find-count{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;min-width:44px;text-align:right;white-space:nowrap}
 .dwb-find-count[data-tone=none]{color:var(--dsw-alias-state-error-primary)}
 .dwb-find-btn{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;padding:0}

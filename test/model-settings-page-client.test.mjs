@@ -203,7 +203,7 @@ test('右键模型行：设为默认模型走宿主端接口；移到最前改�
   react.fire(rowB(), 'onContextMenu', { clientX: 10, clientY: 20 })
   await react.settle()
   const menu = react.one(node => node.type === 'ui.Menu', '右键菜单')
-  assert.deepEqual(menu.props.items.map(item => item.id), ['default', 'sep-default', 'first', 'last', 'sep-remove', 'remove'])
+  assert.deepEqual(menu.props.items.map(item => item.id), ['default', 'sep-default', 'up', 'down', 'first', 'last', 'sep-remove', 'remove'])
   assert.equal(menu.props.items[0].disabled, false)
   menu.props.onSelect('default')
   await react.settle()

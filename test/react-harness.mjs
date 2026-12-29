@@ -157,6 +157,7 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
       getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: rect.width, bottom: rect.height, width: rect.width, height: rect.height }),
       focus() { api.focused = node },
       blur() {},
+      select() {},
       scrollIntoView() {},
       setPointerCapture() {},
       releasePointerCapture() {},
@@ -233,6 +234,7 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
     if (node === undefined || node.type !== type) {
       node = hostNode(type)
       hosts.set(path, node)
+      pass.created.push(node)
     }
     pass.hosts.add(path)
     pass.nodes.push(node)
@@ -258,6 +260,10 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
     if (typeof ref === 'function') ref(value)
     else ref.current = value
   }
+  function shown(node) {
+    for (let at = node; at; at = at.parent) if (at.props.style?.visibility === 'hidden') return false
+    return true
+  }
   function commit() {
     for (const path of [...hosts.keys()]) if (!pass.hosts.has(path)) hosts.delete(path)
     const live = new Set(pass.nodes)
@@ -274,6 +280,8 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
       setRef(ref, node)
     }
     for (const path of [...instances.keys()]) if (!pass.instances.has(path)) unmount(path)
+    // 和浏览器一样：新挂载、看得见的元素带 autoFocus 时先取得焦点，然后才运行副作用。
+    for (const node of pass.created) if (node.props.autoFocus === true && !node.type.startsWith('ui.') && shown(node)) node.focus()
     const effects = pass.effects
     for (const { hook } of effects) {
       if (typeof hook.cleanup !== 'function') continue
@@ -289,7 +297,7 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
     }
   }
   function renderRoot() {
-    pass = { instances: new Set(), hosts: new Set(), nodes: [], effects: [] }
+    pass = { instances: new Set(), hosts: new Set(), nodes: [], created: [], effects: [] }
     const out = []
     renderNode(element, 'r', out)
     tree = out
@@ -362,7 +370,7 @@ export function createReact({ rect = { width: 1735, height: 868 } } = {}) {
   const api = {
     React: {
       createElement, Fragment: FRAGMENT, useState, useReducer, useRef, useMemo, useCallback, useEffect,
-      useLayoutEffect, useId, useSyncExternalStore,
+      useLayoutEffect, useId, useSyncExternalStore, memo: component => component,
     },
     ReactDOM: { createPortal: children => children },
     ui,

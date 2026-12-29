@@ -8,7 +8,7 @@
  * 不按 DOM 节点记。官方的类名带构建哈希前缀（形如 k_IHJa_toolbar），按「_类名」匹配；结构对不上时什么也不做，卡片保持官方的样子。
  * 尺寸怎么算、怎么缩放见 browser-viewport-model.js。
  */
-import { defineFeature } from './features.js'
+import { defineFeature, isPlainKey } from './features.js'
 import { mountModuleStyle } from './style.js'
 import { BROWSER_VIEWPORT_AUTO, BROWSER_VIEWPORT_CONTAINER_KEYS, BROWSER_VIEWPORT_FRAME_KEYS, BROWSER_VIEWPORT_MAX, BROWSER_VIEWPORT_MIN, browserViewportContainerStyle, browserViewportCustom, browserViewportFit, browserViewportFrameStyle, browserViewportMenuItems, browserViewportOrient, browserViewportOrientation, browserViewportPercent, browserViewportPreset } from './browser-viewport-model.js'
 
@@ -99,7 +99,7 @@ export const BROWSER_VIEWPORT_CSS = `
 .dwb-bv-fields{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:var(--dsw-alias-label-secondary);font-size:12px}
 .dwb-bv-fields label{display:flex;align-items:center;gap:4px}
 .dwb-bv-input{box-sizing:border-box;width:56px;height:26px;padding:0 6px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;font-variant-numeric:tabular-nums}
-.dwb-bv-input:focus{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
+.dwb-bv-input:focus{outline:1px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-1px}
 .dwb-bv-input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}
 .dwb-bv-input[aria-invalid=true]:focus{outline-color:var(--dsw-alias-state-error-primary)}
 .dwb-bv-apply{flex:none;white-space:nowrap}
@@ -448,6 +448,11 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
   const orientation = browserViewportOrientation(customOpen ? browserViewportCustom(draft.width, draft.height).state : state)
   const [errors, setErrors] = useState({})
   const [place, setPlace] = useState(() => browserViewportPlaceNow(anchor))
+  const presetRefs = useRef([])
+  const orientRefs = useRef([])
+  const checkedId = customOpen ? 'custom' : browserViewportMenuItems(state).find(item => item.checked)?.id
+  const [presetFocus, setPresetFocus] = useState(checkedId)
+  const [orientFocus, setOrientFocus] = useState(undefined)
 
   // 摆放：窗口缩放、页面滚动时重摆。
   useEffect(() => {
@@ -474,16 +479,7 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
         event.stopPropagation()
         event.preventDefault?.()
         onClose(true)
-        return
       }
-      const active = document.activeElement
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || active?.dataset?.dwbBvItem === undefined) return
-      const list = [...(root.current?.querySelectorAll?.('[data-dwb-bv-item]') ?? [])]
-      if (list.length === 0) return
-      event.preventDefault()
-      const at = list.indexOf(active)
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? list.length - 1 : (at + (event.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length
-      list[next]?.focus?.()
     }
     document.addEventListener('pointerdown', pressedAway, true)
     document.addEventListener('focusin', focusedAway, true)
@@ -499,8 +495,9 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
 
   // 打开时把焦点放到选中的那一项。
   useEffect(() => {
-    const checked = root.current?.querySelector?.('[data-dwb-bv-item][aria-checked="true"]') ?? root.current?.querySelector?.('[data-dwb-bv-item]')
-    checked?.focus?.()
+    const items = browserViewportMenuItems(state)
+    const at = items.findIndex(item => item.id === checkedId)
+    presetRefs.current[at >= 0 ? at : 0]?.focus?.()
   }, [])
   // 点了「自定义…」才把焦点交给宽的输入框。
   useEffect(() => {
@@ -522,33 +519,54 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
     const first = failed.width === undefined ? heightInput : widthInput
     first.current?.focus?.()
   }
-  const checkedId = customOpen ? 'custom' : browserViewportMenuItems(state).find(item => item.checked)?.id
-  const row = (item) => {
+  const choose = (item) => {
+    if (item.id === 'custom') {
+      focusInput.current = !customOpen
+      if (!customOpen && fixed) setDraft({ width: String(state.width), height: String(state.height) })
+      setCustomOpen(true)
+    } else {
+      onPick(item.id)
+    }
+  }
+  const presetKey = (event) => {
+    const items = browserViewportMenuItems(state)
+    if (items.length === 0 || !isPlainKey(event)) return
+    const at = Math.max(0, items.findIndex(item => item.id === (presetFocus ?? checkedId)))
+    let next
+    if (event.key === 'ArrowDown' || event.key === 'ArrowRight') next = (at + 1) % items.length
+    else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') next = (at - 1 + items.length) % items.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = items.length - 1
+    else return
+    event.preventDefault()
+    const item = items[next]
+    setPresetFocus(item.id)
+    presetRefs.current[next]?.focus?.()
+  }
+  const row = (item, itemIndex) => {
     const checked = item.id === checkedId
     const label = t(`browserViewport.${item.id}`)
     const hint = item.id === 'auto' ? t('browserViewport.autoHint') : item.width === undefined ? undefined : t('browserViewport.size', { width: String(item.width), height: String(item.height) })
     return h('button', {
       key: item.id, type: 'button', role: 'radio', className: 'dwb-bv-item', 'data-dwb-bv-item': item.id, 'aria-checked': checked,
-      onClick: () => {
-        if (item.id === 'custom') {
-          focusInput.current = !customOpen
-          if (!customOpen && fixed) setDraft({ width: String(state.width), height: String(state.height) })
-          setCustomOpen(true)
-        } else {
-          onPick(item.id)
-        }
-      },
+      tabIndex: item.id === (presetFocus ?? checkedId) ? 0 : -1,
+      ref: node => { if (node) presetRefs.current[itemIndex] = node; else delete presetRefs.current[itemIndex] },
+      onFocus: () => { setPresetFocus(item.id) },
+      onKeyDown: presetKey,
+      onClick: () => { setPresetFocus(item.id); choose(item) },
     },
     browserViewportRowIcon(item.id),
     h('span', null, label),
     hint === undefined ? null : h('span', { className: 'dwb-bv-size' }, hint),
     checked ? h(ui.IconCheckOutlineRegular, { size: 16, className: 'dwb-bv-check' }) : h('span', { className: 'dwb-bv-check', 'aria-hidden': true }))
   }
+  const errorId = name => `${labelId}-${name}-error`
   const field = (name, input) => h('label', { key: name },
     h('span', { 'aria-hidden': true }, t(`browserViewport.${name}`)),
     h('input', {
       ref: input, type: 'text', inputMode: 'numeric', autoComplete: 'off', spellCheck: false, className: 'dwb-bv-input', value: draft[name],
       'aria-label': t(`browserViewport.${name}Name`), 'aria-invalid': errors[name] === undefined ? undefined : true,
+      'aria-describedby': errors[name] === undefined ? undefined : errorId(name),
       onChange: (event) => {
         setDraft(previous => ({ ...previous, [name]: event.target.value }))
         setErrors(previous => { const { [name]: _removed, ...rest } = previous; return rest })
@@ -564,13 +582,32 @@ function BrowserViewportMenu({ anchor, state, t, onPick, onOrient, onApply, onCl
   customOpen ? h('div', { className: 'dwb-bv-custom', role: 'group', 'aria-label': t('browserViewport.custom') },
     h('div', { className: 'dwb-bv-fields' }, field('width', widthInput), field('height', heightInput),
       h(ui.Button, { variant: 'outline', size: 'sm', className: 'dwb-bv-apply', onClick: submit }, t('browserViewport.apply'))),
-    ['width', 'height'].filter(name => errors[name] !== undefined).map(name => h('div', { key: name, className: 'dwb-bv-error', role: 'alert' }, t(`browserViewport.error.${name}.${errors[name]}`, range)))) : null,
+    ['width', 'height'].filter(name => errors[name] !== undefined).map(name => h('div', { key: name, id: errorId(name), className: 'dwb-bv-error', role: 'alert' }, t(`browserViewport.error.${name}.${errors[name]}`, range)))) : null,
   h('div', { className: 'dwb-bv-sep', role: 'separator' }),
   h('div', { className: 'dwb-bv-label', id: labelId }, t('browserViewport.orientation')),
-  h('div', { className: 'dwb-bv-seg', role: 'radiogroup', 'aria-labelledby': labelId, 'aria-disabled': orientation === undefined ? true : undefined },
-    ['portrait', 'landscape'].map(kind => h('button', {
+  h('div', { className: 'dwb-bv-seg', role: 'radiogroup', 'aria-labelledby': labelId, 'aria-disabled': orientation === undefined ? true : undefined,
+    // 焦点离开方向组后丢掉记录，Tab 停靠点重新跟着当前方向。
+    onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOrientFocus(undefined) } },
+    ['portrait', 'landscape'].map((kind, kindIndex) => h('button', {
       key: kind, type: 'button', role: 'radio', 'aria-checked': orientation === kind, 'data-on': (orientation ?? 'portrait') === kind ? '' : undefined,
-      disabled: orientation === undefined, onClick: () => { orient(kind) },
+      disabled: orientation === undefined,
+      tabIndex: kind === (orientFocus ?? orientation ?? 'portrait') ? 0 : -1,
+      ref: node => { if (node) orientRefs.current[kindIndex] = node; else delete orientRefs.current[kindIndex] },
+      onFocus: () => { setOrientFocus(kind) },
+      onKeyDown: (event) => {
+        if (orientation === undefined || !isPlainKey(event)) return
+        let next
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = 'landscape'
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = 'portrait'
+        else if (event.key === 'Home') next = 'portrait'
+        else if (event.key === 'End') next = 'landscape'
+        else return
+        event.preventDefault()
+        setOrientFocus(next)
+        orientRefs.current[next === 'portrait' ? 0 : 1]?.focus?.()
+        orient(next)
+      },
+      onClick: () => { orient(kind) },
     }, t(`browserViewport.${kind}`)))))
 }
 

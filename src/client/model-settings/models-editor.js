@@ -315,6 +315,8 @@ function ModelsEditor(props) {
       }, { type: 'separator', id: 'sep-default' })
     }
     items.push(
+      { id: 'up', label: app.t('moveUp'), disabled: disabled || index === group[0] },
+      { id: 'down', label: app.t('moveDown'), disabled: disabled || index === group.at(-1) },
       { id: 'first', label: app.t('moveFirst'), disabled: disabled || index === group[0] },
       { id: 'last', label: app.t('moveLast'), disabled: disabled || index === group.at(-1) },
       { type: 'separator', id: 'sep-remove' },
@@ -327,7 +329,11 @@ function ModelsEditor(props) {
     setMenu(undefined)
     if (index < 0 || disabled) return
     if (id === 'default') onSetDefault?.(rows[index].id, rows[index])
-    else if (id === 'first' || id === 'last') {
+    else if (id === 'up' || id === 'down') {
+      const group = groupAt(index)
+      const at = group.indexOf(index)
+      move(group, at, at + (id === 'up' ? -1 : 1))
+    } else if (id === 'first' || id === 'last') {
       const group = groupAt(index)
       move(group, group.indexOf(index), id === 'first' ? 0 : group.length - 1)
     } else if (id === 'remove') removeRow(index)
@@ -345,10 +351,15 @@ function ModelsEditor(props) {
       setMenu({ key: keys.current[index], x: rect?.left ?? 0, y: rect?.bottom ?? 0 })
     },
   })
-  /** 拖动把手：一直看得见；拖动或聚焦后用上下方向键移动。 */
+  /** 拖动把手：一直看得见；点击打开行菜单，拖动或聚焦后用上下方向键移动。 */
   const handle = (index, idText) => h('button', {
     type: 'button', className: 'dms-iconbtn dms-handle', draggable: !disabled, disabled,
     'aria-label': `${app.t('reorderModel')} ${idText}`, 'aria-description': app.t('reorderModelHelp'), 'aria-keyshortcuts': 'ArrowUp ArrowDown',
+    'aria-haspopup': 'menu', 'aria-expanded': menuIndex === index ? 'true' : 'false',
+    onClick: (event) => {
+      const rect = event.currentTarget?.getBoundingClientRect?.()
+      setMenu({ key: keys.current[index], x: rect?.left ?? 0, y: rect?.bottom ?? 0 })
+    },
     onDragStart: (event) => {
       event.dataTransfer?.setData?.('application/x-dms-model-order', String(index))
       if (event.dataTransfer !== undefined) event.dataTransfer.effectAllowed = 'move'
